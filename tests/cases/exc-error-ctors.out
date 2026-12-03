@@ -1,0 +1,22 @@
+Error msg 0 called true true true true Error: msg 0 Error
+TypeError msg 1 called true true true true TypeError: msg 1 TypeError
+RangeError msg 2 called true true true true RangeError: msg 2 RangeError
+ReferenceError msg 3 called true true true true ReferenceError: msg 3 ReferenceError
+SyntaxError msg 4 called true true true true SyntaxError: msg 4 SyntaxError
+42 true null true
+1,2 [object Object] true 0
+Error TypeError RangeError true
+object true false
+false false function object
+true false
+Error: second second
+RangeError: added
+Custom: named Custom: named
+[]
+only message
+Error: undefined name
+Error: a,TypeError: b SyntaxError: c
+42 data TypeError
+[object Object]
+true true ReferenceError thrown
+Renamed: x Renamed

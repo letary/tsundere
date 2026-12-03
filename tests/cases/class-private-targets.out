@@ -1,0 +1,5 @@
+targets 1/5,2/6,xy,4,k2
+calls true,true,this is a object,from getter 7,8,function,4,xy03
+optional undefined,undefined,undefined undefined,undefined,undefined 0,true,undefined
+optional on a plain object TypeError Cannot read private member #v from an object whose class did not declare it
+optional chain into a plain object TypeError Cannot read private member #v from an object whose class did not declare it

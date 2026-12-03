@@ -1,0 +1,12 @@
+at check (exc-stack-positions.js:16:31)
+at get twice (exc-stack-positions.js:15:17)
+at <anonymous> (exc-stack-positions.js:19:48)
+at viaMap (exc-stack-positions.js:19:25)
+at exc-stack-positions.js:20:7
+at Box (exc-stack-positions.js:12:16)
+at make (exc-stack-positions.js:18:21)
+at exc-stack-positions.js:21:7
+at <anonymous> (exc-stack-positions.js:24:27)
+at exc-stack-positions.js:23:3
+at joined (exc-stack-positions.js:31:53)
+at exc-stack-positions.js:32:7

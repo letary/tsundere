@@ -1,0 +1,121 @@
+//! Disassembler (`tsun-dev dis`). It decodes by each opcode's operand form (`opcode::Form`, from the
+//! opcode table), so every field prints as what it is: `r3` a register, `k2 (1.5)` a constant,
+//! `#-1` an immediate, `x4` a count, `m1` a mode, `slot:name`, `fn#2`, `up1`, `a0 (5 values)`
+//! an array template, `-> 17` a jump.
+
+use crate::interp::{OP_NAMES, SUPER_KEY_REG};
+use crate::opcode::{self, Aux, Field, Layout};
+use crate::vm::{Module, Proto, SlotTy};
+use std::fmt::Write;
+
+pub fn module(m: &Module) -> String {
+    // The names of properties are atoms (rt.rs).
+    let _rt = crate::rt::lock();
+    let mut out = String::new();
+    for (i, p) in m.protos().iter().enumerate() {
+        proto(&mut out, i, p, m);
+    }
+    out
+}
+
+/// An atom's text, or what it is when it names nothing (bytecode that was not verified).
+fn atom(a: u32) -> String {
+    if a < crate::rt::atom_count() { crate::rt::atom_name(a) } else { format!("<atom {a}>") }
+}
+
+fn proto(out: &mut String, index: usize, p: &Proto, m: &Module) {
+    let sig = match &p.sig {
+        Some(s) => format!(", sig {:?} -> {:?}", s.params, s.ret),
+        None => String::new(),
+    };
+    // A struct class's fields (`structs.rs`).
+    let fields = if p.struct_fields.is_empty() {
+        String::new()
+    } else {
+        let f: Vec<String> = p.struct_fields.iter().map(|(k, t)| format!("{}: {t:?}", atom(*k))).collect();
+        format!(", struct {{{}}}", f.join(", "))
+    };
+    // The real name a stack shows, when the function has one (`trace.rs`).
+    let real = p.real_name.as_deref().map(|r| format!(" `{r}`")).unwrap_or_default();
+    let _ = writeln!(out, "fn #{index} {}{real} (params {}, regs {}{sig}{fields})", p.name, p.nparams, p.nregs);
+    let mut pc = 0;
+    while pc < p.code.len() {
+        let i = p.code[pc];
+        let Some(op) = opcode::decode(i) else {
+            let _ = writeln!(out, "  {pc:4}  <bad opcode {:#04x}>", i as u8);
+            pc += 1;
+            continue;
+        };
+        let form = opcode::form(op);
+        let len = opcode::len(op);
+        let _ = write!(out, "  {pc:4}  {:<9}", OP_NAMES[op as usize]);
+        let field = |out: &mut String, f: Field, v: usize, signed: i32| {
+            let _ = match f {
+                Field::No => Ok(()),
+                Field::Reg => write!(out, " r{v}"),
+                Field::Count => write!(out, " x{v}"),
+                Field::Mode => write!(out, " m{v}"),
+                Field::Imm => write!(out, " #{signed}"),
+                Field::Konst => match p.k.get(v) {
+                    // SAFETY: the proto owns its constants (`Proto::new`), alive while `m` is borrowed.
+                    Some(k) => write!(out, " k{v} ({})", unsafe { crate::value::debug_text(*k) }),
+                    None => write!(out, " k{v} (none)"),
+                },
+                Field::Slot => match (m.slots().get(v), m.slot_types().get(v)) {
+                    (Some(name), Some(SlotTy::Dyn)) => write!(out, " slot:{name}"),
+                    (Some(name), Some(t)) => write!(out, " slot:{name} ({t:?})"),
+                    _ => write!(out, " slot{v}"),
+                },
+                Field::Func => write!(out, " fn#{v}"),
+                Field::Up => write!(out, " up{v}"),
+                Field::Array => match p.arrays.get(v) {
+                    Some(t) => write!(out, " a{v} ({} values)", t.len()),
+                    None => write!(out, " a{v} (none)"),
+                },
+            };
+        };
+        match form.layout {
+            Layout::Abc(a, b, c) => {
+                field(out, a, opcode::a(i), opcode::a(i) as i32);
+                field(out, b, opcode::b(i), opcode::b(i) as i32);
+                field(out, c, opcode::c(i), opcode::sc(i));
+            }
+            Layout::Abx(a, bx) => {
+                field(out, a, opcode::a(i), opcode::a(i) as i32);
+                field(out, bx, opcode::bx(i), opcode::sbx(i));
+            }
+            Layout::J => {
+                let _ = write!(out, " -> {}", pc as isize + 1 + opcode::sj(i));
+            }
+        }
+        if pc + len <= p.code.len() {
+            let w = &p.code[pc..pc + len];
+            let _ = match form.aux {
+                Aux::None => Ok(()),
+                Aux::Jump => write!(out, " -> {}", pc as isize + 2 + w[1] as i32 as isize),
+                Aux::Atom => write!(out, " .{}", atom(w[1])),
+                Aux::Key if w[1] & SUPER_KEY_REG != 0 => write!(out, " [r{}]", w[1] & 0xff),
+                Aux::Key => write!(out, " .{}", atom(w[1])),
+                Aux::Mode => write!(out, " mode {}", w[1]),
+                Aux::ClassInfo => write!(out, " aux {:#x}", w[1]),
+                Aux::Shape => write!(out, " shape {:#x}", w[1] as u64 | (w[2] as u64) << 32),
+                Aux::PropCache => write!(out, " .{}", atom(w[1])),
+                Aux::PrivCache => Ok(()),
+                Aux::PrivCheck => write!(out, " {}", atom(w[4])),
+                Aux::Field => write!(out, " .{} miss -> {}", atom(w[1]), pc as isize + len as isize + w[4] as i32 as isize),
+            };
+        }
+        out.push('\n');
+        pc += len;
+    }
+    for h in &p.handlers {
+        let _ = writeln!(out, "  catch {}..{} -> {} (r{})", h.start, h.end, h.target, h.reg);
+    }
+    // The first values of each template (`Debug`, which reads no cell: an unverified template
+    // may hold anything).
+    for (t, values) in p.arrays.iter().enumerate() {
+        let shown: Vec<String> = values.iter().take(8).map(|v| format!("{v:?}")).collect();
+        let more = if values.len() > 8 { ", ..." } else { "" };
+        let _ = writeln!(out, "  array a{t}: [{}{more}]", shown.join(", "));
+    }
+}

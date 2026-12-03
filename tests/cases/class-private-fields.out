@@ -1,0 +1,20 @@
+tick 3 6
+bump 6,8,1
+info 2,1,#fn,#anon,number,c
+logical 100,0,0,6 4,0,0,6
+peek 1
+poke 41
+peek plain TypeError Cannot read private member #count from an object whose class did not declare it
+poke plain TypeError Cannot write private member #count to an object whose class did not declare it
+poke adds nothing 0
+peek undefined TypeError Cannot read properties of undefined (reading '#count')
+poke null TypeError Cannot set properties of null (setting '#count')
+peek number TypeError Cannot read private member #count from an object whose class did not declare it
+peek string TypeError Cannot read private member #count from an object whose class did not declare it
+peek prototype TypeError Cannot read private member #count from an object whose class did not declare it
+peek inheritor TypeError Cannot read private member #count from an object whose class did not declare it
+same evaluation 1
+other evaluation TypeError Cannot read private member #v from an object whose class did not declare it
+polymorphic 3000
+two evaluations at one site 200
+wide 45 70

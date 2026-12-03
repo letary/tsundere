@@ -1,0 +1,587 @@
+//! Named properties and their inline caches. A property instruction carries its cache in the
+//! words that follow it:
+//!
+//!   GetProp*, SetProp*   [op A B C] [atom] [shape: 2 words] [slot address: 2 words] [epoch]
+//!
+//! The atom and the shape pointers are this process's (`rt.rs`): bytecode with caches in it, or
+//! with `NewObj`'s literal shape, cannot be saved or reused by another process as it is.
+//!
+//! The generic opcode looks the property up and, when the answer can be proved by a shape compare,
+//! rewrites itself: the opcode byte becomes the cached form, C the slot, the shape words the
+//! guard. A site's own cache holds one shape: a cached form that misses on another shape becomes
+//! the form that asks the cache all such sites share (`poly.rs`), and stays that (`Site`). A shape
+//! says which slots hold accessors (`rt::ACCESSOR`): an inherited accessor is cached as a call of
+//! its getter or setter (`accessors.rs`), an own one goes through the generic path every time
+//! (`property.rs`). The cached forms of a data property: an own inline slot (`GetPropOwn`, `SetPropOwn`), an own slot of the overflow array
+//! (`GetPropExtra`, `SetPropExtra`: an object past its inline capacity, a function's or an
+//! array's properties),
+//! a slot of an object up the prototype chain (`GetPropProto`), an added property
+//! (`SetPropAdd`), an array's length. The last two before it depend on more than the receiver's
+//! shape (what its prototypes have), so they are proved under the prototype epoch as well
+//! (`shape.rs`, "The prototype epoch"), kept in the instruction's last word.
+//!
+//! A string receiver has its units and its `length`, then the properties of String.prototype
+//! (`realm.rs`); a number those of Number.prototype, a boolean those of Boolean.prototype. The slow
+//! paths raise what JS raises (reading or writing a property of undefined / null, writing one on
+//! a primitive or a read-only one, own or inherited, adding one to an object that is not
+//! extensible: strict mode); what they cannot cache is `named.rs`'s. A function's `length` and
+//! `name` come from its header and its `Proto` or table entry, a native constructor's
+//! `prototype` is a field of the native, a constructor closure's `prototype` is made on first
+//! read (`func.rs`). Also here: `NewObj`, an object literal with its final shape.
+
+pub(super) use super::named::{get_named, get_primitive, set_named, set_other};
+use super::{Ctl, St, poly, reg, set};
+use crate::error::unsupported;
+use crate::func;
+use crate::js::Js;
+use crate::object::{
+    Array, Header, KIND_ARRAY, KIND_CLOSURE, KIND_NATIVE, KIND_OBJECT, KIND_PROXY, Native, OBJECT_HEAD, Obj, Object, incref_if_heap,
+    inline_slots, is_function_kind,
+};
+use crate::opcode::{Op as O, a, b, c, len};
+use crate::property::{inherited_accessor_slot, read_slot, slot_ptr};
+use crate::rt::{self, ATOM_LENGTH, ATOM_NAME, ATOM_PROTO, ATOM_PROTOTYPE, Shape};
+use crate::shape::epoch_for_cache;
+use crate::value::Value;
+use crate::vm::{Ty, Vm};
+
+/// The words of the property instructions (`for_each_op!`): every cached form occupies what its
+/// generic form does, since a site rewrites itself in place.
+pub(super) const GET_LEN: usize = len(O::GetProp);
+pub(super) const SET_LEN: usize = len(O::SetProp);
+const _: () = assert!(
+    len(O::GetPropOwn) == GET_LEN
+        && len(O::GetPropProto) == GET_LEN
+        && len(O::GetPropExtra) == GET_LEN
+        && len(O::GetArrLen) == GET_LEN
+        && len(O::SetPropOwn) == SET_LEN
+        && len(O::SetPropExtra) == SET_LEN
+        && len(O::SetPropAdd) == SET_LEN
+        && len(O::GetPropGetter) == GET_LEN
+        && len(O::SetPropSetter) == SET_LEN
+        && len(O::GetPropPoly) == GET_LEN
+        && len(O::SetPropPoly) == SET_LEN
+        && len(O::SetPropNum) == SET_LEN
+);
+
+/// The word of a property instruction that holds the epoch its cache was proved under.
+pub(super) const EPOCH_GET: usize = GET_LEN - 1;
+pub(super) const EPOCH_SET: usize = SET_LEN - 1;
+const _: () = assert!(EPOCH_GET == EPOCH_SET);
+
+#[inline(always)]
+pub(super) unsafe fn cached_shape(p: *const u32) -> *const Shape {
+    unsafe { (p as *const *const Shape).read_unaligned() }
+}
+
+pub(super) unsafe fn write_shape(p: *mut u32, s: *const Shape) {
+    unsafe { (p as *mut *const Shape).write_unaligned(s) }
+}
+
+/// The slot address a cache up the prototype chain reads (the fourth and fifth words).
+#[inline(always)]
+pub(super) unsafe fn cached_slot(pc: *const u32) -> *mut Value {
+    unsafe { (pc.add(4) as *const *mut Value).read_unaligned() }
+}
+
+/// Where the generic path records what it proved for a receiver of `shape`: in the site's own
+/// cache, or in the shared one (`poly.rs`) once the site has seen another shape.
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    pc: *mut u32,
+    shape: *const Shape,
+    /// The site keeps (or now gets) the form that asks the shared cache.
+    poly: bool,
+    /// That form: `GetPropPoly` or `SetPropPoly`.
+    poly_op: O,
+    /// Nothing is recorded: the receiver's shape is a dictionary, which proves nothing
+    /// (`shape.rs`, "Dictionary shapes").
+    off: bool,
+}
+
+impl Site {
+    /// The site at `pc`, reached by a receiver of `shape`. A site never cached, or whose own
+    /// cache is for this very shape (it missed on the epoch), caches for itself; any other has
+    /// now seen two shapes.
+    unsafe fn of(pc: *mut u32, shape: *const Shape, generic: O, poly_op: O) -> Site {
+        unsafe {
+            let op = (*pc & 0xff) as u8;
+            let poly = if op == generic as u8 {
+                false
+            } else if op == O::SetPropAdd as u8 {
+                (*cached_shape(pc.add(2))).parent as *const Shape != shape
+            } else if op == O::GetArrLen as u8 || op == poly_op as u8 {
+                true
+            } else {
+                cached_shape(pc.add(2)) != shape
+            };
+            Site { pc, shape, poly, poly_op, off: (*shape).dict }
+        }
+    }
+
+    unsafe fn to_poly(self) {
+        unsafe { requicken(self.pc, self.poly_op, 0) }
+    }
+
+    /// A write to a struct's field in inline slot `slot` (`structs.rs`): the site's own cache
+    /// only, `SetPropNum` with the slot's kind in the epoch word (0 `F64`, 1 `I32`). A site that
+    /// has seen another shape asks the shared cache, which is never filled for such a slot: the
+    /// write is looked up there each time.
+    unsafe fn struct_field(self, slot: usize, kind: Ty) {
+        unsafe {
+            if self.off {
+                return;
+            }
+            if self.poly {
+                self.to_poly();
+                return;
+            }
+            requicken(self.pc, O::SetPropNum, slot);
+            write_shape(self.pc.add(2), self.shape);
+            *self.pc.add(EPOCH_SET) = (kind == Ty::I32) as u32;
+        }
+    }
+
+    /// An own data slot: `op` with `slot` for the site, `kind` for the shared cache.
+    unsafe fn own(self, op: O, kind: usize, slot: usize) {
+        unsafe {
+            if self.off {
+                return;
+            }
+            if self.poly {
+                self.to_poly();
+                poly::fill(self.shape, *self.pc.add(1), kind, slot, 0);
+            } else if slot < 256 {
+                requicken(self.pc, op, slot);
+                write_shape(self.pc.add(2), self.shape);
+            }
+        }
+    }
+
+    /// An answer that depends on the chain (the address `value`: a slot up the chain, or the
+    /// shape an add leads to), proved under the prototype epoch; nothing once the epoch has
+    /// stopped. A slot stays where it is while its holder keeps its shape: an overflow array
+    /// moves only when a property is added or deleted. `c` is the site's C operand.
+    unsafe fn chain(self, op: O, kind: usize, value: usize, c: usize) {
+        unsafe {
+            let Some(epoch) = epoch_for_cache() else { return };
+            if self.off {
+                return;
+            }
+            if self.poly {
+                self.to_poly();
+                poly::fill(self.shape, *self.pc.add(1), kind, value, epoch);
+            } else {
+                requicken(self.pc, op, c);
+                if op == O::SetPropAdd {
+                    write_shape(self.pc.add(2), value as *const Shape);
+                } else {
+                    write_shape(self.pc.add(2), self.shape);
+                    (self.pc.add(4) as *mut usize).write_unaligned(value);
+                }
+                *self.pc.add(EPOCH_GET) = epoch;
+            }
+        }
+    }
+}
+
+/// Rewrites the opcode byte and C of the instruction at `pc`.
+pub(super) unsafe fn requicken(pc: *mut u32, op: O, slot: usize) {
+    // `no-ic` keeps every site generic: the A/B that prices the caches.
+    if cfg!(feature = "no-ic") && !matches!(op, O::GetProp | O::SetProp) {
+        return;
+    }
+    unsafe { *pc = (*pc & 0x00ff_ff00) | op as u32 | (slot as u32) << 24 }
+}
+
+/// `NewObj A B C` + shape: an object with the literal's final shape, taking C values from R[B..];
+/// the rest of the shape's inline slots (room for the properties defined after the plain prefix,
+/// and the one an empty literal keeps for its first add) start undefined.
+#[inline(always)]
+pub(super) unsafe fn op_newobj(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let n = c(i);
+        let shape = cached_shape(s.pc.add(1));
+        let cap = (*shape).inline_cap as usize;
+        // Up to 255 slots: past `MAX_SMALL` the cell is a block of its own.
+        let o = rt::alloc_cell(OBJECT_HEAD + 8 * cap) as *mut Object;
+        o.write(Object { obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: 0, c: 0 }, shape }, extra: core::ptr::null_mut() });
+        let src = reg(s, b(i));
+        let dst = inline_slots(o);
+        for j in 0..n {
+            // Moved, not copied: the temporary gives its reference to the object.
+            *dst.add(j) = *src.add(j);
+            *src.add(j) = Value::UNDEFINED;
+        }
+        for j in n..cap {
+            *dst.add(j) = Value::UNDEFINED;
+        }
+        set(reg(s, a(i)), Value::object(o as *const Header));
+        s.pc = s.pc.add(len(O::NewObj));
+        Ctl::Next
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_getprop(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = check!(s, get_prop_slow(s.vm, s.base, s.pc as *mut u32, *reg(s, b(i))));
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(GET_LEN);
+        Ctl::Next
+    }
+}
+
+/// The property is the receiver's own, in inline slot C, when the receiver has the cached shape.
+#[inline(always)]
+pub(super) unsafe fn op_getpropown(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let v = if x.is_object() && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
+            let v = *inline_slots(x.ptr::<Object>()).add(c(i));
+            incref_if_heap(v);
+            v
+        } else {
+            check!(s, get_prop_slow(s.vm, s.base, s.pc as *mut u32, x))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(GET_LEN);
+        Ctl::Next
+    }
+}
+
+/// The property is the receiver's own, in slot C of its overflow array (an object past its inline
+/// capacity, or a function), when the receiver has the cached shape: the shape fixes the slot, and
+/// every kind that has own properties keeps that array at the same place (`object::Closure`).
+#[inline(always)]
+pub(super) unsafe fn op_getpropextra(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let v = if x.is_object() && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
+            let v = *(*x.ptr::<Object>()).extra.add(c(i));
+            incref_if_heap(v);
+            v
+        } else {
+            check!(s, get_prop_slow(s.vm, s.base, s.pc as *mut u32, x))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(GET_LEN);
+        Ctl::Next
+    }
+}
+
+/// The property is a data property of an object up the receiver's prototype chain, at the cached
+/// address: proved by the receiver's shape (it has no such property of its own, and its chain is
+/// the same objects) and the prototype epoch (none of them changed its layout since).
+#[inline(always)]
+pub(super) unsafe fn op_getpropproto(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let v = if x.is_object()
+            && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2))
+            && *s.pc.add(EPOCH_GET) == (*rt::rt()).proto_epoch
+        {
+            let v = *cached_slot(s.pc);
+            incref_if_heap(v);
+            v
+        } else {
+            check!(s, get_prop_slow(s.vm, s.base, s.pc as *mut u32, x))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(GET_LEN);
+        Ctl::Next
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_getarrlen(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let v = if x.is_object() && (*x.ptr::<Header>()).kind == KIND_ARRAY {
+            Value::int((*x.ptr::<Array>()).len as i32)
+        } else {
+            check!(s, get_prop_slow(s.vm, s.base, s.pc as *mut u32, x))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(GET_LEN);
+        Ctl::Next
+    }
+}
+
+/// What a function has without a slot (owned), asked after its own properties and before its
+/// prototype's: its `length` and `name`, a native constructor's `prototype` field. `None` for
+/// anything else, and for a receiver that is not a function. Out of the hit path of a plain
+/// object: an own lookup that missed on one costs one compare here.
+#[inline(always)]
+pub(super) unsafe fn function_own(o: *mut Obj, kind: u8, atom: u32) -> Option<Value> {
+    unsafe {
+        if !is_function_kind(kind) {
+            return None;
+        }
+        if atom == ATOM_LENGTH || atom == ATOM_NAME {
+            // Deleted from this function, it is the first one up the chain that answers: a
+            // prototype's slot is found by the caller's walk, a function's value without a slot
+            // (`Function.prototype`'s) only here.
+            let mut f = o;
+            while func::gone(f, atom) {
+                f = (*(*f).shape).proto;
+                if f.is_null() || (*(*f).shape).find(atom).is_some() || !is_function_kind((*f).hdr.kind) {
+                    return None;
+                }
+            }
+            return Some(if atom == ATOM_LENGTH { func::function_length(f) } else { func::function_name(f) });
+        }
+        if kind == KIND_NATIVE && atom == ATOM_PROTOTYPE {
+            let v = (*(o as *mut Native)).prototype;
+            incref_if_heap(v);
+            return Some(v);
+        }
+        None
+    }
+}
+
+/// What a property that nothing has reads as: undefined, except a constructor closure's
+/// `prototype`, which is made now (`func::make_prototype`).
+#[inline(always)]
+pub(super) unsafe fn missing(o: *mut Obj, kind: u8, atom: u32) -> Value {
+    if kind == KIND_CLOSURE && atom == ATOM_PROTOTYPE {
+        return unsafe { func::make_prototype(o) };
+    }
+    if atom == ATOM_PROTO {
+        no_proto_accessor();
+    }
+    Value::UNDEFINED
+}
+
+/// `o.__proto__` read or assigned where JS finds Object.prototype's accessor, which the realm
+/// does not define. Where the object has an own `__proto__` (from JSON.parse, a computed key), it is
+/// an ordinary property.
+#[cold]
+pub(crate) fn no_proto_accessor() -> ! {
+    unsupported("`__proto__` (Object.prototype's accessor)")
+}
+
+/// The generic lookup. Returns an owned value (or `EXCEPTION`) and caches what it proved for the
+/// instruction at `pc` (`Site`). The lookup itself is `lookup` (object.rs), copied here because it caches as it goes. An
+/// accessor's getter runs above the frame at `base` (`Js::frame`).
+#[inline(never)]
+pub(super) unsafe fn get_prop_slow(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: Value) -> Value {
+    unsafe {
+        let atom = *pc.add(1);
+        if !x.is_object() {
+            return get_primitive(Js::frame(vm, base), x, atom);
+        }
+        let o = x.ptr::<Obj>();
+        let kind = (*o).hdr.kind;
+        if kind == KIND_PROXY {
+            return crate::proxy::get_atom(Js::frame(vm, base), x, atom, x);
+        }
+        if kind == crate::typedarray::KIND_TYPED
+            && let Some(v) = crate::typedarray::named(o as *const crate::typedarray::Typed, atom)
+        {
+            return v;
+        }
+        if kind == KIND_ARRAY && atom == ATOM_LENGTH {
+            // A site that has a shape cached keeps it: the arrays it meets are answered here.
+            if (*pc & 0xff) as u8 == O::GetProp as u8 {
+                requicken(pc, O::GetArrLen, 0);
+            }
+            return Value::int((*(o as *mut Array)).len as i32);
+        }
+        let shape = (*o).shape;
+        let site = Site::of(pc, shape, O::GetProp, O::GetPropPoly);
+        // Own: a plain object's, a function's or an array's named one.
+        if let Some(slot) = (*shape).find(atom) {
+            if (*shape).is_accessor(slot) {
+                return read_slot(Js::frame(vm, base), o, slot, x);
+            }
+            let cap = (*shape).inline_cap as usize;
+            let v = if slot < cap {
+                site.own(O::GetPropOwn, poly::GET_INLINE, slot);
+                *inline_slots(o as *mut Object).add(slot)
+            } else {
+                site.own(O::GetPropExtra, poly::GET_EXTRA, slot - cap);
+                *(*(o as *mut Object)).extra.add(slot - cap)
+            };
+            incref_if_heap(v);
+            return v;
+        }
+        // Past the own lookup, so that a plain object's hit does not pay for it.
+        if kind != KIND_OBJECT
+            && let Some(v) = function_own(o, kind, atom)
+        {
+            return v;
+        }
+        let mut holder = (*shape).proto;
+        while !holder.is_null() {
+            let hs = (*holder).shape;
+            if let Some(slot) = (*hs).find(atom) {
+                let p = slot_ptr(holder, slot);
+                if (*hs).is_accessor(slot) {
+                    site.chain(O::GetPropGetter, poly::GET_GETTER, p as usize, 0);
+                    return read_slot(Js::frame(vm, base), holder, slot, x);
+                }
+                site.chain(O::GetPropProto, poly::GET_CHAIN, p as usize, 0);
+                let v = *p;
+                incref_if_heap(v);
+                return v;
+            }
+            holder = (*hs).proto;
+        }
+        missing(o, kind, atom)
+    }
+}
+
+/// `SetProp A B C`: R[A].name = R[B].
+#[inline(always)]
+pub(super) unsafe fn op_setprop(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        check!(s, set_prop_slow(s.vm, s.base, s.pc as *mut u32, *reg(s, a(i)), *reg(s, b(i))));
+        s.pc = s.pc.add(SET_LEN);
+        Ctl::Next
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_setpropown(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, a(i));
+        let v = *reg(s, b(i));
+        if x.is_object() && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
+            incref_if_heap(v);
+            set(inline_slots(x.ptr::<Object>()).add(c(i)), v);
+        } else {
+            check!(s, set_prop_slow(s.vm, s.base, s.pc as *mut u32, x, v));
+        }
+        s.pc = s.pc.add(SET_LEN);
+        Ctl::Next
+    }
+}
+
+/// A struct's field in inline slot C (`structs.rs`), when the receiver has the cached shape and
+/// the value is a number: stored as the slot's kind (the epoch word: 0 an `F64`, 1 an `I32`).
+/// Nothing is released (the slot holds a number). Any other value converts on the generic path.
+#[inline(always)]
+pub(super) unsafe fn op_setpropnum(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, a(i));
+        let v = *reg(s, b(i));
+        let kind = if *s.pc.add(EPOCH_SET) == 0 { Ty::F64 } else { Ty::I32 };
+        if x.is_object()
+            && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2))
+            && let Some(n) = crate::structs::value_of_kind(kind, v)
+        {
+            *inline_slots(x.ptr::<Object>()).add(c(i)) = n;
+        } else {
+            check!(s, set_prop_slow(s.vm, s.base, s.pc as *mut u32, x, v));
+        }
+        s.pc = s.pc.add(SET_LEN);
+        Ctl::Next
+    }
+}
+
+/// An own data property in slot C of the overflow array, as `GetPropExtra` reads one.
+#[inline(always)]
+pub(super) unsafe fn op_setpropextra(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, a(i));
+        let v = *reg(s, b(i));
+        if x.is_object() && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
+            incref_if_heap(v);
+            set((*x.ptr::<Object>()).extra.add(c(i)), v);
+        } else {
+            check!(s, set_prop_slow(s.vm, s.base, s.pc as *mut u32, x, v));
+        }
+        s.pc = s.pc.add(SET_LEN);
+        Ctl::Next
+    }
+}
+
+/// A property the receiver does not have yet, added in inline slot C: when the receiver has the
+/// shape the cached one adds to (its parent), it moves to the cached shape. The slot is free, so
+/// nothing is released. The epoch proves that the write still meets no setter up the chain.
+#[inline(always)]
+pub(super) unsafe fn op_setpropadd(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, a(i));
+        let v = *reg(s, b(i));
+        let child = cached_shape(s.pc.add(2));
+        if x.is_object()
+            && (*x.ptr::<Obj>()).shape == (*child).parent as *const Shape
+            && *s.pc.add(EPOCH_SET) == (*rt::rt()).proto_epoch
+        {
+            incref_if_heap(v);
+            *inline_slots(x.ptr::<Object>()).add(c(i)) = v;
+            (*x.ptr::<Obj>()).shape = child;
+        } else {
+            check!(s, set_prop_slow(s.vm, s.base, s.pc as *mut u32, x, v));
+        }
+        s.pc = s.pc.add(SET_LEN);
+        Ctl::Next
+    }
+}
+
+/// `UNDEFINED`, or `EXCEPTION`. Caches a write to an own writable data property, and an add.
+#[inline(never)]
+pub(super) unsafe fn set_prop_slow(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: Value, v: Value) -> Value {
+    unsafe {
+        let atom = *pc.add(1);
+        if !x.is_object() || (*x.ptr::<Header>()).kind != KIND_OBJECT {
+            return set_other(Js::frame(vm, base), x, atom, v);
+        }
+        let o = x.ptr::<Obj>();
+        let shape = (*o).shape;
+        let site = Site::of(pc, shape, O::SetProp, O::SetPropPoly);
+        let cap = (*shape).inline_cap as usize;
+        // A struct's field (`structs.rs`): a number stored as its kind, cached as `SetPropNum`;
+        // any other value is converted by the generic path, which then writes the number.
+        if (*shape).kinds.is_some()
+            && let Some(slot) = (*shape).find(atom)
+            && let Some(kind) = crate::structs::kind(shape, slot)
+        {
+            let Some(n) = crate::structs::value_of_kind(kind, v) else { return set_named(Js::frame(vm, base), o, atom, v) };
+            site.struct_field(slot, kind);
+            *inline_slots(o as *mut Object).add(slot) = n;
+            return Value::UNDEFINED;
+        }
+        match (*shape).find(atom) {
+            Some(slot) if !(*shape).is_accessor(slot) && !(*shape).has_readonly => {
+                if slot < cap {
+                    site.own(O::SetPropOwn, poly::SET_INLINE, slot);
+                } else {
+                    site.own(O::SetPropExtra, poly::SET_EXTRA, slot - cap);
+                }
+                incref_if_heap(v);
+                set(slot_ptr(o, slot), v);
+                return Value::UNDEFINED;
+            }
+            // A new property in a free inline slot of an extensible object, which meets no setter
+            // and no read-only property up the chain: the add is cached (the new shape, whose
+            // parent is the shape it applies to) under the epoch. Not for a prototype, whose
+            // change of shape has to move the epoch (`add`).
+            None if (*shape).keys.len() < cap.min(256)
+                && (*shape).extensible
+                && atom != ATOM_PROTO
+                && !(*shape).is_proto
+                && !(*shape).dict
+                && !Shape::chain_blocks_add(shape, atom) =>
+            {
+                let slot = (*shape).keys.len();
+                incref_if_heap(v);
+                *inline_slots(o as *mut Object).add(slot) = v;
+                let child = Shape::child(shape as *mut Shape, atom);
+                (*o).shape = child;
+                site.chain(O::SetPropAdd, poly::SET_ADD, child as usize, slot);
+                return Value::UNDEFINED;
+            }
+            // A write that meets an accessor up the chain: cached as a call of its setter.
+            None => {
+                if let Some(p) = inherited_accessor_slot(o, atom) {
+                    site.chain(O::SetPropSetter, poly::SET_SETTER, p as usize, 0);
+                }
+            }
+            _ => {}
+        }
+        set_named(Js::frame(vm, base), o, atom, v)
+    }
+}

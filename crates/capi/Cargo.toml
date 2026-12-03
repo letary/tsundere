@@ -1,0 +1,38 @@
+[package]
+name = "tsundere-capi"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+description = "The tsundere engine's C API (include/tsundere.h), as a static library or a DLL, for a host that is not written in Rust."
+# Built from a checkout by the host that links it (the header is its documentation); not on
+# crates.io.
+publish = false
+
+# The C API (`include/tsundere.h`): the engine with its builtins and its compiler as one library,
+# for a host that is not written in Rust. A static library for a program with no other Rust in
+# it; a DLL for one that already links a Rust static library (two copies of `std` collide).
+
+[lib]
+name = "tsundere_capi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["compiler"]
+# The compiler (`tsundere-compiler`, with the parser): `tsun_eval` of source and `tsun_compile`. Without
+# it (`--no-default-features`) the library loads bytecode files only, which is what a device
+# links when its programs are compiled elsewhere.
+compiler = ["dep:tsundere-compiler"]
+# Counts cells, so that `tsun_cell_counts` can show a leak (`bun tests/capi.ts --stats`).
+stats = ["tsundere-core/stats"]
+# The Cranelift JIT for typed functions (crates/jit), installed by `tsun_new`; off by default, and
+# `TSUN_DERE=0` leaves it off at run time. Android arm64 runs it (executable memory from Cranelift's
+# allocator); iOS never has it.
+dere = ["dep:tsundere-jit"]
+
+[dependencies]
+tsundere-core.workspace = true
+tsundere-builtins.workspace = true
+tsundere-compiler = { workspace = true, optional = true }
+tsundere-jit = { workspace = true, optional = true }

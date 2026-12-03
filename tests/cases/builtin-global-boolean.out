@@ -1,0 +1,9 @@
+false false false false false false false false
+true true true true true true true true true
+function Boolean 1 boolean false true
+true false true false string 4 true
+true undefined 0 0
+TypeError Boolean.prototype.toString requires that 'this' be a Boolean
+TypeError Boolean.prototype.valueOf requires that 'this' be a Boolean
+TypeError Boolean.prototype.toString requires that 'this' be a Boolean
+TFTT

@@ -1,0 +1,1084 @@
+//! The VM: the register stack, the module slots, the host entry, and the nested runs of the
+//! interpreter that a native function's call back into JS makes (`call_at`).
+
+use crate::error;
+use crate::interp::{self, St};
+use crate::native::{NativeFn, Realm};
+use crate::object::{
+    CLOSURE_HEAD, Closure, Header, KIND_CLOSURE, KIND_NATIVE, KIND_OBJECT, JitEntry, Native, OBJECT_HEAD, Obj, Object,
+    decref, decref_if_heap, incref, incref_if_heap, inline_slots, upvalues,
+};
+use crate::string::convert;
+use crate::opcode::{Op, enc_abc};
+use crate::realm;
+use crate::rt::{self, intern, object_shape};
+use crate::value::Value;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::ReentrantLockGuard;
+
+/// A compiled function.
+pub struct Proto {
+    /// The name it was declared with, which is its `name` property; the compiler's markers for an
+    /// anonymous function (`<fn>`, `<arrow>`, `<main>`) read as "".
+    pub name: String,
+    pub code: Vec<u32>,
+    /// The constants. A heap constant (a string) is owned: one count, released with the proto.
+    pub k: Vec<Value>,
+    /// The array templates: the values of an array literal of constants, which `NewArrK` copies
+    /// into a new array each time it runs. Numbers and the four primitives only: no heap value,
+    /// so a copy counts nothing.
+    pub arrays: Vec<Box<[Value]>>,
+    pub nparams: u8,
+    pub nregs: u8,
+    /// Its `length`: the parameters before the first one with a default or the rest.
+    pub length: u8,
+    /// The last parameter is a rest parameter: a call gathers the arguments from there on into
+    /// an array (`interp/spread.rs`).
+    pub rest: bool,
+    /// What a new closure captures: (true, r) = the cell in register r of the creating frame,
+    /// (false, i) = cell i of the creating closure.
+    pub upvals: Vec<(bool, u8)>,
+    /// The exception handlers, innermost first (see `Handler`).
+    pub handlers: Vec<Handler>,
+    /// Compiled code, once `JIT_COMPILE` has been asked (`jit_tried`) and produced some.
+    pub(crate) jit_entry: Option<JitEntry>,
+    pub(crate) jit_tried: bool,
+    /// The constants as a frame sees them: the module's slots and functions and the function's
+    /// array templates in the three words in front (raw pointers, which read as doubles), then
+    /// the bits of `k` (the counts stay `k`'s). `GetMod`, `SetMod`, `Closure` and `NewArrK`
+    /// resolve through the running closure's constants, so a closure of a module loaded earlier
+    /// keeps reaching its own module's slots and functions. Made when the module is loaded
+    /// (`link`).
+    pub(crate) frame_k: Vec<Value>,
+    /// What kind of function it is (`func::CTOR`, ...): whether `new` accepts it, what `new` does
+    /// before it enters it. Set by the compiler; 0 is a function that is not a constructor.
+    pub flags: u8,
+    /// How many properties an instance this function constructs is expected to get (its class's
+    /// fields and its own up the chain, `this.x =` in its body): the inline slots `new` gives one.
+    pub inst_slots: u8,
+    /// The root shape `new` gave this constructor's last instance (`func::instance_shape`): reused
+    /// while the prototype is the same.
+    pub(crate) inst_shape: *mut crate::rt::Shape,
+    /// The shape the constructor had then and the slot of its `prototype` under it: where `new`
+    /// reads the prototype to compare, without a lookup.
+    pub(crate) inst_fn_shape: *const crate::rt::Shape,
+    pub(crate) inst_proto_slot: u32,
+    /// Where its instructions came from (`trace.rs`): the module's sources, and the positions of
+    /// its statements in the order of the instructions. None without debug information (a
+    /// compiler that does not say, a file without the section).
+    pub(crate) sources: Option<std::sync::Arc<[crate::trace::Source]>>,
+    pub(crate) positions: Vec<crate::trace::Pos>,
+    /// The name a stack shows when it is not `name`: what the function was called in the source
+    /// a bundler renamed it from (debug information, as the positions are).
+    pub(crate) real_name: Option<Box<str>>,
+    /// Its index in its module, which a stack without debug information names it by. Set when the
+    /// module is loaded.
+    pub(crate) index: u32,
+    /// The declared types of a typed function (ARCHITECTURE.md, "11. Types"): what its typed
+    /// parameters hold on entry and what it returns. None for any other function. Its closures
+    /// are called only directly, through the module slot that holds it (`SlotTy::Fn`), with
+    /// exactly these arguments: the verifier proves both sides of that contract.
+    pub sig: Option<Sig>,
+    /// A struct class's constructor (ARCHITECTURE.md, "Struct classes"): its fields, each a name
+    /// and a kind (`F64` / `I32`), in slot order. `new` gives its instances the struct shape of
+    /// these fields (`shape::struct_shape`), every slot a zero of its kind. Empty for any other
+    /// function.
+    pub struct_fields: Box<[(u32, Ty)]>,
+}
+
+/// A declared type the VM's typed opcodes understand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ty {
+    /// Any value: the generic path.
+    Dyn,
+    /// A double (the `..F` opcodes read it as a raw `f64`).
+    F64,
+    /// An int32 (the `..W` opcodes read its low 32 bits).
+    I32,
+}
+
+/// A typed function's signature: one type per parameter, and the result's.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Sig {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+}
+
+impl Sig {
+    /// Some parameter or the result is typed.
+    pub fn typed(&self) -> bool {
+        self.ret != Ty::Dyn || self.params.iter().any(|t| *t != Ty::Dyn)
+    }
+}
+
+/// What a module slot holds, for the verifier: any value, a typed value (the slot starts as a
+/// zero of its type: `Vm::eval_module`), or a typed function of the module (`Proto::sig`; the
+/// slot holds its closure or, until the declaration runs, undefined).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SlotTy {
+    Dyn,
+    F64,
+    I32,
+    Fn(u16),
+}
+
+impl SlotTy {
+    /// What the slot holds before anything is stored in it.
+    pub(crate) fn initial(self) -> Value {
+        match self {
+            SlotTy::F64 => Value::number(0.0),
+            SlotTy::I32 => Value::int(0),
+            SlotTy::Dyn | SlotTy::Fn(_) => Value::UNDEFINED,
+        }
+    }
+}
+
+/// An exception raised by an instruction whose index is in `start..end` is delivered to register
+/// `reg` (with `set`) and the function continues at instruction `target`. The unwinder takes the
+/// first entry that contains the instruction, so a `Proto` lists them innermost first. Entering
+/// a `try` executes nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Handler {
+    pub start: u32,
+    pub end: u32,
+    pub target: u32,
+    pub reg: u8,
+}
+
+impl Proto {
+    /// A function as the compiler made it.
+    ///
+    /// # Safety
+    ///
+    /// The interpreter runs `code` without checking it, so it must be bytecode as `tsundere-compiler`
+    /// emits it for the module this proto becomes part of: every register operand below `nregs`,
+    /// every constant index inside `k`, every function index and module slot one of that module,
+    /// every jump inside `code`, `upvals` naming cells of the creating frame or closure, and the
+    /// frame rules of ARCHITECTURE.md §8 kept. `verify::verify` proves all of that of a module
+    /// (its contract lists it), so for a module made with `Module::verified` only this is the
+    /// caller's to keep: each heap value in `k` is a live string whose count the proto takes over
+    /// (it releases them when dropped).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new(
+        name: String,
+        code: Vec<u32>,
+        k: Vec<Value>,
+        nparams: u8,
+        nregs: u8,
+        upvals: Vec<(bool, u8)>,
+        handlers: Vec<Handler>,
+    ) -> Proto {
+        Proto {
+            name,
+            code,
+            k,
+            arrays: Vec::new(),
+            nparams,
+            nregs,
+            length: nparams,
+            rest: false,
+            upvals,
+            handlers,
+            jit_entry: None,
+            jit_tried: false,
+            frame_k: Vec::new(),
+            flags: 0,
+            inst_slots: 0,
+            inst_shape: core::ptr::null_mut(),
+            inst_fn_shape: core::ptr::null(),
+            inst_proto_slot: 0,
+            sources: None,
+            positions: Vec::new(),
+            real_name: None,
+            index: 0,
+            sig: None,
+            struct_fields: Box::new([]),
+        }
+    }
+
+    /// Gives a typed function its signature (`Proto::sig`), which the verifier checks the
+    /// function and its calls against.
+    pub fn with_sig(mut self, sig: Sig) -> Proto {
+        self.sig = Some(sig);
+        self
+    }
+
+    /// Makes a class constructor a struct class's (`Proto::struct_fields`), which the verifier
+    /// checks: a base class, at most `structs::MAX_FIELDS` fields of distinct names, each `F64` or
+    /// `I32`.
+    pub fn with_struct_fields(mut self, fields: Vec<(u32, Ty)>) -> Proto {
+        self.struct_fields = fields.into_boxed_slice();
+        self
+    }
+
+    /// Says where the instructions came from: `positions` are ascending by instruction, each
+    /// naming one of `sources` (the module's); an instruction's position is that of the last one
+    /// at or before it.
+    pub fn with_positions(mut self, sources: std::sync::Arc<[crate::trace::Source]>, positions: Vec<crate::trace::Pos>) -> Proto {
+        self.sources = Some(sources);
+        self.positions = positions;
+        self
+    }
+
+    /// The name a stack shows for this function, when it is not `name`.
+    pub fn with_real_name(mut self, name: Option<String>) -> Proto {
+        self.real_name = name.filter(|n| *n != self.name).map(String::into_boxed_str);
+        self
+    }
+
+    /// The debug information: the module's sources (None without it), the positions, the real
+    /// name.
+    pub fn debug(&self) -> (Option<&[crate::trace::Source]>, &[crate::trace::Pos], Option<&str>) {
+        (self.sources.as_deref(), &self.positions, self.real_name.as_deref())
+    }
+
+    /// Sets `length` and whether the last parameter is a rest parameter.
+    ///
+    /// # Safety
+    ///
+    /// With `rest`, the function has at least one parameter and its last parameter's register is
+    /// one the bytecode expects to find an array in on entry (the calls put it there).
+    pub unsafe fn with_params(mut self, length: u8, rest: bool) -> Proto {
+        self.length = length;
+        self.rest = rest;
+        self
+    }
+
+    /// Puts the module's slots and functions and the array templates in front of the constants
+    /// (`frame_k`).
+    fn link(&mut self, slots: *mut Value, protos: *mut Proto) {
+        let mut k = Vec::with_capacity(MODULE_WORDS + self.k.len());
+        k.push(Value::raw_ptr(slots));
+        k.push(Value::raw_ptr(protos));
+        k.push(Value::raw_ptr(self.arrays.as_ptr()));
+        k.extend_from_slice(&self.k);
+        self.frame_k = k;
+    }
+
+    /// Gives each object literal's shape (`NewObj`'s operand, made by the compiler before any VM
+    /// with no prototype) the realm's `Object.prototype`: the same keys over the root of that
+    /// prototype. Once, when the module is loaded, so `NewObj` stays one load of its shape.
+    fn literals_in_realm(&mut self) {
+        let op = unsafe { (*rt::rt()).object_proto };
+        if op.is_null() {
+            return;
+        }
+        let mut pc = 0;
+        while pc < self.code.len() {
+            let op_code = crate::opcode::op_of(self.code[pc]);
+            if op_code == Op::NewObj {
+                let words = &mut self.code[pc + 1..pc + 3];
+                let shape = (words[0] as u64 | (words[1] as u64) << 32) as *mut crate::rt::Shape;
+                let moved = unsafe { crate::shape::with_proto(shape, op) } as u64;
+                (words[0], words[1]) = (moved as u32, (moved >> 32) as u32);
+            }
+            pc += crate::opcode::len(op_code);
+        }
+    }
+
+    /// What a closure's `k` points at: the constants, after the module's words.
+    fn frame_constants(&self) -> *const Value {
+        debug_assert!(!self.frame_k.is_empty(), "a closure of a module that was not loaded");
+        unsafe { self.frame_k.as_ptr().add(MODULE_WORDS) }
+    }
+}
+
+/// The words in front of a frame's constants: the module's slots, the module's functions, the
+/// function's array templates.
+pub(crate) const MODULE_WORDS: usize = 3;
+
+impl Drop for Proto {
+    fn drop(&mut self) {
+        // A module can be dropped outside a VM (a compiled module never run).
+        let _rt = rt::lock();
+        for v in self.k.drain(..) {
+            if v.is_heap() {
+                unsafe { decref(v) };
+            }
+        }
+    }
+}
+
+/// The JIT, when one is linked in: asked once per function, the first time a closure of it is
+/// created. The VM knows nothing else about it (see `JitEntry`).
+pub static mut JIT_COMPILE: Option<unsafe fn(*mut Proto) -> Option<JitEntry>> = None;
+
+/// A compiled source file. Module-scope bindings are slots, resolved at compile time.
+///
+/// The parts are read-only once made: the bytecode indexes them, so a change could send it out
+/// of bounds. Not `Send`: its constants are values of this thread's runtime.
+pub struct Module {
+    protos: Vec<Proto>,
+    main: usize,
+    /// One name per slot; the first are the realm's globals (`Realm::global_names`).
+    slots: Vec<String>,
+    /// What each slot holds (`SlotTy`), one per slot.
+    slot_types: Vec<SlotTy>,
+}
+
+impl Module {
+    /// # Safety
+    ///
+    /// The protos were made together for this module (`Proto::new`): their function indices are
+    /// indices into `protos` and their module slots indices into `slots`, whose first names are
+    /// the globals in the order the VM fills them; `slot_types` has one entry per slot. `main` is
+    /// the top-level code's index. `verify::verify` proves the rest of what the interpreter
+    /// assumes of the bytecode (ARCHITECTURE.md, "The bytecode verifier").
+    pub unsafe fn new(protos: Vec<Proto>, main: usize, slots: Vec<String>, slot_types: Vec<SlotTy>) -> Module {
+        assert!(main < protos.len(), "the module's main function is not one of its functions");
+        assert!(slot_types.len() == slots.len(), "a module slot without a type");
+        Module { protos, main, slots, slot_types }
+    }
+
+    /// A module of functions made elsewhere (a loader, a host): its bytecode is not trusted but
+    /// verified (`verify::verify`), and the module is refused with the verifier's reason when
+    /// that cannot prove the interpreter runs it safely. What it still takes on trust is each
+    /// function's constants, `Proto::new`'s to vouch for.
+    pub fn verified(protos: Vec<Proto>, main: usize, slots: Vec<String>, slot_types: Vec<SlotTy>) -> Result<Module, crate::verify::VerifyError> {
+        let m = Module { protos, main, slots, slot_types };
+        crate::verify::verify(&m)?;
+        Ok(m)
+    }
+
+    /// The functions, `main`, the slots' names and their types, to make another module of
+    /// (`Module::verified`).
+    pub fn into_parts(self) -> (Vec<Proto>, usize, Vec<String>, Vec<SlotTy>) {
+        (self.protos, self.main, self.slots, self.slot_types)
+    }
+
+    pub fn protos(&self) -> &[Proto] {
+        &self.protos
+    }
+
+    /// The functions, to change: what a test that mutates bytecode does (`tsun`'s `fuzz` feature).
+    ///
+    /// # Safety
+    ///
+    /// The module is not run unless the changed bytecode keeps `Proto::new`'s contract, which
+    /// `verify::verify` decides (it rejects what it cannot prove).
+    pub unsafe fn protos_mut(&mut self) -> &mut [Proto] {
+        &mut self.protos
+    }
+
+    pub fn main(&self) -> usize {
+        self.main
+    }
+
+    pub fn slots(&self) -> &[String] {
+        &self.slots
+    }
+
+    pub fn slot_types(&self) -> &[SlotTy] {
+        &self.slot_types
+    }
+
+    /// The slot types, to change (see `protos_mut`).
+    ///
+    /// # Safety
+    ///
+    /// As `protos_mut`; the length stays one per slot.
+    pub unsafe fn slot_types_mut(&mut self) -> &mut [SlotTy] {
+        &mut self.slot_types
+    }
+}
+
+const STACK_SLOTS: usize = 1 << 20;
+
+/// The native stack a VM may use below the point where the host entered it, by default: the host's
+/// call runs the interpreter, and each native function that calls back into JS runs it again,
+/// nested, on the native stack (`call_at`); the conversions of nested values recurse on it too.
+/// Past the budget either raises JS's stack-overflow RangeError (`rt::stack_exhausted`). A level of
+/// a recursion through `map` takes about 0.7 KB on x64 Windows, so this allows about 350 levels.
+/// It leaves 768 KB of a 1 MB main thread (Windows, the default) for what runs between two checks
+/// (a native's own frame, the JIT compiling a function) and half of a 512 KB thread (macOS's
+/// secondary threads). `Vm::set_stack_budget` changes it for a host that knows its thread.
+pub const DEFAULT_STACK_BUDGET: usize = 256 << 10;
+
+/// What describes a native function's call to `Cx`: written by the interpreter before it calls
+/// the native (`call_native`), put back by `Cx::call` after a nested run wrote its own.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeCall {
+    /// The first stack slot above the call's arguments. By the frame rules nothing live is at or
+    /// above it, so `Cx::call` builds its pseudo-frame there.
+    pub top: *mut Value,
+    /// The call is `new`'s: the new target (borrowed), which `Cx::new_instance` takes its
+    /// prototype from (a subclass of the native's class). Set only around a constructor's call
+    /// (`calls::construct`) and undefined otherwise, so that a plain call costs one
+    /// store, of `top`.
+    pub new_target: Value,
+}
+
+/// A module the VM has loaded: its functions and its slots. Kept until the VM is dropped, since
+/// its closures can outlive its top-level code (on a prototype every module shares).
+struct Loaded {
+    module: Module,
+    slots: Vec<Value>,
+    /// The world it was loaded in (`world.rs`).
+    world: u32,
+}
+
+/// Whether a VM exists: the runtime state is process-wide, so there is one at a time.
+static VM_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Hot fields first: the interpreter reads them through a raw pointer.
+#[repr(C)]
+pub struct Vm {
+    pub(crate) stack_end: *mut Value,
+    /// The thrown value while an exception propagates (owned): set by `throw` (`error.rs`),
+    /// moved into a handler's register by the unwinder, or taken by the host.
+    pub(crate) exception: Value,
+    /// The innermost native call (`Cx`).
+    pub(crate) native: NativeCall,
+    /// The new target a `New` hands to the JS constructor it enters, for that frame's first
+    /// instruction to take (`NewTarget`): undefined at any other time, so that a function called
+    /// without `new` finds it undefined. Owned; the unwinder drops one left behind by a call that
+    /// failed before its frame started.
+    pub(crate) new_target: Value,
+    /// How the generator being resumed continues, and the value sent to it (owned), for the
+    /// `Resume` it stopped before (`interp/generator.rs`).
+    pub(crate) gen_mode: crate::interp::ResumeMode,
+    pub(crate) gen_value: Value,
+    /// The jobs waiting to run (a promise's reactions): each a native function and its
+    /// arguments (owned), run in order by `run_jobs` when the host's call into the VM is over.
+    pub(crate) jobs: std::collections::VecDeque<(crate::native::NativeFn, Vec<Value>)>,
+    /// Interpreter runs in progress (`call_at`): 0 when the host may call.
+    pub(crate) nesting: u32,
+    /// The native stack the VM may use below the host's entry (`DEFAULT_STACK_BUDGET`).
+    stack_budget: usize,
+    stack: Vec<Value>,
+    /// Every module run on this VM, in order.
+    modules: Vec<Loaded>,
+    /// The worlds (`world.rs`): the current one's entry is a placeholder, its state is the
+    /// statics'.
+    pub(crate) worlds: Vec<crate::world::World>,
+    pub(crate) current: u32,
+    /// The frames the pending exception has unwound, as the lines of its `stack` (`trace.rs`),
+    /// while it is an error that has none.
+    pub(crate) trace: String,
+    pub(crate) trace_frames: u8,
+    pub(crate) tracing: bool,
+    /// The heap size, in pages, at which the host's next call collects (`gc.rs`, "When").
+    pub(crate) collect_at: usize,
+    /// The host's listener for promises rejected with no handler (`host.rs`), and its data.
+    pub(crate) rejection: Option<(crate::host::RejectionHook, *mut core::ffi::c_void)>,
+    /// The closure in a pseudo-frame's callee slot (one count, the VM's; a pseudo-frame takes one
+    /// more while it exists).
+    host_closure: Value,
+    /// The pseudo-frame's code: `CallM 0 n; Halt`, and the `Halt` an exception that no handler
+    /// caught ends at (the unwinder sends it there). Every pseudo-frame runs this code: the
+    /// `CallM` is executed once, when the run starts, so a nested run may rewrite its operand.
+    pub(crate) host_code: [u32; 3],
+    /// The frame whose instruction compiled code is running through the interpreter's handler (a
+    /// step, `interp/jit.rs`): an exception that instruction raises is not unwound (`throw.rs`),
+    /// and the unwinder says so by setting this to null. Null at any other time.
+    pub(crate) jit_step_base: *mut Value,
+    /// The runtime, this thread's until the VM is dropped (rt.rs). Last: it is released after
+    /// everything else the drop does.
+    _runtime: ReentrantLockGuard<'static, ()>,
+}
+
+impl Vm {
+    /// The VM, with the objects of `realm` (the builtins: `tsundere_builtins::REALM`). One exists at
+    /// a time: the runtime state is process-wide (rt.rs), so a second one on the same thread is
+    /// an error, and one on another thread waits until this one is dropped.
+    pub fn new(realm: &'static Realm) -> Box<Vm> {
+        let runtime = rt::lock();
+        assert!(!VM_LIVE.swap(true, Ordering::Relaxed), "a VM exists already: the runtime state is process-wide");
+        // Also the function shape, whose prototype is the realm's `Function.prototype`.
+        realm::init(realm);
+        // Every stack slot above a live frame holds a value that needs no release (see `op_ret`),
+        // which starts with all of them undefined.
+        let mut stack = vec![Value::UNDEFINED; STACK_SLOTS];
+        let stack_end = unsafe { stack.as_mut_ptr().add(STACK_SLOTS) };
+        Box::new(Vm {
+            stack_end,
+            exception: Value::UNDEFINED,
+            native: NativeCall { top: core::ptr::null_mut(), new_target: Value::UNDEFINED },
+            new_target: Value::UNDEFINED,
+            gen_mode: crate::interp::ResumeMode::Next,
+            gen_value: Value::UNDEFINED,
+            jobs: std::collections::VecDeque::new(),
+            nesting: 0,
+            stack_budget: DEFAULT_STACK_BUDGET,
+            stack,
+            modules: Vec::new(),
+            worlds: vec![crate::world::World::parked()],
+            current: 0,
+            trace: String::new(),
+            trace_frames: 0,
+            tracing: false,
+            collect_at: crate::gc::FIRST_PAGES,
+            rejection: None,
+            // The pseudo-frame the host calls from: a closure with no constants and no `Proto`,
+            // which is where the unwinder stops.
+            host_closure: {
+                let c = new_closure_raw(core::ptr::null(), core::ptr::null(), 0, 0, 0, core::ptr::null());
+                // It is no world's: with the first world's `Function.prototype` behind its shape
+                // it would keep that world's builtins alive for good (`gc.rs`, "Worlds").
+                unsafe { (*c.ptr::<Obj>()).shape = rt::function_root(core::ptr::null_mut(), false) };
+                c
+            },
+            host_code: [0, enc_abc(Op::Halt, 0, 0, 0), enc_abc(Op::Halt, 0, 1, 0)],
+            jit_step_base: core::ptr::null_mut(),
+            _runtime: runtime,
+        })
+    }
+
+    /// Takes the module, fills the builtin slots and runs its top-level code. `Err`: the text of
+    /// the exception no handler caught (its ToString, as far as it converts: `display`), which
+    /// the VM has released. The module stays loaded until the VM is dropped (its closures may
+    /// outlive its top-level code), so modules run one after another share the prototypes.
+    pub fn run_module(&mut self, module: Module) -> Result<(), String> {
+        unsafe {
+            match self.eval_module(module) {
+                Ok(v) => {
+                    decref_if_heap(v);
+                    Ok(())
+                }
+                Err(e) => {
+                    let text = self.uncaught_text(e);
+                    decref_if_heap(e);
+                    Err(text)
+                }
+            }
+        }
+    }
+
+    /// What to print for a value nothing caught: its ToString, as JS would convert it (an
+    /// object's own `toString`), or the fixed text when that throws in its turn.
+    fn uncaught_text(&mut self, e: Value) -> String {
+        if !e.is_object() {
+            return convert::display(e);
+        }
+        let h = unsafe { crate::native::Handle::borrow(&e) };
+        match self.enter(|cx| cx.to_rust_string(h).map_err(|t| drop(cx.catch(t)))) {
+            Ok(text) => text,
+            Err(()) => convert::display(e),
+        }
+    }
+
+    /// `run_module` for a host that wants the values: what the top-level code returned
+    /// (undefined), or the exception no handler caught; either is owned by the caller.
+    pub(crate) fn eval_module(&mut self, module: Module) -> Result<Value, Value> {
+        let protos = self.load(module);
+        let main = unsafe { new_closure(protos, core::ptr::null_mut()) };
+        // SAFETY: `main` is the closure just made, alive until the release below. A host that
+        // evaluates from inside one of its functions (a bundle that starts another) runs it above
+        // that call, as any call back into JS.
+        let r = unsafe {
+            if self.running() {
+                match crate::js::Js::native(self).call(main, Value::UNDEFINED, &[]) {
+                    Value::EXCEPTION => Err(self.take_exception()),
+                    v => Ok(v),
+                }
+            } else {
+                self.call(main, &[])
+            }
+        };
+        unsafe { decref(main) };
+        r
+    }
+
+    /// Loads a module without running it: its functions linked to its slots, as `run_module`
+    /// leaves them before the top-level code runs. For a tool that compiles every function ahead
+    /// of time (`tsun-dev verify --jit`); nothing of the module runs.
+    pub fn load_module(&mut self, module: Module) -> &mut [Proto] {
+        self.load(module);
+        let loaded = self.modules.last_mut().unwrap();
+        &mut loaded.module.protos
+    }
+
+    /// `eval_module` up to its top-level code: the module loaded and linked, its main function.
+    fn load(&mut self, module: Module) -> *mut Proto {
+        // `TSUN_VERIFY=1`: no module runs that the verifier does not accept.
+        if crate::verify::enabled()
+            && let Err(e) = crate::verify::verify(&module)
+        {
+            fatal(&format!("bytecode verification failed: {e}"));
+        }
+        // The compiler resolved the globals to the first slots by name; the slots are filled in
+        // the realm's order, so the two must be the same list. A global's slot holds whatever the
+        // realm or the host put there: it is no typed slot.
+        let names = realm::realm().global_names();
+        assert!(
+            module.slots.len() >= names.len() && module.slots.iter().zip(&names).all(|(s, n)| s == n),
+            "the module was compiled for other globals than this VM's realm"
+        );
+        if module.slot_types[..names.len()].iter().any(|t| *t != SlotTy::Dyn) {
+            fatal("a module whose global slot is typed");
+        }
+        // A typed slot holds a zero of its type from the start, so a typed read finds one
+        // whatever runs first.
+        let mut slots: Vec<Value> = module.slot_types.iter().map(|t| t.initial()).collect();
+        for (slot, v) in slots.iter_mut().zip(realm::globals()) {
+            *slot = v;
+        }
+        // A global the host replaced on the global object before this module (its own `console`)
+        // is what the module sees: the bindings are taken from the object as it is now. A name
+        // it removed, or made an accessor, keeps the builtin.
+        unsafe {
+            let g = realm::global_this();
+            if g.is_object() {
+                let o = g.ptr::<Obj>();
+                for (slot, name) in slots.iter_mut().zip(&names) {
+                    let Some(at) = (*(*o).shape).find(intern(name)) else { continue };
+                    if (*(*o).shape).flag(at) & crate::shape::ACCESSOR != 0 {
+                        continue;
+                    }
+                    let now = crate::object::slot_value(o, at);
+                    if now != *slot {
+                        incref_if_heap(now);
+                        decref_if_heap(core::mem::replace(slot, now));
+                    }
+                }
+            }
+        }
+        self.modules.push(Loaded { module, slots, world: self.current });
+        let loaded = self.modules.last_mut().unwrap();
+        // The interpreter rewrites instructions in place (inline caches), so it gets the code
+        // through a mutable pointer. The vectors are never resized from here on: the pointers
+        // stay valid until the VM is dropped.
+        let slots = loaded.slots.as_mut_ptr();
+        let protos = loaded.module.protos.as_mut_ptr();
+        for (i, p) in loaded.module.protos.iter_mut().enumerate() {
+            p.index = i as u32;
+            p.link(slots, protos);
+            p.literals_in_realm();
+        }
+        unsafe { protos.add(loaded.module.main) }
+    }
+
+    /// The modules of worlds the host has freed: each one's index and the addresses its
+    /// functions take (a closure's `proto` is one of them).
+    pub(crate) fn freed_modules(&self) -> Vec<(usize, core::ops::Range<usize>)> {
+        self.modules
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !self.worlds[m.world as usize].live)
+            .map(|(i, m)| {
+                let r = m.module.protos.as_ptr_range();
+                (i, r.start as usize..r.end as usize)
+            })
+            .collect()
+    }
+
+    /// Forgets every shape a cache holds: shapes were freed, and a cache knows a shape by its
+    /// address. Each cached property instruction of every loaded function goes back to its
+    /// first form (it caches again when it next runs), each constructor forgets the shape of
+    /// its instances, and the shared cache is emptied.
+    pub(crate) fn forget_shapes(&mut self) {
+        use crate::opcode::{Op, len, op_of};
+        for m in self.modules.iter_mut() {
+            for p in m.module.protos.iter_mut() {
+                p.inst_shape = core::ptr::null_mut();
+                p.inst_fn_shape = core::ptr::null();
+                let mut pc = 0;
+                while pc < p.code.len() {
+                    let op = op_of(p.code[pc]);
+                    let first = match op {
+                        Op::GetPropOwn | Op::GetPropProto | Op::GetPropExtra | Op::GetArrLen | Op::GetPropGetter | Op::GetPropPoly => Some(Op::GetProp),
+                        Op::SetPropOwn | Op::SetPropExtra | Op::SetPropAdd | Op::SetPropSetter | Op::SetPropPoly | Op::SetPropNum => Some(Op::SetProp),
+                        _ => None,
+                    };
+                    if let Some(first) = first {
+                        p.code[pc] = (p.code[pc] & !0xFF) | first as u32;
+                    }
+                    // A struct field's guard (`interp/fields.rs`): its cache emptied.
+                    if matches!(op, Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW) {
+                        p.code[pc + 2] = 0;
+                        p.code[pc + 3] = 0;
+                    }
+                    crate::interp::forget_private(op, &mut p.code, pc);
+                    pc += len(op);
+                }
+            }
+        }
+        crate::interp::clear_poly();
+    }
+
+    /// Drops the modules at these indices: nothing points into their code any more.
+    pub(crate) fn drop_modules(&mut self, mut indices: Vec<usize>) {
+        indices.sort_unstable();
+        for i in indices.into_iter().rev() {
+            drop(self.modules.remove(i));
+        }
+    }
+
+    /// Releases the values of the top-level declarations of a world's modules (`free_world`).
+    pub(crate) fn release_world_slots(&mut self, world: u32) {
+        for m in self.modules.iter_mut().filter(|m| m.world == world) {
+            // A typed slot goes back to its zero: a closure of the freed world that is still
+            // called reads it as its type.
+            for (v, t) in m.slots.iter_mut().zip(&m.module.slot_types) {
+                let old = core::mem::replace(v, t.initial());
+                unsafe { decref_if_heap(old) };
+            }
+        }
+    }
+
+    /// Whether an interpreter run or a job is in progress.
+    pub(crate) fn running(&self) -> bool {
+        self.nesting != 0
+    }
+
+    pub(crate) fn stack_budget(&self) -> usize {
+        self.stack_budget
+    }
+
+    pub(crate) fn stack_bottom(&mut self) -> *mut Value {
+        self.stack.as_mut_ptr()
+    }
+
+    /// The native stack the VM may use below the point where the host calls it, in bytes
+    /// (`DEFAULT_STACK_BUDGET`). A host on a thread with a smaller or larger stack sets it.
+    pub fn set_stack_budget(&mut self, bytes: usize) {
+        self.stack_budget = bytes;
+    }
+
+    /// Calls a function value from the host. `Ok`: the result, `Err`: the exception no handler
+    /// caught; either is owned by the caller. The arguments are borrowed. Only when nothing runs:
+    /// it starts at the bottom of the register stack, and where it is called from is where the
+    /// native stack budget is measured from.
+    ///
+    /// # Safety
+    ///
+    /// `f` and every argument are live values of this VM (`Value::from_bits`), kept alive by the
+    /// caller for the call.
+    pub unsafe fn call(&mut self, f: Value, args: &[Value]) -> Result<Value, Value> {
+        assert!(self.nesting == 0, "Vm::call from the host while the VM runs");
+        unsafe { (*rt::rt()).stack_limit = rt::stack_position().saturating_sub(self.stack_budget) };
+        let bottom = self.stack.as_mut_ptr();
+        let r = unsafe { self.call_at(bottom, f, Value::UNDEFINED, args) };
+        unsafe { (*rt::rt()).stack_limit = 0 };
+        match r {
+            Value::EXCEPTION => Err(self.take_exception()),
+            v => Ok(v),
+        }
+    }
+
+    /// Runs the waiting jobs until none is left, those they add included: what the host does
+    /// after each of its calls into the VM (a module's top-level code, a callback), which is
+    /// when JS runs a promise's reactions. `Err`: the text of the first exception a job let out
+    /// (a reaction job catches what its handler throws, so this is an engine or builtin fault);
+    /// the others still ran.
+    pub fn run_jobs(&mut self) -> Result<(), String> {
+        let mut first = None;
+        while let Some(r) = self.run_job() {
+            if let Err(e) = r {
+                first.get_or_insert_with(|| crate::string::convert::display(e));
+                unsafe { decref_if_heap(e) };
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs the job that waits longest: `None` when none waits, `Err` with what it threw (owned).
+    pub(crate) fn run_job(&mut self) -> Option<Result<(), Value>> {
+        assert!(self.nesting == 0, "a job run while the VM runs");
+        let (f, args) = self.jobs.pop_front()?;
+        Some({
+            unsafe {
+                (*rt::rt()).stack_limit = rt::stack_position().saturating_sub(self.stack_budget);
+                // The job's window at the bottom of the stack: `this`, then the arguments, which
+                // move in with their counts.
+                let this = self.stack.as_mut_ptr();
+                interp::set(this, Value::UNDEFINED);
+                let n = args.len();
+                for (i, v) in args.into_iter().enumerate() {
+                    interp::set(this.add(1 + i), v);
+                }
+                self.nesting += 1;
+                let r = interp::call_native(self, f, this, n);
+                self.nesting -= 1;
+                (*rt::rt()).stack_limit = 0;
+                for i in 0..=n {
+                    interp::set(this.add(i), Value::UNDEFINED);
+                }
+                if r == Value::EXCEPTION {
+                    Err(self.take_exception())
+                } else {
+                    decref_if_heap(r);
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    /// Runs `f` with `this` and `args` (borrowed) to its end on a pseudo-frame built at `top`,
+    /// and returns the result (owned) or `EXCEPTION` with the exception pending. `top` is a slot
+    /// at or above which nothing is live: the bottom of the stack for the host (`call`), the slot
+    /// after a native function's arguments for `Cx::call`, which is how a native calls back into
+    /// JS while the frames below it wait.
+    ///
+    /// ```text
+    /// top[0]      the host closure: the pseudo-frame's callee, no `Proto`, so the unwinder stops
+    /// top[1..3]   the pseudo-frame's links (never read)
+    /// top[3]      R[0] = f; the result lands here
+    /// top[4..6]   f's links
+    /// top[6]      R[3] = this (f's register 0)
+    /// top[7..]    the arguments
+    /// ```
+    ///
+    /// The slots it writes may hold dead references of the frame below (by the frame rules
+    /// everything above a call window is dead), which `set` releases. It leaves every one of them
+    /// undefined, so the frame rules hold again when it returns.
+    pub(crate) unsafe fn call_at(&mut self, top: *mut Value, f: Value, this: Value, args: &[Value]) -> Value {
+        unsafe {
+            let n = args.len();
+            // 255 is a rest parameter's count (`interp::REST`): a call instruction never passes
+            // as many. More than that (`f.apply(null, bigArray)`) go as a spread call does: one
+            // array in the first argument's place, which `CallSpread` unpacks.
+            if n >= interp::REST as usize {
+                for v in args {
+                    incref_if_heap(*v);
+                }
+                let list = Value::object(crate::object::new_array(args.as_ptr(), n) as *const Header);
+                self.host_code[0] = enc_abc(Op::CallSpread, 0, 1, 0);
+                let r = self.run_at(top, self.host_code.as_ptr(), &[f, Value::UNDEFINED, Value::UNDEFINED, this, list]);
+                decref(list);
+                return r;
+            }
+            self.host_code[0] = enc_abc(Op::CallM, 0, n as u32, 0);
+            let code = self.host_code.as_ptr();
+            // The usual call has a few arguments: its window is built on the native stack.
+            const SHORT: usize = 6;
+            if n <= SHORT {
+                let mut window = [Value::UNDEFINED; 4 + SHORT];
+                window[0] = f;
+                window[3] = this;
+                window[4..4 + n].copy_from_slice(args);
+                return self.run_at(top, code, &window[..4 + n]);
+            }
+            let mut window = Vec::with_capacity(4 + n);
+            window.extend_from_slice(&[f, Value::UNDEFINED, Value::UNDEFINED, this]);
+            window.extend_from_slice(args);
+            self.run_at(top, code, &window)
+        }
+    }
+
+    /// Runs a frame that is already built above a pseudo-frame at `top` until it returns to the
+    /// pseudo-frame: the result (owned) or `EXCEPTION`. A resumed generator's frame
+    /// (`interp/generator.rs`): the caller checked the room and wrote `top[3..]` (the frame's
+    /// callee slot, where its result lands, its links and its registers); `top[0..3]` are written
+    /// here. `st` is the state at the frame's next instruction.
+    pub(crate) unsafe fn run_frame(&mut self, top: *mut Value, st: interp::St) -> Value {
+        unsafe {
+            incref(self.host_closure);
+            interp::set(top, self.host_closure);
+            self.nesting += 1;
+            let r = Value(interp::run(st));
+            self.nesting -= 1;
+            // The frame released its registers when it returned, moved them out when it
+            // yielded, and the unwinder released them when it threw.
+            for j in 0..4 {
+                let p = top.add(j);
+                let x = *p;
+                if x.is_heap() {
+                    *p = Value::UNDEFINED;
+                    decref(x);
+                }
+            }
+            r
+        }
+    }
+
+    /// Runs `code` on a pseudo-frame at `top` whose registers start as `window` (borrowed; the
+    /// frame takes its own counts) until it halts: the result (owned) or `EXCEPTION`. What
+    /// `call_at` and a nested `new` (`func::construct_at`) share: the checks of the native stack
+    /// and of the register stack, and the cleanup. `code` raises to `host_code[2]` like any
+    /// pseudo-frame (the unwinder sends it there).
+    pub(crate) unsafe fn run_at(&mut self, top: *mut Value, code: *const u32, window: &[Value]) -> Value {
+        unsafe {
+            let room = (self.stack_end as usize - top as usize) / size_of::<Value>();
+            if rt::stack_exhausted() || room < 3 + window.len() {
+                return self.throw_range_error(error::STACK_OVERFLOW);
+            }
+            incref(self.host_closure);
+            interp::set(top, self.host_closure);
+            let base = top.add(3);
+            for (i, v) in window.iter().enumerate() {
+                incref_if_heap(*v);
+                interp::set(base.add(i), *v);
+            }
+            self.nesting += 1;
+            let st = St { pc: code, base, k: core::ptr::null(), vm: self };
+            let r = Value(interp::run(st));
+            self.nesting -= 1;
+            // A JS callee released its window (this and the arguments) when it returned or
+            // unwound; a native one leaves them, and an exception leaves the callee in place.
+            for j in 0..3 + window.len() {
+                let p = top.add(j);
+                let x = *p;
+                if x.is_heap() {
+                    *p = Value::UNDEFINED;
+                    decref(x);
+                }
+            }
+            r
+        }
+    }
+}
+
+/// Dropping the VM releases everything: what every module's slots hold, the prototype /
+/// constructor cycles the engine made (`func::release`), then the modules (their functions'
+/// constants), the strings the atom table made, the builtin prototypes and the host closure. What
+/// stays allocated after it is a leak, which the `stats` build reports (a cycle the program made,
+/// until there is a cycle collector). A closure that outlives it (in a cycle) is never called.
+impl Drop for Vm {
+    fn drop(&mut self) {
+        for m in self.modules.iter_mut() {
+            for v in m.slots.iter_mut() {
+                let old = core::mem::replace(v, Value::UNDEFINED);
+                unsafe { decref_if_heap(old) };
+            }
+        }
+        let e = self.take_exception();
+        unsafe { decref_if_heap(e) };
+        let nt = core::mem::replace(&mut self.new_target, Value::UNDEFINED);
+        unsafe { decref_if_heap(nt) };
+        let sent = core::mem::replace(&mut self.gen_value, Value::UNDEFINED);
+        unsafe { decref_if_heap(sent) };
+        for (_, args) in core::mem::take(&mut self.jobs) {
+            for v in args {
+                unsafe { decref_if_heap(v) };
+            }
+        }
+        // The prototype / constructor cycles the engine made.
+        crate::func::release();
+        self.modules.clear();
+        rt::release_atom_strings();
+        self.release_worlds();
+        // What the program left in cycles goes last: nothing holds it from outside any more.
+        self.collect();
+        let host = core::mem::replace(&mut self.host_closure, Value::UNDEFINED);
+        unsafe { decref_if_heap(host) };
+        VM_LIVE.store(false, Ordering::Relaxed);
+    }
+}
+
+/// A closure of `p` created by the frame at `base`: it captures cells from that frame's
+/// registers and from that frame's own closure.
+pub(crate) unsafe fn new_closure(p: *mut Proto, base: *mut Value) -> Value {
+    unsafe {
+        if !(*p).jit_tried {
+            (*p).jit_tried = true;
+            let compile = JIT_COMPILE;
+            if let Some(compile) = compile {
+                (*p).jit_entry = compile(p);
+            }
+        }
+        let n = (*p).upvals.len();
+        // A rest parameter's count is `REST`, which sends every call through the cold path.
+        let nparams = if (*p).rest { interp::REST } else { (*p).nparams };
+        let v = new_closure_raw((*p).code.as_mut_ptr(), (*p).frame_constants(), nparams, (*p).nregs, n, p);
+        (*v.ptr::<Closure>()).entry = (*p).jit_entry;
+        // A generator or async function inherits from its kind's prototype
+        // (%GeneratorFunction.prototype%, ...), which the realm keeps as long as the VM.
+        if (*p).flags & (crate::func::GENERATOR | crate::func::ASYNC) != 0 {
+            let shape = crate::realm::function_shape_for((*p).flags);
+            if !shape.is_null() {
+                (*v.ptr::<Obj>()).shape = shape;
+            }
+            // A generator function's own `prototype` is made with it, not on first need: the
+            // prototype it inherits from has a `prototype` of its own, which a lookup (and a
+            // cache) would find first.
+            if (*p).flags & crate::func::GENERATOR != 0 {
+                decref_if_heap(crate::func::make_prototype(v.ptr()));
+            }
+        }
+        let up = upvalues(v.ptr::<Closure>());
+        for (j, (from_reg, index)) in (*p).upvals.iter().enumerate() {
+            let cell = if *from_reg {
+                *base.add(*index as usize)
+            } else {
+                *upvalues((*base.sub(3)).ptr::<Closure>()).add(*index as usize)
+            };
+            incref(cell);
+            *up.add(j) = cell;
+        }
+        v
+    }
+}
+
+fn new_closure_raw(code: *const u32, k: *const Value, nparams: u8, nregs: u8, nup: usize, proto: *const Proto) -> Value {
+    // The count lives in a header byte, which is also how the release finds the cell's size.
+    if nup > u8::MAX as usize {
+        error::unsupported("a function that captures more than 255 variables");
+    }
+    unsafe {
+        let c = rt::alloc_cell(CLOSURE_HEAD + 8 * nup) as *mut Closure;
+        c.write(Closure {
+            obj: Obj {
+                hdr: Header { rc: 1, kind: KIND_CLOSURE, a: nparams, b: nregs, c: nup as u8 },
+                shape: (*rt::rt()).function_shape,
+            },
+            extra: core::ptr::null_mut(),
+            code,
+            k,
+            proto,
+            entry: None,
+        });
+        Value::object(c as *const Header)
+    }
+}
+
+/// A native function named `name` whose `length` is `arity`.
+pub(crate) fn new_native(name: &str, f: NativeFn, arity: u8) -> Value {
+    new_constructor(name, f, arity, Value::UNDEFINED)
+}
+
+/// A native function with a prototype (borrowed; the function takes a count): a constructor.
+pub(crate) fn new_constructor(name: &str, f: NativeFn, arity: u8, prototype: Value) -> Value {
+    unsafe {
+        incref_if_heap(prototype);
+        let n = rt::alloc(size_of::<Native>()) as *mut Native;
+        n.write(Native {
+            obj: Obj {
+                hdr: Header { rc: 1, kind: KIND_NATIVE, a: arity, b: 0, c: 0 },
+                shape: (*rt::rt()).function_shape,
+            },
+            extra: core::ptr::null_mut(),
+            f,
+            name: intern(name),
+            prototype,
+            host: core::ptr::null_mut(),
+        });
+        Value::object(n as *const Header)
+    }
+}
+
+/// An object with these properties, inheriting from `Object.prototype`; takes ownership of the
+/// values.
+pub(crate) fn new_object(props: &[(&str, Value)]) -> Value {
+    new_object_proto(unsafe { (*rt::rt()).object_proto }, props)
+}
+
+/// An object with this prototype (not counted: shapes hold prototypes that outlive them) and
+/// these properties; takes ownership of the values.
+pub(crate) fn new_object_proto(proto: *mut Obj, props: &[(&str, Value)]) -> Value {
+    unsafe {
+        let keys: Vec<u32> = props.iter().map(|(k, _)| intern(k)).collect();
+        let o = rt::alloc_cell(OBJECT_HEAD + 8 * props.len()) as *mut Object;
+        o.write(Object {
+            obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: 0, c: 0 }, shape: object_shape(proto, &keys) },
+            extra: core::ptr::null_mut(),
+        });
+        for (i, (_, v)) in props.iter().enumerate() {
+            *inline_slots(o).add(i) = *v;
+        }
+        Value::object(o as *const Header)
+    }
+}
+
+/// Ends the process: for the engine's own failures (out of memory, an internal error) and, through
+/// `error::unsupported`, what is not supported yet. Anything a program can cause in JS is an
+/// exception instead (`error.rs`).
+#[cold]
+#[inline(never)]
+pub fn fatal(msg: &str) -> ! {
+    eprintln!("tsun: error: {msg}");
+    std::process::exit(1)
+}

@@ -1,0 +1,327 @@
+//! The structure of one function, every instruction of it, reachable or not: the header's
+//! numbers, the constants and array templates, the instruction stream decoded from word 0 with each operand field
+//! checked against its kind (`opcode::Form`), the AUX words (atoms, keys, the literal shapes,
+//! the inline caches in their state at load), the jump targets and the handler table. What an
+//! instruction does to the registers is `flow.rs`'s, which runs on what this pass accepted.
+//!
+//! Every instruction is checked, not only the reachable ones: the VM itself walks a function's
+//! code from word 0 when it loads it (`Proto::literals_in_realm`, which follows each `NewObj`'s
+//! shape) and when shapes are freed (`Vm::forget_shapes`).
+
+use super::{Fail, ModuleInfo, fail};
+use crate::func::{ASYNC, CLASS, CTOR, DERIVED, FORWARD, GENERATOR, NEW_TARGET};
+use crate::interp::SUPER_KEY_REG;
+use crate::opcode::{self, Aux, Field, Layout, Op};
+use crate::value::Value;
+use crate::vm::Proto;
+
+/// What `flow.rs` needs of the decoded function.
+pub(super) struct Decoded {
+    /// The opcode of the instruction that starts at each word; `None` for an AUX word.
+    pub(super) ops: Vec<Option<Op>>,
+    /// The first handler that covers the instruction at each word, plus one (0: none); empty
+    /// when the function has no handlers.
+    pub(super) handler: Vec<u32>,
+}
+
+/// The constants a function may have: numbers, the four primitives `LoadPrim` makes, strings.
+/// Nothing a program could not write as a literal: no object, cell, symbol, raw pointer, and none
+/// of the VM's own patterns (`EXCEPTION`, a hole). A NaN is one of the two the VM makes
+/// (`Value::number`'s and the hardware's default): a positive NaN with a payload is a double, but
+/// `-x` flips its sign bit (`op_neg`, `Value::double`), which makes it a tagged pointer.
+pub(super) fn valid_constant(v: Value) -> bool {
+    let canonical = |v: Value| !v.as_double().is_nan() || v.0 == f64::NAN.to_bits() || v.0 == crate::value::DEFAULT_NAN;
+    (v.is_double() && canonical(v)) || v.is_int() || v.is_string() || (v.0 >> 48 == 0xFFFC && v.0 & 0xFFFF_FFFF_FFFF <= 3)
+}
+
+/// The values an array template may hold: a constant's, but no string (`NewArrK` copies them
+/// without a count).
+pub(super) fn valid_element(v: Value) -> bool {
+    valid_constant(v) && !v.is_heap()
+}
+
+/// The opcodes no function's code may hold: `Halt` and the two accessor returns belong to the
+/// VM's own code (a pseudo-frame's, `ACCESSOR_RET`), and the cached forms of a property
+/// instruction are made by the interpreter from the generic one, whose cache it fills: at load
+/// a cache must be empty, since the cached forms trust it.
+fn not_at_load(op: Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        Halt | GetterEnd
+            | SetterEnd
+            | GetPropOwn
+            | GetPropProto
+            | GetPropExtra
+            | GetArrLen
+            | GetPropGetter
+            | GetPropPoly
+            | SetPropOwn
+            | SetPropExtra
+            | SetPropAdd
+            | SetPropSetter
+            | SetPropPoly
+            | SetPropNum
+    )
+}
+
+/// The jump target of the instruction `i` at `pc`, if it jumps (`None`: it does not; the
+/// target may be out of the code, which the caller checks).
+pub(super) fn jump_target(op: Op, code: &[u32], pc: usize) -> Option<i64> {
+    let form = opcode::form(op);
+    if form.layout == Layout::J {
+        return Some(pc as i64 + 1 + opcode::sj(code[pc]) as i64);
+    }
+    if form.aux == Aux::Jump {
+        return Some(pc as i64 + 2 + code[pc + 1] as i32 as i64);
+    }
+    // A struct field's miss: the last word, from the next instruction.
+    if form.aux == Aux::Field {
+        let len = opcode::len(op);
+        return Some((pc + len) as i64 + code[pc + len - 1] as i32 as i64);
+    }
+    None
+}
+
+pub(super) fn decode(m: &ModuleInfo, p: &Proto) -> Result<Decoded, Fail> {
+    header(m, p)?;
+    for (i, v) in p.k.iter().enumerate() {
+        if !valid_constant(*v) {
+            return Err(fail(None, format!("constant {i} is not a number, a primitive or a string ({v:?})")));
+        }
+    }
+    for (t, values) in p.arrays.iter().enumerate() {
+        // `new_array` takes fewer than 2^32 - 1 values.
+        if values.len() >= u32::MAX as usize {
+            return Err(fail(None, format!("array template {t} has {} values, past an array's length", values.len())));
+        }
+        if let Some(j) = values.iter().position(|v| !valid_element(*v)) {
+            return Err(fail(None, format!("array template {t}'s value {j} is not a number or a primitive ({:?})", values[j])));
+        }
+    }
+    let code = &p.code;
+    let n = code.len();
+    let mut ops: Vec<Option<Op>> = vec![None; n];
+    let mut pc = 0;
+    while pc < n {
+        let i = code[pc];
+        let Some(op) = opcode::decode(i) else {
+            return Err(fail(Some(pc), format!("{:#04x} is no opcode", i as u8)));
+        };
+        if not_at_load(op) {
+            return Err(fail(Some(pc), format!("{op:?} is the VM's own: it is never in a function's code at load")));
+        }
+        let len = opcode::len(op);
+        if pc + len > n {
+            return Err(fail(Some(pc), format!("{op:?} needs {len} words: the code ends first")));
+        }
+        ops[pc] = Some(op);
+        fields(m, p, op, i).map_err(|e| fail(Some(pc), format!("{op:?}: {e}")))?;
+        aux(m, p, op, &code[pc..pc + len]).map_err(|e| fail(Some(pc), format!("{op:?}: {e}")))?;
+        pc += len;
+    }
+    // The jumps land on instructions.
+    let start = |t: i64| t >= 0 && (t as usize) < n && ops[t as usize].is_some();
+    for pc in 0..n {
+        if let Some(op) = ops[pc]
+            && let Some(t) = jump_target(op, code, pc)
+            && !start(t)
+        {
+            return Err(fail(Some(pc), format!("{op:?} jumps to {t}, which is no instruction of the function")));
+        }
+    }
+    // The handlers cover whole instructions and continue at one. The unwinder takes the first
+    // entry whose range holds the instruction: which one that is for each instruction is noted.
+    let mut handler = Vec::new();
+    if !p.handlers.is_empty() {
+        handler = vec![0u32; n];
+        for (hi, h) in p.handlers.iter().enumerate().rev() {
+            let (s, e, t) = (h.start as usize, h.end as usize, h.target as usize);
+            let bound = |x: usize| x == n || (x < n && ops[x].is_some());
+            if !(s < e && e <= n && bound(s) && bound(e)) {
+                return Err(fail(None, format!("handler {hi} covers {s}..{e}, which is not a run of instructions of the function")));
+            }
+            if !start(t as i64) {
+                return Err(fail(None, format!("handler {hi} continues at {t}, which is no instruction of the function")));
+            }
+            if h.reg as usize >= p.nregs as usize {
+                return Err(fail(None, format!("handler {hi} puts the exception in r{}, past the {} registers", h.reg, p.nregs)));
+            }
+            for w in &mut handler[s..e] {
+                *w = hi as u32 + 1;
+            }
+        }
+    }
+    Ok(Decoded { ops, handler })
+}
+
+/// The function's numbers, as the call and the frame rules use them.
+fn header(m: &ModuleInfo, p: &Proto) -> Result<(), Fail> {
+    let bad = |what: String| Err(fail(None, what));
+    if p.code.is_empty() {
+        return bad("no code: a call enters at word 0".into());
+    }
+    if p.code.len() >= i32::MAX as usize {
+        return bad("more code than a jump offset reaches".into());
+    }
+    // `this` is register 0 and the parameters follow: a call fills the missing ones (and gathers
+    // a rest parameter) inside the frame.
+    if p.nregs == 0 || p.nparams as usize + 1 > p.nregs as usize {
+        return bad(format!("{} registers cannot hold `this` and {} parameters", p.nregs, p.nparams));
+    }
+    if p.rest && p.nparams == 0 {
+        return bad("a rest parameter without parameters".into());
+    }
+    // A closure's header counts its captured variables in a byte (`new_closure_raw`).
+    if p.upvals.len() > u8::MAX as usize {
+        return bad(format!("{} captured variables, more than 255", p.upvals.len()));
+    }
+    let f = p.flags;
+    if f & !(CTOR | CLASS | DERIVED | FORWARD | NEW_TARGET | GENERATOR | ASYNC) != 0 {
+        return bad(format!("unknown flags {f:#x}"));
+    }
+    // A generator's or an async function's frame is a generator object's (`GenStart`): no
+    // `new` enters it, and its class machinery would not find what it expects. (`NEW_TARGET`
+    // without `CTOR` is an async function that reads `new.target`: `new` never hands it one.)
+    if f & (GENERATOR | ASYNC) != 0 && f & (CTOR | CLASS | DERIVED | FORWARD) != 0 {
+        return bad(format!("flags {f:#x}: a generator or async function that is a constructor"));
+    }
+    if (f & CLASS != 0 && f & CTOR == 0) || (f & DERIVED != 0 && f & CLASS == 0) || (f & FORWARD != 0 && f & DERIVED == 0) {
+        return bad(format!("flags {f:#x}: a class flag without the one it implies"));
+    }
+    if let Some(sig) = &p.sig {
+        if sig.params.len() != p.nparams as usize {
+            return bad(format!("a signature of {} parameters for a function of {}", sig.params.len(), p.nparams));
+        }
+        // A typed function trusts its parameters and returns its type on every path: it is an
+        // ordinary function that a call enters (no rest parameter gathered by the call, no
+        // generator frame, no class).
+        if sig.typed() && (p.rest || f & (GENERATOR | ASYNC | CLASS | DERIVED | FORWARD) != 0) {
+            return bad(format!("a typed signature on a function with flags {f:#x}{}", if p.rest { " and a rest parameter" } else { "" }));
+        }
+    }
+    // A struct class's fields (`structs.rs`): the base class whose `new` makes the struct shape,
+    // within its size, each a name of its own (its kind a number's or a reference: any slot holds
+    // either).
+    if !p.struct_fields.is_empty() {
+        if f & CLASS == 0 || f & DERIVED != 0 {
+            return bad(format!("struct fields on a function with flags {f:#x}, not a base class's constructor"));
+        }
+        if p.struct_fields.len() > crate::structs::MAX_FIELDS {
+            return bad(format!("{} struct fields, past {}", p.struct_fields.len(), crate::structs::MAX_FIELDS));
+        }
+        for (i, &(key, _)) in p.struct_fields.iter().enumerate() {
+            if key >= m.atoms || crate::rt::is_symbol_key(key) || key == crate::rt::ATOM_PROTO {
+                return bad(format!("struct field {i} is atom {key}, which is no field's name"));
+            }
+            if p.struct_fields[..i].iter().any(|(k, _)| *k == key) {
+                return bad(format!("struct field {i} has the name of one before it"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The fields of the instruction word, by the opcode's form.
+fn fields(m: &ModuleInfo, p: &Proto, op: Op, i: u32) -> Result<(), String> {
+    let check = |f: Field, v: usize, name: &str| -> Result<(), String> {
+        let ok = match f {
+            Field::No => v == 0,
+            Field::Reg => v < p.nregs as usize,
+            Field::Count | Field::Imm | Field::Mode => true,
+            Field::Konst => v < p.k.len(),
+            Field::Slot => v < m.slots,
+            Field::Func => v < m.protos.len(),
+            Field::Up => v < p.upvals.len(),
+            Field::Array => v < p.arrays.len(),
+        };
+        if ok {
+            return Ok(());
+        }
+        Err(match f {
+            Field::No => format!("{name} is {v}: the field is not used and must be 0"),
+            Field::Reg => format!("{name} is r{v}, past the {} registers", p.nregs),
+            Field::Konst => format!("{name} is constant {v}, past the {} constants", p.k.len()),
+            Field::Slot => format!("{name} is slot {v}, past the module's {} slots", m.slots),
+            Field::Func => format!("{name} is function {v}, past the module's {} functions", m.protos.len()),
+            Field::Up => format!("{name} is captured variable {v}, past the {} the function has", p.upvals.len()),
+            Field::Array => format!("{name} is array template {v}, past the {} the function has", p.arrays.len()),
+            _ => unreachable!(),
+        })
+    };
+    match opcode::form(op).layout {
+        Layout::Abc(a, b, c) => {
+            check(a, opcode::a(i), "A")?;
+            check(b, opcode::b(i), "B")?;
+            check(c, opcode::c(i), "C")
+        }
+        Layout::Abx(a, bx) => {
+            check(a, opcode::a(i), "A")?;
+            check(bx, opcode::bx(i), "Bx")
+        }
+        Layout::J => Ok(()),
+    }
+}
+
+/// The AUX words of the instruction `w` (its words, the instruction first).
+fn aux(m: &ModuleInfo, p: &Proto, op: Op, w: &[u32]) -> Result<(), String> {
+    let atom = |a: u32, what: &str| -> Result<(), String> {
+        if a < m.atoms { Ok(()) } else { Err(format!("{what} is atom {a}, which names nothing (the runtime has {})", m.atoms)) }
+    };
+    let zero = |words: &[u32], what: &str| -> Result<(), String> {
+        if words.iter().all(|x| *x == 0) { Ok(()) } else { Err(format!("{what} is not empty at load")) }
+    };
+    match opcode::form(op).aux {
+        Aux::None | Aux::Jump => Ok(()),
+        Aux::Atom => atom(w[1], "the name"),
+        Aux::Key => {
+            // An atom, or a register with the top bit (`SUPER_KEY_REG`), nothing else in the word.
+            if w[1] & SUPER_KEY_REG == 0 {
+                atom(w[1], "the key")
+            } else if w[1] & !(SUPER_KEY_REG | 0xff) != 0 {
+                Err(format!("the key word {:#x} is neither an atom nor a register", w[1]))
+            } else if (w[1] & 0xff) as usize >= p.nregs as usize {
+                Err(format!("the key is r{}, past the {} registers", w[1] & 0xff, p.nregs))
+            } else {
+                Ok(())
+            }
+        }
+        // `DefPriv`: a field (0) or a class's brand (1).
+        Aux::Mode => {
+            if w[1] <= crate::interp::PRIV_BRAND { Ok(()) } else { Err(format!("mode {} is neither a field nor a brand", w[1])) }
+        }
+        // `Class`: bit 0 the heritage, bits 8..16 the instances' properties.
+        Aux::ClassInfo => {
+            if w[1] & !0xff01 == 0 { Ok(()) } else { Err(format!("the class word {:#x} has bits that mean nothing", w[1])) }
+        }
+        Aux::Shape => {
+            // The shape the compiler made for the literal (`rt::literal_shape`): one value of the
+            // C `NewObj` moves in for each of its keys, in its inline slots (a value past the keys
+            // would be released by nothing: an object releases its keys' slots).
+            let s = (w[1] as u64 | (w[2] as u64) << 32) as *const crate::rt::Shape;
+            if !crate::shape::is_literal_shape(s) {
+                return Err(format!("{s:p} is not the shape of an object literal"));
+            }
+            let (cap, keys) = unsafe { ((*s).inline_cap as usize, (*s).keys.len()) };
+            let c = opcode::c(w[0]);
+            if c != keys || keys > cap {
+                return Err(format!("{c} values into a shape of {keys} keys and {cap} inline slots"));
+            }
+            Ok(())
+        }
+        Aux::PropCache => {
+            atom(w[1], "the name")?;
+            zero(&w[2..7], "the inline cache")
+        }
+        Aux::PrivCache => zero(&w[1..5], "the cache"),
+        Aux::PrivCheck => {
+            zero(&w[1..4], "the cache")?;
+            atom(w[4], "the member's name")
+        }
+        // The miss is a jump (`jump_target`).
+        Aux::Field => {
+            atom(w[1], "the field's name")?;
+            zero(&w[2..4], "the cache")
+        }
+    }
+}

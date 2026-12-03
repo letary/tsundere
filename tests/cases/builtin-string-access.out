@@ -1,0 +1,16 @@
+H o [] [] H e l
+[H] [] [] H e H
+4 1 55357 56832 b []
+H o H undef undef H e o l
+[H] undef undef H undef undef
+b 56832 55357 a a
+72 111 undef undef 72 108
+97 128512 56832 98 undef undef
+55296 56320 55296 55296 56320
+66615 1114111 2 65535 233
+o ] 91
+1 1 1
+TypeError String.prototype.charAt called on null or undefined
+TypeError String.prototype.at called on null or undefined
+TypeError String.prototype.codePointAt called on null or undefined
+j true function

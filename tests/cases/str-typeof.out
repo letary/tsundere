@@ -1,0 +1,9 @@
+number number number number number number
+string string string string
+boolean boolean undefined object
+object object object object
+function function function function function object function
+undefined string string
+undefined function undefined
+num str other null obj obj other
+3 2 2 1 1

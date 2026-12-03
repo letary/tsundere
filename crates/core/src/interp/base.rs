@@ -1,0 +1,256 @@
+//! Loads, moves, module slots, captured variables and jumps.
+
+use super::coerce::truthy_slow;
+use super::{Ctl, St, branch, next, reg, set};
+use crate::object::{Cell, Closure, Header, KIND_CELL, incref_if_heap, upvalues};
+use crate::opcode::{Op as O, a, b, bx, c, sbx, sj};
+use crate::rt;
+use crate::value::Value;
+use crate::vm::{MODULE_WORDS, Proto, new_closure};
+
+// ---------------------------------------------------------------------------------------------
+// Loads, moves, module slots
+
+/// `Halt`'s B for the return of a call compiled code made (`interp/jit.rs`).
+const HALT_JIT: usize = 2;
+
+/// Where a frame that compiled code called returns: a `Halt` that belongs to no function, which
+/// ends the nested run the call is (`interp/jit.rs`, "Calls"). The unwinder stops at it too
+/// (`throw.rs`).
+pub(super) static JIT_RET: [u32; 1] = [crate::opcode::enc_abc(O::Halt, 0, HALT_JIT as u32, 0)];
+
+/// `Halt`: the host's call is done; `Halt 0 1` is where an exception that no handler caught
+/// ends (`unwind`); `Halt 0 2` is where a call made by compiled code returns to it (`JIT_RET`),
+/// the result already in the caller's register.
+#[inline(always)]
+pub(super) unsafe fn op_halt(s: &mut St, i: u32) -> Ctl {
+    if b(i) != 0 {
+        return Ctl::Exit(if b(i) == HALT_JIT { 0 } else { Value::EXCEPTION.0 });
+    }
+    unsafe {
+        let p = reg(s, 0);
+        let v = *p;
+        *p = Value::UNDEFINED;
+        Ctl::Exit(v.0)
+    }
+}
+
+/// `GetGlobal A C` + atom: R[A] = the property of the global object under a name the compiler
+/// found no binding for (what the host put on `globalThis`, or a program did). A name it does
+/// not have is a ReferenceError; with C = 1 (`typeof name`) it is undefined.
+#[inline(always)]
+pub(super) unsafe fn op_getglobal(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = check!(s, get_global(s.vm, s.base, *s.pc.add(1), c(i) != 0));
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(2);
+        Ctl::Next
+    }
+}
+
+#[inline(never)]
+unsafe fn get_global(vm: *mut crate::vm::Vm, base: *mut Value, atom: u32, quiet: bool) -> Value {
+    unsafe {
+        let g = crate::realm::global_this();
+        if g.is_object() && crate::object::lookup(g.ptr(), atom).is_some() {
+            return super::get_atom(crate::js::Js::frame(vm, base), g, atom);
+        }
+        if quiet {
+            return Value::UNDEFINED;
+        }
+        (*vm).throw_error(crate::error::Kind::Reference, &format!("{} is not defined", rt::atom_name(atom)))
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_move(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = *reg(s, b(i));
+        incref_if_heap(v);
+        set(reg(s, a(i)), v);
+        next(s)
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_loadk(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = *s.k.add(bx(i));
+        incref_if_heap(v);
+        set(reg(s, a(i)), v);
+        next(s)
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_loadi(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        set(reg(s, a(i)), Value::int(sbx(i)));
+        next(s)
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_loadprim(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        set(reg(s, a(i)), Value::prim(b(i) as u32));
+        next(s)
+    }
+}
+
+/// The running function's module slots: the first word in front of its constants
+/// (`Proto::frame_k`). One load from `k`, as it was one from the VM.
+#[inline(always)]
+pub(super) unsafe fn module_slots(k: *const Value) -> *mut Value {
+    unsafe { (*k.sub(MODULE_WORDS)).0 as *mut Value }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_getmod(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = *module_slots(s.k).add(bx(i));
+        incref_if_heap(v);
+        set(reg(s, a(i)), v);
+        next(s)
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_setmod(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = *reg(s, a(i));
+        incref_if_heap(v);
+        set(module_slots(s.k).add(bx(i)), v);
+        next(s)
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_closure(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = make_closure(s.k, bx(i), s.base);
+        set(reg(s, a(i)), v);
+        next(s)
+    }
+}
+
+/// A closure of function `proto` of the running function's module (the second word in front of
+/// its constants).
+#[inline(never)]
+pub(super) unsafe fn make_closure(k: *const Value, proto: usize, base: *mut Value) -> Value {
+    unsafe {
+        let protos = (*k.sub(MODULE_WORDS - 1)).0 as *mut Proto;
+        new_closure(protos.add(proto), base)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Captured variables: a register holds the cell, a closure holds the cells it captured
+
+/// `NewCell` B: the cell is a dynamic variable's, which starts as undefined.
+pub const CELL_DYN: u32 = 0;
+/// `NewCell` B: an `f64` variable's, which starts as 0.0 (a typed cell holds its type always:
+/// an inner function can read it before the declaration runs).
+pub const CELL_F64: u32 = 1;
+/// `NewCell` B: an `i32` variable's, which starts as 0.
+pub const CELL_I32: u32 = 2;
+
+/// What a new cell holds, by `NewCell`'s B (`& 3`: the verifier admits 0..=2).
+const CELL_START: [Value; 4] = [Value::UNDEFINED, Value(0), Value::int(0), Value::UNDEFINED];
+
+/// `NewCell A B`: R[A] = a fresh cell for a variable of the type B says (`CELL_DYN`, `CELL_F64`,
+/// `CELL_I32`), holding undefined or a zero of that type.
+#[inline(always)]
+pub(super) unsafe fn op_newcell(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let cell = rt::alloc(size_of::<Cell>()) as *mut Cell;
+        let value = CELL_START[b(i) & 3];
+        cell.write(Cell { hdr: Header { rc: 1, kind: KIND_CELL, a: 0, b: 0, c: 0 }, value });
+        set(reg(s, a(i)), Value::cell(cell as *const Header));
+        next(s)
+    }
+}
+
+/// `GetCell A B`: R[A] = the value in the cell R[B].
+#[inline(always)]
+pub(super) unsafe fn op_getcell(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = (*(*reg(s, b(i))).ptr::<Cell>()).value;
+        incref_if_heap(v);
+        set(reg(s, a(i)), v);
+        next(s)
+    }
+}
+
+/// `SetCell A B`: the cell R[A] takes the value R[B].
+#[inline(always)]
+pub(super) unsafe fn op_setcell(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = *reg(s, b(i));
+        incref_if_heap(v);
+        set(&raw mut (*(*reg(s, a(i))).ptr::<Cell>()).value, v);
+        next(s)
+    }
+}
+
+/// The cell B of the running closure.
+#[inline(always)]
+pub(super) unsafe fn upcell(s: &St, n: usize) -> *mut Cell {
+    unsafe { (*upvalues((*s.base.sub(3)).ptr::<Closure>()).add(n)).ptr::<Cell>() }
+}
+
+/// `GetUp A B`: R[A] = captured variable B.
+#[inline(always)]
+pub(super) unsafe fn op_getup(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = (*upcell(s, b(i))).value;
+        incref_if_heap(v);
+        set(reg(s, a(i)), v);
+        next(s)
+    }
+}
+
+/// `SetUp A B`: captured variable B = R[A].
+#[inline(always)]
+pub(super) unsafe fn op_setup(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let v = *reg(s, a(i));
+        incref_if_heap(v);
+        set(&raw mut (*upcell(s, b(i))).value, v);
+        next(s)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jumps
+
+#[inline(always)]
+pub(super) unsafe fn op_jmp(s: &mut St, i: u32) -> Ctl {
+    s.pc = unsafe { s.pc.offset(1 + sj(i)) };
+    Ctl::Next
+}
+
+/// ToBoolean; also `Handle::to_boolean`.
+#[inline(always)]
+pub(crate) fn truthy(v: Value) -> bool {
+    if v == Value::TRUE {
+        true
+    } else if v == Value::FALSE {
+        false
+    } else {
+        truthy_slow(v)
+    }
+}
+
+const _: () = assert!(crate::opcode::len(O::JmpIf) == super::JUMP_WORDS && crate::opcode::len(O::JmpIfNot) == super::JUMP_WORDS);
+
+#[inline(always)]
+pub(super) unsafe fn op_jmpif(s: &mut St, i: u32) -> Ctl {
+    unsafe { branch(s, truthy(*reg(s, a(i)))) }
+}
+
+#[inline(always)]
+pub(super) unsafe fn op_jmpifnot(s: &mut St, i: u32) -> Ctl {
+    unsafe { branch(s, !truthy(*reg(s, a(i)))) }
+}
+

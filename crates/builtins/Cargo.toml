@@ -1,0 +1,27 @@
+[package]
+name = "tsundere-builtins"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+description = "The tsundere engine's builtins (Object, Array, String, Promise, RegExp, ...), in safe Rust. Internal to tsundere-vm, the tsundere engine's library; no stability."
+keywords = ["javascript", "typescript", "builtins"]
+categories = ["compilers"]
+readme = "README.md"
+
+# The builtins: safe Rust written against the VM's native contract (`tsundere_core::native`) and
+# nothing else. `#![forbid(unsafe_code)]` makes the contract the compiler's to enforce.
+
+[dependencies]
+tsundere-core.workspace = true
+libm = "0.2.16"
+# The matcher behind `RegExp` (`src/regexp_engine.rs`): ECMAScript's syntax and semantics, on a
+# string's Latin-1 bytes or UTF-16 units as they are.
+tsundere-regexp.workspace = true
+# `String.prototype.normalize` (`src/string_normalize.rs`): ICU4X's normalizer with its data
+# compiled in, on UTF-16 directly.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data", "utf16_iter"] }
+
+[dev-dependencies]
+tsundere-compiler = { path = "../compiler" }

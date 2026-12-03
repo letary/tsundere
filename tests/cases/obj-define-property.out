@@ -1,0 +1,44 @@
+value=1,writable=false,enumerable=false,configurable=false 1 0 {}
+value=2,writable=true,enumerable=true,configurable=true b
+value=undefined,writable=false,enumerable=false,configurable=false true
+get=fn,set=undefined,enumerable=true,configurable=false 20 TypeError: Cannot set property g of #<Object> which has only a getter
+TypeError: Cannot assign to read only property 'a' of object '#<Object>' 1
+value=3,writable=false,enumerable=true,configurable=true TypeError: Cannot assign to read only property 'b' of object '#<Object>'
+value=5,writable=true,enumerable=true,configurable=true
+get=fn,set=undefined,enumerable=true,configurable=true now an accessor
+value=data again,writable=false,enumerable=true,configurable=true data again
+value=data again,writable=false,enumerable=false,configurable=true g
+get=fn,set=fn,enumerable=false,configurable=true 42
+get=undefined,set=fn,enumerable=false,configurable=true undefined
+{} 2
+{} value=2,writable=false,enumerable=false,configurable=false
+TypeError: Cannot redefine property: x
+TypeError: Cannot redefine property: x {}
+TypeError: Cannot redefine property: x TypeError: Cannot redefine property: x
+{} TypeError: Cannot redefine property: x
+TypeError: Cannot delete property 'x' of #<Object> value=2,writable=false,enumerable=false,configurable=false
+{} TypeError: Cannot redefine property: z {}
+{} TypeError: Cannot redefine property: p TypeError: Cannot redefine property: p
+{} TypeError: Cannot redefine property: p
+value=sym,writable=false,enumerable=true,configurable=false value=one,writable=false,enumerable=true,configurable=false value=zero,writable=false,enumerable=false,configurable=false 1 1
+TypeError: Cannot assign to read only property 'Symbol(s)' of object '#<Object>' ["0","1"]
+key,value
+has enumerable,get enumerable,has configurable,has value,get value,has writable,has get,has set value=42,writable=false,enumerable=true,configurable=false
+value=from proto,writable=false,enumerable=true,configurable=false
+TypeError: Property description must be an object: 1 TypeError: Property description must be an object: s
+TypeError: Getter must be a function: 1 TypeError: Setter must be a function: #<Object>
+TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object> TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>
+{}
+TypeError: Object.defineProperty called on non-object TypeError: Object.defineProperty called on non-object TypeError: Object.defineProperty called on non-object
+TypeError: Object.defineProperty called on non-object 3 2
+true true
+value=1,writable=false,enumerable=true,configurable=false get=fn,set=undefined,enumerable=false,configurable=false value=3,writable=false,enumerable=false,configurable=false 2
+["shown"]
+TypeError: Property description must be an object: 7 false
+TypeError: Cannot redefine property: x true
+TypeError: Cannot convert undefined or null to object TypeError: Object.defineProperties called on non-object TypeError: Property description must be an object: a {}
+value=o,writable=false,enumerable=true,configurable=false undefined undefined
+TypeError: Cannot convert undefined or null to object TypeError: Cannot convert undefined or null to object undefined undefined
+a,b,c,g,h true function undefined false
+{"x":{"value":1,"writable":true,"enumerable":true,"configurable":true}} 1
+{} TypeError: Cannot convert undefined or null to object

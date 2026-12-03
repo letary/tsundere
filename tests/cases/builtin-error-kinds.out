@@ -1,0 +1,20 @@
+AggregateError msg 1,2 0 0 true 2
+c false true
+true true true
+TypeError
+EvalError x EvalError true
+true URIError: u 1 URIError
+Error true true false [object Error]
+TypeError true true false [object Error]
+RangeError true true false [object Error]
+ReferenceError true true false [object Error]
+SyntaxError true true false [object Error]
+EvalError true true false [object Error]
+URIError true true false [object Error]
+AggregateError true true false [object Error]
+inherited message,cause false
+false false false
+a,b false false true
+true true AggregateError 0
+TypeError
+false AggregateError

@@ -1,0 +1,24 @@
+steps(4) {"kind":3,"p":[4,0]}
+steps( 3 , jump-start ) {"kind":3,"p":[3,1]}
+steps(2,end) {"kind":3,"p":[2,0]}
+steps(x) null
+cubic-bezier(0.25, 0.1, 0.25, 1) {"kind":2,"p":[0.25,0.1,0.25,1]}
+cubic-bezier(.4,-1e-1,.6,1.5) {"kind":2,"p":[0.4,-0.1,0.6,1.5]}
+cubic-bezier(1,2,3) null
+"12px" 12 px
+" -3.5EM " -3.5 em
+".5" 0.5 
+"1e3%" 1000 %
+"10 deg" 10 deg
+"45DEG" 45 deg
+"px" null
+"1.2.3" null
+"7vmin" 7 vmin
+translate=10px|20% rotate=45deg scale=1.5  skewX=3deg scaleY=2
+2026-03-07 15:04:09 7 марта 2026, 03:04 pm март 26 [pmt] H:m PM
+"a:b:c" 4 "c"
+"plain" 0 "plain"
+"x|y" 2 "y"
+"end:" 4 ""
+"" 0 ""
+,,A number from 1 to 7,A number from 1 to 7,A number from 1 to 7,A number from 1 to 7

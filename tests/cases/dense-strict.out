@@ -1,0 +1,15 @@
+[0.25,6,11,4.5,2,3,8,9,2] [7,3,3,-1,12,0,1]
+TypeError Cannot write index 20 of an f64[] array of length 9: a dense array has no holes
+TypeError Cannot delete index 0 of an f64[] array of length 9: a dense array has no holes
+TypeError Cannot set the length to 30 of an f64[] array of length 9: a dense array has no holes
+TypeError Cannot write index 8 of an i32[] array of length 7: a dense array has no holes
+TypeError Cannot write index 40 of an f64[] array of length 9: a dense array has no holes
+4.5 0.25 [6,11] 2
+[0,0,0] [0,0] [1.5,1.5] true 1
+true [1,2,0,0,1,null,null] 7 true
+[1,-2,7] true
+[5,6]
+[1,"2"] [6,11] true
+TypeError Cannot assign to read only property '0' of object '[object Array]'
+[1,2] true
+["5",4]

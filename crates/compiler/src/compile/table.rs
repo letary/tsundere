@@ -1,0 +1,417 @@
+//! The declared types a bundler gives with its tree (`compile_tree`, `check`). The program's
+//! modules declared them (`let x: f64`, `function f(a: i32): f64`); the bundler stripped the
+//! syntax before linking and minifying, and kept each type by the place its node starts: a
+//! variable's or a parameter's name, a function's node (`TypeTable`). The linker and the minifier keep
+//! those places when they rename, move or rewrite a node, as they keep the places real names are
+//! found by. The compiler takes an entry where an annotation would stand (`binding_ty`, `sig_of`)
+//! and holds it to the rules of `typed`, every one of them: a table's type is an annotation's.
+//!
+//! What differs is what an error of those rules does (`Mode`):
+//!
+//! - **Lenient** (`compile_tree`): the tree is what the minifier made of the modules, and a type
+//!   that held there may not hold in it: a function inlined into a function expression, a
+//!   variable merged with another, a value of another kind flowing in, a step moved where the
+//!   counter proof does not look. That is no error of the program. Each error names the entries it
+//!   is about (a flow's place, a function's signature, a typed operand's variables: `blame`); they
+//!   are dropped and the tree is compiled again, until a compile meets none. A dropped entry is a
+//!   binding, a parameter or a result compiled untyped, as if never declared; what depended on it
+//!   meets an error of its own in the next compile and is dropped in turn. An error that names no
+//!   entry (one the compiler does not tell as a type error) drops every entry: the tree is then
+//!   compiled as it would be without a table, and an error that remains is the tree's.
+//! - **Checking** (`check`): the modules as the bundler parsed them, before linking. Every error is
+//!   the program's, reported at its place in the source. Most errors let the compile go on (the
+//!   flow compiled untyped), so one check reports each place once; an error that stops the
+//!   compile ends the check with what it found.
+//!
+//! Why a kept type is sound: the compile that is kept met no error with its entries, so every
+//! typed binding, parameter and result in it passed the checks an annotation passes: every flow
+//! into it proved, no read before its declaration, a typed function declared at the module's
+//! level and called only directly by name with exactly its parameters, every path returning. That
+//! is the argument of `typed` for annotated source, which never relied on how the source was made:
+//! it is the compiler's own pass over the tree it compiles, and the tree here is the one that runs.
+//! The verifier then proves the typed operands from the bytecode alone, as for any module.
+//!
+//! The gates: a bundler's tree names the SDK's `f64` / `i32` by whatever the minifier calls them,
+//! so the table names the functions (`TypeTable::gates`, by where each one's node starts), and a call
+//! of the function declared there is the gate (`typed::gate`) when the declaration is the gate's
+//! JS form, `return +x` / `return x | 0` (`gate_form`): the instruction then computes what the
+//! function would.
+
+use std::collections::{HashMap, HashSet};
+
+use swc_common::{BytePos, Span};
+use swc_ecma_ast::*;
+
+use super::expr::unparen;
+use super::typed::{Sig, Ty, ann_ty};
+use super::Compiler;
+
+/// A number type a program declared: `f64` (a double) or `i32` (an int32).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NumType {
+    F64,
+    I32,
+}
+
+impl NumType {
+    pub(super) fn ty(self) -> Ty {
+        match self {
+            NumType::F64 => Ty::F64,
+            NumType::I32 => Ty::I32,
+        }
+    }
+}
+
+/// The element type of a typed array, which a hint names by its class (`Float32Array` ...).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum TypedArray {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+impl TypedArray {
+    /// The typed array whose global constructor is called `name`.
+    pub fn of_name(name: &str) -> Option<TypedArray> {
+        Some(match name {
+            "Int8Array" => TypedArray::Int8,
+            "Uint8Array" => TypedArray::Uint8,
+            "Uint8ClampedArray" => TypedArray::Uint8Clamped,
+            "Int16Array" => TypedArray::Int16,
+            "Uint16Array" => TypedArray::Uint16,
+            "Int32Array" => TypedArray::Int32,
+            "Uint32Array" => TypedArray::Uint32,
+            "Float32Array" => TypedArray::Float32,
+            "Float64Array" => TypedArray::Float64,
+            _ => return None,
+        })
+    }
+}
+
+/// What a place is predicted to hold, besides an instance of a struct class (those are
+/// `TypeTable::predictions`): a hint, never a type. The compiler guards what it reads by it, and a
+/// place declared `f64[]` / `i32[]` converts the array stored into it (ARCHITECTURE.md, "Dense
+/// arrays"). A class is named by where its `Class` node starts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hint {
+    /// An instance of the struct class.
+    Struct(BytePos),
+    /// An instance of a class whose fields are declared with hints (`TypeTable::field_hints`).
+    Class(BytePos),
+    /// An object of an annotated type (an object literal type, an interface): each property's
+    /// name and hint.
+    Object(Vec<(String, Hint)>),
+    /// A dense array of numbers of the type: `f64[]`, `i32[]`.
+    DenseArray(NumType),
+    /// An array of instances of the struct class: `Vec3[]`.
+    StructArray(BytePos),
+    /// A typed array of the element type: `Float32Array`.
+    TypedArray(TypedArray),
+}
+
+/// The declared types a bundler hands over with its tree (`bytecode_tree`, `check`): what the
+/// program's modules declared before the bundler stripped the syntax, linked and minified them.
+///
+/// Every entry is keyed by where a node of the tree starts (`span.lo`): a variable's or a
+/// parameter's name (its `BindingIdent`), a function's node (a `Function`, an `ArrowExpr`), a
+/// class's node (a `Class`). The linker and the minifier keep those places when they rename, move
+/// or rewrite a node, as they keep the places the real names are found by, so an entry finds its
+/// node in the bundle's tree; one whose node is gone is not used. An entry is held to the rules an
+/// annotation is held to (ARCHITECTURE.md, "Types"): in the bundle's tree what no longer holds is
+/// dropped (`bytecode_tree`), in the modules as written it is the program's error (`check`).
+#[derive(Clone, Debug, Default)]
+pub struct TypeTable {
+    /// A variable's or a parameter's number type, by where its name starts.
+    pub bindings: HashMap<BytePos, NumType>,
+    /// A function's result's number type, by where the function's node starts.
+    pub results: HashMap<BytePos, NumType>,
+    /// The gates `f64(x)` / `i32(x)`, by where each one's `Function` node starts: a call of the
+    /// function declared there converts as that gate does, when its body is the gate's JS form
+    /// (`return +x`, `return x | 0`).
+    pub gates: HashMap<BytePos, NumType>,
+    /// The struct classes (a class that implements the SDK's `Struct`: ARCHITECTURE.md, "Struct
+    /// classes"), by where each one's `Class` node starts: its instance fields in their order, each
+    /// with its declared number type (`None`: neither `f64` nor `i32`, which the rules refuse).
+    pub structs: HashMap<BytePos, Vec<(String, Option<NumType>)>>,
+    /// A variable or a parameter declared with a struct class (or with a union that has one among
+    /// its members), by where its name starts: the class, by where its node starts. A prediction
+    /// is a hint, never a type: the compiler guards what it reads by it.
+    pub predictions: HashMap<BytePos, BytePos>,
+    /// A function's result declared with a struct class, by where the function's node starts.
+    pub result_predictions: HashMap<BytePos, BytePos>,
+    /// A variable or a parameter declared with another hint (`Hint`), by where its name starts.
+    pub hints: HashMap<BytePos, Hint>,
+    /// A function's result declared with one, by where the function's node starts.
+    pub result_hints: HashMap<BytePos, Hint>,
+    /// The fields a class (a struct class or another) declares with a hint, by where the class's
+    /// node starts: each field's name and hint, in order.
+    pub field_hints: HashMap<BytePos, Vec<(String, Hint)>>,
+}
+
+impl TypeTable {
+    /// Whether the table gives the compile nothing to take: no number type, gate, struct class or
+    /// hint (a prediction names a struct class, so it comes with one). A tree with an empty table
+    /// is compiled as it is.
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+            && self.results.is_empty()
+            && self.gates.is_empty()
+            && self.structs.is_empty()
+            && self.hints.is_empty()
+            && self.result_hints.is_empty()
+            && self.field_hints.is_empty()
+    }
+}
+
+/// The declared types of a typed function a module imports (`check`): its parameters' in order
+/// (`None`: not declared) and its result's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Signature {
+    pub params: Vec<Option<NumType>>,
+    pub result: Option<NumType>,
+}
+
+/// What became of a table in the compile of a tree (`bytecode_tree`): the entries kept and those
+/// left out, and counts of what the compiler made of them. The counts are a report for a bundler
+/// to show (chisel's `CHISEL_TYPES_LOG`); no number of them is promised.
+#[derive(Clone, Debug, Default)]
+pub struct TableReport {
+    /// The number types the file is compiled with (bindings, parameters, results): each was taken
+    /// where the tree has its node.
+    pub kept: usize,
+    /// The gates the tree calls by their table entry.
+    pub gates: usize,
+    /// The entries left out, each with the first error that blamed it (`<file>:<line>:<column>:
+    /// <what>`, at its place in the tree). A struct class is an entry by its class's place.
+    pub dropped: Vec<(BytePos, String)>,
+    /// The struct classes compiled as structs.
+    pub structs: usize,
+    /// The predictions taken: their node is in the tree and their class a struct.
+    pub predictions: usize,
+    /// The field reads compiled as guarded slot instructions.
+    pub field_reads: usize,
+    /// The field writes compiled as guarded slot instructions.
+    pub field_writes: usize,
+    /// Of the guarded field reads, those that were a call of a field's helper (`cx(v)`) or a `??`
+    /// on the field.
+    pub folded_reads: usize,
+    /// The guarded reads of nodes a bundler made (no place in the sources): chisel's fusion's.
+    pub synthetic_reads: usize,
+    /// The reads of a predicted struct's field a bundler made that stay property reads: alone in
+    /// untyped code, where no region forms and the property cache is as fast as a guard.
+    pub synthetic_property_reads: usize,
+    /// The hints taken (`hints`, `result_hints`, `field_hints`): their node is in the tree.
+    pub hints: usize,
+    /// The places declared `f64[]` / `i32[]` whose stores convert the array (`ToDense`).
+    pub dense_stores: usize,
+    /// The element reads compiled as guarded instructions (a dense array's, a typed array's, an
+    /// array's `length`).
+    pub element_reads: usize,
+    /// The element writes compiled as guarded instructions.
+    pub element_writes: usize,
+    /// The guarded reads of a member receiver (`this.vel` of `this.vel.x`).
+    pub member_reads: usize,
+    /// The locals typed by inference (no declaration says their type).
+    pub inferred: usize,
+    /// The converting reads made for them.
+    pub converting_reads: usize,
+    /// The regions made (each carries its code as written beside the typed code).
+    pub regions: usize,
+}
+
+/// How a compile holds a table's types (see the module comment).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Mode {
+    /// No table: the source's own annotations, whose first error is the compile's.
+    Strict,
+    Lenient,
+    Checking,
+}
+
+/// What a compile made of its struct classes (`structs`, `TableReport`).
+#[derive(Default)]
+pub(super) struct Made {
+    pub(super) structs: usize,
+    pub(super) predicted: usize,
+    pub(super) reads: usize,
+    pub(super) writes: usize,
+    pub(super) folded: usize,
+    pub(super) synthetic: usize,
+    pub(super) synthetic_lone: usize,
+    pub(super) hinted: usize,
+    pub(super) dense_stores: usize,
+    pub(super) elem_reads: usize,
+    pub(super) elem_writes: usize,
+    pub(super) member_reads: usize,
+    pub(super) inferred: usize,
+    pub(super) conv_reads: usize,
+    pub(super) regions: usize,
+}
+
+/// One compile's view of the table.
+pub(super) struct Table {
+    pub(super) mode: Mode,
+    types: TypeTable,
+    /// The entries left out of this compile (an earlier one blamed them).
+    dropped: HashSet<BytePos>,
+    /// The entries this compile took.
+    pub(super) used: HashSet<BytePos>,
+    /// The gates this compile recognised.
+    pub(super) gates_used: usize,
+    /// The type errors met (Lenient and Checking): the message and the entries it blames. An
+    /// error that blames none is an annotation's (a tree that has its own).
+    pub(super) errors: Vec<(String, Vec<BytePos>)>,
+    /// What the compile made of the struct classes.
+    pub(super) made: Made,
+}
+
+impl Table {
+    pub(super) fn none() -> Table {
+        Table::new(Mode::Strict, TypeTable::default(), HashSet::new())
+    }
+
+    pub(super) fn new(mode: Mode, types: TypeTable, dropped: HashSet<BytePos>) -> Table {
+        Table { mode, types, dropped, used: HashSet::new(), gates_used: 0, errors: Vec::new(), made: Made::default() }
+    }
+
+    /// Errors are noted and the compile goes on where it can (`Compiler::type_error`).
+    pub(super) fn collecting(&self) -> bool {
+        self.mode != Mode::Strict
+    }
+
+    /// The table's types.
+    pub(super) fn types(&self) -> &TypeTable {
+        &self.types
+    }
+
+    /// Whether an earlier compile left the entry at `at` out.
+    pub(super) fn is_dropped(&self, at: BytePos) -> bool {
+        self.dropped.contains(&at)
+    }
+
+    fn take(&mut self, map: fn(&TypeTable) -> &HashMap<BytePos, NumType>, at: BytePos) -> Option<(Ty, BytePos)> {
+        if at.is_dummy() || self.dropped.contains(&at) {
+            return None;
+        }
+        let t = map(&self.types).get(&at)?.ty();
+        self.used.insert(at);
+        Some((t, at))
+    }
+}
+
+/// Whether `f` is the JS form of the gate `t`: one plain parameter and `return +x` (`f64`) or
+/// `return x | 0` (`i32`), so that the gate's instruction computes what a call would.
+fn gate_form(f: &Function, t: NumType) -> bool {
+    let ([p], Some(body)) = (&f.params[..], &f.body) else { return false };
+    let Pat::Ident(param) = &p.pat else { return false };
+    let [Stmt::Return(ReturnStmt { arg: Some(e), .. })] = &body.stmts[..] else { return false };
+    if f.is_generator || f.is_async {
+        return false;
+    }
+    let is_param = |e: &Expr| matches!(unparen(e), Expr::Ident(id) if id.sym == param.id.sym);
+    let is_zero = |e: &Expr| matches!(unparen(e), Expr::Lit(Lit::Num(n)) if n.value == 0.0);
+    match (t, unparen(e)) {
+        (NumType::F64, Expr::Unary(u)) => u.op == UnaryOp::Plus && is_param(&u.arg),
+        (NumType::I32, Expr::Bin(b)) => {
+            b.op == BinaryOp::BitOr && ((is_param(&b.left) && is_zero(&b.right)) || (is_zero(&b.left) && is_param(&b.right)))
+        }
+        _ => false,
+    }
+}
+
+impl Compiler {
+    /// The declared type of the name `id` binds: its annotation, else the table's entry for it,
+    /// with that entry's key.
+    pub(super) fn binding_ty(&mut self, id: &BindingIdent) -> (Ty, Option<BytePos>) {
+        match ann_ty(id.type_ann.as_deref()) {
+            Ty::Dyn => match self.table.take(|t| &t.bindings, id.id.span.lo) {
+                Some((t, at)) => (t, Some(at)),
+                None => (Ty::Dyn, None),
+            },
+            t => (t, None),
+        }
+    }
+
+    /// The table's type for the binding whose name starts at `at`, without taking the entry: what
+    /// the inference sees (`infer`).
+    pub(super) fn table_ty(&self, at: BytePos) -> Ty {
+        if at.is_dummy() || self.table.is_dropped(at) {
+            return Ty::Dyn;
+        }
+        self.table.types().bindings.get(&at).map_or(Ty::Dyn, |t| t.ty())
+    }
+
+    /// The table's entry for the name `id` declares (a `var`'s, which cannot be typed: `vars`).
+    pub(super) fn table_binding(&mut self, id: &Ident) -> Option<BytePos> {
+        self.table.take(|t| &t.bindings, id.span.lo).map(|(_, at)| at)
+    }
+
+    /// The declared types of a function whose node starts at `lo`, from its annotations and the
+    /// table.
+    pub(super) fn sig_of(&mut self, params: &[Pat], ret: Option<&TsTypeAnn>, lo: BytePos) -> Sig {
+        let mut sig = Sig { params: Vec::with_capacity(params.len()), ret: Ty::Dyn, param_keys: Vec::new(), ret_key: None };
+        for p in params {
+            let (t, key) = match p {
+                Pat::Ident(id) => self.binding_ty(id),
+                _ => (Ty::Dyn, None),
+            };
+            sig.params.push(t);
+            sig.param_keys.push(key);
+        }
+        sig.ret = ann_ty(ret);
+        if sig.ret == Ty::Dyn
+            && let Some((t, at)) = self.table.take(|t| &t.results, lo)
+        {
+            sig.ret = t;
+            sig.ret_key = Some(at);
+        }
+        sig
+    }
+
+    /// The gate a module-level function declaration is by the table, if it has the gate's form.
+    pub(super) fn table_gate(&mut self, f: &Function) -> Option<Ty> {
+        let t = *self.table.types.gates.get(&f.span.lo).filter(|_| !f.span.lo.is_dummy())?;
+        if !gate_form(f, t) {
+            return None;
+        }
+        self.table.gates_used += 1;
+        Some(t.ty())
+    }
+
+    /// An error of the declared types at `span`, blaming the table's entries `blame`, as the
+    /// message an `Err` carries. Noted in a lenient or checking compile (`Table::errors`).
+    pub(super) fn type_error(&mut self, span: Span, msg: &str, blame: Vec<BytePos>) -> String {
+        let m = self.err(span, msg);
+        // A place some constructs check twice is noted once.
+        if self.table.collecting() && !self.table.errors.iter().any(|(e, _)| *e == m) {
+            self.table.errors.push((m.clone(), blame));
+        }
+        m
+    }
+
+    /// An error the compile can go on after: in a lenient or checking compile it is noted and
+    /// `Ok`, the caller compiling the construct untyped; otherwise it is the `Err`.
+    pub(super) fn type_note(&mut self, span: Span, msg: &str, blame: Vec<BytePos>) -> Result<(), String> {
+        let m = self.type_error(span, msg, blame);
+        if self.table.collecting() { Ok(()) } else { Err(m) }
+    }
+
+    /// The entry the binding `name` (seen from here) has its type by.
+    pub(super) fn blame_var(&self, name: &str) -> Vec<BytePos> {
+        match self.find(name) {
+            Some((l, _)) => l.from.into_iter().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The entries of the signature of the typed function in `slot`.
+    pub(super) fn blame_fn(&self, slot: usize) -> Vec<BytePos> {
+        self.sigs.get(&slot).map(|s| s.keys()).unwrap_or_default()
+    }
+}

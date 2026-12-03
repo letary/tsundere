@@ -1,0 +1,7 @@
+0,2,length
+undefined false 3
+{"value":3,"writable":true,"enumerable":true,"configurable":true}
+1,2,3 0,1,2
+4 false true 3 [null,null,null,"x"]
+0 length {"length":{"value":3,"writable":true,"enumerable":false,"configurable":false}}
+NaN,NaN 2

@@ -1,0 +1,30 @@
+v=2,w=false,e=false,c=true v=plain,w=false,e=false,c=true v=obj,w=true,e=false,c=false ["length","name","prototype"]
+v=1,w=false,e=false,c=true v=arrow,w=false,e=false,c=true undefined ["length","name"]
+v=obj,w=false,e=false,c=false v=fn,w=true,e=false,c=true ["length","name","prototype","s"] ["constructor","m"] v=fn,w=true,e=false,c=true
+v=obj,w=true,e=false,c=false ["length","name","prototype"]
+v=2,w=false,e=false,c=true v=max,w=false,e=false,c=true undefined ["length","name"]
+v=obj,w=false,e=false,c=false v=fn,w=true,e=false,c=true true true
+v=1,w=false,e=false,c=true v=bound plain,w=false,e=false,c=true ["length","name"]
+renamed 10 v=renamed,w=false,e=false,c=true v=10,w=true,e=false,c=true ["length","name","prototype"]
+["0","length","name","prototype","extra"] 0,extra
+obj 1 TypeError: Cannot redefine property: prototype
+TypeError: Cannot redefine property: prototype obj TypeError: Cannot delete property 'prototype'
+TypeError: Cannot redefine property: prototype obj true
+replaced v=fn,w=true,e=false,c=true
+true
+v=10,w=true,e=true,c=true v=20,w=true,e=true,c=true undefined v=2,w=true,e=false,c=false ["0","1","length"]
+11,21,30 3
+11,21 2 RangeError: Invalid array length
+TypeError: Cannot redefine property: length TypeError: Cannot redefine property: length TypeError: Cannot redefine property: length
+named v=named,w=false,e=true,c=false ["0","1","length","label"] 0,1,label TypeError: Cannot assign to read only property 'label' of object '[object Array]' TypeError: Cannot delete property 'label' of [object Array]
+true false false false
+v=1,w=true,e=true,c=true undefined undefined ["0","1"] 0,1
+44,7
+TypeError: Cannot redefine property: 0 TypeError: Cannot redefine property: 0 TypeError: Cannot redefine property: 0
+TypeError: Cannot redefine property: 0 TypeError: Invalid typed array index obj ["0","1","x"]
+TypeError: Cannot set property length of [object Object] which has only a getter 1 0,1,x
+v=a,w=false,e=true,c=false v=b,w=false,e=true,c=false undefined v=2,w=false,e=false,c=false undefined ["0","1","length"] ["length"]
+undefined [] []
+["1","2","b","a","hidden"] 1,2,b,a
+69 68 v=4,w=true,e=false,c=true undefined
+[] TypeError: Cannot convert undefined or null to object 1

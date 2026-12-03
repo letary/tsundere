@@ -1,0 +1,25 @@
+0 false false true 2
+5 1,2,a,NaN,0 true true false
+true false 1,a,NaN,0
+1,a,NaN,0,2 1,a,NaN,0,2 1:1,a:a,NaN:NaN,0:0,2:2
+undefined 0 0
+true true values
+Set 0 1 [object Set] {}
+[object Set Iterator] true true
+true
+{"value":1,"done":false} {"done":true} {"done":true}
+4 helo 2 2
+1/2 0
+3,1
+for..of 1,2,4,5 1,2,5
+forEach 1=1true!,2=2true!,3=3true! 0
+entries 2,4,18
+string "nope" is not a function
+true 3 NaN,0,three Infinity
+1,5,7 2,4 3,6
+3 a,a c,b b
+x0,y1
+TypeError Map.groupBy called on null or undefined
+TypeError 5 is not a function
+TypeError number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+callback threw

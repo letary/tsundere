@@ -1,0 +1,40 @@
+start
+executor
+end of sync
+object true function
+waits: before 5
+after the calls
+api true
+api true
+api true
+then a
+then b
+catch r
+finally keeps the rejection
+plain 7
+throws true thrown inside
+waits: after 5
+guarded finally false
+guarded caught rejected
+guarded finally true
+thenable.then called
+thenable.then called
+passed through v
+guarded value fine
+guarded from catch
+waits: before 1
+resolve(thenable) from thenable
+arrow 42
+counter 0->1
+cycle true
+waits result 11
+waits: after 1
+adopted
+chain caught at 2
+still reason
+counter 0->2
+finally
+svc greets you
+nested from thenable / 3
+loop 36
+chain end recovered!

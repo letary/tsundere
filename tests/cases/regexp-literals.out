@@ -1,0 +1,22 @@
+/ab+c/gi object true [object RegExp] /ab+c/gi
+ab+c gi true true false false false false false false
+dgimsuy v gmy true true false
+0 0 {} true false
+false false true
+5 0
+a\/b | [/] | \/ | [\]/]\/ | \n | a\nb | \u2028x | (?:) | \\\/ | []\/ | (?:\/)
+/(?:)/ /\//g [/] a\/b /\//
+(?:) true undefined /(?:)/
+/a+/g /a+/ /(?:)/ /(?:)/ /null/ /12/m
+true false false i g q
+0 2 RegExp true
+true /z+/m /z+/y
+/w/ /[0-9]/g
+gi
+7 string
+[object Object] function exec 1
+[Symbol.replace] 2 function
+symbol Symbol(Symbol.split) Symbol.replace Symbol(Symbol.matchAll) Symbol(Symbol.search)
+/a/-g /x/,/y/ true
+true /b+/i 0 true
+/q/m true

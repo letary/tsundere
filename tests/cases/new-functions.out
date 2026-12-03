@@ -1,0 +1,15 @@
+3 4 25 true true
+7
+undefined 2 false 1 true
+false true ...
+A:c B-extra true true true false
+true false false true
+arg 1, arg 2, ctor 12
+TypeError true
+TypeError true
+TypeError true
+TypeError true
+TypeError true
+false false false
+TypeError Function has non-object prototype 'undefined' in instanceof check
+500500

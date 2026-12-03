@@ -1,0 +1,10 @@
+{"a":6,"b":4,"c":"set","d":"or","e":null}
+toString a, toString b, toString b, toString c, toString d, toString e, toString e
+101,12,9,4 1 9
+3 2
+TypeError 0
+get, set 2 toString p
+source key, source key converted, target, target key, get, target key converted, set 7
+1 {"b":2,"c":3}
+["f","g","","k2"]
+6 paren member

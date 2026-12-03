@@ -1,0 +1,23 @@
+[  5] [5  ] 005 1231231abc abc1231231 123abc
+abc abc abc abc abc abc
+abax x--   x nux x121 zzz
+5 55357 abé日 [x] x
+1 1 1
+RangeError Invalid string length
+RangeError Invalid string length
+RangeError Invalid string length
+[] ab ababab abab [] [] abab -
+[] [] 4 ééé true true
+2000 cabc ====================
+RangeError Invalid count value: -1
+RangeError Invalid count value: -1.5
+RangeError Invalid count value: -2
+RangeError Invalid count value: -Infinity
+RangeError Invalid count value: Infinity
+RangeError Invalid string length
+RangeError Invalid count value: -1
+RangeError Invalid count value: Infinity
+RangeError Invalid string length
+RangeError Invalid string length
+**[object Object] [object Object][object Object]
+TypeError String.prototype.repeat called on null or undefined

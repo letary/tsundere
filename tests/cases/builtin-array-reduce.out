@@ -1,0 +1,15 @@
+10 20 10 4321
+24 5 6 init
+undefined null [1,2,3]
+["1/2/1/true","3/3/2/true","6/4/3/true","0\\4\\3","4\\3\\2","7\\2\\1","9\\1\\0"]
+true
+{"a":3,"b":2,"c":1}
+TypeError: Reduce of empty array with no initial value TypeError: Reduce of empty array with no initial value
+TypeError: Reduce of empty array with no initial value TypeError: Reduce of empty array with no initial value kept
+bd3 db1 >bd
+6 5
+6 2
+r,4@3,3@2,2@1,1@0 0
+TypeError: undefined is not a function TypeError: number 5 is not a function TypeError: string "f" is not a function TypeError: object null is not a function
+TypeError: Array.prototype.reduce called on null or undefined TypeError: Array.prototype.reduceRight called on null or undefined
+1 1 reduce reduceRight

@@ -1,0 +1,745 @@
+//! The objects a program starts with, made from the realm the embedder passes to `Vm::new`
+//! (`native::Realm`, which the builtins crate defines with tables): the prototypes the VM needs
+//! (`Intrinsic`), every class's prototype, and the global bindings (the first module slots).
+//!
+//! The prototypes are process-wide, like the shapes that point at them: made by `Vm::new`,
+//! released when the VM is dropped, so that the count balance at the end of a run sees nothing
+//! live. The objects that inherit from one of them do not count it (shape.rs: only a
+//! prototype of the program's own is counted), so these statics are what keeps every realm
+//! prototype alive while objects use it.
+//!
+//! `Object.prototype` and `Function.prototype` come first (each is optional in a realm): every
+//! other prototype, every plain object the program makes (`Runtime::object_proto`, an object
+//! literal's shape once its module is loaded: `vm.rs`) and every function inherits from them,
+//! their own methods included, so both are made empty, then given their properties.
+//! `Function.prototype` is a function, as in JS (`typeof` "function", callable, returning
+//! undefined), not a constructor.
+//!
+//! Everything a builtin's table puts on an object is non-enumerable, as JS has it: a hidden
+//! property (`shape::HIDDEN`). A class's statics are the constructor's own hidden properties, and
+//! its prototype's `constructor` is the constructor (of the first module, which makes the
+//! globals: one VM runs one program).
+
+use crate::error::{KINDS, Kind};
+use crate::native::{Args, Class, Cx, Global, Handle, Intrinsic, Realm, Table, Throw};
+use crate::object::{Header, KIND_OBJECT, OBJECT_HEAD, Obj, Object, decref, decref_if_heap, inline_slots, new_accessor};
+use crate::property::{Def, define, slot_ptr};
+use crate::rt::{self, ACCESSOR, ATOM_CONSTRUCTOR, ATOM_MESSAGE, FIXED, HIDDEN, READONLY, Shape, intern, root_shape};
+use crate::string;
+use crate::value::Value;
+use crate::vm::{new_constructor, new_native};
+
+/// The inline slots of a new instance (`Cx::new_instance`) and of an error the VM makes: room for
+/// what a constructor sets (an error's `message`) without an overflow array.
+pub(crate) const INSTANCE_SLOTS: u32 = 4;
+
+/// Where the optional intrinsics start: after the arrays', strings', numbers' and booleans'
+/// prototypes and one per error kind (the optional kinds' among them).
+const OPTIONAL: usize = 4 + KINDS;
+
+/// The prototypes of arrays, strings, numbers, booleans and of each error kind, then the
+/// nineteen optional ones (`ObjectPrototype`, `FunctionPrototype`, `SymbolPrototype`, the eight
+/// iterator prototypes, `GeneratorPrototype`, `TypedArrayPrototype`, the three of generator and
+/// async functions, the async iterators' three).
+const INTRINSICS: usize = OPTIONAL + 19;
+
+pub(crate) struct State {
+    realm: Option<&'static Realm>,
+    /// Each intrinsic's prototype, by `index` (borrowed from `owned`).
+    intrinsics: [Value; INTRINSICS],
+    /// Every prototype made from the realm, one count each.
+    owned: Vec<Value>,
+    /// Each class's prototype (borrowed), by the class's address, and whether its table has a
+    /// `@@toPrimitive` (`class_entry`).
+    classes: Vec<(*const Class, Value, bool)>,
+    /// The shapes of an error of each kind: fresh, and with its own (hidden) `message`.
+    error_shapes: [(*mut Shape, *mut Shape); KINDS],
+    /// `Array.prototype[Symbol.iterator]` and `String.prototype[Symbol.iterator]` as the realm
+    /// made them (a count each; undefined in a realm without them): `builtin_iterator`.
+    iterators: [Value; 2],
+    /// The generator prototype's `next` as the realm made it (a count; undefined without one):
+    /// `builtin_generator_next`.
+    generator_next: Value,
+    /// `Function.prototype[Symbol.hasInstance]` as the realm made it (a count; undefined in a
+    /// realm without it): `builtin_has_instance`.
+    has_instance: Value,
+    /// The global object, made with the globals (a count; undefined until then).
+    global_this: Value,
+    /// The values of the global bindings (counts), made when first asked for (`globals`).
+    globals: Vec<Value>,
+    /// The shape of `{ value, done }`, what every builtin iterator's `next` returns
+    /// (`iter_result_shape`).
+    iter_result: *mut Shape,
+    /// The empty shapes of generator functions, async functions and async generator functions
+    /// (`function_shape_for`): null where the realm has no prototype for them.
+    fn_shapes: [*mut Shape; 3],
+}
+
+impl State {
+    /// No realm: what the state is while no VM exists, and the place of a world's state while
+    /// that world is the current one (`world.rs`).
+    pub(crate) const EMPTY: State = State {
+        realm: None,
+        intrinsics: [Value::UNDEFINED; INTRINSICS],
+        owned: Vec::new(),
+        classes: Vec::new(),
+        error_shapes: [(core::ptr::null_mut(), core::ptr::null_mut()); KINDS],
+        iterators: [Value::UNDEFINED; 2],
+        generator_next: Value::UNDEFINED,
+        has_instance: Value::UNDEFINED,
+        global_this: Value::UNDEFINED,
+        globals: Vec::new(),
+        iter_result: core::ptr::null_mut(),
+        fn_shapes: [core::ptr::null_mut(); 3],
+    };
+
+    /// Drops the global bindings and the global object: a world the host has freed
+    /// (`Vm::free_world`). They are counts, so what else holds them keeps them. So are the
+    /// builtin functions the state remembers to know them by (the iterators, a generator's
+    /// `next`, `hasInstance`): forgotten, a fast path that asks about them takes the general one.
+    pub(crate) fn release_globals(&mut self) {
+        unsafe {
+            decref_if_heap(core::mem::replace(&mut self.global_this, Value::UNDEFINED));
+            for v in core::mem::take(&mut self.globals) {
+                decref_if_heap(v);
+            }
+            for f in core::mem::replace(&mut self.iterators, [Value::UNDEFINED; 2]) {
+                decref_if_heap(f);
+            }
+            decref_if_heap(core::mem::replace(&mut self.generator_next, Value::UNDEFINED));
+            decref_if_heap(core::mem::replace(&mut self.has_instance, Value::UNDEFINED));
+        }
+    }
+
+    /// The prototypes made from the realm, a count each: all the state still holds of a freed
+    /// world (`gc.rs`).
+    pub(crate) fn owned(&self) -> &[Value] {
+        &self.owned
+    }
+
+    /// Gives up the prototypes (the counts are the caller's) and everything else: the state of
+    /// a world the collector found dead.
+    pub(crate) fn take_owned(&mut self) -> Vec<Value> {
+        let owned = core::mem::take(&mut self.owned);
+        *self = State::EMPTY;
+        owned
+    }
+}
+
+/// The current world's state (`world.rs` swaps another's in).
+static mut STATE: State = State::EMPTY;
+
+/// The current world's state, for `world.rs` to exchange with another's.
+pub(crate) fn state() -> *mut State {
+    &raw mut STATE
+}
+
+fn index(i: Intrinsic) -> usize {
+    match i {
+        Intrinsic::ArrayPrototype => 0,
+        Intrinsic::StringPrototype => 1,
+        Intrinsic::ErrorPrototype(k) => 2 + k as usize,
+        Intrinsic::NumberPrototype => 2 + KINDS,
+        Intrinsic::BooleanPrototype => 3 + KINDS,
+        Intrinsic::ObjectPrototype => OPTIONAL,
+        Intrinsic::FunctionPrototype => OPTIONAL + 1,
+        Intrinsic::SymbolPrototype => OPTIONAL + 2,
+        Intrinsic::IteratorPrototype => OPTIONAL + 3,
+        Intrinsic::ArrayIteratorPrototype => OPTIONAL + 4,
+        Intrinsic::StringIteratorPrototype => OPTIONAL + 5,
+        Intrinsic::GeneratorPrototype => OPTIONAL + 6,
+        Intrinsic::MapIteratorPrototype => OPTIONAL + 7,
+        Intrinsic::SetIteratorPrototype => OPTIONAL + 8,
+        Intrinsic::RegExpStringIteratorPrototype => OPTIONAL + 9,
+        Intrinsic::TypedArrayPrototype => OPTIONAL + 10,
+        Intrinsic::IteratorHelperPrototype => OPTIONAL + 11,
+        Intrinsic::WrapForValidIteratorPrototype => OPTIONAL + 12,
+        Intrinsic::GeneratorFunctionPrototype => OPTIONAL + 13,
+        Intrinsic::AsyncFunctionPrototype => OPTIONAL + 14,
+        Intrinsic::AsyncGeneratorFunctionPrototype => OPTIONAL + 15,
+        Intrinsic::AsyncIteratorPrototype => OPTIONAL + 16,
+        Intrinsic::AsyncGeneratorPrototype => OPTIONAL + 17,
+        Intrinsic::AsyncFromSyncIteratorPrototype => OPTIONAL + 18,
+    }
+}
+
+/// Records the prototype `p` of the intrinsic `i`. A slot holds one intrinsic: a second one in
+/// it (two variants that `index` maps alike) is the VM's bug, caught at every start.
+unsafe fn set_intrinsic(st: *mut State, i: Intrinsic, p: Value) {
+    unsafe {
+        let slot = &mut (*st).intrinsics[index(i)];
+        assert!(*slot == Value::UNDEFINED || *slot == p, "the intrinsics' slot of {i:?} is taken");
+        *slot = p;
+    }
+}
+
+/// The intrinsic's prototype (borrowed), undefined when there is none yet.
+fn intrinsic(i: Intrinsic) -> Value {
+    unsafe { (*(&raw const STATE)).intrinsics[index(i)] }
+}
+
+/// An intrinsic as a pointer, null when the realm has none (or no VM exists).
+fn intrinsic_obj(i: Intrinsic) -> *mut Obj {
+    let p = intrinsic(i);
+    if p.is_object() { p.ptr() } else { core::ptr::null_mut() }
+}
+
+/// Makes the prototypes from the realm (`Vm::new`): `Object.prototype` and `Function.prototype`,
+/// the other `prototypes` entries, then each class's in the order of the globals. A class's
+/// `extends` must name an intrinsic made before it, and every required intrinsic must be made: a
+/// realm that breaks either is the embedder's error (a panic).
+pub(crate) fn init(realm: &'static Realm) {
+    unsafe {
+        let st = &raw mut STATE;
+        let hooks = (*rt::rt()).hooks;
+        (*st).realm = Some(realm);
+        let classes = || realm.globals.iter().filter_map(Global::class);
+        let object_class = classes().find(|c| c.intrinsic == Some(Intrinsic::ObjectPrototype));
+        let function_table = realm.prototypes.iter().find(|(i, _)| *i == Intrinsic::FunctionPrototype).map(|(_, t)| *t);
+        // The two roots, empty, so that what is made from here on inherits from them.
+        let op = object_class.map(|c| blank_table_object(c.prototype, core::ptr::null_mut()));
+        let op_ptr = op.map_or(core::ptr::null_mut(), |p| p.ptr::<Obj>());
+        (*rt::rt()).object_proto = op_ptr;
+        let fp = function_table.map(|_| {
+            let f = new_native("", function_prototype, 0);
+            (*f.ptr::<Obj>()).shape = rt::function_root(op_ptr, false);
+            f
+        });
+        (*rt::rt()).function_shape = rt::function_root(fp.map_or(core::ptr::null_mut(), |p| p.ptr()), false);
+        if let (Some(p), Some(c)) = (op, object_class) {
+            fill_table_object(p, c.prototype);
+            (*st).owned.push(p);
+            set_intrinsic(st, Intrinsic::ObjectPrototype, p);
+        }
+        if let (Some(f), Some(t)) = (fp, function_table) {
+            define_hidden_values(f, t);
+            (*st).owned.push(f);
+            set_intrinsic(st, Intrinsic::FunctionPrototype, f);
+        }
+        for (i, t) in realm.prototypes {
+            if *i == Intrinsic::FunctionPrototype {
+                continue;
+            }
+            let parent = match i.parent() {
+                Some(p) => {
+                    let p = intrinsic(p);
+                    assert!(p.is_object(), "the realm's {i:?} needs {:?} before it", i.parent());
+                    p.ptr()
+                }
+                None => op_ptr,
+            };
+            let p = table_object(t, parent);
+            (*st).owned.push(p);
+            set_intrinsic(st, *i, p);
+        }
+        for c in classes() {
+            // A class whose prototype is an intrinsic made above (a root: `Object`, `Function`;
+            // a `prototypes` entry: `Iterator`) takes that one.
+            let root = c.intrinsic.map(intrinsic).filter(|p| p.is_object());
+            let p = if let Some(root) = root {
+                root
+            } else {
+                let parent = match c.extends {
+                    Some(i) => {
+                        let p = intrinsic(i);
+                        assert!(p.is_object(), "the realm's class {} extends {i:?}, which is not made before it", c.name);
+                        p.ptr()
+                    }
+                    None => op_ptr,
+                };
+                let p = table_object(c.prototype, parent);
+                (*st).owned.push(p);
+                p
+            };
+            let converts = c.prototype.methods.iter().any(|(name, ..)| *name == "@@toPrimitive");
+            (*st).classes.push((c as *const Class, p, converts));
+            if let Some(i) = c.intrinsic {
+                set_intrinsic(st, i, p);
+            }
+        }
+        for i in Intrinsic::ALL {
+            assert!(intrinsic(i).is_object(), "the realm has no {i:?}");
+        }
+        (*rt::rt()).array_shape = root_shape(intrinsic(Intrinsic::ArrayPrototype).ptr(), 0);
+        for k in Kind::ALL {
+            // An optional kind the realm has no prototype for keeps no shapes (`error_shape`).
+            let proto = intrinsic(Intrinsic::ErrorPrototype(k));
+            if !proto.is_object() {
+                continue;
+            }
+            let root = root_shape(proto.ptr(), INSTANCE_SLOTS);
+            (*st).error_shapes[k as usize] = (root, Shape::child_with(root, ATOM_MESSAGE, HIDDEN));
+        }
+        for (i, proto) in [Intrinsic::ArrayPrototype, Intrinsic::StringPrototype].into_iter().enumerate() {
+            (*st).iterators[i] = own_value(intrinsic(proto).ptr(), rt::SYM_ITERATOR);
+        }
+        let fp = intrinsic_obj(Intrinsic::FunctionPrototype);
+        if !fp.is_null() {
+            (*st).has_instance = own_value(fp, rt::SYM_HAS_INSTANCE);
+        }
+        let gp = intrinsic_obj(Intrinsic::GeneratorPrototype);
+        if !gp.is_null() {
+            (*st).generator_next = own_value(gp, rt::ATOM_NEXT);
+        }
+        (*st).iter_result = rt::object_shape(op_ptr, &[rt::ATOM_VALUE, rt::ATOM_DONE]);
+        // A generator function's prototype and the prototype of its generators name each other:
+        // `prototype` one way, `constructor` the other, both read-only (as JS has them).
+        for (f, p) in [
+            (Intrinsic::GeneratorFunctionPrototype, Intrinsic::GeneratorPrototype),
+            (Intrinsic::AsyncGeneratorFunctionPrototype, Intrinsic::AsyncGeneratorPrototype),
+        ] {
+            let (fo, po) = (intrinsic_obj(f), intrinsic_obj(p));
+            if !fo.is_null() && !po.is_null() {
+                define(fo, rt::ATOM_PROTOTYPE, intrinsic(p), Def::Data, HIDDEN | READONLY);
+                define(po, ATOM_CONSTRUCTOR, intrinsic(f), Def::Data, HIDDEN | READONLY);
+            }
+        }
+        // Their constructors (%GeneratorFunction%, ...), which no global names: each is reached
+        // as its prototype's `constructor`, and does what `Function` does (it would make a
+        // function from source text).
+        if let Some(function) = classes().find(|c| c.intrinsic == Some(Intrinsic::FunctionPrototype)) {
+            for (i, name) in [
+                (Intrinsic::GeneratorFunctionPrototype, "GeneratorFunction"),
+                (Intrinsic::AsyncFunctionPrototype, "AsyncFunction"),
+                (Intrinsic::AsyncGeneratorFunctionPrototype, "AsyncGeneratorFunction"),
+            ] {
+                let p = intrinsic_obj(i);
+                if !p.is_null() {
+                    let c = new_constructor(name, function.constructor, function.length, intrinsic(i));
+                    define(p, ATOM_CONSTRUCTOR, c, Def::Data, HIDDEN | READONLY);
+                    decref(c);
+                }
+            }
+        }
+        for (j, i) in [Intrinsic::GeneratorFunctionPrototype, Intrinsic::AsyncFunctionPrototype, Intrinsic::AsyncGeneratorFunctionPrototype]
+            .into_iter()
+            .enumerate()
+        {
+            let p = intrinsic_obj(i);
+            (*st).fn_shapes[j] = if p.is_null() { core::ptr::null_mut() } else { rt::function_root(p, false) };
+        }
+        // What the realm defined is not the program's (`Runtime::hooks`): the flags are what
+        // they were before (what the programs of the worlds made so far have set).
+        (*rt::rt()).hooks = hooks;
+    }
+}
+
+/// The value of `o`'s own data property `key` with a count, undefined when it has none.
+unsafe fn own_value(o: *mut Obj, key: u32) -> Value {
+    unsafe {
+        match (*(*o).shape).find(key) {
+            Some(slot) => {
+                let v = *slot_ptr(o, slot);
+                crate::object::incref_if_heap(v);
+                v
+            }
+            None => Value::UNDEFINED,
+        }
+    }
+}
+
+/// Drops the prototypes: the end of a run (dropping the VM). Nothing runs after it. Each
+/// prototype's `constructor` is cleared first: it and the constructor's `prototype` hold each
+/// other.
+pub(crate) fn release() {
+    unsafe {
+        let st = &raw mut STATE;
+        let owned = core::mem::take(&mut (*st).owned);
+        for f in core::mem::replace(&mut (*st).iterators, [Value::UNDEFINED; 2]) {
+            decref_if_heap(f);
+        }
+        decref_if_heap(core::mem::replace(&mut (*st).generator_next, Value::UNDEFINED));
+        decref_if_heap(core::mem::replace(&mut (*st).has_instance, Value::UNDEFINED));
+        decref_if_heap(core::mem::replace(&mut (*st).global_this, Value::UNDEFINED));
+        for v in core::mem::take(&mut (*st).globals) {
+            decref_if_heap(v);
+        }
+        (*st).classes.clear();
+        (*st).intrinsics = [Value::UNDEFINED; INTRINSICS];
+        (*st).error_shapes = [(core::ptr::null_mut(), core::ptr::null_mut()); KINDS];
+        (*st).iter_result = core::ptr::null_mut();
+        (*st).fn_shapes = [core::ptr::null_mut(); 3];
+        (*st).realm = None;
+        (*rt::rt()).array_shape = core::ptr::null_mut();
+        (*rt::rt()).function_shape = core::ptr::null_mut();
+        (*rt::rt()).object_proto = core::ptr::null_mut();
+        for p in &owned {
+            let o = p.ptr::<Obj>();
+            if let Some(slot) = (*(*o).shape).find(ATOM_CONSTRUCTOR) {
+                let v = core::mem::replace(&mut *slot_ptr(o, slot), Value::UNDEFINED);
+                decref_if_heap(v);
+            }
+        }
+        for p in owned {
+            decref(p);
+        }
+    }
+}
+
+/// What a generator function's `prototype` inherits from; null in a realm without it.
+pub(crate) fn generator_prototype() -> *mut Obj {
+    intrinsic_obj(Intrinsic::GeneratorPrototype)
+}
+
+/// What an async generator function's `prototype` inherits from; null in a realm without it.
+pub(crate) fn async_generator_prototype() -> *mut Obj {
+    intrinsic_obj(Intrinsic::AsyncGeneratorPrototype)
+}
+
+/// The empty shape of a function whose `Proto::flags` say it is a generator function, an async
+/// function or an async generator function (`func::GENERATOR`, `func::ASYNC`): inheriting from
+/// %GeneratorFunction.prototype% and its kin. Null for any other function, or where the realm
+/// has none: the function then has `Function.prototype`'s.
+#[inline(always)]
+pub(crate) fn function_shape_for(flags: u8) -> *mut Shape {
+    use crate::func::{ASYNC, GENERATOR};
+    let j = match (flags & GENERATOR != 0, flags & ASYNC != 0) {
+        (true, false) => 0,
+        (false, true) => 1,
+        (true, true) => 2,
+        (false, false) => return core::ptr::null_mut(),
+    };
+    unsafe { (*(&raw const STATE)).fn_shapes[j] }
+}
+
+/// Whether `method`, what `x[Symbol.iterator]` gave for an array (`string` false) or a string, is
+/// the one the realm made (or there is none in the realm): then iterating `x` is the VM's own
+/// walk over its elements or code points, with no iterator object (`interp::iter`).
+pub(crate) fn builtin_iterator(method: Value, string: bool) -> bool {
+    unsafe { method == (*(&raw const STATE)).iterators[string as usize] }
+}
+
+/// Whether `method`, an iterator's `next`, is the generator prototype's as the realm made it:
+/// then stepping a generator is resuming it, with no call and no result object (`interp::iter`).
+pub(crate) fn builtin_generator_next(method: Value) -> bool {
+    unsafe { method.is_object() && method == (*(&raw const STATE)).generator_next }
+}
+
+/// Whether `method`, what `f[Symbol.hasInstance]` gave, is `Function.prototype`'s as the realm
+/// made it: then `instanceof` is the ordinary check, without a call (`error::instance_of`).
+pub(crate) fn builtin_has_instance(method: Value) -> bool {
+    unsafe { method == (*(&raw const STATE)).has_instance }
+}
+
+/// The global object (borrowed), undefined in a realm without one or before its first module.
+pub(crate) fn global_this() -> Value {
+    unsafe { (*(&raw const STATE)).global_this }
+}
+
+/// The key a builtin's table gives a property under `name`: `@@iterator` and the other
+/// well-known symbols by that spelling, any other name's atom.
+pub(crate) fn table_key(name: &str) -> u32 {
+    match name {
+        "@@iterator" => rt::SYM_ITERATOR,
+        "@@asyncIterator" => rt::SYM_ASYNC_ITERATOR,
+        "@@hasInstance" => rt::SYM_HAS_INSTANCE,
+        "@@toPrimitive" => rt::SYM_TO_PRIMITIVE,
+        "@@toStringTag" => rt::SYM_TO_STRING_TAG,
+        "@@match" => rt::SYM_MATCH,
+        "@@matchAll" => rt::SYM_MATCH_ALL,
+        "@@replace" => rt::SYM_REPLACE,
+        "@@search" => rt::SYM_SEARCH,
+        "@@split" => rt::SYM_SPLIT,
+        "@@species" => rt::SYM_SPECIES,
+        "@@isConcatSpreadable" => rt::SYM_IS_CONCAT_SPREADABLE,
+        "@@unscopables" => rt::SYM_UNSCOPABLES,
+        _ => intern(name),
+    }
+}
+
+/// The flags of a table's property `name`: hidden, and read-only under the well-known symbols
+/// JS makes non-writable (the ones that change an operation, which `Runtime::hooks` relies on
+/// not being replaced by assignment, and `@@toStringTag`; `@@hasInstance` not configurable
+/// either); an accessor's when it is a getter; a number's (`Math.PI`, `Number.EPSILON`) neither
+/// writable nor configurable, as JS has them.
+fn table_flags(name: &str, getter: bool) -> u8 {
+    match name {
+        _ if getter => ACCESSOR | HIDDEN,
+        "@@hasInstance" => HIDDEN | READONLY | FIXED,
+        "@@toPrimitive" | "@@toStringTag" => HIDDEN | READONLY,
+        _ => HIDDEN,
+    }
+}
+
+/// The flags of a table's number-valued property.
+const CONSTANT: u8 = HIDDEN | READONLY | FIXED;
+
+/// The `name` of a table's function: `[Symbol.iterator]` for `@@iterator`, the entry's name
+/// otherwise.
+fn function_name(name: &str) -> String {
+    match name.strip_prefix("@@") {
+        Some(sym) => format!("[Symbol.{sym}]"),
+        None => name.to_string(),
+    }
+}
+
+/// `String.prototype`, where a property read on a string looks after its own properties (its
+/// units and `length`); null outside a VM's life.
+#[inline(always)]
+pub(crate) fn string_prototype() -> *mut Obj {
+    intrinsic_obj(Intrinsic::StringPrototype)
+}
+
+/// `Number.prototype`, `Boolean.prototype` or `Symbol.prototype` for a number, a boolean or a
+/// symbol `x`: where a property read on it looks; null outside a VM's life, and for a symbol in a
+/// realm without `Symbol`.
+pub(crate) fn number_or_boolean_prototype(x: Value) -> *mut Obj {
+    intrinsic_obj(if x.is_symbol() {
+        Intrinsic::SymbolPrototype
+    } else if x == Value::TRUE || x == Value::FALSE {
+        Intrinsic::BooleanPrototype
+    } else {
+        Intrinsic::NumberPrototype
+    })
+}
+
+/// The prototype of errors of `kind`; null outside a VM's life.
+pub(crate) fn error_prototype(kind: Kind) -> *mut Obj {
+    intrinsic_obj(Intrinsic::ErrorPrototype(kind))
+}
+
+/// The shape of a new error of `kind`, with or without its own `message`.
+pub(crate) fn error_shape(kind: Kind, message: bool) -> *mut Shape {
+    let (fresh, with) = unsafe { (*(&raw const STATE)).error_shapes[kind as usize] };
+    assert!(!fresh.is_null(), "the realm has no prototype for errors of kind {kind:?}");
+    if message { with } else { fresh }
+}
+
+/// `Function.prototype`, null when the realm has none.
+pub(crate) fn function_prototype_obj() -> *mut Obj {
+    intrinsic_obj(Intrinsic::FunctionPrototype)
+}
+
+/// Whether `o` is one of the prototypes made from the realm (which no object counts: shape.rs).
+pub(crate) fn is_prototype(o: *mut Obj) -> bool {
+    unsafe { (*(&raw const STATE)).owned.iter().any(|p| p.ptr::<Obj>() == o) }
+}
+
+/// The intrinsic's prototype (borrowed), if the realm made it.
+pub(crate) fn intrinsic_prototype(i: Intrinsic) -> Option<Value> {
+    let p = intrinsic(i);
+    p.is_object().then_some(p)
+}
+
+/// The prototype made for `class` (borrowed), if the realm registered it.
+pub(crate) fn class_prototype(class: &Class) -> Option<Value> {
+    class_entry(class).map(|(p, _)| p)
+}
+
+/// The constructor made for `class` (borrowed): the value of its global binding, once the
+/// globals are made (with the first module, or when the host asks for the global object).
+pub(crate) fn class_constructor(class: &Class) -> Option<Value> {
+    unsafe {
+        let st = &raw const STATE;
+        let i = (*st).realm?.globals.iter().position(|g| g.class().is_some_and(|c| core::ptr::eq(c, class)))?;
+        let globals = &(*st).globals;
+        globals.get(i).copied()
+    }
+}
+
+/// The prototype made for `class` (borrowed), if the realm registered it, and whether its table
+/// has a `@@toPrimitive` (`Date.prototype`): an instance of the class is then an object that
+/// ToPrimitive must ask for one (`Runtime::hooks`).
+pub(crate) fn class_entry(class: &Class) -> Option<(Value, bool)> {
+    unsafe { (*(&raw const STATE)).classes.iter().find(|(c, ..)| core::ptr::eq(*c, class)).map(|(_, p, converts)| (*p, *converts)) }
+}
+
+/// A new plain object with no properties whose prototype is `proto` (a realm prototype, which
+/// outlives it: see the module comment), sized for a constructor's properties.
+pub(crate) fn new_instance(proto: Value) -> Value {
+    unsafe {
+        let o = rt::alloc(OBJECT_HEAD + 8 * INSTANCE_SLOTS as usize) as *mut Object;
+        let shape = root_shape(proto.ptr(), INSTANCE_SLOTS);
+        o.write(Object { obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: 0, c: 0 }, shape }, extra: core::ptr::null_mut() });
+        Value::object(o as *const Header)
+    }
+}
+
+/// The shape of an iterator result `{ value, done }` (two inline slots, `Object.prototype` its
+/// prototype), made once with the realm: `Cx::iter_result` makes one per step of an iterator.
+pub(crate) fn iter_result_shape() -> *mut Shape {
+    unsafe { (*(&raw const STATE)).iter_result }
+}
+
+/// The realm the running VM was made with.
+pub(crate) fn realm() -> &'static Realm {
+    unsafe { (*(&raw const STATE)).realm.expect("no VM exists") }
+}
+
+/// The values of the global bindings, in the order of `Realm::globals` (the slots the compiler
+/// resolved their names to). Owned. Made once: every module and the global object (which a host
+/// can ask for before any module) see the same functions.
+pub(crate) fn globals() -> Vec<Value> {
+    unsafe {
+        let st = &raw mut STATE;
+        if (*st).globals.is_empty() {
+            // The statics the constructors get are the realm's (`Runtime::hooks`), as in `init`.
+            let hooks = (*rt::rt()).hooks;
+            (*st).globals = make_globals();
+            (*rt::rt()).hooks = hooks;
+        }
+        let values = (*st).globals.clone();
+        for v in &values {
+            crate::object::incref_if_heap(*v);
+        }
+        values
+    }
+}
+
+fn make_globals() -> Vec<Value> {
+    let op = unsafe { (*rt::rt()).object_proto };
+    // The constructors made so far, by the intrinsic their prototype is: a class whose prototype
+    // `extends` one of them inherits from its constructor, as `class C extends P` does
+    // (`TypeError`'s prototype is `Error`).
+    let mut parents: Vec<(Intrinsic, Value)> = Vec::new();
+    let mut values: Vec<Value> = realm()
+        .globals
+        .iter()
+        .map(|g| match g {
+            Global::This(_) => Value::UNDEFINED,
+            Global::Function(name, f, arity) => new_native(name, *f, *arity),
+            Global::Object(_, t) => table_object(t, op),
+            Global::Class(c) | Global::Hidden(_, c) => {
+                let proto = class_prototype(c).expect("a class the realm made");
+                let f = new_constructor(c.name, c.constructor, c.length, proto);
+                unsafe {
+                    if let Some(parent) = c.extends.and_then(|i| parents.iter().find(|(p, _)| *p == i)).map(|(_, f)| *f) {
+                        // A count on the parent, as a class constructor's shape holds (`counted`).
+                        crate::object::incref(parent);
+                        (*f.ptr::<Obj>()).shape = rt::function_root(parent.ptr(), true);
+                    }
+                    // The roots' constructors are no class's parent: a prototype that inherits
+                    // from `Object.prototype` is no subclass's.
+                    if let Some(i) = c.intrinsic.filter(|i| !matches!(i, Intrinsic::ObjectPrototype | Intrinsic::FunctionPrototype)) {
+                        parents.push((i, f));
+                    }
+                    define_hidden_values(f, c.statics);
+                    let p = proto.ptr::<Obj>();
+                    if (*(*p).shape).find(ATOM_CONSTRUCTOR).is_none() {
+                        define(p, ATOM_CONSTRUCTOR, f, Def::Data, HIDDEN);
+                    }
+                }
+                f
+            }
+            Global::Number(_, x) => Value::literal(*x),
+        })
+        .collect();
+    // The global object: made from the globals.
+    unsafe {
+        let st = &raw mut STATE;
+        for (i, g) in realm().globals.iter().enumerate() {
+            if !matches!(g, Global::This(_)) {
+                continue;
+            }
+            if (*st).global_this == Value::UNDEFINED {
+                let o = crate::func::plain_object(INSTANCE_SLOTS);
+                for (g, v) in realm().globals.iter().zip(&values) {
+                    if !matches!(g, Global::This(_) | Global::Hidden(..)) {
+                        define(o.ptr(), intern(g.name()), *v, Def::Data, HIDDEN);
+                    }
+                }
+                (*st).global_this = o;
+            }
+            crate::object::incref((*st).global_this);
+            values[i] = (*st).global_this;
+        }
+    }
+    values
+}
+
+/// A table's entries as (name, value, setter): its functions, numbers, strings, symbols,
+/// aliases, getters and accessors (owned values; an accessor's value is its getter, and its
+/// setter the third, undefined for every other entry), in the order of `table_names`.
+fn table_values(t: &Table) -> Vec<(&'static str, Value, Value)> {
+    let mut props: Vec<(&'static str, Value, Value)> = t
+        .methods
+        .iter()
+        .map(|(name, f, arity)| (*name, new_native(&function_name(name), *f, *arity), Value::UNDEFINED))
+        .collect();
+    props.extend(t.numbers.iter().map(|(name, x)| (*name, Value::literal(*x), Value::UNDEFINED)));
+    props.extend(t.strings.iter().map(|(name, s)| (*name, string::from_str(s), Value::UNDEFINED)));
+    props.extend(t.symbols.iter().map(|(name, s)| (*name, Value::symbol(s.key()), Value::UNDEFINED)));
+    for (name, of) in t.aliases {
+        let i = t.methods.iter().position(|(m, ..)| m == of).unwrap_or_else(|| panic!("the alias {name} names no method {of}"));
+        let f = props[i].1;
+        unsafe { crate::object::incref(f) };
+        props.push((*name, f, Value::UNDEFINED));
+    }
+    props.extend(t.getters.iter().map(|(name, f)| (*name, new_native(&format!("get {}", function_name(name)), *f, 0), Value::UNDEFINED)));
+    props.extend(t.accessors.iter().map(|(name, get, set)| {
+        let name_text = function_name(name);
+        (*name, new_native(&format!("get {name_text}"), *get, 0), new_native(&format!("set {name_text}"), *set, 1))
+    }));
+    props
+}
+
+/// The names of a table's entries, in the order `table_values` gives them, each with its flags
+/// (`table_flags`; `ACCESSOR`: a getter).
+fn table_names(t: &Table) -> Vec<(&'static str, u8)> {
+    let mut names: Vec<(&'static str, u8)> = t.methods.iter().map(|(name, ..)| (*name, table_flags(name, false))).collect();
+    names.extend(t.numbers.iter().map(|(name, _)| (*name, CONSTANT)));
+    names.extend(t.strings.iter().map(|(name, _)| (*name, table_flags(name, false))));
+    // A symbol's property (`Symbol.iterator`) is a constant, as a number's.
+    names.extend(t.symbols.iter().map(|(name, _)| (*name, CONSTANT)));
+    names.extend(t.aliases.iter().map(|(name, _)| (*name, table_flags(name, false))));
+    names.extend(t.getters.iter().map(|(name, _)| (*name, table_flags(name, true))));
+    names.extend(t.accessors.iter().map(|(name, ..)| (*name, table_flags(name, true))));
+    names
+}
+
+/// An object for a table, with `proto` as its prototype (null: none), every entry a hidden
+/// property, undefined until `fill_table_object`; one inline slot to spare (a prototype's
+/// `constructor`). Marked as a builtin's (`hdr.a`: `Handle::is_builtin`).
+fn blank_table_object(t: &Table, proto: *mut Obj) -> Value {
+    let names = table_names(t);
+    unsafe {
+        let cap = names.len() + 1;
+        let mut shape = root_shape(proto, cap as u32);
+        for (n, flags) in &names {
+            shape = Shape::child_with(shape, table_key(n), *flags);
+        }
+        let o = rt::alloc_cell(OBJECT_HEAD + 8 * cap) as *mut Object;
+        o.write(Object { obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 1, b: 0, c: 0 }, shape }, extra: core::ptr::null_mut() });
+        for i in 0..cap {
+            *inline_slots(o).add(i) = Value::UNDEFINED;
+        }
+        Value::object(o as *const Header)
+    }
+}
+
+/// `Function.prototype` called: it accepts any arguments and returns undefined.
+fn function_prototype(_: &mut Cx, _: &Handle, _: Args) -> Result<Handle, Throw> {
+    Ok(Handle::undefined())
+}
+
+/// Defines a table's entries on a function `f` as hidden properties (a class's statics,
+/// `Function.prototype`'s methods).
+unsafe fn define_hidden_values(f: Value, t: &Table) {
+    for ((name, v, setter), (_, flags)) in table_values(t).into_iter().zip(table_names(t)) {
+        unsafe {
+            let def = if flags & ACCESSOR != 0 { Def::Getter } else { Def::Data };
+            define(f.ptr(), table_key(name), v, def, flags & !ACCESSOR);
+            decref_if_heap(v);
+            if setter != Value::UNDEFINED {
+                define(f.ptr(), table_key(name), setter, Def::Setter, flags & !ACCESSOR);
+                decref_if_heap(setter);
+            }
+        }
+    }
+}
+
+/// Puts a table's values into the object `blank_table_object` made for it: an accessor's slot
+/// holds its pair.
+fn fill_table_object(o: Value, t: &Table) {
+    for (i, ((_, v, setter), (_, flags))) in table_values(t).into_iter().zip(table_names(t)).enumerate() {
+        let v = if flags & ACCESSOR != 0 { new_accessor(v, setter) } else { v };
+        unsafe { *inline_slots(o.ptr::<Object>()).add(i) = v };
+    }
+}
+
+/// An object made from a table: `blank_table_object`, filled.
+fn table_object(t: &Table, proto: *mut Obj) -> Value {
+    let o = blank_table_object(t, proto);
+    fill_table_object(o, t);
+    o
+}

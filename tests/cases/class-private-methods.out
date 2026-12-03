@@ -1,0 +1,21 @@
+describe 6,6,NaN
+resize 6
+one function true function #area 0
+called loose 16
+write method TypeError Private method '#area' is not writable
+write method on plain TypeError Receiver must be an instance of class Shape
+getter only, read ro
+getter only, write TypeError '#ro' was defined without a setter
+setter only, read TypeError '#wo' was defined without a getter
+setter only, write 9
+setter only, write on plain TypeError Receiver must be an instance of class Shape
+call on plain TypeError Receiver must be an instance of class Shape
+call on prototype TypeError Receiver must be an instance of class Shape
+read method on undefined TypeError
+anonymous class TypeError Receiver must be an instance of class anonymous
+named class expression TypeError Receiver must be an instance of class Inner
+accessor number
+child 0/10/20,parent+child,3:true
+loop 19900
+argument without the field TypeError Cannot read private member #x from an object whose class did not declare it
+async 42

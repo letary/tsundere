@@ -1,0 +1,7 @@
+shadowed inner x,outer y,outer static
+inner name on an outer object TypeError Cannot read private member #x from an object whose class did not declare it
+closures outer x,outer y,outer x/literal
+places 11 12 true false 20 function
+heritage derived true
+own instance 1
+other loop class TypeError Cannot read private member #i from an object whose class did not declare it

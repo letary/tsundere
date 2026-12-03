@@ -1,0 +1,12 @@
+0 0 12 31 5 15 1000 NaN NaN
+1 0 0 NaN Infinity -Infinity NaN true
+-Infinity 42 0.5 5 NaN NaN
+function Number 1 object true true
+ISF- ISF- ISF- --F- ISF- ISF- I-F- ISF- I-F- ---N ---- ---- ---- ---- ---- ---- ---- --F- 
+false false false false true true true
+1 1 1 1 1 2
+9007199254740991 -9007199254740991 2.220446049250313e-16 1.7976931348623157e+308 5e-324
+Infinity -Infinity NaN true 0 Infinity
+9007199254740992 true true false
+3.14 42 255 5 -16
+function function undefined function Infinity 10

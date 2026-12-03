@@ -1,0 +1,12 @@
+s1 1s s-7 s2.5 s0 sNaN sInfinity s-Infinity
+s1e+21 s1e-7 s123456789012 s0.30000000000000004 s2147483647 s-2147483648
+strue falses snull nulls sundefined undefineds s 
+33 123 123 01 11
+s[object Object] [object Object]s s[object Object] s s s1,2,3 s1,2,3,4
+[1,,,2] [] [,]
+1,two,true,,,[object Object] 0,0.5,1e+21
+11  [object Object] [object Object]1 1,23 null 12,3
+a1null2,3true 13
+xyz1 pqpq 1
+5 string 51
+ab abcd 2 4

@@ -1,0 +1,5 @@
+false/true/true TypeError: Cannot assign to read only property '0' of object '[object Array]' TypeError: Cannot add property 2, object is not extensible TypeError: Cannot add property 2, object is not extensible TypeError: Cannot assign to read only property 'length' of object '[object Array]' 1,2
+false/true/false TypeError: Cannot add property 2, object is not extensible TypeError: Cannot delete property '1' of [object Array] 5,2
+false/false/false TypeError: Cannot add property 1, object is not extensible 1
+TypeError: Cannot assign to read only property 'length' of object '[object Array]' TypeError: Cannot assign to read only property 'length' of object '[object Array]' 3
+TypeError: Cannot assign to read only property '0' of object '[object Array]' 1

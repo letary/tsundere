@@ -1,0 +1,22 @@
+function TypedArray 0 true true
+true false true 1,2 1.5
+TypeError Abstract class TypedArray not directly constructable
+TypeError Abstract class TypedArray not directly constructable
+TypeError Abstract class TypedArray not directly constructable
+TypeError Abstract class TypedArray not directly constructable
+true true undefined false
+from,length,name,of,prototype 1
+at TypeError
+every TypeError
+join TypeError
+includes TypeError
+indexOf TypeError
+keys TypeError
+values TypeError
+entries TypeError
+reverse TypeError
+forEach TypeError
+find TypeError
+TypeError false
+RangeError source first
+6 0,1|1,2 true

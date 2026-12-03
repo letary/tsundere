@@ -1,0 +1,8 @@
+ab a b undefined
+big neg 0 5,big,-1,-1,neg,0,0,small
+undefined null 10 20 30 0
+2 1 [{"value":3,"done":false},{"value":"many","done":true}]
+1 true
+try-a try-b try-a,finally,try-b,finally
+first falsy empty first truthy closed
+2 2

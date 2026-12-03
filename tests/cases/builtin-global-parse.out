@@ -1,0 +1,20 @@
+42 -42 7 31 -255 NaN NaN NaN
+1 0 5 1 12 15 NaN NaN
+5 35 35 NaN NaN 10 NaN 2
+16 0 0 12 10 12 12
+0 0 8 12 NaN NaN NaN NaN NaN
+-Infinity Infinity -Infinity -Infinity NaN NaN 1 NaN
+9007199254740992 1.2345678901234568e+29 Infinity 4.722366482869645e+21 6.140942214464815e+21
+4503599627370497 9223372036854776000 1350851717672992000
+3.14 -3.14 0.5 5 -0.0005 1 1 1000
+NaN NaN NaN Infinity -Infinity Infinity NaN 0
+-Infinity 1 Infinity 0 0 5e-324 1 NaN
+NaN NaN NaN 1e+21 2.5 1.5 Infinity
+true true false false false true false false true true
+true true false false false true true false false
+2 1 1 1 parseInt function
+width 120 78
+opacity 0.75 0.c
+rotate -45 -2d
+color 16746496 ff8800
+scale 15 f

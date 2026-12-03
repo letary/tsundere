@@ -1,0 +1,27 @@
+ 12 0 1e+21 0.1 true null undefined s
+1,2,3 [object Object] NaN -Infinity a string
+function String 1 object true fromCharCode
+ Hi A 65535 B
+C 0 0 true
+1 2 A 1
+ Hi true 2 0
+A 55296 4 1
+RangeError Invalid code point -1
+RangeError Invalid code point 1.5
+RangeError Invalid code point NaN
+RangeError Invalid code point 1114112
+RangeError Invalid code point Infinity
+RangeError Invalid code point -Infinity
+RangeError Invalid code point NaN
+RangeError Invalid code point 1e+21
+RangeError Invalid code point NaN
+-1 1 0 -1 1 0
+-1 1 -1 1 0
+1
+abc abc true 0 0
+TypeError String.prototype.toString requires that 'this' be a String
+TypeError String.prototype.valueOf requires that 'this' be a String
+TypeError String.prototype.toString requires that 'this' be a String
+true true false false false true
+false false true true
+61 fffd 62 fffd d83d de00 fffd fffd ok true 0 0

@@ -1,0 +1,12 @@
+["ANN=81","CID=92","EVE=74"]
+1. cid | 2. ann | 3. eve | 4. bob | 5. dee
+{"the":3,"cat":1,"sat":1,"on":1,"mat":1,"end":1} [["the",3],["cat",1],["end",1]] 8
+{"fruit":["apple","pear"],"veg":["leek","kale"],"nut":["pecan"]} {"fruit":2,"veg":2,"nut":1} 3
+leek pecan true true 3
+true apple+pear 2 true title,groups,totals,flags,ratio,nested
+true {"title":"report","ratio":0.25}
+fruit 2
+veg.. 2
+nut.. 1
+[3,1,2,4] [4,2,1,3] [3,1,2,4,4] true 0
+[1,4] [2,2.5,3] 3

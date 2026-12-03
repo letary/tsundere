@@ -1,0 +1,5 @@
+function f(x) { return x; }
+(a, b) => a + b
+function named() {
+  return 1;
+}

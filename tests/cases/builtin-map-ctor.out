@@ -1,0 +1,38 @@
+set a 1
+set b 2
+10 20 2 field true true extra
+[object Map] a,b true
+2 <x>,<y> true true
+2 1 true true
+TypeError: Constructor Map requires 'new'
+TypeError: Constructor Set requires 'new'
+TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+TypeError: boolean true is not iterable (cannot read property Symbol(Symbol.iterator))
+TypeError: Iterator value 1 is not an entry object
+TypeError: Iterator value ab is not an entry object
+TypeError: Iterator value null is not an entry object
+TypeError: Method Map.prototype.get called on incompatible receiver #<Object>
+TypeError: Method Map.prototype.set called on incompatible receiver 1
+TypeError: Method Map.prototype.has called on incompatible receiver undefined
+TypeError: Method Map.prototype.forEach called on incompatible receiver [object Array]
+TypeError: Method Set.prototype.add called on incompatible receiver #<Object>
+TypeError: Method Set.prototype.add called on incompatible receiver #<Map>
+TypeError: Method Map.prototype.get called on incompatible receiver #<Box>
+TypeError: Method Set.prototype.values called on incompatible receiver #<Object>
+TypeError: Method Map.prototype.entries called on incompatible receiver null
+ok number
+  return called
+TypeError: Iterator value bad is not an entry object
+Error: next threw
+Error: next threw
+  return called
+Error: key getter threw
+  return called
+Error: set threw at b
+TypeError: '5' returned for property 'set' of object '#<Map>' is not a function
+ok number
+patched add 7
+patched add 8
+ok number
+ok number

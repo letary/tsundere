@@ -1,0 +1,10 @@
+{"odd":[1,3,5],"even":[2,4]} null odd,even true
+{"a0":["a"],"b1":["b"],"c0":["c"],"a1":["a"]} {"1":[1,1],"2":[2],"3":[3]} {}
+1,2 0 1
+{"1@0":[1],"2@1":[2]} {"0":[0,0],"1":[1]}
+{"__proto__":["a"]} {"converted":[1]}
+false false true
+TypeError: Object.groupBy called on null or undefined TypeError: Object.groupBy called on null or undefined TypeError: 5 is not a function
+TypeError: undefined is not a function TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+2 groupBy
+RangeError: stop at 3 closed at 4

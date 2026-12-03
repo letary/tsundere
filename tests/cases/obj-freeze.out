@@ -1,0 +1,35 @@
+false/false/false TypeError: Cannot add property b, object is not extensible 3 true false TypeError: Cannot define property c, object is not extensible
+false/true/false TypeError: Cannot add property c, object is not extensible 3 TypeError: Cannot delete property 'a' of #<Object> 3 TypeError: Cannot redefine property: b
+[object Object] false [object Object] true
+false/true/true TypeError: Cannot assign to read only property 'a' of object '#<Object>' TypeError: Cannot add property z, object is not extensible TypeError: Cannot delete property 'a' of #<Object> [object Object]
+3 false {"a":1,"nested":{"b":3}} a,nested
+true true true
+1 s true undefined null
+false/true/true false/true/true false/true/true false/true/true
+false/true/true false/true/true
+5 false/true/true false
+TypeError: Cannot assign to read only property 'Symbol(k)' of object '#<Object>' 1 TypeError: Cannot delete property 'Symbol(k)' of #<Object>
+false/true/true
+false/true/false
+false/true/true
+5 TypeError: Cannot assign to read only property 'x' of object '#<Point>' TypeError: Cannot add property z, object is not extensible true/false/false
+added later true
+TypeError: Cannot assign to read only property 'shared' of object '#<Object>' TypeError: Cannot assign to read only property 'method' of object '#<Object>' 1 0
+3 1 shared
+1
+TypeError: Cannot define property f, object is not extensible
+TypeError: Cannot redefine property: f
+child's {"value":"child's","writable":true,"enumerable":true,"configurable":true}
+false/true/true 3 TypeError: Cannot add property x, object is not extensible TypeError TypeError fn 2
+{"value":"fn","writable":false,"enumerable":false,"configurable":false} {"value":2,"writable":false,"enumerable":false,"configurable":false}
+object true true
+false/true/true 7 TypeError: Cannot add property y, object is not extensible ["length","name"]
+false/true/true TypeError TypeError: Cannot add property t, object is not extensible k K
+false/false/false named TypeError: Cannot add property q, object is not extensible length,name,prototype
+renamed false/false/false
+true/false/false false/true/true 2 TypeError: Cannot add property x, object is not extensible
+TypeError: Cannot seal array buffer views with elements false/true/false 0,0 TypeError: Cannot freeze array buffer views with elements false/true/false
+TypeError: Cannot freeze array buffer views with elements false/true/false TypeError: Cannot assign to read only property 'named' of object '[object Uint16Array]' 1
+false/true/false 100,44 TypeError: Cannot add property x, object is not extensible false/true/true
+TypeError: Cannot assign to read only property 'PI' of object '#<Object>' TypeError: Cannot delete property 'PI' of #<Object> 3.141592653589793 {"value":2.220446049250313e-16,"writable":false,"enumerable":false,"configurable":false}
+{"writable":true,"enumerable":false,"configurable":true} 1 1

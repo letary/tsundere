@@ -1,0 +1,14 @@
+4 6 52 (4, 6) (0, 0) 4
+7 7 98 function Vec 2 true true
+a b ctor 2 1 2 undefined true
+hi Anon Inner Inner
+true 5 6 undefined true
+dynamic literal 42 static dynamic dynMethod
+10 20 true 30 true
+block 1, field, block 2 2
+ReferenceError
+true
+TypeError Class constructor Vec cannot be invoked without 'new'
+100 212
+TypeError function
+added

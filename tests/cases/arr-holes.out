@@ -1,0 +1,18 @@
+4 undefined false 0 [null,null,null,null] ,,, ---
+true false 2 -1 true 0
+2:x in2 of:undefined of:undefined of:x of:undefined  4 false true x
+7 undefined 0,1,2,6 [1,2,3,null,null,null,7]
+9 false undefined 1,2,6 true true false true
+9 012345678 true
+true
+4 false false undefined 0,2
+3 0,2 9 undefined 1 undefined 0
+,a!,,b! 2 3 5 b||a|
+1,5 5,6 false
+undefined dflt 3 {"1":"one"} NaN
+3:undefined 2 undefined 0,0
+999000 1000 999
+3,4 0 2 1
+true
+true
+true

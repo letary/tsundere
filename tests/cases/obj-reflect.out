@@ -1,0 +1,33 @@
+object [object Reflect] 0 2 3 2
+3 10ab
+TypeError: Function.prototype.apply was called on 1, which is a number and not a function TypeError: Function.prototype.apply was called on undefined, which is a undefined and not a function TypeError: Function.prototype.apply was called on null, which is null and not a function TypeError: Function.prototype.apply was called on #<Object>, which is an object and not a function TypeError: Function.prototype.apply was called on s, which is a string and not a function
+TypeError: CreateListFromArrayLike called on non-object TypeError: CreateListFromArrayLike called on non-object
+true 3
+true false 3 true
+7 2 0 0
+true msg
+TypeError TypeError TypeError: CreateListFromArrayLike called on non-object TypeError: 1 is not a constructor
+true false true 1
+false false
+{"value":1,"writable":false,"enumerable":false,"configurable":false} undefined {"value":5,"writable":true,"enumerable":true,"configurable":true}
+TypeError: Reflect.defineProperty called on non-object TypeError: Property description must be an object: 1 TypeError: Reflect.getOwnPropertyDescriptor called on non-object
+true false false 2 true
+false false TypeError: Reflect.deleteProperty called on non-object
+1 src receiver heir
+20 2 1.5 undefined undefined
+symbol TypeError: Reflect.get called on non-object TypeError: Reflect.get called on non-object
+true 2 true 3
+false false
+false true 9 true 10
+true true 5 TypeError: Reflect.set called on non-object
+true true true false true false true
+TypeError: Reflect.has called on non-object TypeError: Reflect.has called on non-object
+["1","2","b","a","hidden","Symbol(s)"] ["0","1","length"] ["length","name","prototype"] TypeError: Reflect.ownKeys called on non-object
+true null true
+true null false false false
+true TypeError: Object prototype may only be an Object or null: 1 TypeError: Reflect.setPrototypeOf called on non-object TypeError: Reflect.getPrototypeOf called on non-object
+true true false true true
+TypeError: Reflect.isExtensible called on non-object TypeError: Reflect.preventExtensions called on non-object
+1 1 true get t (proxy), get t, has t
+true 2 t,added true
+true true false {"value":1,"writable":true,"enumerable":true,"configurable":true}

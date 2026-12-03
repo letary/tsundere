@@ -1,0 +1,320 @@
+//! tsundere-jit: compiles functions with typed code to machine code with Cranelift (ARCHITECTURE.md,
+//! "JIT"). `tsundere-vm`'s `run`, `tsundere-capi`'s `tsun_new` and `tsun-dev` install [`compile`] as
+//! `tsundere_core::vm::JIT_COMPILE` (their `dere` feature).
+//!
+//! Internal to `tsundere-vm`, the tsundere engine's library: published only because it needs
+//! this crate. No stability: anything here may change in any release. Use `tsundere-vm`.
+//!
+//! # The protocol
+//!
+//! A compiled function stays a closure; its code is the closure's `entry` (`JitEntry` in the
+//! VM's object.rs is the contract). The call opcode builds the frame exactly as for an
+//! interpreted call and calls the entry, which returns the index of the instruction at which the
+//! interpreter continues that frame, or that index with `JIT_THROW`: the instruction raised, the
+//! exception is pending, and the interpreter unwinds from there. So compiled code is a
+//! fast-forward of the interpreter from pc 0. It runs every instruction of the function (plan.rs
+//! has what each class is; `tsundere_core::interp::jit` the VM's side: steps, the property and
+//! call paths), and leaves:
+//!
+//! - at a `Ret`: the result is stored to the frame, `op_ret` (or the call that entered the
+//!   function) does the rest; at a `RetUndef`, nothing is stored;
+//! - with an exception an instruction raised (`JIT_THROW`), in a step, a slow path or a callee;
+//! - before an instruction no step may run (a generator's, `Throw`, a spread call), at a proved loop
+//!   step that overflows (the interpreter reports it), and at a call or an accessor when the native
+//!   stack is low (the interpreter makes it without a native frame).
+//!
+//! What may be a heap value is written to the frame at once with its count; compiled code holds
+//! nothing else but numbers and primitives (plan.rs, "Representations"; codegen.rs, "The frame").
+//!
+//! What is compiled: a function whose code reachable from pc 0 is at least a tenth typed
+//! instructions (plan.rs, `analyze`). Under the typed opcodes' contract an operand of a `..F` /
+//! `..W` opcode IS a double / an int32, so no tag is tested.
+//!
+//! A function the JIT cannot compile stays in the interpreter: the plan refuses it, or Cranelift
+//! reports an error (it cannot be set up on this host, it rejects the IR, it cannot make the
+//! memory executable); the JIT is optional, so none of these ends the program.
+//!
+//! Environment: `TSUN_DERE_LOG=1` prints what was compiled (where it can leave, what it runs
+//! through the VM's handlers) or refused, and the compile time; `TSUN_DERE_CLIF=1` also prints the
+//! optimised IR and the machine code; `TSUN_DERE_ALL=1` compiles every function, typed or not (the
+//! `jit-all` executors of the test net); `TSUN_DERE_COUNT=1` counts, at each site, how often
+//! compiled code asks the VM to run an instruction (a step, a call, a property's slow path) or
+//! leaves, and prints the busiest sites when the process ends; `TSUN_DERE_SKIP=a,b` leaves the
+//! functions of those names interpreted (to price one function's code); `TSUN_DERE_FUEL=n` is a
+//! test mode: compiled code counts the boundaries between the instructions it executes,
+//! process-wide, and every `n`th one leaves to the interpreter, and every third guard it passes
+//! takes its slow path (generated only when the variable is set).
+
+mod codegen;
+mod plan;
+
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::types::{I32, I64};
+use cranelift_codegen::ir::{AbiParam, UserFuncName};
+use cranelift_frontend::FunctionBuilderContext;
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Module, default_libcall_names};
+use tsundere_core::object::JitEntry;
+use tsundere_core::vm::{Proto, fatal};
+use tsundere_core::{Value, interp, number};
+use std::cell::RefCell;
+use std::time::Instant;
+
+/// Installed as `JIT_COMPILE`: the compiled entry of `p`, or `None` to keep it interpreted.
+///
+/// # Safety
+///
+/// `p` is a live proto of the running module; the VM asks once per proto.
+pub unsafe fn compile(p: *mut Proto) -> Option<JitEntry> {
+    unsafe { report(p) }.entry
+}
+
+/// What compiling a function gave: its entry, or why there is none; its typed instructions, and
+/// how many of them compiled code runs; the machine code's bytes, the time it took.
+pub struct Report {
+    pub entry: Option<JitEntry>,
+    pub typed: usize,
+    pub typed_compiled: usize,
+    pub bytes: usize,
+    pub ms: f64,
+    pub refused: Option<String>,
+}
+
+/// `compile`, with what it gave: for a tool that compiles every function of a loaded module ahead of
+/// time (`tsun-dev verify --jit`). The entry is not recorded on the proto.
+///
+/// # Safety
+///
+/// As `compile`: `p` is a live proto of a loaded module.
+pub unsafe fn report(p: *mut Proto) -> Report {
+    JIT.with(|j| {
+        let mut j = j.borrow_mut();
+        let jit = j.get_or_insert_with(|| {
+            Jit::new()
+                .map_err(|e| {
+                    if env("TSUN_DERE_LOG") || env("TSUN_DERE_CLIF") {
+                        eprintln!("tsundere-jit: cranelift: {e}: everything runs interpreted");
+                    }
+                })
+                .ok()
+        });
+        match jit.as_mut() {
+            Some(jit) => jit.compile(unsafe { &*p }),
+            None => Report { entry: None, typed: 0, typed_compiled: 0, bytes: 0, ms: 0.0, refused: Some("no Cranelift on this host".into()) },
+        }
+    })
+}
+
+/// An environment switch is on: set, and not `0`.
+fn env(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v != "0")
+}
+
+// The crate's own slow paths, which compiled code calls by address (`codegen::Fns`); the VM's
+// are `tsundere_core::interp::jit`'s.
+
+/// `ModF`.
+extern "C" fn h_fmod(x: f64, y: f64) -> f64 {
+    interp::remf(Value::number(x), Value::number(y)).as_double()
+}
+
+/// `ToI32` on a double.
+extern "C" fn h_to_int32(x: f64) -> i32 {
+    number::to_int32(x)
+}
+
+/// `MulWrap` when the product is past 2^53.
+extern "C" fn h_mul_wrap(x: i32, y: i32) -> i32 {
+    interp::mul_wrap(x, y)
+}
+
+/// `Math.sin` / `Math.cos`: the builtins' functions (`builtins/math.rs`), so a result is the same bits.
+extern "C" fn h_sin(x: f64) -> f64 {
+    libm::sin(x)
+}
+
+extern "C" fn h_cos(x: f64) -> f64 {
+    libm::cos(x)
+}
+
+/// The `TSUN_DERE_FUEL` counters: instruction boundaries, and guards (`codegen::Fuel`).
+static mut FUEL: i64 = 0;
+static mut GUARDS: i64 = 3;
+
+// ---------------------------------------------------------------------------------------------
+// Counting (`TSUN_DERE_COUNT=1`): how often compiled code leaves, or asks the VM, at each site.
+
+/// Whether compiled code counts its sites (read once).
+fn counting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env("TSUN_DERE_COUNT"))
+}
+
+struct Site {
+    func: String,
+    pc: usize,
+    what: &'static str,
+    op: &'static str,
+    count: Box<u64>,
+}
+
+static SITES: std::sync::Mutex<Vec<Site>> = std::sync::Mutex::new(Vec::new());
+
+/// A counter for a site, which compiled code increments: printed when the process ends.
+fn count_site(func: &str, pc: usize, what: &'static str, op: &'static str) -> *mut u64 {
+    let mut sites = SITES.lock().unwrap();
+    if sites.is_empty() {
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        unsafe { atexit(print_counts) };
+    }
+    let mut count = Box::new(0u64);
+    let at = &mut *count as *mut u64;
+    sites.push(Site { func: func.to_string(), pc, what, op, count });
+    at
+}
+
+extern "C" fn print_counts() {
+    let Ok(sites) = SITES.lock() else { return };
+    let mut v: Vec<&Site> = sites.iter().filter(|s| *s.count > 0).collect();
+    v.sort_by_key(|s| std::cmp::Reverse(*s.count));
+    let total: u64 = v.iter().map(|s| *s.count).sum();
+    eprintln!("tsundere-jit: {total} passes through the VM or out of compiled code, by site:");
+    for s in v.iter().take(40) {
+        eprintln!("{:>12}  {} pc {} {} ({})", s.count, s.func, s.pc, s.op, s.what);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The compiler state (one per process, like the VM)
+
+thread_local! {
+    /// Made at the first request; `Some(None)` when Cranelift could not be set up.
+    static JIT: RefCell<Option<Option<Jit>>> = const { RefCell::new(None) };
+}
+
+struct Jit {
+    module: JITModule,
+    ctx: Context,
+    fctx: FunctionBuilderContext,
+    fuel: Option<codegen::Fuel>,
+    log: bool,
+    clif: bool,
+}
+
+impl Jit {
+    fn new() -> Result<Jit, String> {
+        // Stack probes: a frame larger than a page touches each page on the way down, as a
+        // thread's guard page needs (Windows commits the stack page by page; a large function's
+        // spill slots can pass one).
+        let flags = [("opt_level", "speed"), ("enable_probestack", "true"), ("probestack_strategy", "inline"), ("log2_min_function_alignment", "6")];
+        let jb = JITBuilder::with_flags(&flags, default_libcall_names()).map_err(|e| e.to_string())?;
+        let module = JITModule::new(jb);
+        let mut ctx = module.make_context();
+        let clif = env("TSUN_DERE_CLIF");
+        ctx.set_disasm(clif);
+        let fuel = std::env::var("TSUN_DERE_FUEL").ok().map(|v| {
+            let n = v.parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fatal("TSUN_DERE_FUEL: not a positive integer"));
+            unsafe { FUEL = n };
+            codegen::Fuel { counter: &raw mut FUEL, reset: n, guards: &raw mut GUARDS }
+        });
+        Ok(Jit {
+            module,
+            ctx,
+            fctx: FunctionBuilderContext::new(),
+            fuel,
+            log: env("TSUN_DERE_LOG") || clif,
+            clif,
+        })
+    }
+
+    /// Cranelift refused `p`: it stays interpreted.
+    fn refused(&mut self, p: &Proto, e: impl std::fmt::Debug, mut r: Report) -> Report {
+        self.module.clear_context(&mut self.ctx);
+        r.refused = Some(format!("cranelift: {e:?}"));
+        if self.log {
+            eprintln!("tsundere-jit: {} not compiled: cranelift: {e:?}", p.name);
+        }
+        r
+    }
+
+    fn compile(&mut self, p: &Proto) -> Report {
+        let t0 = Instant::now();
+        let mut r = Report { entry: None, typed: plan::typed_in(p), typed_compiled: 0, bytes: 0, ms: 0.0, refused: None };
+        // `TSUN_DERE_SKIP=a,b`: these functions stay interpreted (to price one function's code).
+        if let Ok(skip) = std::env::var("TSUN_DERE_SKIP")
+            && skip.split(',').any(|n| n == p.name)
+        {
+            r.refused = Some("TSUN_DERE_SKIP".to_string());
+            return r;
+        }
+        let plan = match plan::analyze(p) {
+            Ok(plan) => plan,
+            Err(why) => {
+                if self.log {
+                    eprintln!("tsundere-jit: {} not compiled: {why}", p.name);
+                }
+                r.refused = Some(why);
+                return r;
+            }
+        };
+        let t1 = Instant::now();
+        // `JitEntry`: (base, vm) -> the instruction index.
+        let mut sig = self.module.make_signature();
+        sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+        sig.returns.push(AbiParam::new(I32));
+        let id = match self.module.declare_anonymous_function(&sig) {
+            Ok(id) => id,
+            Err(e) => return self.refused(p, e, r),
+        };
+        self.ctx.func.signature = sig;
+        self.ctx.func.name = UserFuncName::user(0, id.as_u32());
+        let fns = codegen::Fns {
+            fmod: h_fmod as *const () as usize,
+            to_int32: h_to_int32 as *const () as usize,
+            mul_wrap: h_mul_wrap as *const () as usize,
+            sin: h_sin as *const () as usize,
+            cos: h_cos as *const () as usize,
+        };
+        let config = self.module.target_config();
+        {
+            let b = cranelift_frontend::FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv).run(config);
+        }
+        let t2 = Instant::now();
+        if let Err(e) = self.module.define_function(id, &mut self.ctx) {
+            return self.refused(p, e, r);
+        }
+        if self.clif {
+            eprintln!("tsundere-jit: {} after optimisation:\n{}", p.name, self.ctx.func.display());
+            if let Some(vcode) = self.ctx.compiled_code().and_then(|c| c.vcode.as_ref()) {
+                eprintln!("tsundere-jit: {} machine code:\n{vcode}", p.name);
+            }
+        }
+        let size = self.ctx.compiled_code().map_or(0, |c| c.code_info().total_size);
+        self.module.clear_context(&mut self.ctx);
+        if let Err(e) = self.module.finalize_definitions() {
+            return self.refused(p, e, r);
+        }
+        r.entry = Some(unsafe { core::mem::transmute::<*const u8, JitEntry>(self.module.get_finalized_function(id)) });
+        let (typed, covered) = plan.counts();
+        r.typed_compiled = typed;
+        r.bytes = size as usize;
+        r.ms = (Instant::now() - t0).as_secs_f64() * 1000.0;
+        if self.log {
+            let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
+            eprintln!(
+                "tsundere-jit: compiled {} ({} words, {covered} instructions, {typed} typed -> {size} bytes) in {:.3} ms (analysis {:.3}, IR {:.3}, cranelift {:.3}); leaves at {}",
+                p.name,
+                p.code.len(),
+                r.ms,
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, Instant::now()),
+                plan.exits(self.fuel.is_some()),
+            );
+        }
+        r
+    }
+}

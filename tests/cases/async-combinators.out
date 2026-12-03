@@ -1,0 +1,16 @@
+all of nothing [] true
+any of nothing 0
+not iterable true
+iteration failed next failed
+from a string ["a","b"]
+all rejected bad
+race fast
+race rejected failed first
+allSettled [{"status":"fulfilled","value":1},{"status":"rejected","reason":"no"},{"status":"fulfilled","value":3}]
+any b
+any rejected true AggregateError All promises were rejected ["x","y"]
+from a generator [1,2,3]
+await all threw inner
+sum 60
+all ["slow","plain","fast","thenable"]
+destructured A B

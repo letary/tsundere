@@ -1,0 +1,12 @@
+object object object true true true
+42 abc truthy true false true ab 41 NaN 7
+41 ab false 41.0 AB false 2 ab!
+["101001",null,"",false,0]
+object 5 true xy 2 true true
+true true
+1 false true extra
+TypeError
+TypeError
+TypeError
+$3.00 4
+object 2 1

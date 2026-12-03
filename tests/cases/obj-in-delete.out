@@ -1,0 +1,18 @@
+true true true false true
+true false true true true
+true true true true false
+true true true
+TypeError Cannot use 'in' operator to search for 'a' in abc
+true undefined false 1 3 4
+again 3 true false true true
+true function true false
+253 false 11
+true false true
+here here
+undefined 1
+TypeError
+TypeError
+TypeError
+TypeError
+true true true
+true 1

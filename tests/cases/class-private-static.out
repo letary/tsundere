@@ -1,0 +1,11 @@
+seen block,0,function
+add 2 3
+truncate 1
+field through a subclass TypeError Cannot read private member #items from an object whose class did not declare it
+method through a subclass TypeError Receiver must be class Registry
+accessor through a subclass TypeError Receiver must be class Registry
+inherited static method, this = subclass TypeError Cannot read private member #items from an object whose class did not declare it
+instance TypeError Receiver must be class Registry
+own 1
+names hidden length,name,prototype,add,truncate,readItems,callCount,readSize,seen
+both true,false false,true

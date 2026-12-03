@@ -1,0 +1,17 @@
+"alpha" "alpha" "ALPHA" true false 5 5
+"Beta" "beta" "BETA" false false 4 4
+"GAMMA" "gamma" "GAMMA" false true 5 5
+"d3lta" "d3lta" "D3LTA" true false 5 5
+"" "" "" true true 0 0
+"été" "été" "ÉTÉ" true false 3 3
+"ÉTÉ" "été" "ÉTÉ" false true 3 3
+"日本" "日本" "日本" true true 2 2
+"straße" "straße" "STRASSE" true false 6 7
+"ΣΣ" "σς" "ΣΣ" false true 2 2
+true 24
+keep true true
+3 5 name,name2 name
+"a b" "a" "a" mixed MIXED
+0007 abxyzxy xyzxyab xéé éÿéÿx
+true true 4
+"   " "ab" abc 5

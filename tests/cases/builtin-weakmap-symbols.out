@@ -1,0 +1,12 @@
+true 1 2 false
+3 true false undefined false
+false undefined
+set symbol TypeError
+set number TypeError
+set string TypeError
+set object TypeError
+false false
+true true true true false false
+true
+add TypeError
+object true 2

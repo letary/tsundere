@@ -1,0 +1,13 @@
+Rect ctor before super | Shape field | Shape ctor rect 3x3 | Rect field | Rect ctor after super
+Square! rect 3x3: square of area 9 [<rect 3x3>] 9
+true true true false
+squares, shapes shapes true
+true rect 2xundefined 2
+1,2,3 t:4,5, t:6,, true
+true false
+L3>L2>L1(3)
+getter field
+set 42 undefined
+x,,
+mixin
+TypeError

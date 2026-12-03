@@ -1,0 +1,43 @@
+1577934245678 1577934245678 1577934245678 1577934245678 1577934245678 1577934245678
+2020 0 2 4 3 4 5 678
+2020-01-02T03:04:05.678Z Thu, 02 Jan 2020 03:04:05 GMT Thu, 02 Jan 2020 03:04:05 GMT 2020-01-02T03:04:05.678Z "2020-01-02T03:04:05.678Z" {"when":"2020-01-02T03:04:05.678Z","list":["2020-01-02T03:04:05.678Z"]}
+1970-01-01T00:00:00.000Z 1969-12-31T23:59:59.999Z 1 -1 Infinity
+1577934245678 5 1577934245678
+42 1000
+1 0 NaN NaN NaN
++275760-09-13T00:00:00.000Z -271821-04-20T00:00:00.000Z NaN NaN
+number true true true
+string string true
+1577934245678 1577836800000 1580515200000 915148800000 -59011459200000 -62198755200000
+NaN NaN NaN NaN NaN 8640000000000000 NaN
+1609459200000 1575158400000 1577750400000 1580515200000 1583020800000 1577840400000
+1577836799999 0 -1 -8640000000000000
+1900-01-01T00:00:00.000Z Mon, 01 Jan 1900 00:00:00 GMT 1900 1
+-000001-01-01T00:00:00.000Z Fri, 01 Jan -0001 00:00:00 GMT -1 5
+0000-01-01T00:00:00.000Z Sat, 01 Jan 0000 00:00:00 GMT 0 6
+9999-12-31T23:59:59.999Z Fri, 31 Dec 9999 23:59:59 GMT 9999 5
++010000-01-01T00:00:00.000Z Sat, 01 Jan 10000 00:00:00 GMT 10000 6
++275760-09-13T00:00:00.000Z Sat, 13 Sep 275760 00:00:00 GMT 275760 6
+-271821-04-20T00:00:00.000Z Tue, 20 Apr -271821 00:00:00 GMT -271821 2
+0000-01-01T00:00:00.000Z 0
+NaN NaN NaN NaN NaN NaN NaN
+Invalid Date Invalid Date Invalid Date Invalid Date Invalid Date null [null]
+RangeError Invalid time value
+NaN NaN true
+custom null
+toISOString is not a function
+1970-01-02 day true 86400000 [object Date] "1970-01-02T00:00:00.000Z"
+Date 7 7 1 0 true
+4 3 1 true
+[Symbol.toPrimitive] 1 [object Date] 0
+TypeError: this is not a Date object.
+TypeError: this is not a Date object.
+TypeError: this is not a Date object.
+TypeError: Method Date.prototype.setTime called on incompatible receiver #<Object>
+TypeError: Method Date.prototype.toISOString called on incompatible receiver #<Map>
+TypeError: Method Date.prototype.toUTCString called on incompatible receiver 2020
+TypeError: Method Date.prototype [ @@toPrimitive ] called on incompatible receiver 5
+TypeError: Invalid hint: bad
+TypeError: Invalid hint: undefined
+ok 1577934245678
+TypeError: Cannot convert a Symbol value to a number

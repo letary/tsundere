@@ -1,0 +1,19 @@
+["o"] @1 in "foo boo" groups=undefined 5 null 5
+oo@1>3 oo@5>7 oooo@9>13 0
+null 0
+["oo"] @1 in "foo" groups=undefined 3
+["o"] @2 in "foo" groups=undefined 3
+["oo"] @1 in "foo" groups=undefined 3
+["oo"] @1 in "foo" groups=undefined 3
+null 0
+["oo"] @1 in "foo" groups=undefined 3 valueOf
+["o"] @0 in "o" groups=undefined valueOf,plain object
+["12"] @0 in "12ab34" groups=undefined 2 null 0
+["34"] @4 in "12ab34" groups=undefined 6 null 0
+true 1 true 2 false 0
+XXb baa a
+true 1 true 2 false 0
+true false true false true
+["1"] @1 in "213" groups=undefined true true ["b"] @1 in "abc" groups=undefined
+id:x op:= num:3.5 op:* op:( id:y op:+ num:12 op:) op:; id:a op:== id:b id:c 
+a 1 y 2

@@ -1,0 +1,30 @@
+SyntaxError: Invalid regular expression: /(/ SyntaxError: Invalid regular expression: /a)/g SyntaxError: Invalid regular expression: /[b-a]/ SyntaxError: Invalid regular expression: /a**/
+SyntaxError SyntaxError SyntaxError SyntaxError
+SyntaxError SyntaxError ok SyntaxError
+SyntaxError: Invalid flags supplied to RegExp constructor 'gg' SyntaxError: Invalid flags supplied to RegExp constructor 'z' SyntaxError: Invalid flags supplied to RegExp constructor 'uv' SyntaxError: Invalid flags supplied to RegExp constructor 'G'
+SyntaxError,ok,SyntaxError,ok
+TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+TypeError: Method RegExp.prototype.exec called on incompatible receiver a
+TypeError: Method RegExp.prototype.test called on incompatible receiver 1
+TypeError: Method RegExp.prototype.toString called on incompatible receiver 1
+TypeError: Method RegExp.prototype.@@replace called on incompatible receiver 1
+TypeError: Method RegExp.prototype.@@split called on incompatible receiver null
+TypeError: Method RegExp.prototype.@@match called on incompatible receiver true
+TypeError: Method RegExp.prototype.@@search called on incompatible receiver undefined
+TypeError: Method RegExp.prototype.@@matchAll called on incompatible receiver 2
+TypeError: Method RegExp.prototype.compile called on incompatible receiver #<Object>
+global ok TypeError: RegExp.prototype.global getter called on non-RegExp object
+source ok TypeError: RegExp.prototype.source getter called on non-RegExp object
+flags ok TypeError: RegExp.prototype.hasIndices getter called on non-RegExp object
+sticky ok TypeError: RegExp.prototype.sticky getter called on non-RegExp object
+hasIndices ok TypeError: RegExp.prototype.hasIndices getter called on non-RegExp object
+unicodeSets ok TypeError: RegExp.prototype.unicodeSets getter called on non-RegExp object
+/s/f /undefined/undefined
+TypeError false
+TypeError: RegExp exec method returned something other than an Object or null TypeError: RegExp exec method returned something other than an Object or null TypeError: RegExp exec method returned something other than an Object or null
+ok TypeError: Method RegExp.prototype.exec called on incompatible receiver #<Object>
+TypeError: String.prototype.matchAll called with a non-global RegExp argument TypeError: String.prototype.replaceAll called with a non-global RegExp argument TypeError: The .flags property of the argument to String.prototype.matchAll cannot be null or undefined
+TypeError: First argument to String.prototype.startsWith must not be a regular expression TypeError: First argument to String.prototype.endsWith must not be a regular expression TypeError: First argument to String.prototype.includes must not be a regular expression true
+TypeError TypeError TypeError
+TypeError TypeError TypeError
+RangeError: stop at 1

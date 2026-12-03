@@ -1,0 +1,9 @@
+Array true get [Symbol.species] undefined false true
+Map true get [Symbol.species] undefined false true
+Set true get [Symbol.species] undefined false true
+RegExp true get [Symbol.species] undefined false true
+ArrayBuffer true get [Symbol.species] undefined false true
+true symbol Symbol(Symbol.unscopables) Symbol.species
+false false false
+x undefined y undefined
+TypeError

@@ -1,0 +1,5 @@
+function 1 eval true
+1 undefined null true
+true true false
+TypeError
+not a constructor: TypeError

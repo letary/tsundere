@@ -1,0 +1,23 @@
+16 0 true [object DataView] 1 DataView
+fe 2c fb 2e ef be eb 32 a4 f8 de ad be ef 00 00
+-2 254 44 -1234 12027 61374 48879
+-349002504 -123456789 3735928559 4022250974 deadbeef
+3f c0 00 00 9a 99 99 99 99 99 b9 bf 1.5 6.896490392174587e-41 -0.1 -1.5423487136676073e-180
+0.10000000149011612 true
+NaN true
+true 128
+65535 7 17 5 1 0
+42 42 42
+2 4 0,0,1,2,4,3,0,0 5 0
+255 -1 false
+RangeError: Offset is outside the bounds of the DataView RangeError: Offset is outside the bounds of the DataView RangeError: Offset is outside the bounds of the DataView RangeError: Offset is outside the bounds of the DataView RangeError: Offset is outside the bounds of the DataView RangeError: Offset is outside the bounds of the DataView
+RangeError: Start offset 9 is outside the bounds of the buffer RangeError: Start offset -1 is outside the bounds of the buffer RangeError: Invalid DataView length 5 RangeError: Invalid DataView length -1
+TypeError: First argument to DataView constructor must be an ArrayBuffer TypeError: First argument to DataView constructor must be an ArrayBuffer TypeError: First argument to DataView constructor must be an ArrayBuffer TypeError: First argument to DataView constructor must be an ArrayBuffer TypeError: Constructor DataView requires 'new'
+TypeError: Method DataView.prototype.getInt8 called on incompatible receiver #<Object> TypeError: Method DataView.prototype.setFloat32 called on incompatible receiver 1 TypeError: Method DataView.prototype.getUint16 called on incompatible receiver [object Uint8Array]
+TypeError: Method get DataView.prototype.byteLength called on incompatible receiver #<Object> TypeError: Method get DataView.prototype.buffer called on incompatible receiver 5 TypeError: Method get DataView.prototype.byteOffset called on incompatible receiver #<ArrayBuffer>
+Error: value first RangeError: Offset is outside the bounds of the DataView 0,0,255,2,4,3,0,0
+6 03 04 05 06 02 03 05 06 0 true 6
+1 99 true [object ArrayBuffer]
+true true false false false 1
+TypeError: Method ArrayBuffer.prototype.slice called on incompatible receiver #<Object> TypeError: Method get ArrayBuffer.prototype.byteLength called on incompatible receiver [object Uint8Array]
+function 0 24

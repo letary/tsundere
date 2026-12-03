@@ -1,0 +1,10 @@
+A's setter 3 B
+2 own proto v,shared
+0 set
+1 true false
+NaN
+TypeError
+TypeError
+TypeError Cannot set properties of null (setting 'x') 1
+1,2,3,4
+ReferenceError

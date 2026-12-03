@@ -1,0 +1,16 @@
+7 abc 3 1 1-2-3
+0,1,2,index,input [1,2,3] true true false
+true true true true
+0,1,2,index,input
+{"0":1,"1":2,"2":3,"index":7,"input":"abc"} 1,2,3
+8 4 0,1,2,3,index,input
+undefined false 0,1,2,3,input 4
+0,1,2,3,input,index
+1 zero b 0,name
+0 b name
+3160 81 1
+41 1 undefined 79
+,60,70,,61,71,,62,72,,63,73,0,1,0,10,1,1,20,1,2
+123 6,2,4 2 1
+own join 9,8 3
+50 49 s49 49 x10

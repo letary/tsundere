@@ -1,0 +1,38 @@
+16 1,0,0,0,0,1,0,0,0,0,1,0,0.5,-2,3.25,1 true 0
+Int8Array [object Int8Array] 44,-1,7,0
+Uint8Array [object Uint8Array] 44,255,7,0
+Uint8ClampedArray [object Uint8ClampedArray] 255,0,7,0
+Int16Array [object Int16Array] 300,-1,7,0
+Uint16Array [object Uint16Array] 300,65535,7,0
+Int32Array [object Int32Array] 300,-1,7,0
+Uint32Array [object Uint32Array] 300,4294967295,7,0
+Float32Array [object Float32Array] 300,-1.5,7,NaN
+Float64Array [object Float64Array] 300,-1.5,7,NaN
+TypeError: 1 is not a constructor TypeError: undefined is not a constructor 0 1
+true [object Uint8Array] 0,1
+[object Float32Array] 1.5,2,3 [object Uint32Array] 1,2,3 [object Int8Array] 1,0,-56
+[object Uint16Array] 1,2,3 [object Float64Array] 0.5,0.25 [object Int32Array] 
+[object Uint8Array] 10,20
+[object Int16Array] 3,6,9 0:1:3,1:2:3,2:3:3
+TypeError: object is not a function TypeError: number 2 is not a function TypeError: object null is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+[object Int16Array] 11,-5,17,1,601 0,1,2,3,4
+[object Uint8Array] 100,200,44 [object Float32Array] 0.3333333432674408,0.6666666865348816 [object Int16Array] 5,-3,8,0,300
+[object Int16Array] 5,8,300 [object Int16Array]  [object Float64Array] NaN,NaN
+TypeError: 1 is not a function TypeError: undefined is not a function TypeError: this is not a typed array. TypeError: this is not a typed array.
+true true
+true -Infinity,-2.5,0,0,1,3,Infinity,NaN,NaN true true
+[object Uint8Array] 1,2,9,10,100 [object Int32Array] 10,2,1,-9,-100
+[object Uint8Array] 3,2,1 [object Uint8Array] 3,1,2
+[object Uint16Array] 21,11,22,12,23,13
+TypeError: The comparison function must be either a function or undefined: 1 TypeError: The comparison function must be either a function or undefined: null TypeError: Method %TypedArray%.prototype.sort called on incompatible receiver [object Array]
+Error: stop
+[object Int8Array] 1,2,3 [object Int8Array] 3,1,2 true [object Int8Array] 3,2,1 TypeError: The comparison function must be either a function or undefined: x
+[object Int8Array] 2,1,3 [object Int8Array] 3,1,2 [object Float32Array] 
+[object Int8Array] 9,1,2 [object Int8Array] 3,1,7 [object Int8Array] 3,5,2 [object Int8Array] 3,1,2 [object Uint8Array] 44
+RangeError: Invalid typed array index RangeError: Invalid typed array index [object Int8Array] 4,1,2
+Error: value first
+[object Uint8Array] 4,5,3,4,5 [object Uint8Array] 1,1,2,3,5 [object Uint8Array] 1,2,3,1,2 [object Uint8Array] 4,2,3,4,5 [object Uint8Array] 1,2,3,4,5
+true [object Float64Array] 0.5,0.5,1.5 [object Uint8Array] 1,2,3,4,5 [object Uint8Array] 2,3,4,5,5
+true true function false
+["BYTES_PER_ELEMENT","constructor"] undefined [object Uint8ClampedArray] Float64Array
+4 8 true 7,8

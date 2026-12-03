@@ -1,0 +1,5 @@
+ReferenceError undeclaredName is not defined
+undefined true
+43 43
+true lateGlobal is not defined
+ReferenceError missingFunction is not defined

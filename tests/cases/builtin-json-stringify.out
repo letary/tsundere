@@ -1,0 +1,135 @@
+1 0 1.5e+300 1e+21 1e-7 null null
+true false null "s" "" undefined undefined undefined
+undefined undefined string
+"a\"b\\c/d" "\b\f\n\r\t" "\u0000\u0001\u001f" "é日😀"
+"\ud800" "\udc00x" "x\ud83d" "😀" "\ude00\ud83d" "  "
+{} [] [[]] {"a":{}} [{},[],[[1]]]
+{"1":{"c":-2.5},"2":"two","b":1,"a":[1,"x",null,true,false]}
+{"n":null,"nan":null,"i":null,"z":0} [null,null,null,null,0,null]
+{"a\"b":1,"":2,"\n":3,"日":4} [{},{}] {"e":{}}
+{} {} undefined {"m":{}} 3
+[{"i":0},1.5,3,{"i":3},6,7.5,{"i":6},10.5,12,{"i":9},15,16.5,{"i":12},19.5,21,{"i":15},24,25.5,{"i":18},28.5]
+{
+  "a": [
+    1,
+    {
+      "b": 2
+    },
+    []
+  ],
+  "c": {},
+  "d": "x",
+  "e": [
+    []
+  ]
+}
+{
+--"a": [
+----1,
+----{
+------"b": 2
+----},
+----[]
+--],
+--"c": {},
+--"d": "x",
+--"e": [
+----[]
+--]
+}
+[
+ 1,
+ [
+  2,
+  [
+   3
+  ]
+ ]
+] true
+{"a":1} {"a":1} {
+ "a": 1
+} {"a":1} {"a":1} {"a":1}
+{
+1234567890"a": [
+123456789012345678901
+1234567890]
+} {
+	"a": [
+		1
+	]
+} {"a":1} [] {}
+{
+日"a": {
+日日"b": {
+日日日"c": [
+日日日日1,
+日日日日2
+日日日]
+日日}
+日}
+}
+{"date":"D:date","list":["string0"],"nested":{"inner":["inner"]},"notCallable":{"toJSON":5}}
+"toptrue" [1,2]
+{"c":{"a":3},"a":1,"1":"one","e":[{"a":5}]} {} [{"d":4}]
+{"1.5":"y","1":"x"} {
+  "b": 2
+}
+{"a":10,"b":[20,{"c":30}]}
+"":object:[""] "a":number:object "b":object:object "0":number:object "1":object:object "c":number:object "f":string:object
+6 undefined [null,2]
+[{"a":1},{"a":1}] {
+ "a": {
+  "deep": 1
+ }
+}
+{"a":[1]} {"a":[1]} {"a":[1]}
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    --- property 'self' closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'a' -> object with constructor 'Object'
+    |     property 'b' -> object with constructor 'Object'
+    --- property 'c' closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Array'
+    |     index 1 -> object with constructor 'Array'
+    --- index 1 closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Array'
+    --- index 0 closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Array'
+    |     index 0 -> object with constructor 'Object'
+    --- property 'back' closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'b' -> object with constructor 'Object'
+    |     property 'c' -> object with constructor 'Object'
+    |     property 'd' -> object with constructor 'Object'
+    --- property 'e' closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'a' -> object with constructor 'Object'
+    |     property 'b' -> object with constructor 'Object'
+    |     ...
+    |     property 'e' -> object with constructor 'Object'
+    --- property 'f' closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'a' -> object with constructor 'Object'
+    |     property 'b' -> object with constructor 'Object'
+    |     ...
+    |     property 'd' -> object with constructor 'Object'
+    --- property 'e' closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'TypeError'
+    |     property 'self' -> object with constructor 'Object'
+    --- property 'back' closes the circle
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    --- <anonymous> closes the circle
+[{"s":1},{"s":1},{"x":{"s":1}}]
+202
+RangeError: Maximum call stack size exceeded
+3 stringify 2 parse object

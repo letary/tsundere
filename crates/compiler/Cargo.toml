@@ -1,0 +1,25 @@
+[package]
+name = "tsundere-compiler"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+description = "The tsundere engine's compiler: TypeScript or JavaScript (SWC's tree) to its bytecode. Internal to tsundere-vm, the tsundere engine's library; no stability."
+keywords = ["javascript", "typescript", "compiler", "bytecode"]
+categories = ["compilers"]
+readme = "README.md"
+
+[dependencies]
+tsundere-core.workspace = true
+swc_common.workspace = true
+swc_ecma_ast.workspace = true
+swc_ecma_parser = { version = "48.1.0", features = ["typescript"] }
+swc_ecma_visit = "31.0.0"
+# The parser of `RegExp`'s matcher (the builtins'), to reject a regular expression literal that
+# is wrong when it is compiled, as JS does.
+tsundere-regexp.workspace = true
+
+[dev-dependencies]
+# The global names the test programs use (`print`, `Math`).
+tsundere-builtins = { path = "../builtins" }

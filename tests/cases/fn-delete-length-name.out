@@ -1,0 +1,14 @@
+2 "plain" true true length,name,prototype
+true 0 "plain" false true name,prototype
+true 0 "" false false prototype
+true true undefined
+0 "again" false true prototype,name,custom
+true 0 "" false false prototype,custom
+1 "arrow" true true length,name | 0 "" false false 
+3 "m" true true length,name | 0 "" false false 
+0 "K" true true length,name,prototype | 0 "" false false prototype
+0 "bound " true true length,name | 0 "" false false 
+2 "max" true true length,name | 0 "" false false 
+TypeError
+1 "frozen" true true length,name,prototype
+1 "other" true true length,name,prototype,x

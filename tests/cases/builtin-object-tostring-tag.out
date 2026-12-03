@@ -1,0 +1,10 @@
+[object Math] [object JSON] [object console]
+[object Math] [object JSON] [object console] [object Symbol] [object Symbol] Math JSON
+[object Array Iterator] [object String Iterator] [object Iterator]
+[object Undefined] [object Null] [object Array] [object Function] [object Error] [object String] [object Number] [object Boolean] [object Object] [object Object]
+[object Array] [object String] [object Number] [object Object] [object Object]
+[object Custom] [object Custom] [object Tagged:1] [object Tagged:2] [object Function]
+[object Object] [object Object] [object ]
+[object Fn] 1
+[object Joinless] [object Object]
+TypeError,TypeError,TypeError Math [object Array Iterator]

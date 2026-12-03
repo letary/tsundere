@@ -1,0 +1,8 @@
+object true true d Symbol(d)
+[object Symbol] false true
+true Symbol(d)
+template: TypeError
+plus: TypeError
+keyed by the wrapper
+1 object
+TypeError

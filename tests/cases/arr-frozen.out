@@ -1,0 +1,45 @@
+frozen [1,2,3] 3 true true false
+TypeError: Cannot assign to read only property '0' of object '[object Array]'
+TypeError: Cannot add property 3, object is not extensible
+TypeError: Cannot add property 3, object is not extensible
+TypeError: Cannot delete property '2' of [object Array]
+TypeError: Cannot assign to read only property 'length' of object '[object Array]'
+TypeError: Cannot delete property '1' of [object Array]
+TypeError: Cannot assign to read only property '0' of object '[object Array]'
+TypeError: Cannot assign to read only property '0' of object '[object Array]'
+TypeError: Cannot assign to read only property '0' of object '[object Array]'
+TypeError: Cannot assign to read only property '0' of object '[object Array]'
+TypeError: Cannot assign to read only property '0' of object '[object Array]'
+TypeError: Cannot add property 3, object is not extensible
+TypeError: Cannot add property name, object is not extensible
+frozen still [1,2,3] 3 true true false
+12 2,4,6 2,3 true 4 4
+{"value":1,"writable":false,"enumerable":true,"configurable":false} {"value":3,"writable":false,"enumerable":false,"configurable":false}
+copy [0,2,3,4] 4 false false true
+sealed [1,2,3] 3 false true false
+ok
+TypeError: Cannot add property 3, object is not extensible
+TypeError: Cannot add property 3, object is not extensible
+TypeError: Cannot delete property '2' of [object Array]
+TypeError: Cannot delete property '1' of [object Array]
+TypeError: Cannot delete property '2' of [object Array]
+ok [3,2,9]
+ok [2,3,9]
+ok [7,7,7]
+sealed still [7,7,7] 3 false true false
+{"value":7,"writable":true,"enumerable":true,"configurable":false}
+not extensible [1,2,3] 3 false false false
+ok
+TypeError: Cannot add property 3, object is not extensible
+TypeError: Cannot add property 3, object is not extensible
+ok 3
+TypeError: Cannot add property 2, object is not extensible
+ok
+TypeError: Cannot add property 0, object is not extensible
+ok
+not extensible still [null] 1 true true false
+empty frozen [] 0 true true false
+empty closed [] 0 true true false
+3 TypeError: Cannot assign to read only property '0' of object '[object Array]' TypeError: Cannot add property 2, object is not extensible true
+ok [1,2,3] TypeError: Cannot redefine property: 0 TypeError: Cannot define property 5, object is not extensible
+true 0,1,2 3

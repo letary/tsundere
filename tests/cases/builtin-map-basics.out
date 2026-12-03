@@ -1,0 +1,27 @@
+0 undefined false false
+true 3
+1 2 3 true false
+a,b,c 10,2,3 3
+true false 2 b,c
+b,2 | c,3 | a,11
+b=22,c=3,a=11
+undefined 0 0 undefined
+1 x
+4 true undefined null 1 7
+0 0 0
+1,c | 2,b
+v
+undefined true
+g1,g2
+v true
+true false true
+Method get Map.prototype.size called on incompatible receiver #<Map>
+TypeError Cannot set property size of #<Map> which has only a getter
+1 0 own 1
+function Map 0 true true
+1 2 1 has
+true entries
+[object Map] [object Map] Map 0
+{} {"m":{},"list":[{}]}
+0 2 groupBy
+1 2 3 3

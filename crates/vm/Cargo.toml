@@ -1,0 +1,48 @@
+[package]
+name = "tsundere-vm"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+description = "tsundere, a TypeScript interpreter in Rust: compile TypeScript or JavaScript to verified bytecode and run it. The library of the engine."
+keywords = ["typescript", "javascript", "interpreter", "bytecode", "engine"]
+categories = ["compilers", "game-development"]
+readme = "../../README.md"
+
+[features]
+default = ["compiler"]
+# `compile`, and `run` of a script's text. Without it the library runs bytecode files only and
+# links no parser (no SWC).
+compiler = ["dep:tsundere-compiler"]
+# The `bundler` module: a bundler's SWC tree and declared types to a bytecode file, and the check
+# of its modules.
+bundler = ["compiler", "dep:swc_common", "dep:swc_ecma_ast"]
+# The Cranelift JIT for typed functions (crates/jit), installed by `run`; `TSUN_DERE=0` leaves it
+# off at run time.
+dere = ["dep:tsundere-jit"]
+
+[dependencies]
+tsundere-core.workspace = true
+tsundere-builtins.workspace = true
+tsundere-compiler = { workspace = true, optional = true }
+tsundere-jit = { workspace = true, optional = true }
+# The tree `bundler::bytecode_tree` takes: the versions the compiler parses with, so a bundler on
+# the same ones hands its own tree over. A change of them is a new minor version.
+swc_common = { workspace = true, optional = true }
+swc_ecma_ast = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+features = ["bundler", "dere"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+
+[[test]]
+name = "bytecode"
+required-features = ["bundler"]
+
+[[test]]
+name = "run"
+required-features = ["compiler"]

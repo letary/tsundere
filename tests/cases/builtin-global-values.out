@@ -1,0 +1,6 @@
+NaN Infinity -Infinity number number false true true
+true true NaN NaN 0 0
+true NaN NaN 5 NaN,Infinity
+NaN|Infinity NaN Infinity -Infinityx
+5 inf! NaN Infinity
+false true true true true 

@@ -1,0 +1,23 @@
+"é" e9 | 65 301 | e9 | 65 301 true
+"é" e9 | 65 301 | e9 | 65 301 true
+"ẛ̣" 1e9b 323 | 17f 323 307 | 1e69 | 73 323 307 true
+"ﬁ" fb01 | fb01 | 66 69 | 66 69 true
+"①" 2460 | 2460 | 31 | 31 true
+"Å" c5 | 41 30a | c5 | 41 30a true
+"가" ac00 | 1100 1161 | ac00 | 1100 1161 true
+"가" ac00 | 1100 1161 | ac00 | 1100 1161 true
+"ą́" 105 301 | 61 328 301 | 105 301 | 61 328 301 true
+"Ǻ" 1fa | 41 30a 301 | 1fa | 41 30a 301 true
+"x\ud800́y" 78 d800 301 79 | 78 d800 301 79 | 78 d800 301 79 | 78 d800 301 79 true
+"\udc00́" dc00 301 | dc00 301 | dc00 301 | dc00 301 true
+"ﬃ½²" fb03 bd b2 | fb03 bd b2 | 66 66 69 31 2044 32 32 | 66 66 69 31 2044 32 32 true
+"𝅗𝅥" 1d157 1d165 | 1d157 1d165 | 1d157 1d165 | 1d157 1d165 true
+"क़" 915 93c | 915 93c | 915 93c | 915 93c true
+""  |  |  |  true
+true true
+RangeError The normalization form should be one of NFC, NFD, NFKC, NFKD.
+RangeError The normalization form should be one of NFC, NFD, NFKC, NFKD.
+RangeError The normalization form should be one of NFC, NFD, NFKC, NFKD.
+RangeError The normalization form should be one of NFC, NFD, NFKC, NFKD.
+TypeError
+0 normalize

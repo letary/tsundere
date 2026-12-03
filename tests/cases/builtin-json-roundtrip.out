@@ -1,0 +1,19 @@
+25 25
+true [0.30000000000000004,0.14285714285714285,123.456,-0.000001234,9007199254740994,1e-7,4.35,0.000001]
+Infinity null {"n":null}
+20 100 23.75 id,name,even,score,children true true
+true 10 4
+{
+	"title": "t",
+	"items": [
+		1,
+		{
+			"two": [
+				2
+			]
+		}
+	],
+	"empty": {},
+	"none": []
+}
+{"title":"t","items":[1,{"two":[2]}],"empty":{},"none":[]}

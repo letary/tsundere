@@ -1,0 +1,16 @@
+{"value":"a","done":false} 2 {"value":"b","done":false} {"done":true} {"done":true}
+1,1,1 2 0
+true true true
+[object String Iterator] String Iterator function 0 0
+0 [Symbol.iterator] false true
+code point h 1
+code point é 1
+code point 𝒳 2
+p qr a0,b1
+1|2|3 o|k
+4 1|,|2
+TypeError: String.prototype[Symbol.iterator] called on null or undefined TypeError: String.prototype[Symbol.iterator] called on null or undefined
+TypeError: Cannot convert a Symbol value to a string TypeError: Method String Iterator.prototype.next called on incompatible receiver #<Object> TypeError: Method String Iterator.prototype.next called on incompatible receiver abc
+true
+cba zyx 21
+xyz

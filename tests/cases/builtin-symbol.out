@@ -1,0 +1,23 @@
+true false app.key app.key Symbol(app.key)
+undefined undefined true true
+Symbol(undefined) undefined true true
+TypeError: a is not a symbol TypeError: #<Object> is not a symbol TypeError: undefined is not a symbol TypeError: 1 is not a symbol
+TypeError: Cannot convert a Symbol value to a string 1 1 for keyFor
+found true 0
+Symbol(desc) Symbol() Symbol() Symbol(desc) undefined string
+Symbol(desc) Symbol() Symbol(Symbol.iterator) Symbol(in print)
+TypeError: Cannot convert a Symbol value to a string TypeError: Cannot convert a Symbol value to a string TypeError: Cannot convert a Symbol value to a number TypeError: Cannot convert a Symbol value to a string TypeError: Cannot convert a Symbol value to a string
+TypeError: Cannot convert a Symbol value to a string 12 true
+true true Symbol
+TypeError: Symbol.prototype [ @@toPrimitive ] requires that 'this' be a Symbol TypeError: Symbol.prototype.toString requires that 'this' be a Symbol
+TypeError: Symbol.prototype.valueOf requires that 'this' be a Symbol
+[object Symbol] [object Symbol] true false true
+[Symbol.toPrimitive] 1
+[Symbol.hasInstance] 1 values [Symbol.iterator]
+[Symbol.iterator] 0 next 0
+true true true true false false
+false false true false
+true false true
+true undefined false true 2
+static method true true false
+undefined TypeError: Cannot create property 'x' on symbol 'Symbol(desc)' TypeError: Cannot create property 'Symbol(desc)' on symbol 'Symbol(desc)' TypeError: Cannot read properties of null (reading 'Symbol(desc)')

@@ -1,0 +1,23 @@
+[package]
+name = "tsundere-regexp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+description = "The tsundere engine's ECMAScript regular expressions: a backtracking matcher on Latin-1 or UTF-16. Internal to tsundere-vm, the tsundere engine's library; no stability."
+keywords = ["javascript", "regex", "ecmascript"]
+categories = ["text-processing"]
+readme = "README.md"
+
+# The regular expression engine behind `RegExp`: ECMAScript's pattern syntax and semantics, a
+# backtracking interpreter of its own instructions. It knows nothing of the VM: it takes a
+# pattern as UTF-16 code units and a subject as Latin-1 bytes or UTF-16 units.
+
+[dependencies]
+# The literal prefix and the first-byte search of a Latin-1 subject.
+memchr = "2"
+
+[dev-dependencies]
+# The oracle of the differential test (`tests/differential.rs`), never linked into the engine.
+regress = { version = "0.12", default-features = false, features = ["std", "utf16"] }

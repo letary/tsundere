@@ -1,0 +1,15 @@
+i1:false i2:false outer result:true undefined:true inner got A; inner got B; outer got inner result
+true true h1:false undefined:true next(undefined) next(y) next(z) result h-end
+handled E:false inner returned:true undefined:true inner throw E; inner return R; outer finally
+true closed; outer finally undefined:true
+after: caught Q:false undefined:true
+no inner return:true plain finally
+not yet r1:false now r2:true undefined:true 2
+1:false after catch:false undefined:true inner caught X; inner finally; outer finally
+stop:true inner finally; outer finally
+TypeError true
+RangeError next threw
+done v done,value
+123 h|é|l|l|o
+true
+2047 2036

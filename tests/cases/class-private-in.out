@@ -1,0 +1,14 @@
+instance true,true,true,false,false
+class false,false,false,true,true
+plain false,false,false,false,false
+inheritor false,false,false,false,false
+prototype false,false,false,false,false
+proxy of an instance false,false,false,false,false 0
+condition yes no
+number TypeError Cannot use 'in' operator to search for '#field' in 1
+string TypeError Cannot use 'in' operator to search for '#field' in #field
+undefined TypeError Cannot use 'in' operator to search for '#field' in undefined
+null TypeError Cannot use 'in' operator to search for '#field' in null
+symbol TypeError Cannot use 'in' operator to search for '#field' in Symbol(s)
+function false,false,false,false,false
+order true:1

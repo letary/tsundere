@@ -1,0 +1,275 @@
+//! Converting reads (ARCHITECTURE.md, "Inference"): the guarded reads of a value that flows into an
+//! inferred variable (`infer`). Such a read converts on a miss, as a gate written around it would:
+//! the read as written, then `+x` (`ToF64`), and execution goes on in typed code. Nothing restarts
+//! and no untyped copy of the tree is needed, so typed code spans statements.
+//!
+//! - **What a read is read as** (`conv_read_ty`): a struct's field, a dense array's or a typed
+//!   array's element as a double (an `i32` field widened: a miss gives `+x`, which keeps what
+//!   arithmetic does with `undefined`, where `x | 0` would not), a dense array's `length` as an
+//!   int32 (every array, typed array and string has an int32 length, so a miss converts nothing a
+//!   legal program holds).
+//! - **The instructions**: an element is `GetNumF` (`+a[i]` whatever `a` is, one instruction with
+//!   its own slow path). A field is `GetFieldF` / `GetFieldW`, a `length` `GetLenW`, each with a
+//!   *stub*: the read as written (`p.x`, `p.x ?? e`, a field helper's call on the receiver already
+//!   read), the conversion into the read's register, and a jump back after the read. The receiver
+//!   is read once, as written (a getter on it runs once), before the guard.
+//! - **Where a stub lies** (`flush_stubs`): its code is compiled where the read is (its names
+//!   resolve there) into a buffer of its own (`side_code`) and placed after the statement the read
+//!   is in, behind a jump over all of the statement's stubs. So a stub is inside the same `try`
+//!   ranges as its read, and the hot path keeps one jump per statement, as a region's has.
+//! - **Calls whose result is a number** (`numeric_call`): `Math.f(...)` of the realm's `Math` (its
+//!   functions return numbers), and a method of a predicted instance declared to return `f64` /
+//!   `i32` (its class's method returns its type; another object's, by TypeScript, a number): the
+//!   call as written, then `ToF64` (`ToI32` for `Math.imul` / `Math.clz32`), so the value is typed.
+//! - **Comparisons**: `i < a.length` of a predicted array compares int32s, the `length` a converting
+//!   read (`cond::compare`). Any other comparison, and every test, is compiled as written.
+
+use swc_common::{BytePos, Span, Spanned};
+use swc_ecma_ast::*;
+use tsundere_core::build::intern;
+use tsundere_core::opcode::{Op, enc_abc};
+
+use super::expr::{const_num, unparen};
+use super::scope::Kind;
+use super::structs::Pred;
+use super::typed::Ty;
+use super::{Compiler, Patch, R};
+
+/// The code a converting read runs on a miss (see the module comment): placed after its statement.
+pub(super) struct Stub {
+    code: Vec<u32>,
+    /// The read's miss, patched to the stub's place.
+    miss: Patch,
+    /// Where the stub goes back to: after the read (and its widening).
+    back: usize,
+}
+
+/// The `Math` functions whose result is a number, and those whose result is an int32.
+const MATH_I32: &[&str] = &["imul", "clz32"];
+const MATH_F64: &[&str] = &[
+    "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "cos", "cosh", "exp", "expm1", "floor", "fround", "hypot", "log", "log10", "log1p",
+    "log2", "max", "min", "pow", "random", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+];
+
+impl Compiler {
+    /// Whether a converting tree may start here: not inside one, and not in a generator or an async
+    /// function, whose `yield` / `await` a stub placed after its statement could hold.
+    pub(super) fn may_convert(&self) -> bool {
+        let f = self.fns.last().unwrap();
+        !self.conv_view && !f.generator && !f.asynk
+    }
+
+    /// The kind a guarded read `e` is read as in a converting tree (see the module comment).
+    pub(super) fn conv_read_ty(&self, e: &Expr) -> Option<Ty> {
+        if self.guard_of(e).is_some() {
+            return Some(Ty::F64);
+        }
+        self.elem_of(e).map(|g| if g.index.is_none() { Ty::I32 } else { Ty::F64 })
+    }
+
+    /// Whether `e` is a lone read that converts on a miss what a legal program can hold there (a
+    /// field or an element: `undefined` from a hole, a property a tuple lacks), not a `length`.
+    pub(super) fn converting_read(&self, e: &Expr) -> bool {
+        self.guard_of(e).is_some() || self.elem_of(e).is_some_and(|g| g.index.is_some())
+    }
+
+    /// The type of the result of `e` when it is a call whose result is a number (see the module
+    /// comment).
+    pub(super) fn numeric_call(&self, e: &Expr) -> Option<Ty> {
+        let Expr::Call(c) = unparen(e) else { return None };
+        let Callee::Expr(callee) = &c.callee else { return None };
+        let Expr::Member(m) = unparen(callee) else { return None };
+        let MemberProp::Ident(f) = &m.prop else { return None };
+        if c.args.iter().any(|a| a.spread.is_some()) {
+            return None;
+        }
+        let name = f.sym.as_str();
+        if let Expr::Ident(o) = unparen(&m.obj)
+            && o.sym == "Math"
+            && matches!(self.find("Math"), Some((l, _)) if l.kind == Kind::Global)
+        {
+            return if MATH_I32.contains(&name) {
+                Some(Ty::I32)
+            } else if MATH_F64.contains(&name) {
+                Some(Ty::F64)
+            } else {
+                None
+            };
+        }
+        // A method declared to return a number type, on a predicted instance: read as a double.
+        let at = self.method_of(&m.obj, name)?;
+        self.structs.method_results.get(&at).filter(|t| **t != Ty::Dyn).map(|_| Ty::F64)
+    }
+
+    /// Where the function of the method `name` of what `obj` is predicted to be starts.
+    fn method_of(&self, obj: &Expr, name: &str) -> Option<BytePos> {
+        match self.pred_of(obj) {
+            Pred::Inst(s) => self.structs.list[s].methods.get(name).copied(),
+            Pred::Obj(i) => self.structs.objs[i].methods.get(name).copied(),
+            _ => None,
+        }
+    }
+
+    /// `dst = e` for a converting read or a numeric call in a converting tree (`conv_view`):
+    /// `false` when `e` is neither.
+    pub(super) fn conv_expr(&mut self, e: &Expr, dst: usize) -> R<bool> {
+        if let Some(g) = self.guard_of(e) {
+            let (recv, slot, field, kind, folded, synthetic) = (g.recv, g.slot, g.field.clone(), g.kind, g.folded, g.synthetic);
+            self.conv_field(e, recv, slot, &field, kind, dst)?;
+            self.structs.reads += 1;
+            self.structs.conv_reads += 1;
+            self.structs.folded += folded as usize;
+            self.structs.synthetic += synthetic as usize;
+            return Ok(true);
+        }
+        if let Some(g) = self.elem_of(e) {
+            let (recv, index) = (g.recv, g.index);
+            self.conv_elem(recv, index, dst, e.span())?;
+            self.structs.elem_reads += 1;
+            self.structs.conv_reads += 1;
+            return Ok(true);
+        }
+        if let Some(t) = self.numeric_call(e) {
+            let m = self.mark();
+            let r = self.alloc(1, e.span())?;
+            // The call as written: its receiver and arguments are no typed tree.
+            let was = core::mem::replace(&mut self.conv_view, false);
+            let done = self.expr_to(e, r);
+            self.conv_view = was;
+            done?;
+            let o = if t == Ty::I32 { Op::ToI32 } else { Op::ToF64 };
+            self.emit(enc_abc(o, dst as u32, r as u32, 0));
+            self.release(m);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The receiver of a converting read, read once as written.
+    fn conv_recv(&mut self, recv: &Expr) -> R<usize> {
+        let was = core::mem::replace(&mut self.conv_view, false);
+        let r = self.expr_any(recv);
+        self.conv_view = was;
+        r
+    }
+
+    /// A field's converting read (`e` is `p.x`, `p.x ?? d` or a helper's call `h(p)`).
+    fn conv_field(&mut self, e: &Expr, recv: &Expr, slot: usize, field: &str, kind: Ty, dst: usize) -> R<()> {
+        let span = e.span();
+        let m = self.mark();
+        let r = self.conv_recv(recv)?;
+        let wide = kind == Ty::I32;
+        let t = if wide { self.alloc(1, span)? } else { dst };
+        let op = if wide { Op::GetFieldW } else { Op::GetFieldF };
+        let pos = self.field_op(op, t, r, slot, field);
+        if wide {
+            self.emit(enc_abc(Op::WToF, dst as u32, t as u32, 0));
+        }
+        let back = self.here();
+        let atom = intern(field);
+        let code = self.side_code(|c| {
+            let x = c.alloc(1, span)?;
+            match unparen(e) {
+                // `p.x ?? d`: the property, and `d` where it is nullish.
+                Expr::Bin(b) if b.op == BinaryOp::NullishCoalescing => {
+                    c.get_prop(x, r, atom);
+                    let j = c.emit(enc_abc(Op::JmpNotNil, x as u32, 0, 0));
+                    c.emit(0);
+                    c.expr_to(&b.right, x)?;
+                    let here = c.here();
+                    c.patch(Patch::Aux(j), here)?;
+                }
+                // `h(p)`: the helper called with the receiver already read.
+                Expr::Call(call) => {
+                    let Callee::Expr(h) = &call.callee else { unreachable!("a helper's call") };
+                    let w = c.window(1, None, span)?;
+                    c.expr_to(h, w)?;
+                    c.mov(w + 4, r);
+                    c.emit(enc_abc(Op::Call, w as u32, 1, 0));
+                    c.mov(x, w);
+                }
+                _ => c.get_prop(x, r, atom),
+            }
+            c.emit(enc_abc(Op::ToF64, dst as u32, x as u32, 0));
+            Ok(())
+        })?;
+        self.f().stubs.push(Stub { code, miss: Patch::Field(pos), back });
+        self.release(m);
+        Ok(())
+    }
+
+    /// An element's converting read (`GetNumF`), or a `length`'s (`GetLenW` and a stub).
+    fn conv_elem(&mut self, recv: &Expr, index: Option<&Expr>, dst: usize, span: Span) -> R<()> {
+        let m = self.mark();
+        let r = self.conv_recv(recv)?;
+        match index {
+            None => {
+                let pos = self.emit(enc_abc(Op::GetLenW, dst as u32, r as u32, 0));
+                self.emit(0);
+                let back = self.here();
+                let code = self.side_code(|c| {
+                    let x = c.alloc(1, span)?;
+                    c.get_prop(x, r, intern("length"));
+                    c.emit(enc_abc(Op::ToI32, dst as u32, x as u32, 0));
+                    Ok(())
+                })?;
+                self.f().stubs.push(Stub { code, miss: Patch::Aux(pos), back });
+            }
+            Some(i) => match const_num(i).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
+                Some(n) => _ = self.emit(enc_abc(Op::GetNumFI, dst as u32, r as u32, n as u32)),
+                None => {
+                    let ix = self.key_any(i)?;
+                    self.emit(enc_abc(Op::GetNumF, dst as u32, r as u32, ix as u32));
+                }
+            },
+        }
+        self.release(m);
+        Ok(())
+    }
+
+    /// Compiles `f` into a buffer of its own, where the code it emits would go (its names resolve
+    /// here; its jumps are relative): a stub's code, untyped (no region, no converting read). The
+    /// positions it would record are dropped: its statement's position covers it (`flush_stubs`).
+    fn side_code(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<Vec<u32>> {
+        let fc = self.f();
+        let saved = core::mem::take(&mut fc.code);
+        let positions = fc.positions.len();
+        let last = fc.positions.last().copied();
+        let m = self.mark();
+        let (view, no_spec) = (self.conv_view, self.no_spec);
+        self.conv_view = false;
+        self.no_spec = true;
+        let r = f(self);
+        self.conv_view = view;
+        self.no_spec = no_spec;
+        self.release(m);
+        let fc = self.f();
+        let code = core::mem::replace(&mut fc.code, saved);
+        fc.positions.truncate(positions);
+        if let (Some(l), Some(p)) = (last, fc.positions.last_mut()) {
+            *p = l;
+        }
+        r.map(|()| code)
+    }
+
+    /// Places the stubs the statement that started with `from` stubs pending made (see the module
+    /// comment): after its code, behind one jump over them; each stub at the statement's
+    /// position `lo`.
+    pub(super) fn flush_stubs(&mut self, from: usize, lo: BytePos) -> R<()> {
+        if self.f().stubs.len() == from {
+            return Ok(());
+        }
+        let stubs: Vec<Stub> = self.f().stubs.drain(from..).collect();
+        let over = self.jmp();
+        self.position(lo);
+        for s in stubs {
+            let at = self.here();
+            self.patch(s.miss, at)?;
+            self.f().code.extend(s.code);
+            let j = self.jmp();
+            self.patch(j, s.back)?;
+        }
+        let end = self.here();
+        self.patch(over, end)
+    }
+}

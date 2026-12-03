@@ -1,0 +1,11 @@
+true true false true 3.5 $2.50 $2.50 2.5
+$1.00 + $0.05 $2.50 $2.50,$2.50
+apple,fig,pear apple,fig,pear
+true 3 xy
+2 bANana **ab
+2 8 4 1
+42 35 12.34 true
+true seven 8 seven seven valueOf,toString,valueOf,toString,toString
+TypeError Cannot convert object to primitive value
+TypeError Cannot convert object to primitive value
+[object Object] true [object Object]

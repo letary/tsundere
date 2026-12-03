@@ -1,0 +1,486 @@
+//! What compiled code needs of the interpreter (the `jit` feature, which `tsundere-jit` turns on):
+//! the layout its inline paths read, the steps, and the calls of the VM that are not exits.
+//!
+//! Compiled code is a fast-forward of the interpreter on the frame the call built (`JitEntry`).
+//! What it does not do itself it asks of the VM and goes on, in three ways:
+//!
+//! - **Steps.** An instruction whose handler works on its own frame (it reads and writes registers
+//!   and the heap, runs JS nested, and moves `pc` to the next instruction or a jump target) runs
+//!   through that handler: `STEPS[op](pc, base, vm)` returns the index of the instruction the
+//!   handler went on to. Compiled code has stored the registers the instruction reads before, and
+//!   reloads what it writes after. An exception the instruction raises is not unwound: the
+//!   unwinder sees `Vm::jit_step_base` and leaves the state as it is, and the step returns
+//!   `JIT_THROW`; compiled code then leaves with the instruction's index and `JIT_THROW`, and the
+//!   interpreter unwinds from there. The instructions that push or pop a frame (calls, returns,
+//!   an accessor entered as a frame, the generators') are not steps (`steppable`).
+//! - **Properties** (`get_prop`, `set_prop`): a property instruction's cached forms as their
+//!   handlers read them, the shared cache, else the generic path, where a getter or a setter runs
+//!   nested instead of as a frame (a site the interpreter has made `GetPropGetter` is still right
+//!   for it).
+//! - **Calls** (`call`, `construct`): the callee runs on the window the caller built, as the
+//!   interpreter enters it, but returns to `JIT_RET`, a `Halt` that ends the nested run the call
+//!   is; compiled code then finds the result in the window's callee slot. A compiled callee is
+//!   called at once; one that returns at its `Ret` is finished here (`op_ret`), with no run of
+//!   the interpreter. A callee that raises with no handler of its own unwinds up to `JIT_RET`,
+//!   where the unwinder stops, and the call reports `CALL_THREW`. When the native stack is low,
+//!   a call does nothing and says `CALL_LEAVE`: compiled code leaves to the interpreter at the
+//!   call, which makes it without a native frame, so a deep recursion through compiled code
+//!   goes on interpreted instead of running out of native stack.
+
+use super::{Ctl, St, set};
+use crate::object::{Array, Closure, Header, JIT_THROW, KIND_ARRAY, KIND_CLOSURE, KIND_NATIVE, Native, Obj, Object, incref_if_heap, inline_slots};
+use crate::opcode::{Op, a, b, c};
+use crate::rt;
+use crate::value::Value;
+use crate::vm::{Proto, Ty, Vm};
+
+// ---------------------------------------------------------------------------------------------
+// The layout compiled code reads
+
+/// Byte offsets in the cells compiled code reads inline.
+pub mod layout {
+    use crate::object::{Array, Cell, Closure, Header, Native, OBJECT_HEAD, Obj, Object};
+    use core::mem::offset_of;
+
+    /// `Header::rc` (a `u32`), the first field.
+    pub const RC: i32 = offset_of!(Header, rc) as i32;
+    /// `Header::kind`, and `Header::a` right after it (read together as a `u16`).
+    pub const KIND: i32 = offset_of!(Header, kind) as i32;
+    pub const HDR_A: i32 = offset_of!(Header, a) as i32;
+    pub const SHAPE: i32 = offset_of!(Obj, shape) as i32;
+    /// A plain object's first inline slot.
+    pub const INLINE: i32 = OBJECT_HEAD as i32;
+    /// The overflow array of every kind that has own properties.
+    pub const EXTRA: i32 = offset_of!(Object, extra) as i32;
+    pub const ARRAY_LEN: i32 = offset_of!(Array, len) as i32;
+    pub const ARRAY_ELEMS: i32 = offset_of!(Array, elems) as i32;
+    pub const TYPED_DATA: i32 = crate::typedarray::DATA_OFFSET as i32;
+    pub const TYPED_LEN: i32 = crate::typedarray::LEN_OFFSET as i32;
+    pub const CELL_VALUE: i32 = offset_of!(Cell, value) as i32;
+    pub const CLOSURE_K: i32 = offset_of!(Closure, k) as i32;
+    /// A closure's first captured cell.
+    pub const UPVALUES: i32 = crate::object::CLOSURE_HEAD as i32;
+    pub const NATIVE_F: i32 = offset_of!(Native, f) as i32;
+    /// `Vm::new_target`: what `New` hands the constructor's first instruction (`NewTarget`).
+    pub const VM_NEW_TARGET: i32 = offset_of!(crate::vm::Vm, new_target) as i32;
+}
+
+/// The kinds and bits of the header compiled code tests.
+pub mod kinds {
+    pub const OBJECT: u8 = crate::object::KIND_OBJECT;
+    pub const ARRAY: u8 = crate::object::KIND_ARRAY;
+    pub const TYPED: u8 = crate::typedarray::KIND_TYPED;
+    pub const NATIVE: u8 = crate::object::KIND_NATIVE;
+    pub const CLOSURE: u8 = crate::object::KIND_CLOSURE;
+    /// An array's `hdr.a` bits: holes, and the dense kinds.
+    pub const HOLEY: u8 = crate::object::HOLEY;
+    pub const DENSE_F64: u8 = crate::object::DENSE_F64;
+    pub const DENSE_I32: u8 = crate::object::DENSE_I32;
+}
+
+/// A typed array's element type (`hdr.a`).
+pub use crate::typedarray::Elem;
+
+/// The module slots of `p`'s module (`GetMod` / `SetMod` read them from the running closure's
+/// constants; every closure of a proto has the same).
+pub fn module_slots(p: &Proto) -> *mut Value {
+    p.frame_k[0].0 as *mut Value
+}
+
+/// Where the prototype epoch is (`shape.rs`): `GetPropProto`'s guard compares it.
+pub fn proto_epoch() -> *const u32 {
+    unsafe { &raw const (*rt::rt()).proto_epoch }
+}
+
+/// The function of the realm's `Math` table under `name`, as a native's `Native::f` holds it (what
+/// compiled code compares a callee's with): a native whose `f` it is computes that function,
+/// whatever object holds it and whatever the program did to `Math`.
+pub fn math_function(name: &str) -> Option<usize> {
+    crate::realm::realm().globals.iter().find_map(|g| match g {
+        crate::native::Global::Object("Math", t) => t.methods.iter().find(|m| m.0 == name).map(|m| m.1 as usize),
+        _ => None,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Steps
+
+/// A step: runs the instruction at `pc` of the frame at `base` through its handler and returns
+/// the index of the instruction it went on to, or `JIT_THROW` when it raised (the exception is
+/// pending, nothing was written, see the module comment).
+pub type StepFn = unsafe extern "C" fn(pc: *const u32, base: *mut Value, vm: *mut Vm) -> u32;
+
+/// Whether `op`'s handler stays on its frame: no call, return, accessor frame, generator's work or
+/// unwinding of its own (a `Throw`). Every other instruction is a step compiled code may take.
+pub const fn steppable(op: Op) -> bool {
+    use Op::*;
+    !matches!(
+        op,
+        Halt | Call
+            | CallM
+            | CallSpread
+            | Ret
+            | RetUndef
+            | GetProp
+            | GetPropOwn
+            | GetPropProto
+            | GetPropExtra
+            | GetArrLen
+            | SetProp
+            | SetPropOwn
+            | SetPropExtra
+            | SetPropAdd
+            | GetPropGetter
+            | SetPropSetter
+            | GetPropPoly
+            | SetPropPoly
+            | SetPropNum
+            | GenStart
+            | AsyncStart
+            | Yield
+            | Resume
+            | ResumeRaw
+            | Delegate
+            | AsyncDelegate
+            | AsyncDelegateStep
+            | AsyncIterInit
+            | AsyncIterNext
+            | AsyncIterStep
+            | AsyncIterClose
+            | IterCheck
+            | GetterEnd
+            | SetterEnd
+            | Throw
+            | New
+            | NewSelf
+            | NewSpread
+            | DerivedRet
+    )
+}
+
+/// One step through the handler `f`.
+#[inline(always)]
+unsafe fn step(pc: *const u32, base: *mut Value, vm: *mut Vm, f: impl FnOnce(&mut St, u32) -> Ctl) -> u32 {
+    unsafe {
+        let cl = (*base.sub(3)).ptr::<Closure>();
+        let mut s = St { pc, base, k: (*cl).k, vm };
+        let saved = core::mem::replace(&mut (*vm).jit_step_base, base);
+        let _ = f(&mut s, *pc);
+        let threw = (*vm).jit_step_base.is_null();
+        (*vm).jit_step_base = saved;
+        if threw { JIT_THROW } else { s.pc.offset_from((*cl).code) as u32 }
+    }
+}
+
+macro_rules! steps {
+    ($($name:ident($len:literal, $form:expr) => $($path:ident)::+,)*) => {
+        $(
+            #[allow(non_snake_case)]
+            unsafe extern "C" fn $name(pc: *const u32, base: *mut Value, vm: *mut Vm) -> u32 {
+                unsafe { step(pc, base, vm, |s, i| super::$($path)::+(s, i)) }
+            }
+        )*
+
+        /// The step of each opcode that is `steppable`.
+        pub static STEPS: [Option<StepFn>; 256] = {
+            let mut t: [Option<StepFn>; 256] = [None; 256];
+            $( if steppable(Op::$name) { t[Op::$name as usize] = Some($name as StepFn); } )*
+            t
+        };
+    };
+}
+
+for_each_op!(steps);
+
+// ---------------------------------------------------------------------------------------------
+// Properties
+
+/// `GetProp*` at `pc` on `x` (borrowed): the value (owned), `EXCEPTION`, or `LEAVE`. The site's own cached
+/// forms, the shared cache, else the generic path (`get_prop_slow`, which caches as it goes and
+/// runs a getter nested).
+pub unsafe extern "C" fn get_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64) -> u64 {
+    unsafe {
+        let x = Value(x);
+        if x.is_object() {
+            let op = (*pc & 0xff) as u8;
+            let o = x.ptr::<Obj>();
+            let hit = (*o).shape == super::props::cached_shape(pc.add(2));
+            let v = if hit && op == Op::GetPropOwn as u8 {
+                Some(*inline_slots(o as *mut Object).add(c(*pc)))
+            } else if hit && op == Op::GetPropExtra as u8 {
+                Some(*(*(o as *mut Object)).extra.add(c(*pc)))
+            } else if hit && op == Op::GetPropProto as u8 && *pc.add(super::props::EPOCH_GET) == (*rt::rt()).proto_epoch {
+                Some(*super::props::cached_slot(pc))
+            } else if op == Op::GetArrLen as u8 && (*o).hdr.kind == KIND_ARRAY {
+                return Value::int((*(o as *mut Array)).len as i32).0;
+            } else if op == Op::GetPropPoly as u8 {
+                if let Some(v) = super::poly::get_slot(x, *pc.add(1)) {
+                    return v.0;
+                }
+                None
+            } else {
+                None
+            };
+            if let Some(v) = v {
+                incref_if_heap(v);
+                return v.0;
+            }
+        }
+        // The generic path runs an inherited getter nested, where the interpreter enters it as a
+        // frame: when the native stack is low, the interpreter does it.
+        if native_stack_low() {
+            return LEAVE;
+        }
+        super::props::get_prop_slow(vm, base, pc, x).0
+    }
+}
+
+/// What `get_prop` and `set_prop` return when they did nothing because the native stack is low:
+/// compiled code leaves to the interpreter at the instruction (see `call`). A pattern of the special
+/// tag no value has.
+pub const LEAVE: u64 = Value::EXCEPTION.bits() + 2;
+
+/// `SetProp*` at `pc`: `x.name = v` (both borrowed): `UNDEFINED`, `EXCEPTION`, or `LEAVE`. The site's own
+/// cached forms, the shared cache, else the generic path (a setter runs nested).
+pub unsafe extern "C" fn set_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64, v: u64) -> u64 {
+    unsafe {
+        let (x, v) = (Value(x), Value(v));
+        if x.is_object() {
+            let op = (*pc & 0xff) as u8;
+            let o = x.ptr::<Object>();
+            let shape = (*o).obj.shape;
+            let cached = super::props::cached_shape(pc.add(2));
+            if shape == cached && op == Op::SetPropOwn as u8 {
+                incref_if_heap(v);
+                set(inline_slots(o).add(c(*pc)), v);
+                return Value::UNDEFINED.0;
+            }
+            if shape == cached && op == Op::SetPropExtra as u8 {
+                incref_if_heap(v);
+                set((*o).extra.add(c(*pc)), v);
+                return Value::UNDEFINED.0;
+            }
+            if shape == cached && op == Op::SetPropNum as u8 {
+                let kind = if *pc.add(super::props::EPOCH_SET) == 0 { Ty::F64 } else { Ty::I32 };
+                if let Some(n) = crate::structs::value_of_kind(kind, v) {
+                    *inline_slots(o).add(c(*pc)) = n;
+                    return Value::UNDEFINED.0;
+                }
+            }
+            if op == Op::SetPropAdd as u8
+                && shape == (*cached).parent as *const rt::Shape
+                && *pc.add(super::props::EPOCH_SET) == (*rt::rt()).proto_epoch
+            {
+                incref_if_heap(v);
+                *inline_slots(o).add(c(*pc)) = v;
+                (*o).obj.shape = cached;
+                return Value::UNDEFINED.0;
+            }
+            if op == Op::SetPropPoly as u8 && super::poly::set_slot(x, *pc.add(1), v) {
+                return Value::UNDEFINED.0;
+            }
+        }
+        if native_stack_low() {
+            return LEAVE;
+        }
+        super::props::set_prop_slow(vm, base, pc, x, v).0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Calls
+
+/// What `call` and `construct` report.
+pub const CALL_DONE: u32 = 0;
+pub const CALL_THREW: u32 = 1;
+pub const CALL_LEAVE: u32 = 2;
+
+/// The native stack a call from compiled code leaves above the VM's budget: past it, compiled code
+/// leaves its calls to the interpreter (`CALL_LEAVE`), whose own nested runs then still have this
+/// much before JS's stack-overflow RangeError.
+const NATIVE_RESERVE: usize = 64 << 10;
+
+#[inline(always)]
+fn native_stack_low() -> bool {
+    rt::stack_position() < unsafe { (*rt::rt()).stack_limit } + NATIVE_RESERVE
+}
+
+/// `Call A B` / `CallM A B` at `pc`, the window at R[A] stored by compiled code: the result lands in
+/// R[A] (`CALL_DONE`), or the exception is pending (`CALL_THREW`), or nothing happened
+/// (`CALL_LEAVE`).
+pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
+        if native_stack_low() {
+            return CALL_LEAVE;
+        }
+        let i = *pc;
+        let fp = base.add(a(i));
+        if (i & 0xff) as u8 == Op::Call as u8 {
+            set(fp.add(3), Value::UNDEFINED);
+        }
+        let nargs = b(i);
+        let f = *fp;
+        if !f.is_object() {
+            super::calls::not_callable(vm, f);
+            return CALL_THREW;
+        }
+        let h = f.ptr::<Header>();
+        let r = match (*h).kind {
+            KIND_CLOSURE => return enter(vm, base, fp, nargs),
+            KIND_NATIVE => super::natives::call_native(vm, (*(h as *const Native)).f, fp.add(3), nargs),
+            _ => super::calls::call_other(vm, fp, nargs),
+        };
+        if r == Value::EXCEPTION {
+            return CALL_THREW;
+        }
+        set(fp, r);
+        CALL_DONE
+    }
+}
+
+/// `New A B C` / `NewSelf A B C` at `pc`: as `call`, the result in R[A] (and the object made for a
+/// JS constructor in R[C], for the `NewEnd` after it).
+pub unsafe extern "C" fn construct(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
+        if native_stack_low() {
+            return CALL_LEAVE;
+        }
+        let i = *pc;
+        let fp = base.add(a(i));
+        if (i & 0xff) as u8 == Op::NewSelf as u8 {
+            let f = *fp;
+            incref_if_heap(f);
+            set(fp.add(3), f);
+        }
+        let r = super::calls::construct(vm, fp, b(i), base.add(c(i)));
+        if r == Value::EXCEPTION {
+            return CALL_THREW;
+        }
+        if r == super::calls::ENTER {
+            return enter(vm, base, fp, b(i));
+        }
+        set(fp, r);
+        CALL_DONE
+    }
+}
+
+/// Enters the closure in the window at `fp` (of the frame at `base`) as `calls::enter` does, with
+/// `JIT_RET` as its return address, and runs it to its end.
+unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> u32 {
+    unsafe {
+        let cl = (*fp).ptr::<Closure>();
+        let nb = fp.add(3);
+        let nparams = (*cl).obj.hdr.a as usize;
+        let nregs = (*cl).obj.hdr.b as usize;
+        if nb as usize + nregs * size_of::<Value>() > (*vm).stack_end as usize {
+            super::calls::stack_overflow(vm);
+            return CALL_THREW;
+        }
+        if nargs < nparams {
+            super::calls::fill_missing(cl, nb.add(1), nargs, nparams);
+        }
+        set(fp.add(1), Value::raw_ptr(&raw const super::base::JIT_RET[0]));
+        set(fp.add(2), Value::raw_ptr(base));
+        let mut s = St { pc: (*cl).code, base: nb, k: (*cl).k, vm };
+        if let Some(entry) = (*cl).entry {
+            let r = entry(nb, vm);
+            s.pc = (*cl).code.add((r & !JIT_THROW) as usize);
+            if r & JIT_THROW != 0 {
+                s = super::throw::unwind(s);
+            } else {
+                // Compiled code that got to its return: the return is done here.
+                let w = *s.pc;
+                if (w & 0xff) as u8 == Op::Ret as u8 {
+                    let _ = super::calls::op_ret(&mut s, w);
+                    return CALL_DONE;
+                }
+                if (w & 0xff) as u8 == Op::RetUndef as u8 {
+                    let _ = super::calls::op_retundef(&mut s, w);
+                    return CALL_DONE;
+                }
+            }
+        }
+        (*vm).nesting += 1;
+        let r = super::run(s);
+        (*vm).nesting -= 1;
+        if r == Value::EXCEPTION.0 { CALL_THREW } else { CALL_DONE }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arrays
+
+/// `NewArr` of `n` values compiled code gathered at `vals` (each gives the array the count it
+/// has: a number or a primitive, or a value moved out of the frame): the new array (owned).
+///
+/// # Safety
+///
+/// `vals` points to `n` values.
+pub unsafe extern "C" fn new_array(vals: *const u64, n: usize) -> u64 {
+    unsafe { Value::object(crate::object::new_array(vals as *const Value, n) as *const Header).0 }
+}
+
+/// `ToDense` of `x` to the kind `int` says (0 `F64`, 1 `I32`): runs no code.
+///
+/// # Safety
+///
+/// `x` is a live value.
+pub unsafe extern "C" fn to_dense(x: u64, int: u32) {
+    unsafe { crate::dense::make(Value(x), if int == 1 { Ty::I32 } else { Ty::F64 }) }
+}
+
+/// The name an atom stands for (a property instruction's), for the JIT to recognise a `Math`
+/// function by the name its callee was read under.
+pub fn atom_name(atom: u32) -> String {
+    rt::atom_name(atom)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The VM's small functions
+
+/// `strict_eq` (`===`): runs no code.
+pub extern "C" fn strict_eq(x: u64, y: u64) -> u32 {
+    super::strict_eq(Value(x), Value(y)) as u32
+}
+
+/// `typeof v` (owned): runs no code.
+pub extern "C" fn type_of(v: u64) -> u64 {
+    crate::string::convert::type_of(Value(v)).0
+}
+
+/// IsLooselyEqual (`==`) of two values neither of which needs ToPrimitive (`ops.rs`): runs no
+/// code.
+pub extern "C" fn loose_eq_primitive(x: u64, y: u64) -> u32 {
+    super::ops::loose_eq_primitive(Value(x), Value(y)) as u32
+}
+
+/// ToBoolean: runs no code.
+pub extern "C" fn truthy(v: u64) -> u32 {
+    super::truthy(Value(v)) as u32
+}
+
+/// Stores `n` registers of the frame at `base`, as `set` does: `pairs` holds each one's index and
+/// value (a number or a primitive: no count to take), and the value each replaces is released.
+/// What compiled code does before it leaves or runs an instruction that may read any register,
+/// out of line: a store is a few instructions inline, this is one call for all of them.
+///
+/// # Safety
+///
+/// `pairs` points to `2 * n` words; every index is a register of the frame at `base`.
+pub unsafe extern "C" fn store_regs(base: *mut Value, pairs: *const u64, n: usize) {
+    unsafe {
+        for j in 0..n {
+            let r = *pairs.add(2 * j) as usize;
+            set(base.add(r), Value(*pairs.add(2 * j + 1)));
+        }
+    }
+}
+
+/// Gives back a count of a heap value: what `set` does with the value a store replaces.
+///
+/// # Safety
+///
+/// `v` is a heap value whose count the caller owns.
+pub unsafe extern "C" fn release(v: u64) {
+    unsafe { crate::object::decref(Value(v)) }
+}

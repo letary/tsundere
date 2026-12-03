@@ -1,0 +1,45 @@
+//! The default dispatcher: one function per opcode, each ending in a guaranteed tail call
+//! (`become`) to the next instruction's, with the state in argument registers (the preserve-none
+//! convention). Compiled only without `loop-dispatch`, with the two nightly features it needs.
+
+use super::{Ctl, Op, St};
+use crate::value::Value;
+use crate::vm::{Vm, fatal};
+
+type Handler = extern "rust-preserve-none" fn(*const u32, *mut Value, *const Value, *mut Vm, u32) -> u64;
+
+macro_rules! tail_dispatch {
+    ($($name:ident($len:literal, $form:expr) => $($path:ident)::+,)*) => {
+        $(
+            #[allow(non_snake_case)]
+            extern "rust-preserve-none" fn $name(pc: *const u32, base: *mut Value, k: *const Value, vm: *mut Vm, i: u32) -> u64 {
+                let mut s = St { pc, base, k, vm };
+                match unsafe { super::$($path)::+(&mut s, i) } {
+                    Ctl::Next => {
+                        let i = unsafe { *s.pc };
+                        become TABLE[i as u8 as usize](s.pc, s.base, s.k, s.vm, i)
+                    }
+                    Ctl::Exit(v) => v,
+                }
+            }
+        )*
+
+        static TABLE: [Handler; 256] = {
+            let mut t = [bad as Handler; 256];
+            $( t[Op::$name as usize] = $name; )*
+            t
+        };
+    };
+}
+
+for_each_op!(tail_dispatch);
+
+extern "rust-preserve-none" fn bad(_: *const u32, _: *mut Value, _: *const Value, _: *mut Vm, _: u32) -> u64 {
+    fatal("invalid opcode")
+}
+
+/// Runs until `Halt`; returns the bits of the value it leaves.
+pub(crate) fn run(s: St) -> u64 {
+    let i = unsafe { *s.pc };
+    TABLE[i as u8 as usize](s.pc, s.base, s.k, s.vm, i)
+}

@@ -1,0 +1,51 @@
+object [object AsyncGenerator] [object AsyncGeneratorFunction]
+true true
+true true
+true true
+true undefined true true
+constructor,next,return,throw 1 return
+new: true
+undefined [object AsyncFunction] true
+[object GeneratorFunction] true
+made
+body starts
+after next true
+guarded body
+guarded body
+guarded body
+AsyncGeneratorFunction,GeneratorFunction,AsyncFunction 1,1,1 true
+true false
+sent hello
+g2 throw rejects boom
+g2 next undefined:true
+caught inside
+x X
+next on {}: true
+return on a generator: true
+p1 first:false
+g1 return before start:true
+g1 next undefined:true
+g3 a 1:false
+guarded finally
+guarded finally
+caught rejected return
+aw 1 yielded promise:false
+operand threw rejected operand
+st 1 work:false
+p2 done:true
+p3 undefined:true
+g3 throw after catch:false
+g3 b undefined:true
+g3 c undefined:true
+g3 late throw rejects late
+g4 return awaited return:true
+finally done
+aw 2 returned promise:true
+aw 3 undefined:true
+st 2 in finally:false
+st 3 r:true
+st 4 undefined:true
+bag 1,2,3
+range 0,1,2
+lit 11,12
+names count gen range anon 2 0

@@ -1,0 +1,6 @@
+then read on a result: v false
+plain 1 v false
+then read on a result: r true
+then read on a result: undefined true
+plain 2 r true
+plain 3 undefined true

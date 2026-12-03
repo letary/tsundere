@@ -1,0 +1,25 @@
+TypeError: Cannot assign to read only property 'x' of object '#<Object>' 2
+2 7 from the new prototype 1 x,y
+TypeError: Cannot add property y, object is not extensible false
+TypeError: Cannot add property y, object is not extensible TypeError: Cannot add property y, object is not extensible
+1
+TypeError: Cannot add property y, object is not extensible TypeError: Cannot add property y, object is not extensible 1
+TypeError: Cannot add property e, object is not extensible TypeError: Cannot add property e, object is not extensible 1
+TypeError: Cannot assign to read only property 'z' of object '#<Object>'
+TypeError: Cannot assign to read only property 'w' of object '#<Object>' 1
+"" setter 1
+P2 P1 true false
+base2
+undefined null
+data
+getter2
+ro TypeError: Cannot assign to read only property 'v' of object '#<Object>'
+setter 1,s0,s1,s2,s9
+TypeError: Cannot assign to read only property 'p' of object '#<Object>' 0 10,10,10,10
+TypeError: Cannot add property q2, object is not extensible | TypeError: Cannot add property q2, object is not extensible | TypeError: Cannot add property q2, object is not extensible | TypeError: Cannot add property q2, object is not extensible | TypeError: Cannot add property q2, object is not extensible | TypeError: Cannot add property q2, object is not extensible
+1,1,1,1,1,1
+10,10,10,10 TypeError: Cannot assign to read only property 'p' of object '#<Object>' | TypeError: Cannot assign to read only property 'p' of object '#<Object>' | TypeError: Cannot assign to read only property 'p' of object '#<Object>' | TypeError: Cannot assign to read only property 'p' of object '#<Object>'
+Q1,Q3,Q3
+TypeError: Cannot assign to read only property 'k5' of object '#<Object>' -1 true TypeError: Cannot add property n, object is not extensible TypeError: Cannot delete property 'k1' of #<Object>
+TypeError: Cannot add property k3, object is not extensible four 79 false false
+P2 true 79

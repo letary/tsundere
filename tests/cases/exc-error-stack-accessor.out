@@ -1,0 +1,9 @@
+function function false true false
+TypeError: bad RangeError: r undefined
+replaced true true
+again
+a number receiver TypeError
+a non-string value TypeError
+no value TypeError
+Error.prototype itself TypeError
+on a plain object

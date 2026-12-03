@@ -1,0 +1,17 @@
+Error true true true x!
+TypeError true true true t
+Array true true true 2
+Map true true true 1
+Set true true true 2
+Promise true true true p
+Object true true true o
+Uint8Array true true true 3
+RegExp true true true a+
+Date true true true number
+Number true true true 5
+ArrayBuffer true true true 8
+WeakMap true true true w
+Array.from / map true true 2 3 true
+9 6 false 6 [1,2,3,null,null,9] 2 2 true true
+2 1 true 3 2 b
+6 3 true 2

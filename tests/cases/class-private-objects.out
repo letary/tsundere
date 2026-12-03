@@ -1,0 +1,17 @@
+keys visible visible
+symbols 0 1 length,name,prototype
+for-in visible
+json {"visible":"v"} {"s":{"visible":"v"}}
+spread {"visible":"v"} visible
+descriptors visible
+entries 1 v
+a copy has no private field TypeError Cannot write private member #hidden to an object whose class did not declare it
+write to a frozen object's field still writable
+frozen true true false still writable
+public write to frozen TypeError Cannot assign to read only property 'visible' of object '#<Secret>'
+preventExtensions 1 2 false false false a
+seal 1 2 false true false a
+freeze 1 2 false true true a
+proxy 1 7 0
+the target has none TypeError Cannot read private member #tag from an object whose class did not declare it
+proxy keys 0

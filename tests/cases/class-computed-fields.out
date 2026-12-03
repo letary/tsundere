@@ -1,0 +1,12 @@
+key a, key m, key s, key b, key Symbol(s), key 1, key c, key d, init s
+key a, key m, key s, key b, key Symbol(s), key 1, key c, key d, init s, init a
+1,a,b,x1,d undefined 1 x1 c by symbol m
+{"0":2,"1":2} {"0":2,"1":2} 2
+toString,toPrimitive fromObj 2
+one two true true undefined
+in the key
+TypeError
+instance field named prototype own constructor
+ReferenceError
+h
+{"base":"b","derived":"bd"}

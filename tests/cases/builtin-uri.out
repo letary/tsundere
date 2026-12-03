@@ -1,0 +1,26 @@
+a%20b/c?d=e&f#g a%20b%2Fc%3Fd%3De%26f%23g
+h%C3%A9llo%20w%C3%B6rld h%C3%A9llo%20w%C3%B6rld
+%F0%9F%98%80 %F0%9F%98%80
+;/?:@&=+$,# %3B%2F%3F%3A%40%26%3D%2B%24%2C%23
+-_.!~*'() -_.!~*'()
+%25 %25
+100%25 100%25
+A%2f%3B%23 A/;#
+€ €
+😀 😀
+a b a b
+% %
+URIError URI malformed %
+URIError URI malformed %4
+URIError URI malformed %zz
+URIError URI malformed %C0%80
+URIError URI malformed %ED%A0%80
+URIError URI malformed %F4%90%80%80
+URIError URI malformed %E2%82
+URIError URI malformed %80
+URIError URI malformed %E2%82%41
+URIError URI malformed %FF
+URIError URI malformed true true
+URIError
+1 encodeURI decodeURIComponent
+EvalError x EvalError true

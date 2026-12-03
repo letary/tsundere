@@ -1,0 +1,35 @@
+reduce => 66 | next,next,next,next,next
+reduce with initial => s,0:0,1:1,2:2 | next,next,next,next
+reduce of one => 0 | next,next
+reduce of none => TypeError: Reduce of a done iterator with no initial value | next
+reduce of none, initial => 42 | next
+reduce, initial undefined => undefined | next,next
+reduce throws => Error: cb | next,next,return
+reduce, not callable => TypeError: number 1 is not a function | return
+toArray => [0,1,2] | next,next,next,next
+toArray, next throws => Error: next threw | next,next
+forEach => [true,"0@0,1@1,2@2"] | next,next,next,next
+forEach throws => Error: cb | next,return
+some true => true | next,next,next,return
+some false => false | next,next,next,next
+some, return throws => Error: return threw | next,next,return
+every true => true | next,next,next,next
+every false => false | next,next,return
+find => 3 | next,next,next,next,return
+find none => undefined | next,next,next
+find, falsy value found => 0 | next,return
+some, not callable => TypeError: undefined is not a function | return
+every on null => TypeError: Iterator.prototype.every called on non-object | 
+find, next throws => Error: next threw | next
+next read once => ["0,1,2",1] | 
+next not callable* => TypeError | 
+map iterator => 14 | 
+string iterator => héo | 
+generator closed by find => 1 | finally
+generator to the end => true | finally
+reduce 1 reduce
+toArray 0 toArray
+forEach 1 forEach
+some 1 some
+every 1 every
+find 1 find

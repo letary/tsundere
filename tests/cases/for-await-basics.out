@@ -1,0 +1,20 @@
+relay 10
+relay finally
+relay return stop true R: iterator; R: next; R: return(undefined)
+1 2 3 g1 g2 s1 s2 h é a[object Promise]
+A: iterator; A: next; body 1; A: next; body 2; A: return(undefined); after break
+B: iterator; B: next; body 1; B: return(undefined); returned 1
+C: iterator; C: next; body 1; C: return(undefined); caught thrown in the body
+D1: iterator; D1: next; body 1; D1: return(undefined); D2: iterator; D2: next; body 1; D2: return(undefined)
+E: iterator; E: next; body 1; E: next
+got ok; sync return called; caught value rejected
+caught next rejected
+not an object: true
+return result not an object: true
+break: return rejected
+throw: from the body
+1,2,1d,5,1,2,3
+not iterable: true
+not iterable: true
+not iterable: true
+not iterable: true

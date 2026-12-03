@@ -1,0 +1,23 @@
+["ain","ain","ain"] ["ain","AIN","ain","ain"] null ["rain","r","ain"] 5
+["a"] ["*"] ["12"] [""] [""]
+[object RegExp String Iterator] function true
+1 1 "" 1 9
+22 2 "2" 3 9
+333 3 "33" 6 9
+{"done":true} [1,3] []
+[5,6] 3
+12 12 -1 0 0 0
+1 2
+["a","b","c","d"] ["a","1","b","22","c"] ["a","b","c"] ["a","b","c"]
+["a","b"] ["a","1","b","2"] [] [""] []
+["one","two","three"] ["","x",""] ["a","b"] ["","b"] ["","t","e",null,"s","t",""]
+["A",null,"B","bold","/","B","and",null,"CODE","coded","/","CODE",""]
+["a","b","c"] ["a","b"] ["a","b","c"] ["a"]
+a+b-c a+b+c a+b+c a+b+c
+Smith, John -a-a-a- abc start
+y-x price: 20 |a|b|
+f00 0
+foo 0 foo 0
+f0o 2
+camel_case_string trim  me
+&lt;a href=&#39;x&#39;&gt;

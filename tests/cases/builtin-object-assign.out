@@ -1,0 +1,16 @@
+true {"0":"x","1":"y","a":3,"b":2,"c":{"d":4}} 5
+true {"inner":[1]} {} {"0":7,"1":8}
+[1,"b",3] [9,2] ["a","b"]
+{"1":"y","2":"x","z":0,"a":1} {}
+TypeError: Cannot convert undefined or null to object TypeError: Cannot convert undefined or null to object TypeError: Cannot convert undefined or null to object
+{"x":5,"y":3,"z":4} ["x","y","z"]
+{"a":3,"b":[2]} {} {}
+{"0":"z","1":"one","true":"t","null":"n","undefined":"u","1.5":"f"}
+{"1":2,"k":1} {"p":"q","s":1}
+{"p":1,"q":[2],"r":{"s":3}} ["p","q","r"]
+{"aa":2,"bb":4}
+{"a":1}
+TypeError: undefined is not iterable TypeError: undefined is not iterable TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+TypeError: boolean true is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: function is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: Iterator value a is not an entry object TypeError: Iterator value 😀 is not an entry object
+TypeError: Iterator value 1 is not an entry object TypeError: Iterator value null is not an entry object TypeError: Iterator value ab is not an entry object TypeError: Iterator value undefined is not an entry object
+2 1 assign fromEntries

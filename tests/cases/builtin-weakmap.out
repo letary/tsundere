@@ -1,0 +1,30 @@
+true true
+1 fn null undefined false true
+11 true false false undefined
+undefined false false undefined false
+visible {"visible":1} 0 1
+visible visible 0 visible false true
+false false 1
+a b true false b
+2468 true false
+survivor dropped
+one two false false
+set x
+x true [object WeakMap]
+true false true true true false false false
+[object WeakSet] WeakSet 0 0 2
+TypeError: Constructor WeakMap requires 'new'
+TypeError: Constructor WeakSet requires 'new'
+TypeError: Invalid value used as weak map key
+TypeError: Invalid value used as weak map key
+TypeError: Invalid value used as weak map key
+TypeError: Invalid value used as weak map key
+TypeError: Invalid value used in weak set
+TypeError: Invalid value used in weak set
+TypeError: Invalid value used as weak map key
+TypeError: Iterator value 5 is not an entry object
+TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+TypeError: Method WeakMap.prototype.get called on incompatible receiver #<Object>
+TypeError: Method WeakMap.prototype.set called on incompatible receiver #<WeakSet>
+TypeError: Method WeakSet.prototype.has called on incompatible receiver #<WeakMap>
+TypeError: Method WeakSet.prototype.add called on incompatible receiver 5

@@ -1,0 +1,36 @@
+10 0 true 3 true
+20 1 true 3 true
+30 2 true 3 true
+ctx 10
+ctx 20
+ctx 30
+undefined function true
+undefined 0 0
+20,41,62 3 false 10,20,30
+true,true,true ctx,ctx,ctx
+1,2,3,4 a0,b1 -2,2
+3 3,9
+true,true,true,true 0,0.5,1,1.5
+5 7
+4 0,x,0,[object Object]
+7,8 0
+2 true true false
+3 6 1,2,3,10,20,30
+1,2 2
+1,2,3 1,2
+1,2 1,2
+1
+200
+300
+TypeError: number 5 is not a function
+TypeError: string "abc" is not a function
+TypeError: object is not a function
+TypeError: object is not a function
+TypeError: undefined is not a function
+TypeError: object null is not a function
+TypeError: boolean true is not a function
+TypeError: number 1.5 is not a function
+TypeError: number 7 is not a function 2
+TypeError: Array.prototype.forEach called on null or undefined
+TypeError: Array.prototype.map called on null or undefined
+TypeError: Array.prototype.filter called on null or undefined

@@ -1,0 +1,6 @@
+outer
+inner
+block 0, loop 0, loop 1, loop 2
+finally sees 1
+returned
+0f0f

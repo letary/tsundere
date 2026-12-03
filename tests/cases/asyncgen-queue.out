@@ -1,0 +1,29 @@
+slow: start
+sync end of the requests
+own next made, pending
+slow: after await
+tick 1
+got from inside
+slow: a = A
+catcher caught err
+tick 2
+t next 1 t1:false
+selfish 1 outer:false
+s1 one:false
+c1 1:false
+tick 3
+t next 2 t2:false
+slow: b = B
+c2 recovered:false
+catcher finally
+tick 4
+t return ret:true
+t next 3 undefined:true
+s2 two:false
+c3 bye:true
+c4 undefined:true
+tick 5
+s3 three:true
+s4 undefined:true
+s5 rejects T
+s6 R:true

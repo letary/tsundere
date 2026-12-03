@@ -1,0 +1,31 @@
+10,21,32
+4,6
+1,2 0
+3 0
+1,2,3 1,2,3
+1 1,2
+1,0,s,3,2,s
+a,b
+a,b,c
+4,9
+2
+0
+{"value":0,"done":false} next 0|map 0
+{"value":0,"done":false} {"value":1,"done":false} {"done":true} next 0|next 1|return
+{"value":2,"done":false} next 0|next 1|next 2
+{"done":true} next 0|next 1|next 2
+true Iterator Helper [object Iterator Helper]
+next,return 0 0 next return
+true true
+{"value":1,"done":false} {"done":true} {"done":true}
+6
+7
+1-2-3
+-1 -2
+3,6
+map 1 map true false true
+filter 1 filter true false true
+take 1 take true false true
+drop 1 drop true false true
+flatMap 1 flatMap true false true
+true 1 2 value,done

@@ -1,0 +1,28 @@
+[] [] [] [] 0
+[1,2] ["3"] [true] [null] ["a","b","c"]
+[[1]] 1 2 [null] 1
+RangeError: Invalid array length RangeError: Invalid array length RangeError: Invalid array length RangeError: Invalid array length
+RangeError: Invalid array length RangeError: Invalid array length
+1 Array function object true
+1 0 1 isArray from of
+1-2-3 4 4 true true true false
+true true function
+true true false false false false
+true true true false
+[] [7] [1,2,3] [null] 1 [-1.5]
+[1,2,3] [] false ["a","b","c"] []
+["a","😀","b"] 3 2 ["\ud800","x"] 1
+["a",null,"c"] [null,null] [] []
+[] [] [] ["y"]
+[null,null] [null,null]
+[1,2] [1,2,3] false
+[10,21,32] ["a0","b1"]
+[0,1,4] [5,10]
+[true]
+["7:0","8:1"]
+[1,2,10,20,100] 5 [1,2,10,20,100]
+["a","b"]
+TypeError: number 5 is not a function TypeError: object is not a function TypeError: object null is not a function
+TypeError: object null is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: number 5 is not a function
+RangeError: Invalid array length
+RangeError: stop at 2 2

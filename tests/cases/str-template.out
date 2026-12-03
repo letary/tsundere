@@ -1,0 +1,17 @@
+plain  1  a1b2c 123 xy
+true false null undefined 0.5 0 NaN 1e+21
+[object Object]  1,2,3 ,
+hello world! 3 * 3 = 9 big worldworld
+outer inner 3 deepest world end
+tab	new\n 😀 A ` ${not} $ $3 {3}
+two
+lines
+日本語 3 3
+1,2|3|1,2,3
+0011111
+eval a
+eval b
+[a][b]
+0:1:2:3: 8
+L=7 L20
+string string true true

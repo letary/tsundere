@@ -1,0 +1,13 @@
+async inner: i1 i2 outer saw inner(A,B) =undefined
+sync: 1 2 3 a b from a generator sync return =undefined
+async iterator: a0 a1 result a-end =undefined next() next(s1) next(s2)
+value stays a promise: true p
+1:false recovered:false undefined:true undefined:true inner caught X; inner finally; outer finally
+stopped:true inner finally; outer finally
+no throw method: true closed; outer finally
+no return method: v:true outer finally
+sync throw: sync caught T:false R:true sync finally; outer finally
+rejected: next rejected undefined:true
+not an object: true
+sync rejection: caught rejected value =undefined
+not iterable: true

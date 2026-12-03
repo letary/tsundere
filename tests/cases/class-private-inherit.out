@@ -1,0 +1,12 @@
+before super | base field | base constructor | a, method there: true | b | c, b is 5 | after super, has b: true
+base's field on a derived instance 2
+same name p1 p2
+stamped object stamped,method
+keys own {"own":1}
+stamped twice TypeError Cannot initialize private methods of class Stamp twice on the same object
+brand twice TypeError Cannot initialize private methods of class MethodsOnly twice on the same object
+array stamped,method:3:[1,2,3]
+function stamped,method:named
+typed array stamped,method:2
+map stamped,method:2
+implicit constructor q2

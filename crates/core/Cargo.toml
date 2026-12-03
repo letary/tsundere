@@ -1,0 +1,30 @@
+[package]
+name = "tsundere-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+description = "The tsundere engine's values, objects, shapes, interpreter, bytecode file and verifier. Internal to tsundere-vm, the tsundere engine's library; no stability."
+keywords = ["javascript", "typescript", "interpreter", "bytecode"]
+categories = ["compilers"]
+readme = "README.md"
+
+[features]
+# Dispatch through `loop { match }` instead of guaranteed tail calls (the A/B of ARCHITECTURE.md §7).
+loop-dispatch = []
+# Property sites never rewrite themselves into their cached forms (the A/B of ARCHITECTURE.md §5).
+no-ic = []
+# Counts cell allocations and frees; `tsun-dev run --stats` prints what is still live at exit.
+stats = []
+# The bytecode mutator of the verifier's fuzzer (`fuzz.rs`, `tests/verify-fuzz.ts`).
+fuzz = []
+# What the JIT (crates/jit) calls and reads: the interpreter's handlers as steps, the property and
+# call paths compiled code takes, the layout it reads inline (`interp/jit.rs`).
+jit = []
+
+[dependencies]
+ryu-js = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

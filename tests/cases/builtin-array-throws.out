@@ -1,0 +1,25 @@
+forEach boom 2
+map boom 3
+filter boom 4
+find boom 2
+findIndex boom 3
+findLast boom 2
+findLastIndex boom 4
+some boom 2
+every boom 3
+reduce boom 2
+reduceRight boom 2
+flatMap boom 4
+sort boom 3
+toSorted boom 2
+from boom 3
+stringify toJSON boom 1
+stringify replacer replacer at 1
+parse reviver boom 4
+sort in place boom 2
+4 number object
+nested boom 2
+deep boom 1
+stringify inside join boom 1
+keys then values boom 2
+fromEntries boom 2

@@ -1,0 +1,15 @@
+true false false true
+true false false true,object,true,object,true,object
+true false true true true
+true false true false false
+false false true
+true true false true
+TypeError: Right-hand side of 'instanceof' is not callable TypeError: Right-hand side of 'instanceof' is not callable
+TypeError false
+true TypeError
+TypeError: number 1 is not a function TypeError: object is not a function TypeError: string "s" is not a function
+RangeError: no TypeError: Right-hand side of 'instanceof' is not an object TypeError: Right-hand side of 'instanceof' is not callable
+TypeError: symbol is not a function TypeError: object is not a function
+TypeError: Cannot assign to read only property 'Symbol(Symbol.hasInstance)' of function 'function () { [native code] }' false false
+true true 2
+true false false

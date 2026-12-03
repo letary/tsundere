@@ -1,0 +1,10 @@
+base0/0/base/0 base1/1/base/2 B:b2/2/b/4 B:b3/3/b/-3 lit4/4/lit/8 wide5/5/wide/-1 base6/6/base/12 base7/7/base/14 B:b8/8/b/16 B:b9/9/b/-9 lit10/10/lit/20 wide11/11/wide/-1 base12/12/base/24 base13/13/base/26 B:b14/14/b/28 B:b15/15/b/-15 lit16/16/lit/32 wide17/17/wide/-1
+base5/5/base/10/base base5/5/base/10/base B:b5/5/b/10/b B:b-10/-10/b/10/b lit4/104/lit/10/lit wide105/105/wide/10/wide base5/5/base/10/base base5/5/base/10/base B:b5/5/b/10/b B:b-10/-10/b/10/b lit10/110/lit/10/lit wide111/111/wide/10/wide base5/5/base/10/base base5/5/base/10/base B:b5/5/b/10/b B:b-10/-10/b/10/b lit16/116/lit/10/lit wide117/117/wide/10/wide
+id,kind,a,fresh 14
+L5/5/base/10 L5/5/base/10 B:L5/5/b/10 B:L-10/-10/b/10 lit4/104/lit/10 wide105/105/wide/10
+L5/5/base/10 L5/5/base/10 L5/5/b/10 L-10/-10/b/10 lit4/104/lit/10 wide105/105/wide/10
+3:undefined 4:undefined 5:obj 2:six 0:undefined seven:undefined undefined:undefined 3:undefined 4:undefined 5:obj 2:six 0:undefined seven:undefined undefined:undefined 3:undefined 4:undefined 5:obj 2:six 0:undefined seven:undefined undefined:undefined
+[{"x":3},{"x":3},{"seen":6},{"y":1,"x":3},{"seen":6},{"x":3}] true
+undefined
+from proto from proto
+own from proto

@@ -1,0 +1,2 @@
+TypeError Symbol.prototype [ @@toPrimitive ] requires that 'this' be a Symbol
+TypeError Symbol.prototype [ @@toPrimitive ] requires that 'this' be a Symbol

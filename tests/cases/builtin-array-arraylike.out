@@ -1,0 +1,14 @@
+true v2 v0v1v2 true 0 ["v0","v1","v2"]
+["v2","v1","v0"] ["v0","v1","v2"] ["v0","x","v2"] ["w","v1","v2"] 3
+v1 v0 undefined false v0
+["v1","v0"] -1 false
+v0 z z 3
+v3 v2 v1 v0
+a b c
+v3 v4 v2 v3 v4
+["v1","v2"] v0 a b v3 4
+[] v0 new v1 v2 4
+4 a b v0 v1 4
+0 number 0 [] 0
+0 0 [] false
+true true true true

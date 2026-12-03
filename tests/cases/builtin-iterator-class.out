@@ -1,0 +1,43 @@
+function 0 Iterator true
+false false false
+true function
+true function
+true function
+true function
+true function
+TypeError: Abstract class Iterator not directly constructable
+TypeError: Constructor Iterator requires 'new'
+TypeError: Abstract class Iterator not directly constructable
+true true true
+0,2,4 0,1,2
+true object
+true
+function function false true false
+get constructor set constructor 0 1 true
+true true
+TypeError: set Iterator.prototype.constructor called on non-object
+TypeError: Cannot assign to read only property 'constructor' of object '[object Object]' true
+1 true
+3
+function function false true get [Symbol.toStringTag] set [Symbol.toStringTag]
+Iterator [object Iterator]
+TypeError: set Iterator.prototype[Symbol.toStringTag] called on non-object
+[object Mine] Iterator
+[object Iterator]
+true 1,2 a,b
+true true next,return
+0 0 0
+1,2
+{"done":true}
+{"value":"r","done":true} {"value":1,"done":false}
+5
+TypeError
+TypeError: Method %WrapForValidIteratorPrototype%.next called on incompatible receiver #<Object>
+TypeError: Method %WrapForValidIteratorPrototype%.return called on incompatible receiver #<Object>
+TypeError: Iterator.from called on non-object
+TypeError: Iterator.from called on non-object
+TypeError
+0
+TypeError
+1 1 from
+true

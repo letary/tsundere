@@ -1,0 +1,20 @@
+7 3 1 1
+-7 3 -1 -1
+7 -3 1 1
+-7 -3 -1 -1
+0 5 0 Infinity
+5 0 NaN NaN
+-5 0 NaN NaN
+2147483647 2 1 1
+-2147483648 -1 0 -Infinity
+-2147483648 2 0 -Infinity
+-2147483648 2147483647 -1 -1
+6 3 0 Infinity
+-6 3 0 -Infinity
+0 -1 0 Infinity
+1 -1 0 0 2 -2 NaN NaN
+1.5 -1.5 0 1.25 0.09999999999999998 5
+NaN 2 -2 2 NaN NaN
+2
+0 Infinity
+-2

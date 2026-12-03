@@ -1,0 +1,11 @@
+{"x":3,"y":4} {"x":2,"y":4}
+"root@5" {"when":"when@6","list":["0@7"]}
+{"kind":"shape","at":{"x":0,"y":1}} {"kind":"circle","at":{"x":1,"y":1},"r":10}
+[{"x":1}] {"y":2}
+{
+  "v": {
+    "x": 5,
+    "y": 6
+  }
+}
+circle 2 false kind,at,r

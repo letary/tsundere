@@ -1,0 +1,16 @@
+P Q 7
+P Q 8
+ReferenceError Super constructor may only be called once
+7 8
+P R 3
+R 3 true
+S s undefined
+ReferenceError
+P T 1
+true true
+true undefined undefined
+true
+TypeError Derived constructors may only return object or undefined
+finally ran
+TypeError
+async undefined

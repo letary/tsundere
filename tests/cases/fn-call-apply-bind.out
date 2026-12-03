@@ -1,0 +1,13 @@
+o:1,2,3 undefined:1,undefined,undefined o:4,5,undefined o:undefined,undefined,undefined o:undefined,undefined,undefined
+o:x,y,undefined
+o:p1,2,3 bound show 2 function
+o:p1,p2,p3 bound bound show 1
+d d d,d
+1 2 undefined true true
+42 true true
+9 8 42
+undefined undefined
+0 e 3 bound show
+TypeError
+TypeError Bind must be called on a function
+TypeError inside

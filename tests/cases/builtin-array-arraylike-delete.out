@@ -1,0 +1,3 @@
+a 2 b c undefined
+["a","b"] 1 c undefined
+undefined a

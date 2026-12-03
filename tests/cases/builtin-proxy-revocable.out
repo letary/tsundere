@@ -1,0 +1,11 @@
+trap a function 0 "" proxy,revoke
+undefined undefined
+TypeError Cannot perform 'get' on a proxy that has been revoked
+TypeError Cannot perform 'set' on a proxy that has been revoked
+TypeError Cannot perform 'has' on a proxy that has been revoked
+TypeError Cannot perform 'deleteProperty' on a proxy that has been revoked
+1
+TypeError Cannot perform 'apply' on a proxy that has been revoked
+TypeError
+TypeError
+2 revocable true

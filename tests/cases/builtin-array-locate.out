@@ -1,0 +1,17 @@
+true false false false false true
+true -1 true true true false false
+true false true false false true
+true false true true false
+true false true false false
+true true false false
+4 3 -1 2 2 -1
+4 2 0 -1 4 -1
+0 -1 -1 0 0 2
+-1 0 0 -1 -1 0
+-1 0 0 -1
+10 30 undefined 30 10 undefined 10 20 30 20 10 undefined undefined 10
+undefined undefined a undefined a
+TypeError: Cannot convert undefined or null to object
+TypeError: Cannot convert undefined or null to object
+TypeError: Cannot convert undefined or null to object
+1 1 1

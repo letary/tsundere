@@ -1,0 +1,141 @@
+//! A string under construction (`StrBuf`): Latin-1 until a wider unit arrives. What the
+//! conversions and the builtins build a string of many parts with; `finish` makes the string.
+
+use super::{MAX_LEN, Units, from_latin1, from_units};
+use crate::value::Value;
+
+/// Why a conversion or a concatenation made no string: the result would pass `MAX_LEN` (JS's
+/// RangeError "Invalid string length"), or the conversion nested deeper than the native stack
+/// budget allows (an array inside an array ...: JS's RangeError "Maximum call stack size
+/// exceeded"). The caller has the VM and raises it (`Vm::throw_conv`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvError {
+    TooLong,
+    TooDeep,
+}
+
+#[derive(Clone)]
+enum Buf {
+    Narrow(Vec<u8>),
+    Wide(Vec<u16>),
+}
+
+/// A string being built. It knows its limit as it grows: once a push would pass it, the buffer
+/// stops growing and stays failed (`is_over`), so a long join gives up at the limit instead of
+/// building everything first. Pushes cannot fail on their own; `finish` and the `Cx` methods
+/// that fill a builder report the failure.
+#[derive(Clone)]
+pub struct StrBuf {
+    buf: Buf,
+    limit: usize,
+    over: bool,
+}
+
+impl Default for StrBuf {
+    fn default() -> StrBuf {
+        StrBuf::with_limit(MAX_LEN)
+    }
+}
+
+impl StrBuf {
+    /// A builder that fails past `limit` units (`describe` uses a small one: a message needs
+    /// only the start of a value).
+    pub(crate) fn with_limit(limit: usize) -> StrBuf {
+        StrBuf { buf: Buf::Narrow(Vec::new()), limit, over: false }
+    }
+
+    /// Whether `n` more units fit; marks the builder failed when they do not.
+    #[inline]
+    fn room(&mut self, n: usize) -> bool {
+        if !self.over && self.len() + n > self.limit {
+            self.over = true;
+        }
+        !self.over
+    }
+
+    pub fn push_latin1(&mut self, b: &[u8]) {
+        if !self.room(b.len()) {
+            return;
+        }
+        match &mut self.buf {
+            Buf::Narrow(v) => v.extend_from_slice(b),
+            Buf::Wide(w) => w.extend(b.iter().map(|c| *c as u16)),
+        }
+    }
+
+    pub fn push_units(&mut self, u: Units) {
+        match u {
+            Units::Narrow(b) => self.push_latin1(b),
+            Units::Wide(src) => {
+                if !self.room(src.len()) {
+                    return;
+                }
+                if let Buf::Narrow(v) = &self.buf {
+                    self.buf = Buf::Wide(v.iter().map(|c| *c as u16).collect());
+                }
+                if let Buf::Wide(w) = &mut self.buf {
+                    w.extend_from_slice(src);
+                }
+            }
+        }
+    }
+
+    /// One UTF-16 code unit.
+    pub fn push_unit(&mut self, u: u16) {
+        if u > 0xff && matches!(self.buf, Buf::Narrow(_)) {
+            return self.push_units(Units::Wide(&[u]));
+        }
+        if !self.room(1) {
+            return;
+        }
+        match &mut self.buf {
+            Buf::Narrow(v) => v.push(u as u8),
+            Buf::Wide(w) => w.push(u),
+        }
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        if s.is_ascii() {
+            self.push_latin1(s.as_bytes());
+        } else {
+            self.push_units(Units::Wide(&s.encode_utf16().collect::<Vec<_>>()));
+        }
+    }
+
+    pub fn units(&self) -> Units<'_> {
+        match &self.buf {
+            Buf::Narrow(v) => Units::Narrow(v),
+            Buf::Wide(w) => Units::Wide(w),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.units().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The number of units past which this builder fails.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// A push did not fit the limit: what the builder holds is cut short.
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
+
+    /// The string value (owned), or `TooLong` once a push passed the limit. Inside the VM only:
+    /// a builtin gets the string as a handle (`Cx::string_from`).
+    pub(crate) fn finish(&self) -> Result<Value, ConvError> {
+        if self.over {
+            return Err(ConvError::TooLong);
+        }
+        Ok(match &self.buf {
+            Buf::Narrow(v) => from_latin1(v),
+            Buf::Wide(w) => from_units(w),
+        })
+    }
+}

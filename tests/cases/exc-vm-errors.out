@@ -1,0 +1,31 @@
+TypeError true true Cannot read properties of undefined (reading 'x')
+TypeError true true Cannot read properties of null (reading 'length')
+TypeError true true Cannot read properties of undefined (reading '0')
+TypeError true true Cannot read properties of null (reading 'key')
+TypeError true true Cannot set properties of undefined (setting 'x')
+TypeError true true Cannot set properties of null (setting '3')
+TypeError true true Cannot create property 'x' on number '5'
+TypeError true true Cannot create property '0' on number '2.5'
+TypeError true true Cannot create property 'x' on string 'abc'
+TypeError true true Cannot assign to read only property '0' of string 'abc'
+TypeError true true Cannot create property '5' on string 'abc'
+TypeError true true Cannot assign to read only property 'length' of string 'abc'
+TypeError true true Cannot create property 'x' on boolean 'true'
+undefined undefined undefined undefined
+0 TypeError true false
+1 TypeError true false
+2 TypeError true false
+3 TypeError true false
+4 TypeError true false
+5 TypeError true false
+6 TypeError true false
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError true true Right-hand side of 'instanceof' is not an object
+TypeError true true Right-hand side of 'instanceof' is not callable
+TypeError true true Function has non-object prototype 'undefined' in instanceof check
+no error
+no error
+TypeError true true Cannot convert undefined or null to object

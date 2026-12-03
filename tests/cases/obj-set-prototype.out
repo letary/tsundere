@@ -1,0 +1,28 @@
+hi c1 true name true true
+null undefined x true {"x":1}
+true true false
+TypeError: Object prototype may only be an Object or null: 1 TypeError: Object prototype may only be an Object or null: undefined TypeError: Object prototype may only be an Object or null: p TypeError: Object prototype may only be an Object or null: undefined 2
+hi props 2 name
+6225
+pa a true
+pb true a own
+undefined null undefined a
+true [object Object]
+true 1 s 2
+TypeError: Object.setPrototypeOf called on null or undefined TypeError: Object.setPrototypeOf called on null or undefined TypeError: Object prototype may only be an Object or null: 1 TypeError: Object prototype may only be an Object or null: undefined
+TypeError: Cyclic __proto__ value TypeError: Cyclic __proto__ value TypeError: Cyclic __proto__ value
+TypeError: #<Object> is not extensible obj true
+TypeError: Immutable prototype object 'Object.prototype' cannot have their prototype set obj
+woof true false true
+animal meow true true
+10 true true true function Derived 1
+right true true true true made
+function 1 undefined null
+6 3 true undefined
+2,4,6
+1.5 2.5
+hi dict 69 71
+undefined 0
+42 0
+deep 1
+true true true true

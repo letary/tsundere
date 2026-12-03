@@ -1,0 +1,522 @@
+//! The declared types of a bundler's table (`compile_tree`, `check`; `src/compile/table.rs`): a
+//! table's type compiles as the annotation it was, one the tree does not bear out is dropped and
+//! never an error, the gates are known by their functions, and the check reports what the rules
+//! reject at its place in the source. The same for struct classes and their predictions
+//! (`src/compile/structs.rs`).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use swc_common::SourceMap;
+use swc_common::sync::Lrc;
+use swc_ecma_ast::*;
+use swc_ecma_visit::{VisitMut, VisitMutWith};
+use tsundere_compiler::{NumType, Signature, TableReport, TypeTable};
+
+// The compiler interns names in the runtime's process-wide state, which is not thread-safe.
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn globals() -> Vec<&'static str> {
+    tsundere_builtins::REALM.global_names()
+}
+
+fn num(t: &TsTypeAnn) -> Option<NumType> {
+    let TsType::TsTypeRef(r) = &*t.type_ann else { return None };
+    let TsEntityName::Ident(id) = &r.type_name else { return None };
+    match id.sym.as_str() {
+        "f64" if r.type_params.is_none() => Some(NumType::F64),
+        "i32" if r.type_params.is_none() => Some(NumType::I32),
+        _ => None,
+    }
+}
+
+/// What a bundler does before it links: the annotations `f64` / `i32` go to the table, every
+/// annotation goes off the tree.
+struct Strip(TypeTable);
+
+impl VisitMut for Strip {
+    fn visit_mut_binding_ident(&mut self, b: &mut BindingIdent) {
+        if let Some(t) = b.type_ann.take().as_deref().and_then(num) {
+            self.0.bindings.insert(b.id.span.lo, t);
+        }
+    }
+    fn visit_mut_function(&mut self, f: &mut Function) {
+        if let Some(t) = f.return_type.take().as_deref().and_then(num) {
+            self.0.results.insert(f.span.lo, t);
+        }
+        f.visit_mut_children_with(self);
+    }
+    fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
+        if let Some(t) = a.return_type.take().as_deref().and_then(num) {
+            self.0.results.insert(a.span.lo, t);
+        }
+        a.visit_mut_children_with(self);
+    }
+}
+
+/// The tree of `src` (a `.ts` file), and the same tree stripped with its table.
+fn trees(src: &str) -> (Module, Module, TypeTable, Lrc<SourceMap>) {
+    let cm: Lrc<SourceMap> = Default::default();
+    let annotated = tsundere_compiler::parse(&cm, src, "/app.ts").unwrap_or_else(|e| panic!("{e}"));
+    let mut strip = Strip(TypeTable::default());
+    let mut stripped = annotated.clone();
+    stripped.visit_mut_with(&mut strip);
+    (annotated, stripped, strip.0, cm)
+}
+
+fn compile(tree: &Module, cm: &Lrc<SourceMap>, types: &TypeTable) -> Result<(String, TableReport), String> {
+    let (m, used) = tsundere_compiler::compile_tree(tree, cm, &globals(), &HashMap::new(), types)?;
+    Ok((tsundere_core::dis::module(&m), used))
+}
+
+fn entries(t: &TypeTable) -> usize {
+    t.bindings.len() + t.results.len()
+}
+
+/// A table's types compile as the annotations they were: the same instructions, every entry kept.
+#[test]
+fn a_table_type_is_an_annotation() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for src in [
+        include_str!("../../../bench/typed/mandelbrot.ts"),
+        include_str!("../../../bench/typed/intloop.ts"),
+        "function f(x: number, a: i32): f64 { const d: f64 = a; return f64(x) * 0.5 + d + i32(x) + 1; }
+         function g(a: i32, b: i32): i32 { return i32(i32(a * b) - 7) ^ (a >> 2) & 0xffffffff; }
+         let total: f64 = 0;
+         for (let i: i32 = 0; i < 10; i++) total = total + f(i, g(i, 3));
+         print(total);",
+        "function f(n: i32): f64 {
+           let x: f64 = 1;
+           const twice = () => { x = x * 2; };
+           for (let i: i32 = n; i > 0; i--) twice();
+           return x;
+         }",
+    ] {
+        let (annotated, stripped, types, cm) = trees(src);
+        assert!(entries(&types) > 0);
+        let (want, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap_or_else(|e| panic!("{e}"));
+        let (got, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got, want, "{src}");
+        assert_eq!((used.kept, used.dropped.len()), (entries(&types), 0), "{src}");
+        // Without the table the tree is untyped.
+        let (untyped, _) = compile(&stripped, &cm, &TypeTable::default()).unwrap();
+        assert_ne!(untyped, want);
+    }
+}
+
+/// A type the tree does not bear out (a flow the rules reject, a shape that cannot be typed) is
+/// dropped with what depends on it, never an error; the rest stays typed.
+#[test]
+fn what_the_tree_does_not_bear_out_is_dropped() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // (the tree, how many entries are dropped, what the first drop says)
+    for (src, dropped, why) in [
+        ("function f(x: number): f64 { return x; } print(f(1));", 1, "/app.ts:1:37: the result is f64, but this value is dynamic"),
+        // A typed function passed on as a value: its signature goes, then the flows that needed it.
+        ("function f(x: f64): f64 { return x; } const h = f; let y: f64 = f(2); print(h(1), y);", 3, "only be called directly"),
+        // A chain: `b` is dropped after `a`, in the next compile.
+        ("function f(x: number) { const a: f64 = x; const b: f64 = a; return b; } print(f(1));", 2, "this value is dynamic"),
+        ("function f() { var v: f64 = 1; return v; } print(f());", 1, "a `var` cannot be f64 / i32"),
+        ("function f(n: i32) { let i: i32 = 0; i++; return i; } print(f(1));", 1, "this step can overflow"),
+        ("function f(x: f64): f64 { if (x > 0) return x; } print(f(1));", 1, "can reach its end"),
+        ("function f(x: f64): f64 { return x; } print(f());", 2, "takes 1 arguments"),
+        ("function f(x: number): i32 { let n: i32 = 0; n = n + 1; return n; } print(f(1));", 2, "write i32(a + b)"),
+    ] {
+        let (_, stripped, types, cm) = trees(src);
+        let (_, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{src}\n{e}"));
+        assert_eq!(used.dropped.len(), dropped, "{src}\n{:?}", used.dropped);
+        assert_eq!(used.kept, entries(&types) - dropped, "{src}");
+        assert!(used.dropped.iter().any(|(_, w)| w.contains(why)), "{src}\n{:?}", used.dropped);
+        // Strict, the same tree is the error.
+        let e = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new());
+        assert!(!e.is_empty(), "{src}");
+    }
+    // What stays typed: the counter, the sum and the result, not the one fed a dynamic value.
+    let src = "function f(n: i32): f64 {
+                 let s: f64 = 0;
+                 for (let i: i32 = 0; i < n; i++) s = s + i;
+                 const r: f64 = JSON.parse('1');
+                 return s;
+               }
+               print(f(10));";
+    let (_, stripped, types, cm) = trees(src);
+    let (got, used) = compile(&stripped, &cm, &types).unwrap();
+    assert_eq!((used.kept, used.dropped.len()), (4, 1));
+    // The same instructions as the source without that one annotation, compiled strictly.
+    let (annotated, _, _, cm) = trees(&src.replace("const r: f64", "const r"));
+    let (want, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap();
+    assert_eq!(got, want);
+}
+
+/// The table's gates: a call of the function it names converts as the gate does (no call),
+/// whatever the function is called, when the declaration is the gate's form; any other is an
+/// ordinary function, and a typed place it feeds is dropped.
+#[test]
+fn the_gates_of_a_table() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "function a(x: number) { return +x; }
+               function b(x: number) { return 0 | x; }
+               function c(x: number) { return -x; }
+               function f(v: number): f64 { const y: f64 = a(v); const n: i32 = b(v); return y + n; }
+               function g(v: number): f64 { const z: f64 = c(v); return z; }
+               print(f('2.5'), g(1));";
+    let (_, stripped, mut types, cm) = trees(src);
+    let lo = |name: &str| {
+        stripped.body.iter().find_map(|i| match i {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Fn(f))) if f.ident.sym == name => Some(f.function.span.lo),
+            _ => None,
+        })
+    };
+    let (_, without) = compile(&stripped, &cm, &types).unwrap();
+    assert_eq!(without.gates, 0);
+    assert!(without.dropped.len() >= 2, "{:?}", without.dropped);
+    types.gates.insert(lo("a").unwrap(), NumType::F64);
+    types.gates.insert(lo("b").unwrap(), NumType::I32);
+    types.gates.insert(lo("c").unwrap(), NumType::F64);
+    let (dis, with) = compile(&stripped, &cm, &types).unwrap();
+    assert_eq!(with.gates, 2);
+    // `f` keeps its result, `y` and `n`; `g` loses `z` and its result.
+    assert_eq!(with.dropped.len(), 2, "{:?}", with.dropped);
+    let f = dis.split("fn #").find(|f| f.split_whitespace().nth(1) == Some("f")).unwrap();
+    assert!(f.contains("ToF64") && f.contains("ToI32") && !f.contains("Call"), "{f}");
+    // A gate called with another number of arguments is a call.
+    let (_, stripped, mut types, cm) = trees("function a(x: number) { return +x; } function f(v: number): f64 { const y: f64 = a(v, 1); return y; } print(f(1));");
+    types.gates.insert(stripped.body.iter().find_map(|i| match i {
+        ModuleItem::Stmt(Stmt::Decl(Decl::Fn(f))) if f.ident.sym == "a" => Some(f.function.span.lo),
+        _ => None,
+    }).unwrap(), NumType::F64);
+    let (_, used) = compile(&stripped, &cm, &types).unwrap();
+    assert_eq!((used.gates, used.dropped.len()), (1, 2));
+}
+
+/// What a module leaves uncaught (its last statement throws its results as a string).
+fn run(tree: &Module, cm: &Lrc<SourceMap>, types: &TypeTable) -> String {
+    let (m, _) = tsundere_compiler::compile_tree(tree, cm, &globals(), &HashMap::new(), types).unwrap_or_else(|e| panic!("{e}"));
+    let mut vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
+    vm.run_module(m).unwrap_err()
+}
+
+/// The typed bytecode of a tree gives what its untyped bytecode gives: the gates are the SDK's
+/// functions, which convert what is not a number (`+x`, `x | 0`), and so do the instructions.
+#[test]
+fn a_typed_tree_runs_as_its_untyped_text() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "function f64(x: number): number { return +x; }
+               function i32(x: number): number { return x | 0; }
+               function mandel(size: i32, maxIter: i32): f64 {
+                 let total: f64 = 0;
+                 for (let py: i32 = 0; py < size; py++) {
+                   const y0: f64 = (py / size) * 2.0 - 1.0;
+                   for (let px: i32 = 0; px < size; px++) {
+                     const x0: f64 = (px / size) * 3.5 - 2.5;
+                     let x: f64 = 0.0;
+                     let y: f64 = 0.0;
+                     let i: i32 = 0;
+                     while (i < maxIter && x * x + y * y <= 4.0) {
+                       const xt: f64 = x * x - y * y + x0;
+                       y = 2.0 * x * y + y0;
+                       x = xt;
+                       i++;
+                     }
+                     total += i;
+                   }
+                 }
+                 return total;
+               }
+               function mix(n: i32, v: number): i32 {
+                 let s: i32 = i32(v);
+                 for (let i: i32 = 0; i < n; i++) s = i32(s * 31 + (i ^ (i >> 3))) & 0xffffff;
+                 return s;
+               }
+               function half(x: number): f64 { const h: f64 = f64(x) / 2; return h; }
+               const valued = { valueOf() { return 7; } };
+               const out = [mandel(40, 50), mix(1000, '12.7'), mix(10, valued), half('8'), half(null), half(true),
+                            half(undefined), half(-0), 1 / half(-0), half(valued), half(2147483647), mix(3, 4294967297)];
+               throw out.join(' ');";
+    let (_, stripped, mut types, cm) = trees(src);
+    for item in &stripped.body {
+        if let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(f))) = item {
+            match f.ident.sym.as_str() {
+                "f64" => _ = types.gates.insert(f.function.span.lo, NumType::F64),
+                "i32" => _ = types.gates.insert(f.function.span.lo, NumType::I32),
+                _ => {}
+            }
+        }
+    }
+    let (_, used) = tsundere_compiler::compile_tree(&stripped, &cm, &globals(), &HashMap::new(), &types).unwrap();
+    assert_eq!((used.kept, used.gates, used.dropped.len()), (entries(&types), 2, 0));
+    let typed = run(&stripped, &cm, &types);
+    assert_eq!(typed, run(&stripped, &cm, &TypeTable::default()));
+    // node's.
+    assert_eq!(typed, "24247 2634000 1510250 4 0 0.5 NaN 0 -Infinity 3.5 1073741823.5 29824");
+}
+
+/// The check: a module as a bundler parsed it, its imports and exports taken for what they bind,
+/// a typed import by its signature; every error of the rules is reported at its place, and an
+/// error of another kind is not.
+#[test]
+fn the_check_reports_what_the_rules_reject() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "import { mandel, other } from \"./m\";\n\
+               export function scale(x: f64): f64 { return x * 2; }\n\
+               export const bad: f64 = other(1);\n\
+               let ok: f64 = mandel(1.5) + scale(2);\n\
+               mandel(\"a\");\n\
+               const h = mandel;\n\
+               export default function twice(n: i32): i32 { return i32(n * 2); }\n\
+               let fine: i32 = twice(3);\n";
+    let (_, stripped, types, cm) = trees(src);
+    let mut imports = HashMap::new();
+    imports.insert("mandel".to_string(), Signature { params: vec![Some(NumType::F64)], result: Some(NumType::F64) });
+    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &imports);
+    assert_eq!(errors.len(), 3, "{errors:#?}");
+    assert!(errors[0].starts_with("/app.ts:3:25: `bad` is f64, but this value is dynamic"), "{errors:#?}");
+    assert!(errors[1].starts_with("/app.ts:5:8: argument 1 of `mandel` is f64"), "{errors:#?}");
+    assert!(errors[2].starts_with("/app.ts:6:11: `mandel` has typed parameters or a typed result"), "{errors:#?}");
+    // Without the import's signature, its result is dynamic.
+    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new());
+    assert!(errors.iter().any(|e| e.starts_with("/app.ts:4:15: `ok` is f64, but this value is dynamic")), "{errors:#?}");
+    // A module that keeps the rules has no errors; one the compiler cannot compile for another
+    // reason reports none of that.
+    for src in ["export function f(a: i32): f64 { return a / 2; }\nlet x: f64 = f(3);\n", "label: { break label; }\nexport class A { static { this.x = 1; } }\n"] {
+        let (_, stripped, types, cm) = trees(src);
+        assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new()), Vec::<String>::new(), "{src}");
+    }
+    let (_, stripped, types, cm) = trees("function dec(c) { return c; }\n@dec class A {}\nlet x: f64 = o;\n");
+    assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new()), Vec::<String>::new());
+}
+
+/// What a bundler does with struct classes before it links (chisel's `structs.rs`, for one
+/// module): a class that implements `Struct` goes to the table with its fields' types, a binding or
+/// a result declared with it (or with an alias of a union that has it) to the predictions; the
+/// annotations and the `implements` go off the tree.
+fn strip_structs(tree: &mut Module, types: &mut TypeTable) {
+    use std::collections::HashSet;
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Find(Vec<(String, swc_common::BytePos, Vec<(String, Option<NumType>)>)>, HashMap<String, Vec<String>>);
+    impl Visit for Find {
+        fn visit_class_decl(&mut self, d: &ClassDecl) {
+            if d.class.implements.iter().any(|i| matches!(&*i.expr, Expr::Ident(id) if id.sym == "Struct")) {
+                let fields = d.class.body.iter().filter_map(|m| match m {
+                    ClassMember::ClassProp(p) if !p.is_static => match &p.key {
+                        PropName::Ident(n) => Some((n.sym.to_string(), p.type_ann.as_deref().and_then(num))),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                self.0.push((d.ident.sym.to_string(), d.class.span.lo, fields.collect()));
+            }
+        }
+        fn visit_ts_type_alias_decl(&mut self, a: &TsTypeAliasDecl) {
+            let mut names = Vec::new();
+            if let TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) = &*a.type_ann {
+                for t in &u.types {
+                    if let TsType::TsTypeRef(r) = &**t
+                        && let TsEntityName::Ident(id) = &r.type_name
+                    {
+                        names.push(id.sym.to_string());
+                    }
+                }
+            }
+            self.1.insert(a.id.sym.to_string(), names);
+        }
+    }
+    let mut f = Find(Vec::new(), HashMap::new());
+    tree.visit_with(&mut f);
+    let class_of = |t: &TsTypeAnn| -> Option<swc_common::BytePos> {
+        let TsType::TsTypeRef(r) = &*t.type_ann else { return None };
+        let TsEntityName::Ident(id) = &r.type_name else { return None };
+        let names: HashSet<String> = match f.1.get(id.sym.as_str()) {
+            Some(members) => members.iter().cloned().collect(),
+            None => [id.sym.to_string()].into(),
+        };
+        let found: Vec<_> = f.0.iter().filter(|(n, _, _)| names.contains(n)).collect();
+        (found.len() == 1).then(|| found[0].1)
+    };
+    struct Strip<'a, F: Fn(&TsTypeAnn) -> Option<swc_common::BytePos>>(&'a mut TypeTable, F);
+    impl<F: Fn(&TsTypeAnn) -> Option<swc_common::BytePos>> VisitMut for Strip<'_, F> {
+        fn visit_mut_binding_ident(&mut self, b: &mut BindingIdent) {
+            if let Some(c) = b.type_ann.take().as_deref().and_then(&self.1) {
+                self.0.predictions.insert(b.id.span.lo, c);
+            }
+        }
+        fn visit_mut_function(&mut self, f: &mut Function) {
+            if let Some(c) = f.return_type.take().as_deref().and_then(&self.1) {
+                self.0.result_predictions.insert(f.span.lo, c);
+            }
+            f.visit_mut_children_with(self);
+        }
+        fn visit_mut_class(&mut self, c: &mut Class) {
+            c.implements.clear();
+            for m in &mut c.body {
+                if let ClassMember::ClassProp(p) = m {
+                    p.type_ann = None;
+                }
+            }
+            c.visit_mut_children_with(self);
+        }
+    }
+    for (_, at, fields) in &f.0 {
+        types.structs.insert(*at, fields.clone());
+    }
+    tree.visit_mut_with(&mut Strip(types, class_of));
+}
+
+/// The SDK's style of vector math, a struct class with its helper and a union alias.
+const VECTORS: &str = "type Vec3Like = Vec3 | readonly [number, number, number] | number[];
+     const cx = (v: any): number => v.x ?? v[0];
+     const cy = (v: any): number => v.y ?? v[1];
+     class Vec3 implements Struct {
+       x: f64;
+       y: f64;
+       n: i32;
+       constructor(x = 0, y = 0) { this.x = x; this.y = y; }
+       add(v: Vec3Like): Vec3 { return new Vec3(this.x + cx(v), this.y + cy(v)); }
+       dot(v: Vec3Like): number { return this.x * cx(v) + this.y * cy(v); }
+       grow(v: Vec3, k: number): Vec3 { this.x += v.x * 2; this.n |= 3; this.y = k; return this; }
+     }
+     function len(v: Vec3): number { return Math.sqrt(v.dot(v)); }
+     const a = new Vec3(1, 2), b = new Vec3(3, 4);
+     const c = a.add(b).add([1, 1]);
+     const odd: any = { x: '5', y: 1, n: 2.5 };
+     const out = [c.x, c.y, a.dot(b), a.dot([2, 2]), len(c), a.add(odd).x, Vec3.prototype.dot.call(odd, b), a.grow(b, 7).x, a.n, a.y];
+     try { (a as any).w = 1; out.push('added'); } catch (e) { out.push(e instanceof TypeError); }
+     (a as any).x = '9';
+     out.push(a.x, typeof a.x);
+     throw out.join(' ');";
+
+/// A struct table compiles as the annotations it was: the same instructions, every struct and
+/// prediction taken, guarded reads and writes made.
+#[test]
+fn a_struct_table_is_its_annotations() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cm: Lrc<SourceMap> = Default::default();
+    let annotated = tsundere_compiler::parse(&cm, VECTORS, "/app.ts").unwrap_or_else(|e| panic!("{e}"));
+    let mut stripped = annotated.clone();
+    let mut types = TypeTable::default();
+    strip_structs(&mut stripped, &mut types);
+    assert_eq!((types.structs.len(), types.predictions.len(), types.result_predictions.len()), (1, 4, 2));
+    let (want, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap_or_else(|e| panic!("{e}"));
+    let (got, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got, want);
+    assert_eq!((used.structs, used.predictions, used.dropped.len()), (1, 6, 0), "{used:?}");
+    assert!(used.field_reads >= 8 && used.folded_reads >= 4 && used.field_writes >= 1, "{used:?}");
+    // Without the table the tree is the classes' ordinary code.
+    let (untyped, _) = compile(&stripped, &cm, &TypeTable::default()).unwrap();
+    assert!(!untyped.contains("GetFieldF") && got.contains("GetFieldF") && got.contains("SetFieldF") && got.contains("ClassClose"));
+}
+
+/// The struct tree runs as its untyped text but for what goes around TypeScript (a field given a
+/// string becomes a number, a property added is a TypeError); a struct the rules do not let be
+/// one is dropped, never an error.
+#[test]
+fn a_struct_tree_runs_as_its_untyped_text() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cm: Lrc<SourceMap> = Default::default();
+    let mut tree = tsundere_compiler::parse(&cm, VECTORS, "/app.ts").unwrap_or_else(|e| panic!("{e}"));
+    let mut types = TypeTable::default();
+    strip_structs(&mut tree, &mut types);
+    let typed = run(&tree, &cm, &types);
+    let untyped = run(&tree, &cm, &TypeTable::default());
+    // node's, for the untyped text; the struct's last three differ by design.
+    assert_eq!(untyped, "5 7 11 6 8.602325267042627 15 19 7 3 7 added 9 string");
+    assert_eq!(typed, "5 7 11 6 8.602325267042627 15 19 7 3 7 true 9 number");
+    // A field the table types as neither: the class stays ordinary.
+    let at = *types.structs.keys().next().unwrap();
+    types.structs.get_mut(&at).unwrap()[2].1 = None;
+    let (m, used) = tsundere_compiler::compile_tree(&tree, &cm, &globals(), &HashMap::new(), &types).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((used.structs, used.dropped.len()), (0, 1), "{used:?}");
+    assert!(used.dropped[0].1.contains("the field `n` of a struct class is declared f64 or i32"), "{:?}", used.dropped);
+    let mut vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
+    assert_eq!(vm.run_module(m).unwrap_err(), untyped);
+}
+
+/// What a bundler makes of `f64[]` / `i32[]` and of a typed array's class on a binding or a
+/// result: a hint of the table (`TypeTable::hints`, `result_hints`), the annotation stripped.
+struct StripHints(TypeTable);
+
+fn hint(t: &TsTypeAnn) -> Option<tsundere_compiler::Hint> {
+    match &*t.type_ann {
+        TsType::TsArrayType(a) => {
+            let TsType::TsTypeRef(r) = &*a.elem_type else { return None };
+            let TsEntityName::Ident(id) = &r.type_name else { return None };
+            match id.sym.as_str() {
+                "f64" => Some(tsundere_compiler::Hint::DenseArray(NumType::F64)),
+                "i32" => Some(tsundere_compiler::Hint::DenseArray(NumType::I32)),
+                _ => None,
+            }
+        }
+        TsType::TsTypeRef(r) => {
+            let TsEntityName::Ident(id) = &r.type_name else { return None };
+            tsundere_compiler::TypedArray::of_name(id.sym.as_str()).map(tsundere_compiler::Hint::TypedArray)
+        }
+        _ => None,
+    }
+}
+
+impl VisitMut for StripHints {
+    fn visit_mut_binding_ident(&mut self, b: &mut BindingIdent) {
+        let Some(t) = b.type_ann.take() else { return };
+        if let Some(n) = num(&t) {
+            self.0.bindings.insert(b.id.span.lo, n);
+        } else if let Some(h) = hint(&t) {
+            self.0.hints.insert(b.id.span.lo, h);
+        }
+    }
+    fn visit_mut_function(&mut self, f: &mut Function) {
+        if let Some(t) = f.return_type.take() {
+            if let Some(n) = num(&t) {
+                self.0.results.insert(f.span.lo, n);
+            } else if let Some(h) = hint(&t) {
+                self.0.result_hints.insert(f.span.lo, h);
+            }
+        }
+        f.visit_mut_children_with(self);
+    }
+}
+
+const DENSE: &str = "function sum(a: f64[], n: i32): f64 {
+  let s: f64 = 0;
+  for (let i: i32 = 0; i < n; i++) s = s + f64(a[i] * 2);
+  return s;
+}
+function grey(p: Uint8ClampedArray, n: i32): void {
+  for (let i: i32 = 0; i < n; i++) p[i] = p[i] * 0.5;
+}
+function make(n: number): f64[] { return new Array(n); }
+const a: f64[] = [1, 2, 3];
+const z = make(2);
+const raw: any = ['4', 5];
+const b: i32[] = raw;
+const img = new Uint8ClampedArray([200, 101, 7]);
+grey(img, 3);
+throw [sum(a, 3), sum([1, 2] as any, 2), JSON.stringify(z), JSON.stringify(b), Array.from(img).join()].join(' ');
+";
+
+/// A dense array's or a typed array's hint from the table compiles as the annotation it was:
+/// the same instructions (guarded element reads and writes, the stores that convert), each entry
+/// taken; without the table the tree is ordinary code.
+#[test]
+fn a_dense_hint_is_an_annotation() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cm: Lrc<SourceMap> = Default::default();
+    let annotated = tsundere_compiler::parse(&cm, DENSE, "/app.ts").unwrap_or_else(|e| panic!("{e}"));
+    let mut stripped = annotated.clone();
+    let mut strip = StripHints(TypeTable::default());
+    stripped.visit_mut_with(&mut strip);
+    let types = strip.0;
+    assert_eq!((types.hints.len(), types.result_hints.len()), (4, 1));
+    let (want, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap_or_else(|e| panic!("{e}"));
+    let (got, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got, want);
+    assert_eq!((used.hints, used.dense_stores, used.dropped.len()), (5, 3, 0), "{used:?}");
+    assert!(used.element_reads >= 2 && used.element_writes >= 1, "{used:?}");
+    for op in ["GetElemF", "GetTypedF", "SetTypedF", "ToDense"] {
+        assert!(got.contains(op), "{op}");
+    }
+    let typed = run(&stripped, &cm, &types);
+    let untyped = run(&stripped, &cm, &TypeTable::default());
+    // node's, for the untyped text; the dense arrays' differ by design (zeros, numbers).
+    assert_eq!(untyped, "12 6 [null,null] [\"4\",5] 100,50,4");
+    assert_eq!(typed, "12 6 [0,0] [4,5] 100,50,4");
+}

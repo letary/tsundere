@@ -1,0 +1,23 @@
+5 a.valueOf b.valueOf
+2 a.valueOf
+A a.toString
+6 1 -2 2 2 a.valueOf b.valueOf a.valueOf a.valueOf a.valueOf a.valueOf
+true a.valueOf b.valueOf
+false a.valueOf b.valueOf
+true b.valueOf a.valueOf
+6 -3 4 a.valueOf a.valueOf a.valueOf
+by key a.toString
+A-B a.toString b.toString
+A 
+3 a.toString a.valueOf b.valueOf
+14 71 valueOf -> object valueOf -> object
+5 toString -> object
+TypeError Cannot convert object to primitive value
+TypeError Cannot convert object to primitive value
+RangeError no value
+RangeError no value
+str! NaN
+3.5 $2.5 5 own 1 true
+A,B a.toString b.toString
+bump:1:bump:2
+5 n.valueOf

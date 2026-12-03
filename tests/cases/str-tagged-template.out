@@ -1,0 +1,11 @@
+[["plain"],["plain"],[]]
+[["x","y","z"],["x","y","z"],[1,"two"]]
+[["","",""],["","",""],[1,"two"]]
+[["line\nbreak A  "," tab\t"],["line\\nbreak \\u0041 \\ "," tab\\t"],[2]]
+[[""],[""],[]]
+true false 2 true 2
+obj:hello 42 obj:x1
+first+second
+a\nb1\t 11
+2,3 tag,first,second
+true

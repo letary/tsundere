@@ -1,0 +1,19 @@
+1 missing:zzz 2 missing:0 false
+10 12 14 true true false true
+true true 1,b,c
+get a self; get zzz self; get b self; get 0 self; get Symbol(Symbol.iterator) self; set c=5; set d=6; set 1=7; has a; has ghost; has nope; has 1; delete a; delete d
+1 2 2 true true undefined {"twice":null,"y":2} twice,y
+4 4 2,4,6,8 1234 2
+function object 3 103 applied 2:7 applied 2:107 3,6
+true
+13 n 1 count:0->1 count:1->2 count:2->3 count:3->13 name:undefined->n
+true
+true
+true hello proxy true
+{"x":1,"y":2,"z":3} xy 2 x,1|y,2
+20
+true
+true
+true
+7 8 str 14 8 true str
+6 10

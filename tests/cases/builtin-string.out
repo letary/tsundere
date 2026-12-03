@@ -1,0 +1,28 @@
+function function function true undefined
+72 111 NaN NaN 72 101
+72 101 72 NaN 72 101
+233 26085 55357 56832 4
+NaN 0 65535 255
+2 3 0 -1 -1 0
+3 -1 3 5 0 4
+2 -1 2 2 3
+0 0 1 0 0 -1
+1 4 2 -1 1
+0 1 -1 2
+Hello ello el llo ll ll Hello
+true true true Hello true
+el He true el H He
+Hello true Hello 本語 2 55357
+é 1 abc true
+HELLO ABC XYZ 123 !? true ABC
+STRASSE Ÿ Μ ÀÉÎÕÜ Ǆ
+ΑΒΓ FI 𐐀 ʼN 日本
+2 55296 2
+MIXED CASE 8 77
+a,bb,ccc 3 ABBCCC
+object 1 [OBJECT OBJECT] 91
+0 TypeError String.prototype.slice called on null or undefined
+1 TypeError String.prototype.charCodeAt called on null or undefined
+2 TypeError String.prototype.indexOf called on null or undefined
+3 TypeError String.prototype.toUpperCase called on null or undefined
+2 1 3 b b

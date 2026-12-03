@@ -1,0 +1,26 @@
+object function true
+1:false 2:false 3:false end:true undefined:true
+1,2,3,4 6
+5050 10 11 12,13,14
+default made body
+ready:false got a:false got b:false stopped:true undefined:true
+1:false caught boom:false after:false undefined:true cleanup
+1:false early:true undefined:true cleanup
+unstarted:true undefined:true 1
+before start undefined:true
+true undefined:true
+work:false in finally:false r:true undefined:true finally done
+from finally:true
+x=initial
+0 1 1 2 3 5 8 13 21 34
+a1,a2,a3,b1,b2,b3
+12345
+0,1,1,2,3,5,8 hé 2
+1,2,a,b,0,1 bye:true outer finally
+312 624 0123
+10,11,12
+2,7,8
+true:false
+true
+true
+true 0

@@ -1,0 +1,835 @@
+//! Expressions into registers: names, literals, operators, function, object and array literals,
+//! member reads and calls. Conditions and comparisons are in `cond`, assignments and updates in
+//! `assign`, operators on typed operands in `typed`.
+//!
+//! Rules that keep the generated code correct (every code generator keeps them, not only this
+//! module's):
+//!
+//! - `expr_to(e, dst)` writes `dst` only as its last instruction, so `x = f(x)` and `x = x + 1`
+//!   need no copy. Forms that must write early (`&&`, `||`, `?:`) go through a temporary when
+//!   `dst` is a named local.
+//! - A sub-expression never uses the parent's `dst` as scratch.
+//! - A call window is allocated at the top of the temporaries: everything above it is dead, which
+//!   is what the frame protocol in `interp.rs` relies on. A call window is
+//!   `callee, link, link, this, args...`.
+//! - A local read before something evaluated later is copied first when that later part assigns
+//!   to it: a left operand (`operand`), the object of a member (`stable`).
+//! - A local is read only after its declaration has run (`scope`, "The temporal dead zone"):
+//!   every read of a name goes through `expr_to` / `expr_any` / `operand` / `stable`, which
+//!   compile a read in the dead zone to a throw.
+//!
+//! A new expression kind is handled in these places; the ones marked "safe" do something
+//! conservative with a kind they do not know, the others must be extended before the kind is
+//! accepted:
+//!
+//! - `expr_to` (and `discard`, `cond` for the forms they compile themselves): the code. Safe: an
+//!   unknown kind is "expression is not supported yet".
+//! - `typed::ety`, its static type. Safe: unknown is dynamic, which no typed place accepts
+//!   without a gate.
+//! - `assigns_to` here, whether it can assign a local. Safe: unknown is "yes".
+//! - `strings::inert`, whether it can run code that changes an earlier read. Safe: unknown is
+//!   "no".
+//! - `counter::Writes`, the writes the loop-counter proof sees. Safe for a new assignment target
+//!   form (it writes every name), not for a new node that assigns a binding without being an
+//!   `AssignExpr` / `UpdateExpr`: that node must be added there, or an `i32` counter step can
+//!   overflow unchecked.
+//! - `unparen`, for a new wrapper that only carries types (`TsInstantiation`, ...). Safe: an
+//!   unknown wrapper is not supported.
+
+use tsundere_core::Value;
+use tsundere_core::build::intern;
+use tsundere_core::opcode::{Op, enc_abc, enc_abx};
+use swc_common::{Span, Spanned};
+use swc_ecma_ast::*;
+
+use super::operators::assigns_to_more;
+use super::params::NO_ARGUMENTS;
+use super::scope::Resolved;
+use super::spread::has_spread;
+use super::strings::literal_key;
+use super::typed::{ETy, Ty};
+use super::{Compiler, Patch, R};
+
+pub(super) fn unparen(mut e: &Expr) -> &Expr {
+    loop {
+        e = match e {
+            Expr::Paren(p) => &p.expr,
+            Expr::TsAs(t) => &t.expr,
+            Expr::TsNonNull(t) => &t.expr,
+            Expr::TsTypeAssertion(t) => &t.expr,
+            Expr::TsConstAssertion(t) => &t.expr,
+            Expr::TsSatisfies(t) => &t.expr,
+            _ => return e,
+        }
+    }
+}
+
+/// The fewest elements of an array literal of constants that is made from a template
+/// (`NewArrK`). Measured (x64, a literal made 2 million times in a loop): a template makes one of
+/// 2 elements in 31 ns against 32 element by element, of 4 in 31 against 34, of 32 in 43 against
+/// 74; of one in the same time, so a literal of one element stays as it is.
+const TEMPLATE_MIN: usize = 2;
+
+pub(super) fn const_num(e: &Expr) -> Option<f64> {
+    match unparen(e) {
+        Expr::Lit(Lit::Num(n)) => Some(n.value),
+        Expr::Unary(u) if u.op == UnaryOp::Minus => const_num(&u.arg).map(|v| -v),
+        Expr::Unary(u) if u.op == UnaryOp::Plus => const_num(&u.arg),
+        _ => None,
+    }
+}
+
+/// Whether `e` is a boolean that `cond` decides with jumps of its own: a comparison, `!`, and
+/// `&&` / `||` of them.
+fn bool_valued(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Unary(u) => u.op == UnaryOp::Bang,
+        Expr::Bin(b) => match b.op {
+            BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::EqEqEq
+            | BinaryOp::NotEqEq
+            | BinaryOp::EqEq
+            | BinaryOp::NotEq => true,
+            BinaryOp::LogicalAnd | BinaryOp::LogicalOr => bool_valued(&b.left) && bool_valued(&b.right),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether evaluating `e` can assign the local `name`. Unknown forms count as "yes".
+pub(super) fn assigns_to(e: &Expr, name: &str) -> bool {
+    match unparen(e) {
+        Expr::Lit(_) | Expr::Ident(_) | Expr::Arrow(_) | Expr::Fn(_) | Expr::This(_) | Expr::PrivateName(_) => false,
+        Expr::Bin(b) => assigns_to(&b.left, name) || assigns_to(&b.right, name),
+        Expr::Unary(u) => assigns_to(&u.arg, name),
+        Expr::Tpl(t) => t.exprs.iter().any(|e| assigns_to(e, name)),
+        Expr::Cond(c) => assigns_to(&c.test, name) || assigns_to(&c.cons, name) || assigns_to(&c.alt, name),
+        Expr::Update(u) => match unparen(&u.arg) {
+            Expr::Ident(id) => id.sym.as_str() == name,
+            other => assigns_to(other, name),
+        },
+        Expr::Assign(a) => {
+            let target = match &a.left {
+                AssignTarget::Simple(SimpleAssignTarget::Ident(id)) => id.id.sym.as_str() == name,
+                AssignTarget::Simple(SimpleAssignTarget::Member(m)) => member_assigns(m, name),
+                _ => true,
+            };
+            target || assigns_to(&a.right, name)
+        }
+        Expr::Call(c) => {
+            let callee = match &c.callee {
+                Callee::Expr(e) => assigns_to(e, name),
+                _ => true,
+            };
+            callee || c.args.iter().any(|a| assigns_to(&a.expr, name))
+        }
+        Expr::Member(m) => member_assigns(m, name),
+        Expr::Array(a) => a.elems.iter().flatten().any(|el| assigns_to(&el.expr, name)),
+        inner @ (Expr::Seq(_) | Expr::OptChain(_)) => assigns_to_more(inner, name).unwrap(),
+        Expr::Object(o) => o.props.iter().any(|p| match p {
+            PropOrSpread::Prop(p) => match &**p {
+                Prop::KeyValue(kv) => assigns_to(&kv.value, name),
+                Prop::Shorthand(_) => false,
+                _ => true,
+            },
+            PropOrSpread::Spread(_) => true,
+        }),
+        _ => true,
+    }
+}
+
+fn member_assigns(m: &MemberExpr, name: &str) -> bool {
+    assigns_to(&m.obj, name)
+        || match &m.prop {
+            MemberProp::Computed(c) => assigns_to(&c.expr, name),
+            _ => false,
+        }
+}
+
+impl Compiler {
+    /// Evaluates for effect only. The operators that choose what runs (`a && b()`, `a || b()`,
+    /// `a ?? b()`, `a ? b() : c()`, `a?.b()`, a comma's parts: a minifier's statements) are
+    /// control flow here, with no value made, and each part they run is a statement's (its
+    /// position); `!` and `void` evaluate their operand; a constant is nothing.
+    pub(super) fn discard(&mut self, e: &Expr) -> R<()> {
+        // A value dropped is no part of a converting tree (`convert`).
+        if self.conv_view {
+            self.conv_view = false;
+            let r = self.discard(e);
+            self.conv_view = true;
+            return r;
+        }
+        match unparen(e) {
+            Expr::Update(u) => self.update(u, None),
+            Expr::Assign(a) => self.assign(a, None),
+            Expr::Call(c) => self.call(c, None),
+            Expr::Bin(b) if matches!(b.op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::NullishCoalescing) && self.const_truthy(&b.right).is_some() => {
+                self.discard(&b.left)
+            }
+            Expr::Bin(b) if matches!(b.op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr) => {
+                let skip = self.cond(&b.left, b.op == BinaryOp::LogicalOr)?;
+                self.position(b.right.span().lo);
+                self.discard(&b.right)?;
+                let here = self.here();
+                self.patch_all(skip, here)
+            }
+            Expr::Bin(b) if b.op == BinaryOp::NullishCoalescing => {
+                let m = self.mark();
+                let l = self.expr_any(&b.left)?;
+                let pos = self.emit(enc_abc(Op::JmpNotNil, l as u32, 0, 0));
+                self.emit(0);
+                self.release(m);
+                self.position(b.right.span().lo);
+                self.discard(&b.right)?;
+                let here = self.here();
+                self.patch(Patch::Aux(pos), here)
+            }
+            Expr::Cond(c) => {
+                // A branch that is a constant does nothing: `a ? b() : 0` is `a && b()`.
+                let (cons, alt) = (self.const_truthy(&c.cons).is_none(), self.const_truthy(&c.alt).is_none());
+                let jf = self.cond(&c.test, !cons)?;
+                if cons {
+                    self.position(c.cons.span().lo);
+                    self.discard(&c.cons)?;
+                }
+                if cons && alt {
+                    let j = self.jmp();
+                    let here = self.here();
+                    self.patch_all(jf, here)?;
+                    self.position(c.alt.span().lo);
+                    self.discard(&c.alt)?;
+                    let here = self.here();
+                    self.patch(j, here)
+                } else {
+                    if alt {
+                        self.position(c.alt.span().lo);
+                        self.discard(&c.alt)?;
+                    }
+                    let here = self.here();
+                    self.patch_all(jf, here)
+                }
+            }
+            Expr::Seq(s) => s.exprs.iter().try_for_each(|e| {
+                self.position(e.span().lo);
+                self.discard(e)
+            }),
+            Expr::OptChain(o) => self.opt_chain_discard(o),
+            // ToBoolean runs no code.
+            Expr::Unary(u) if matches!(u.op, UnaryOp::Bang | UnaryOp::Void) => self.discard(&u.arg),
+            e if self.const_truthy(e).is_some() => Ok(()),
+            other => {
+                let m = self.mark();
+                let t = self.alloc(1, other.span())?;
+                self.expr_to(other, t)?;
+                self.release(m);
+                Ok(())
+            }
+        }
+    }
+
+    /// The register that holds the value: the local itself for a local (and `this`), a fresh
+    /// temporary otherwise (the caller releases it with its mark).
+    pub(super) fn expr_any(&mut self, e: &Expr) -> R<usize> {
+        let e = unparen(e);
+        if let Expr::Ident(id) = e {
+            self.check_use(id.sym.as_str(), id.span)?;
+            if let Some(Resolved::Reg(r)) = self.resolve(id.sym.as_str())
+                && !self.in_tdz(id.sym.as_str())
+            {
+                return Ok(r);
+            }
+        }
+        // `this` in its own function's register, once nothing can find it unbound.
+        if let Expr::This(_) = e
+            && !self.this_may_be_unbound()
+            && let Some(Resolved::Reg(r)) = self.resolve("this")
+        {
+            return Ok(r);
+        }
+        let t = self.alloc(1, e.span())?;
+        self.expr_to(e, t)?;
+        Ok(t)
+    }
+
+    /// A left operand: copied when the right operand may assign it.
+    pub(super) fn operand(&mut self, l: &Expr, r: &Expr) -> R<usize> {
+        self.stable(l, &[r])
+    }
+
+    /// `e` in a register that keeps its value while `later` is evaluated: a local one of them
+    /// assigns is copied to a temporary.
+    pub(super) fn stable(&mut self, e: &Expr, later: &[&Expr]) -> R<usize> {
+        if let Expr::Ident(id) = unparen(e)
+            && let Some(Resolved::Reg(r)) = self.resolve(id.sym.as_str())
+            && !self.in_tdz(id.sym.as_str())
+            && later.iter().any(|x| assigns_to(x, id.sym.as_str()))
+        {
+            self.check_use(id.sym.as_str(), id.span)?;
+            let t = self.alloc(1, e.span())?;
+            self.mov(t, r);
+            return Ok(t);
+        }
+        self.expr_any(e)
+    }
+
+    /// The primitive `e` is, when evaluating it does nothing and its value is known: `true`,
+    /// `false`, `null`, `undefined` that no binding shadows, and a minifier's spellings of them
+    /// (`!0`, `!1`, `void 0`: `!` and `void` of such an expression or of a number or string
+    /// literal).
+    pub(super) fn const_prim(&self, e: &Expr) -> Option<Value> {
+        match unparen(e) {
+            Expr::Lit(Lit::Bool(b)) => Some(Value::bool(b.value)),
+            Expr::Lit(Lit::Null(_)) => Some(Value::NULL),
+            Expr::Ident(id) if id.sym.as_str() == "undefined" && self.find("undefined").is_none() => Some(Value::UNDEFINED),
+            Expr::Unary(u) if u.op == UnaryOp::Void => self.const_truthy(&u.arg).map(|_| Value::UNDEFINED),
+            Expr::Unary(u) if u.op == UnaryOp::Bang => self.const_truthy(&u.arg).map(|t| Value::bool(!t)),
+            _ => None,
+        }
+    }
+
+    /// The truthiness of an expression `const_prim` knows, or of a number or string literal:
+    /// evaluating any of them does nothing.
+    pub(super) fn const_truthy(&self, e: &Expr) -> Option<bool> {
+        match unparen(e) {
+            Expr::Lit(Lit::Num(n)) => Some(n.value != 0.0 && !n.value.is_nan()),
+            Expr::Lit(Lit::Str(s)) => Some(s.value.to_ill_formed_utf16().next().is_some()),
+            e => self.const_prim(e).map(|v| v == Value::TRUE),
+        }
+    }
+
+    /// `R[dst] = ` the primitive `v` (`LoadPrim`).
+    pub(super) fn load_prim(&mut self, dst: usize, v: Value) {
+        let n = (0..4).find(|n| Value::prim(*n) == v).expect("a primitive");
+        self.emit(enc_abc(Op::LoadPrim, dst as u32, n, 0));
+    }
+
+    pub(super) fn expr_to(&mut self, e: &Expr, dst: usize) -> R<()> {
+        let e = unparen(e);
+        // A converting tree (`convert`) is its typed operations and its reads: anything else in it
+        // (a call's arguments, a comparison, an assignment) is compiled as it always is.
+        if self.conv_view && !self.keeps_conv(e) {
+            self.conv_view = false;
+            let r = self.expr_to(e, dst);
+            self.conv_view = true;
+            return r;
+        }
+        // `true`, `null`, `undefined`, `!0`, `void 0`.
+        if let Some(v) = self.const_prim(e) {
+            self.load_prim(dst, v);
+            return Ok(());
+        }
+        // A struct's field (`structs`): in a region's typed code a guarded read; a typed tree of
+        // them, a region; in a converting tree, a converting read.
+        if self.spec.is_some() {
+            if let Some(g) = self.guard_of(e) {
+                return self.guard_read(g, dst);
+            }
+            if let Some(g) = self.elem_of(e) {
+                return self.elem_read(g, dst);
+            }
+        } else if self.conv_view {
+            if self.conv_expr(e, dst)? {
+                return Ok(());
+            }
+        } else if let Some(t) = self.region_ty(e).filter(|_| self.region_worth(e)) {
+            return self.region(e, dst, Ty::Dyn, t);
+        } else {
+            self.note_lone_read(e);
+        }
+        match e {
+            Expr::Lit(Lit::Num(n)) => self.load_num(dst, n.value)?,
+            Expr::Lit(Lit::Str(st)) => self.string_lit(st, dst)?,
+            Expr::Lit(Lit::Regex(re)) => self.regex_lit(re, dst)?,
+            Expr::Tpl(t) => self.template(t, dst)?,
+            Expr::Ident(id) => {
+                let name = id.sym.as_str();
+                self.check_use(name, id.span)?;
+                match self.resolve(name) {
+                    // Unreachable after the throw; `dst` still gets a value.
+                    Some(_) if self.in_tdz(name) => {
+                        self.throw_tdz(name, id.span)?;
+                        self.emit(enc_abc(Op::LoadPrim, dst as u32, 0, 0));
+                    }
+                    Some(loc) => self.load_var(dst, loc)?,
+                    None if name == "arguments" => return Err(self.err(id.span, NO_ARGUMENTS)),
+                    // No binding in the module or the realm: the global object's property when
+                    // this runs (a host's global, one a program put on `globalThis`), a
+                    // ReferenceError if it has none.
+                    None => {
+                        self.emit(enc_abc(Op::GetGlobal, dst as u32, 0, 0));
+                        self.emit(intern(name));
+                    }
+                }
+            }
+            Expr::Bin(b) => match b.op {
+                BinaryOp::LogicalAnd | BinaryOp::LogicalOr if bool_valued(&b.left) => {
+                    // The left side is a comparison: it decides with its own jumps, and its value
+                    // then is false (`&&`) or true (`||`), written first. Writes early: go
+                    // through a temporary when `dst` is a variable.
+                    let and = b.op == BinaryOp::LogicalAnd;
+                    let m = self.mark();
+                    let t = if self.is_local_reg(dst) { self.alloc(1, b.span)? } else { dst };
+                    self.load_prim(t, Value::bool(!and));
+                    let skip = self.cond(&b.left, !and)?;
+                    self.expr_to(&b.right, t)?;
+                    let here = self.here();
+                    self.patch_all(skip, here)?;
+                    self.mov(dst, t);
+                    self.release(m);
+                }
+                BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
+                    // Writes early: go through a temporary when `dst` is a variable.
+                    let m = self.mark();
+                    let t = if self.is_local_reg(dst) { self.alloc(1, b.span)? } else { dst };
+                    self.expr_to(&b.left, t)?;
+                    let op = if b.op == BinaryOp::LogicalAnd { Op::JmpIfNot } else { Op::JmpIf };
+                    let pos = self.emit(enc_abc(op, t as u32, 0, 0));
+                    self.emit(0);
+                    self.expr_to(&b.right, t)?;
+                    let here = self.here();
+                    self.patch(Patch::Aux(pos), here)?;
+                    self.mov(dst, t);
+                    self.release(m);
+                }
+                BinaryOp::NullishCoalescing => self.nullish(b, dst)?,
+                BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::EqEqEq
+                | BinaryOp::NotEqEq
+                | BinaryOp::EqEq
+                | BinaryOp::NotEq => self.bool_value(e, dst)?,
+                BinaryOp::InstanceOf => {
+                    let m = self.mark();
+                    let l = self.operand(&b.left, &b.right)?;
+                    let r = self.expr_any(&b.right)?;
+                    self.emit(enc_abc(Op::InstanceOf, dst as u32, l as u32, r as u32));
+                    self.release(m);
+                }
+                BinaryOp::In => self.in_op(b, dst)?,
+                _ if !self.index_arith && matches!(self.ety(e), ETy::F64 | ETy::I32) => self.typed_bin(b, dst)?,
+                _ => {
+                    let m = self.mark();
+                    // `k * x` is `x * k` for numbers: use the constant form.
+                    let (left, right) = if b.op == BinaryOp::Mul && const_num(&b.left).is_some() && const_num(&b.right).is_none() {
+                        (&b.right, &b.left)
+                    } else {
+                        (&b.left, &b.right)
+                    };
+                    let l = self.operand(left, right)?;
+                    self.binary(b.op, l, right, dst, b.span)?;
+                    self.release(m);
+                }
+            },
+            Expr::Unary(u) => match u.op {
+                UnaryOp::Minus => {
+                    if let Some(n) = const_num(e) {
+                        self.load_num(dst, n)?;
+                    } else {
+                        let m = self.mark();
+                        let mut r = self.expr_any(&u.arg)?;
+                        // `-x` of an int32 can be -0 or 2^31: an i32 is negated as a double, so
+                        // the result is always one (the type is f64).
+                        if self.ety(&u.arg) == ETy::I32 {
+                            let t = self.alloc(1, u.span)?;
+                            self.emit(enc_abc(Op::WToF, t as u32, r as u32, 0));
+                            r = t;
+                        }
+                        self.emit(enc_abc(Op::Neg, dst as u32, r as u32, 0));
+                        self.release(m);
+                    }
+                }
+                UnaryOp::Tilde => {
+                    let m = self.mark();
+                    let mut r = self.expr_any(&u.arg)?;
+                    // An f64 is converted as `~` converts it (ToInt32): the result is an i32; so is a
+                    // dynamic operand in a converting tree (`typed::bin_type`).
+                    if self.ety(&u.arg) == ETy::F64 || (self.conv_view && self.ety(&u.arg) == ETy::Dyn) {
+                        let t = self.alloc(1, u.span)?;
+                        self.emit(enc_abc(Op::ToI32, t as u32, r as u32, 0));
+                        r = t;
+                    }
+                    self.emit(enc_abc(Op::BitNot, dst as u32, r as u32, 0));
+                    self.release(m);
+                }
+                UnaryOp::Plus => {
+                    if let Some(n) = const_num(e) {
+                        self.load_num(dst, n)?;
+                    } else {
+                        let m = self.mark();
+                        let r = self.expr_any(&u.arg)?;
+                        self.emit(enc_abc(Op::ToNum, dst as u32, r as u32, 0));
+                        self.release(m);
+                    }
+                }
+                UnaryOp::TypeOf => self.type_of(&u.arg, dst)?,
+                UnaryOp::Bang => self.bool_value(e, dst)?,
+                UnaryOp::Delete => self.delete(u, dst)?,
+                UnaryOp::Void => self.void(u, dst)?,
+            },
+            // Typed branches: each converted to the type of the whole (`typed`).
+            Expr::Cond(c) if matches!(self.ety(e), ETy::F64 | ETy::I32) => {
+                let want = if self.ety(e) == ETy::F64 { Ty::F64 } else { Ty::I32 };
+                self.typed_cond(c, dst, want, "a branch of `?:`", &[])?;
+            }
+            Expr::Cond(c) => {
+                let m = self.mark();
+                let t = if self.is_local_reg(dst) { self.alloc(1, c.span)? } else { dst };
+                let jf = self.cond(&c.test, false)?;
+                self.expr_to(&c.cons, t)?;
+                let j = self.jmp();
+                let here = self.here();
+                self.patch_all(jf, here)?;
+                self.expr_to(&c.alt, t)?;
+                let here = self.here();
+                self.patch(j, here)?;
+                self.mov(dst, t);
+                self.release(m);
+            }
+            Expr::Update(u) => self.update(u, Some(dst))?,
+            Expr::Seq(s) => self.seq(s, dst)?,
+            Expr::OptChain(o) => self.opt_chain(o, dst)?,
+            Expr::Assign(a) => self.assign(a, Some(dst))?,
+            Expr::Call(c) => self.call(c, Some(dst))?,
+            Expr::New(n) => self.new_call(n, dst)?,
+            Expr::Arrow(a) => self.arrow_expr(a, dst, None)?,
+            Expr::Fn(f) => self.fn_expr(f, dst, None)?,
+            Expr::Class(c) => self.class_expr(c, dst, None)?,
+            Expr::This(t) => self.this_to(dst, t.span)?,
+            Expr::SuperProp(sp) => self.super_prop(sp, dst)?,
+            Expr::MetaProp(mp) => self.meta_prop(mp, dst)?,
+            Expr::Yield(y) => self.yield_expr(y, dst)?,
+            Expr::Await(a) => self.await_expr(a, dst)?,
+            Expr::Member(mem) => {
+                let m = self.mark();
+                // The key is evaluated after the object: an assignment in it must not change
+                // the object already read (`a[(a = b)[0]]` reads the old `a`).
+                let key: Vec<&Expr> = match &mem.prop {
+                    MemberProp::Computed(c) => vec![&*c.expr],
+                    _ => Vec::new(),
+                };
+                let obj = self.stable(&mem.obj, &key)?;
+                self.get_member(dst, obj, &mem.prop)?;
+                self.release(m);
+            }
+            Expr::TaggedTpl(t) => self.tagged(t, dst)?,
+            Expr::Object(o) => self.object_lit(o, dst)?,
+            Expr::Array(arr) if arr.elems.iter().flatten().any(|el| el.spread.is_some()) => self.spread_literal(arr, dst)?,
+            Expr::Array(arr) => {
+                // Constants only: one instruction that copies the values (`NewArrK`).
+                if let Some(values) = self.constant_elements(arr) {
+                    let t = self.array_template(values)?;
+                    self.emit(enc_abx(Op::NewArrK, dst as u32, t));
+                    return Ok(());
+                }
+                let m = self.mark();
+                // A short literal is made from its elements in consecutive registers. A long one
+                // (a table of data) would take a register per element, of the 250 a function
+                // has: its first elements make the array and the rest are appended one by one.
+                const AT_ONCE: usize = 32;
+                let n = arr.elems.len();
+                let head = if n > 2 * AT_ONCE { AT_ONCE } else { n };
+                // A local is written only once the literal is whole.
+                let whole = head == n && arr.elems.iter().all(Option::is_some);
+                let t = if self.is_local_reg(dst) && !whole { self.alloc(1, arr.span)? } else { dst };
+                let h = self.mark();
+                let first = self.alloc(head.max(1), arr.span)?;
+                for (i, el) in arr.elems[..head].iter().enumerate() {
+                    match el {
+                        Some(el) => self.expr_to(&el.expr, first + i)?,
+                        // A hole (`[a, , b]`): a place in the new array that is then deleted.
+                        None => {
+                            self.emit(enc_abc(Op::LoadPrim, (first + i) as u32, 0, 0));
+                        }
+                    }
+                }
+                self.emit(enc_abc(Op::NewArr, t as u32, first as u32, head as u32));
+                self.release(h);
+                for el in &arr.elems[head..] {
+                    let h = self.mark();
+                    let r = match el {
+                        Some(el) => self.expr_any(&el.expr)?,
+                        None => {
+                            let r = self.alloc(1, arr.span)?;
+                            self.emit(enc_abc(Op::LoadPrim, r as u32, 0, 0));
+                            r
+                        }
+                    };
+                    self.emit(enc_abc(Op::ArrPush, t as u32, r as u32, 0));
+                    self.release(h);
+                }
+                for (i, el) in arr.elems.iter().enumerate() {
+                    if el.is_none() {
+                        let h = self.mark();
+                        let ix = self.alloc(2, arr.span)?;
+                        self.load_num(ix, i as f64)?;
+                        self.emit(enc_abc(Op::DelElem, (ix + 1) as u32, t as u32, ix as u32));
+                        self.release(h);
+                    }
+                }
+                self.mov(dst, t);
+                self.release(m);
+            }
+            // `#x` is valid only before `in` (`in_op`) and after `.` (a member).
+            Expr::PrivateName(n) => return Err(self.bare_private(n)),
+            other => return Err(self.err(other.span(), "expression is not supported yet")),
+        }
+        Ok(())
+    }
+
+    /// Whether `e` is compiled in a converting tree as part of it (`convert`): a typed operation, a
+    /// variable, a literal, a gate, a converting read, a numeric call.
+    fn keeps_conv(&self, e: &Expr) -> bool {
+        use BinaryOp::*;
+        let typed = || self.ety(e) != ETy::Dyn;
+        match e {
+            Expr::Bin(b) => (matches!(b.op, Add | Sub | Mul | Div | Mod | BitAnd | BitOr | BitXor | LShift | RShift | ZeroFillRShift) && typed()) || self.guard_of(e).is_some(),
+            Expr::Unary(u) => matches!(u.op, UnaryOp::Minus | UnaryOp::Tilde) && typed(),
+            Expr::Cond(_) | Expr::Seq(_) => typed(),
+            Expr::Ident(_) | Expr::Lit(Lit::Num(_)) => true,
+            Expr::Call(c) => self.gate(c).is_some() || self.numeric_call(e).is_some() || self.guard_of(e).is_some(),
+            Expr::Member(_) => self.guard_of(e).is_some() || self.elem_of(e).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The values of an array literal whose elements are all constants no heap value holds
+    /// (numbers, booleans, null, undefined, and a minifier's `!0`, `!1`, `void 0`), with no hole
+    /// and at least `TEMPLATE_MIN` of them: an array template's (`NewArrK`). Evaluating such an
+    /// element does nothing, so the copy is the literal. A shorter literal is built as before.
+    fn constant_elements(&self, arr: &ArrayLit) -> Option<Vec<Value>> {
+        if arr.elems.len() < TEMPLATE_MIN {
+            return None;
+        }
+        let mut values = Vec::with_capacity(arr.elems.len());
+        for el in &arr.elems {
+            let el = el.as_ref()?;
+            if el.spread.is_some() {
+                return None;
+            }
+            values.push(self.constant_element(&el.expr)?);
+        }
+        Some(values)
+    }
+
+    fn constant_element(&self, e: &Expr) -> Option<Value> {
+        self.const_prim(e).or_else(|| Some(Value::literal(const_num(e)?)))
+    }
+
+    /// `dst = R[obj].prop`, `dst = R[obj][expr]` or `dst = R[obj].#name` (`private`). The caller
+    /// owns the mark.
+    pub(super) fn get_member(&mut self, dst: usize, obj: usize, prop: &MemberProp) -> R<()> {
+        match prop {
+            MemberProp::Ident(id) => self.get_prop(dst, obj, intern(id.sym.as_str())),
+            MemberProp::Computed(c) => match unparen(&c.expr) {
+                Expr::Lit(Lit::Str(st)) => match literal_key(st) {
+                    Ok(atom) => self.get_prop(dst, obj, atom),
+                    Err(n) => self.get_index(dst, obj, n as f64, c.span)?,
+                },
+                e => match const_num(e) {
+                    Some(n) => self.get_index(dst, obj, n, c.span)?,
+                    None => {
+                        let ix = self.key_any(e)?;
+                        self.emit(enc_abc(Op::GetElem, dst as u32, obj as u32, ix as u32));
+                    }
+                },
+            },
+            MemberProp::PrivateName(n) => self.private_get(dst, obj, n)?,
+        }
+        Ok(())
+    }
+
+    /// `dst = R[obj][n]`: an index up to 127 in the instruction (`GetElemI`), any other number
+    /// from a register. The caller owns the mark.
+    fn get_index(&mut self, dst: usize, obj: usize, n: f64, span: Span) -> R<()> {
+        if (0.0..=127.0).contains(&n) && n.fract() == 0.0 {
+            self.emit(enc_abc(Op::GetElemI, dst as u32, obj as u32, n as u32));
+        } else {
+            let ix = self.alloc(1, span)?;
+            self.load_num(ix, n)?;
+            self.emit(enc_abc(Op::GetElem, dst as u32, obj as u32, ix as u32));
+        }
+        Ok(())
+    }
+
+    /// The instruction and its inline-cache words.
+    pub(super) fn get_prop(&mut self, dst: usize, obj: usize, atom: u32) {
+        self.emit(enc_abc(Op::GetProp, dst as u32, obj as u32, 0));
+        self.emit(atom);
+        for _ in 0..5 {
+            self.emit(0);
+        }
+    }
+
+    pub(super) fn set_prop(&mut self, obj: usize, atom: u32, val: usize) {
+        self.emit(enc_abc(Op::SetProp, obj as u32, val as u32, 0));
+        self.emit(atom);
+        for _ in 0..5 {
+            self.emit(0);
+        }
+    }
+
+    /// `dst = R[l] op right`. The caller owns the mark.
+    pub(super) fn binary(&mut self, op: BinaryOp, l: usize, right: &Expr, dst: usize, span: Span) -> R<()> {
+        let (rr, rk, ri) = match op {
+            BinaryOp::Add => (Op::Add, Some(Op::AddK), Some(Op::AddI)),
+            BinaryOp::Sub => (Op::Sub, Some(Op::SubK), Some(Op::SubI)),
+            BinaryOp::Mul => (Op::Mul, Some(Op::MulK), None),
+            BinaryOp::Div => (Op::Div, Some(Op::DivK), None),
+            BinaryOp::Mod => (Op::Mod, Some(Op::ModK), None),
+            BinaryOp::BitAnd => (Op::BitAnd, None, None),
+            BinaryOp::BitOr => (Op::BitOr, None, None),
+            BinaryOp::BitXor => (Op::BitXor, None, None),
+            BinaryOp::LShift => (Op::Shl, None, None),
+            BinaryOp::RShift => (Op::Shr, None, None),
+            BinaryOp::ZeroFillRShift => (Op::UShr, None, None),
+            BinaryOp::Exp => (Op::Pow, None, None),
+            _ => return Err(self.err(span, "binary operator is not supported yet")),
+        };
+        if let Some(n) = const_num(right) {
+            let v = Value::literal(n);
+            if let Some(ri) = ri
+                && v.is_int()
+                && (-128..=127).contains(&v.as_int())
+            {
+                self.emit(enc_abc(ri, dst as u32, l as u32, v.as_int() as u8 as u32));
+                return Ok(());
+            }
+            if let Some(rk) = rk
+                && let Some(k) = self.kidx8(n)
+            {
+                self.emit(enc_abc(rk, dst as u32, l as u32, k as u32));
+                return Ok(());
+            }
+        }
+        let r = self.expr_any(right)?;
+        self.emit(enc_abc(rr, dst as u32, l as u32, r as u32));
+        Ok(())
+    }
+
+    fn call(&mut self, c: &CallExpr, dst: Option<usize>) -> R<()> {
+        if let Callee::Super(_) = &c.callee {
+            return self.super_call(c, dst);
+        }
+        let Callee::Expr(callee) = &c.callee else {
+            return Err(self.err(c.span, "callee is not supported yet"));
+        };
+        if let Some(t) = self.gate(c) {
+            return self.gate_call(c, t, dst);
+        }
+        // `(a?.b)()`: a parenthesised chain as the callee (`chain`).
+        if let inner @ Expr::OptChain(_) = unparen(callee) {
+            return self.paren_chain_call(c, inner, dst);
+        }
+        if has_spread(&c.args) {
+            return self.spread_call(c, dst);
+        }
+        // A typed function trusts its arguments: exactly its parameters, each of its type.
+        let typed = self.typed_callee(c).map(|(slot, sig)| (slot, sig.clone()));
+        let fname = match unparen(callee) {
+            Expr::Ident(id) => id.sym.to_string(),
+            _ => String::new(),
+        };
+        // The arguments' types, one for each (none past an error the compile goes on after).
+        let mut params = typed.as_ref().map(|(_, sig)| (sig.params.clone(), sig.param_keys.clone()));
+        if let Some((slot, sig)) = &typed
+            && sig.params.len() != c.args.len()
+        {
+            let blame = self.blame_fn(*slot);
+            self.type_note(c.span, &format!("`{fname}` takes {} arguments", sig.params.len()), blame)?;
+            params = None;
+        }
+        let m = self.mark();
+        let n = c.args.len();
+        let w = self.window(n, dst, c.span)?;
+        // A member callee is a method call: the object is evaluated once, into the `this` slot.
+        let method = match unparen(callee) {
+            Expr::Member(mem) => {
+                self.expr_to(&mem.obj, w + 3)?;
+                self.get_member(w, w + 3, &mem.prop)?;
+                true
+            }
+            // `super.m(...)`: `this` is the receiver.
+            Expr::SuperProp(sp) => {
+                self.super_method(sp, w)?;
+                true
+            }
+            other => {
+                match &typed {
+                    Some((slot, _)) => self.load_var(w, Resolved::Slot(*slot))?,
+                    None => self.expr_to(other, w)?,
+                }
+                false
+            }
+        };
+        for (i, arg) in c.args.iter().enumerate() {
+            if arg.spread.is_some() {
+                return Err(self.err(c.span, "spread arguments are not supported yet"));
+            }
+            match params.as_ref().map_or((Ty::Dyn, None), |(tys, keys)| (tys[i], keys[i])) {
+                (Ty::Dyn, _) => self.expr_to(&arg.expr, w + 4 + i)?,
+                (t, key) => {
+                    let blame: Vec<_> = key.into_iter().collect();
+                    self.texpr_to(&arg.expr, w + 4 + i, t, &format!("argument {} of `{fname}`", i + 1), &blame)?
+                }
+            }
+        }
+        self.emit(enc_abc(if method { Op::CallM } else { Op::Call }, w as u32, n as u32, 0));
+        if let Some(d) = dst {
+            self.mov(d, w);
+        }
+        self.release(m);
+        Ok(())
+    }
+
+    /// A call window for `n` arguments at the top of the temporaries. The caller owns the mark.
+    pub(super) fn window(&mut self, n: usize, dst: Option<usize>, span: Span) -> R<usize> {
+        let m = self.mark();
+        // A fresh temporary on top can be the window's first register: nothing reads it before
+        // the call writes the result there.
+        if matches!(dst, Some(d) if d + 1 == m && !self.is_local_reg(d)) {
+            self.alloc(3 + n, span)?;
+            Ok(m - 1)
+        } else {
+            self.alloc(4 + n, span)
+        }
+    }
+
+    /// The register `New` keeps its object in and `NewEnd` leaves the result in, for a `new`
+    /// whose value goes to `dst`: `dst` itself when it is a temporary, which nothing reads before
+    /// the expression ends. A local is not written until then (a constructor that throws leaves
+    /// it as it was, for a `catch` to read), so its `new` gets a temporary. The caller owns the
+    /// mark and allocates the window after this.
+    pub(super) fn new_save(&mut self, dst: usize, span: Span) -> R<usize> {
+        if self.is_local_reg(dst) { self.alloc(1, span) } else { Ok(dst) }
+    }
+
+    /// `new F(args)`: the window of a call, then `NewSelf`, which copies F to the `this` slot as
+    /// the new target (`objects::construct_self`); a register below the window keeps the object
+    /// it makes.
+    fn new_call(&mut self, e: &NewExpr, dst: usize) -> R<()> {
+        let args = e.args.as_deref().unwrap_or(&[]);
+        if has_spread(args) {
+            return self.spread_new(e, dst);
+        }
+        let m = self.mark();
+        let save = self.new_save(dst, e.span)?;
+        let w = self.window(args.len(), None, e.span)?;
+        self.expr_to(&e.callee, w)?;
+        for (i, arg) in args.iter().enumerate() {
+            if arg.spread.is_some() {
+                return Err(self.err(e.span, "spread arguments are not supported yet"));
+            }
+            self.expr_to(&arg.expr, w + 4 + i)?;
+        }
+        self.construct_self(w, args.len(), save);
+        self.mov(dst, save);
+        self.release(m);
+        Ok(())
+    }
+}

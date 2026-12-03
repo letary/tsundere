@@ -1,0 +1,14 @@
+true hi from base a,b false
+null 1 false
+number true
+string true
+undefined true
+boolean true
+true
+__proto__ 1 true
+__proto__ 9
+__proto__ method
+""
+__proto__ true
+true
+true true

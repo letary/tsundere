@@ -1,0 +1,8 @@
+awaiting forever true true
+holds itself true true
+requests queued true true
+for await over a sync iterator true true
+yield* to itself true true
+suspended at a yield true true
+never started true true
+0

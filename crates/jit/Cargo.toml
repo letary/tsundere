@@ -1,0 +1,20 @@
+[package]
+name = "tsundere-jit"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+description = "The tsundere engine's JIT: functions with declared number types to machine code with Cranelift. Internal to tsundere-vm, the tsundere engine's library; no stability."
+keywords = ["javascript", "typescript", "jit", "cranelift"]
+categories = ["compilers"]
+readme = "README.md"
+
+[dependencies]
+tsundere-core = { workspace = true, features = ["jit"] }
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-jit = "0.138.0"
+cranelift-module = "0.138.0"
+# `Math.sin` / `Math.cos` computed as the builtins compute them: the same crate as tsundere-builtins'.
+libm = "0.2.16"

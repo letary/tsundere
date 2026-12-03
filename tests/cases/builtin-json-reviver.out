@@ -1,0 +1,19 @@
+"0"=1 {"source":"1"}
+"1"="s" {"source":"\"s\""}
+"b"=null {"source":"null"}
+"2"={"b":null} {}
+"a"=[1,"s",{"b":null}] {}
+"c"=true {"source":"true"}
+"d"=-0.5 {"source":"-0.50"}
+""={"a":[1,"s",{"b":null}],"c":true,"d":-0.5} {} top:[""]
+{"a":[1,"s",{"b":null}],"c":true,"d":-0.5}
+[2,[4,6],{"x":8}]
+{"n":"1.50","s":"\"x\\n\"","z":"1e2"}
+6 "s"! [""]
+true {"wrapped":[1]}
+a:1:1 b:20:undefined c:3:3 :[object Object]:undefined
+a:{"source":"1"} 0:{} d:{} b:{} :{}
+{"a":"22"}
+[1,2,3]
+[1] [1] [1]
+RangeError no twos

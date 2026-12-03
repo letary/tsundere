@@ -1,0 +1,280 @@
+//! The bytecode verifier: proves, before a module runs, what the interpreter assumes of its
+//! bytecode, so that no module it accepts makes the interpreter read or write memory it should
+//! not. `verify(&module)` is safe to call on any module; `TSUN_VERIFY=1` makes `Vm::run_module`
+//! (and every host evaluation) verify each module first, and `tsun-dev verify <file>` compiles and
+//! verifies. Where a property is hard to prove exactly the verifier rejects: it is conservative,
+//! and the compiler's own output is what it must accept (the test net runs every case with it).
+//!
+//! The contract below is every assumption a handler makes about its instruction, derived from
+//! the handlers (`interp/`), with how the verifier establishes it. "Proved" means the verifier
+//! rejects every module that breaks it; "tested" means the interpreter tests it at run time
+//! (the verifier cannot know it from the bytecode); "trusted" is what nobody checks: the
+//! residual risk, each with the change that would make it provable.
+//!
+//! # Structure (`structure.rs`, every instruction, reachable or not)
+//!
+//! - Every opcode byte is an opcode; every instruction is whole (its AUX and cache words inside
+//!   the code); the code is not empty (a call enters at word 0) and shorter than 2^31 words.
+//!   `opcode::op_of_unchecked`, the dispatchers, `opcode::len` in `literals_in_realm` and
+//!   `forget_shapes` (which walk every function from word 0). Proved.
+//! - No `Halt`, `GetterEnd` or `SetterEnd` in a function: they belong to the VM's own code
+//!   (`host_code`, `ACCESSOR_RET`) and read a pseudo-frame's or an accessor frame's slots.
+//!   Proved.
+//! - Every property instruction is in its generic form with an empty cache: the cached forms
+//!   (`GetPropOwn` ... `SetPropPoly`) trust the shape, the slot address and the epoch in their
+//!   words, and `GetPriv` / `SetPriv` / `CheckPriv` the shape in theirs (`private::cached`).
+//!   Proved: at load the opcode is `GetProp` / `SetProp` with C = 0 and the cache words 0, and
+//!   the private caches 0. The interpreter fills a cache only from what it proved.
+//! - Every jump (`Jmp`'s 24 bits, a conditional jump's AUX word) lands on an instruction of the
+//!   function. `branch`, `op_jmp`. Proved.
+//! - Every handler covers a run of whole instructions (`start < end <= len`, both on
+//!   instruction boundaries), continues at an instruction, and puts the exception in a register
+//!   of the frame. `throw::unwind`. Proved. Their order is the unwinder's: the first entry that
+//!   covers an instruction is the one its exception goes to, and that is the edge the dataflow
+//!   follows (any order is memory-safe).
+//! - A field the opcode does not use is 0 (`opcode::Field::No`). Proved (not an assumption of a
+//!   handler; it keeps the encoding canonical).
+//!
+//! # Bounds (`structure.rs`)
+//!
+//! - Every register operand is below `nregs`; so is every register range an opcode reads or
+//!   writes: `NewObj` / `NewArr` / `StrCat`'s B..B+C, `ObjRest`'s B..B+1+C, a call window
+//!   A..A+4+B (`Call`, `CallM`, `New`) or A..A+5 (`CallSpread`, `NewSpread`), an iterator's two
+//!   registers, a `for..in`'s three, `ResumeRaw`'s two, `Class`'s A and A+1, `Yield`'s and
+//!   `GenStart`'s live count (at most `nregs`), a key register in a key word. `reg`, `set`,
+//!   `Js::frame` (which runs nested JS from `base + nregs`, so a register past it would be
+//!   clobbered by it), `enter`'s stack check (which covers `nregs` only). Proved (single
+//!   registers in `structure.rs`, ranges in `flow.rs`).
+//! - `Ret`'s and `RetUndef`'s B, the registers it releases, is `nregs`: fewer would leave values
+//!   the next frame does not expect, more would release past the frame. Proved.
+//! - Every constant index is below the constants' count, every module slot below the slots',
+//!   every function index below the functions', every captured-variable index below the
+//!   closure's captured variables, every array template's below the function's templates.
+//!   `s.k.add`, `module_slots`, `make_closure`, `upcell`, `op_newarrk`. Proved.
+//! - A constant is a number, one of the four primitives `LoadPrim` makes, or a string: no
+//!   object, cell, symbol, raw pointer or VM pattern (`EXCEPTION`, a hole). Proved; a string's
+//!   pointer is trusted (below). The typed opcodes' constants are a double (`..KF`) or an int32
+//!   (`..KW`): proved in `flow.rs`.
+//! - An array template's values are a constant's but no string: `NewArrK` copies them into the
+//!   new array without a count, so a heap value there would be released by an array that never
+//!   counted it; and fewer than 2^32 - 1 of them (`new_array`'s bound). Proved.
+//! - Every atom in an AUX word (a property name, `GetGlobal`'s, a message's name) names one
+//!   (`rt::atom_name` and `atom_wtf8` index the table with it). Proved against the runtime's
+//!   table.
+//! - `NewObj`'s shape is one the compiler made for an object literal (`rt::literal_shape`: a
+//!   tree shape with no prototype and plain data keys, never freed), with one of the C values it
+//!   moves in for each key, in its inline slots (`op_newobj` writes C slots; an object releases
+//!   its keys'). `op_newobj`, `literals_in_realm`. Proved against the runtime's registry of
+//!   literal shapes.
+//! - The header: `nregs >= 1 + nparams` (a call fills or gathers parameters inside the frame:
+//!   `fill_missing`, `pack_rest`, `spread_params`), a rest parameter has a parameter to be,
+//!   at most 255 captured variables, known flags in consistent combinations, a signature of
+//!   `nparams` types on a function that is no generator, class or rest function. Proved.
+//!
+//! # Registers: initialisation and kinds (`flow.rs`, a forward dataflow)
+//!
+//! A register's kind (`kind.rs`) is followed along every edge the interpreter takes: fall-through,
+//! jumps, an exception into the first handler that covers the instruction (with the state the
+//! instruction can raise in: a call's frame popped, a register an opcode writes before it
+//! raises), the resumption after `GenStart` / `AsyncStart` / `Yield`. At function entry `this`
+//! and the parameters hold values, every other register whatever an earlier frame left there.
+//!
+//! - A register is written before it is read, on every path: a register a call clobbered or a
+//!   suspension did not keep is unwritten again. "A register always holds a valid value"
+//!   (`interp/mod.rs`) is true of the registers bytecode reads, never of a stale slot. Proved.
+//! - A register read as a value holds one a program may see: never a cell, an iterator's state
+//!   (`GENERATOR` is a VM pattern), a `for..in`'s keys (which `ForInNext` increfs without a test:
+//!   a program that held the array could put a number in it), a call window's link (a raw
+//!   pointer: an address a program would see) or a typed function. Proved.
+//! - A register read as a cell holds one on every path: `GetCell`, `SetCell`, `DerivedRet` with
+//!   C = 1, a closure's capture (`new_closure` increfs it unconditionally). What a cell holds has
+//!   a kind too, for good: `NewCell`'s B declares it (any value, an `f64`, an `i32`: the cell is
+//!   made holding undefined or a zero of its type) and every write keeps it. A closure's
+//!   captured cells hold, in the closure's function, what they held where the closure was made:
+//!   learned from its `Closure` instructions (every one must agree), so a function is verified
+//!   after the functions that make it. Proved. (A cell's kind is a declaration: the bytecode
+//!   before B said it did not say it, and inferring it would mean following every write to the
+//!   variable through every function that captures it.)
+//! - The typed opcodes read raw doubles and int32s: an `..F` operand holds a double on every
+//!   path (an object's bits through `addsd` come out as the same pointer: a forged reference),
+//!   a `..W` operand an int32. The kinds are re-derived from the bytecode: a double or an int32
+//!   comes from a typed opcode, a typed constant, a gate (`ToF64`, `ToI32`), a cell or captured
+//!   variable that holds one, a typed module slot, a typed function's parameter or result. Proved.
+//! - A typed function (`Proto::sig`) is called only with exactly its parameters, each of its type,
+//!   and returns its type on every path: its closure is no value (only `SetMod` into the slot of
+//!   its type `SlotTy::Fn`, a `Move`, the callee of `Call` / `CallM`; never `LoadCallee` inside
+//!   it), so every call of it is one of those, checked. Proved.
+//! - `NewObj` / `NewArr` move their values out (the registers hold undefined after).
+//! - An iterator's two registers are the pair `IterInit` made: an array with an int32 position
+//!   is the only pair `step` reads as an `Array`. Only `IterInit` makes either kind, a copy of
+//!   the first register is a plain value and the second is never read, so the pair stays whole.
+//!   `ForInNext`'s three registers are the `ForIn` they came from. `ArrPush` / `ArrSpread` /
+//!   `CallSpread` / `NewSpread`'s array is a `NewArr`, `NewArrK` or `IterRest` result (read as
+//!   `Array` untested). `CopyProps` defines on a `NewObj` result. `Class` makes a class of the closure
+//!   `Closure` just made of a class constructor (it changes its shape and its `Proto`). Proved.
+//!
+//! # Frames (`flow.rs`)
+//!
+//! - A call window's callee slot is the result after the call; its two links and everything
+//!   above the window are clobbered by the call (the callee's frame, a native's nested runs
+//!   from `Vm::native.top`): nothing above A is read before it is written again. That is §8's
+//!   "everything above a call window is dead" as a property of the caller. Proved. `New`'s
+//!   object register is below its window, and written on every path (`calls::construct`; a
+//!   native or bound constructor's path did not write it before the verifier).
+//! - `Yield`, `Resume` and `ResumeRaw` run only in a frame a generator resumed (`running` reads
+//!   the generator from the pseudo-frame's link): after `GenStart` / `AsyncStart`, which run
+//!   once, in the frame a call entered, of a generator / async function. Proved (the frame's
+//!   mode is part of the state). After a suspension only the live registers are there again.
+//! - An accessor's frame and a slow path's nested JS run above the caller's `nregs`; the
+//!   property instruction's result is its own register: nothing to prove beyond the bounds.
+//!
+//! # Module (`verify`)
+//!
+//! - `main` is a function of the module, with no captured variables (`eval_module` makes its
+//!   closure with no frame) and no generator or class flags. Proved.
+//! - A slot type `Fn(f)` names a typed function of the module; typed slots start as a zero of
+//!   their type (`Vm::eval_module`) and return to it when their world is freed. The globals'
+//!   slots are untyped: `eval_module` refuses a module whose global slot is typed (it does not
+//!   know the realm's names, the VM does). Proved / tested.
+//!
+//! # Tested at run time (the information is not in the bytecode)
+//!
+//! - `New`'s new target (R[A + 3]) is a constructor: `new F()` copies the callee there
+//!   (`NewSelf`), and a native constructor takes its instance's prototype from it as from an
+//!   object (`func::native_instance`). A register's being a copy of another is no kind:
+//!   `construct` tests it, one compare when it is the callee (the fuzzer found this one: see
+//!   ARCHITECTURE.md).
+//! - `DefProp`'s receiver is an object: a class's fields are defined on `this` in `%init`, which
+//!   gets it from its caller (`define::def_prop`).
+//! - `GetSuper`'s and `SuperBase`'s home object is an object, and so is the base `GetRecv` and
+//!   `SetRecv` are given: they come from a binding of the class or the object literal (a cell).
+//! - A private name (`GetPriv`, `SetPriv`, `CheckPriv`, `DefPriv`, `HasPriv`) is a symbol no
+//!   program can spell, and a member found by one is a data property: names live in bindings of
+//!   their class (cells, module slots). `private::private_key`.
+//!
+//! # Trusted (the residual risk)
+//!
+//! - A string constant's pointer is a live string the `Proto` owns (`Proto::new`'s contract):
+//!   constants are values, not data. The bytecode file (`bytecode.rs`) gives them as data (the
+//!   units) and its reader makes the cells: nothing of this is left to a file.
+//! - Atoms and `NewObj`'s shape are this process's: the verifier checks them against the
+//!   runtime's tables, which is sound in the process that compiled the module. The bytecode
+//!   file names atoms and literal shapes through tables of its own (texts, key lists) that the
+//!   reader interns and builds.
+//! - `AddIW` / `SubIW`, a loop counter's step the compiler proved: an overflow ends the program
+//!   (`int_overflow`); the verifier does not redo the range proof (no memory is at stake).
+
+mod flow;
+mod kind;
+mod structure;
+
+use crate::func::{ASYNC, CLASS, GENERATOR};
+use crate::vm::{Module, Proto, SlotTy};
+use kind::Content;
+
+/// Why a module was rejected: the function (its index and name), the instruction (its word
+/// index, if the reason is one instruction's), and what is wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyError {
+    pub function: Option<usize>,
+    pub name: String,
+    pub pc: Option<usize>,
+    pub what: String,
+}
+
+impl core::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match (self.function, self.pc) {
+            (Some(i), Some(pc)) => write!(f, "fn#{i} {} at {pc}: {}", self.name, self.what),
+            (Some(i), None) => write!(f, "fn#{i} {}: {}", self.name, self.what),
+            (None, _) => write!(f, "module: {}", self.what),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+/// A failure inside one function: the instruction and what is wrong.
+struct Fail {
+    pc: Option<usize>,
+    what: String,
+}
+
+fn fail(pc: Option<usize>, what: String) -> Fail {
+    Fail { pc, what }
+}
+
+/// What every function's verification reads of the module.
+struct ModuleInfo<'a> {
+    protos: &'a [Proto],
+    slots: usize,
+    slot_types: &'a [SlotTy],
+    /// The runtime's atom count when verification started (atoms are never freed).
+    atoms: u32,
+}
+
+/// Whether `TSUN_VERIFY=1` is set (read once).
+pub(crate) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSUN_VERIFY").is_ok_and(|v| v == "1"))
+}
+
+/// Proves that the interpreter can run `module` without reading or writing memory it should
+/// not (the module comment lists what that takes), or says what it cannot prove.
+pub fn verify(module: &Module) -> Result<(), VerifyError> {
+    // The atom table and the literal shapes are the runtime's.
+    let _rt = crate::rt::lock();
+    let protos = module.protos();
+    let module_err = |what: String| VerifyError { function: None, name: String::new(), pc: None, what };
+    let fn_err = |i: usize, f: Fail| VerifyError { function: Some(i), name: protos[i].name.clone(), pc: f.pc, what: f.what };
+    let main = module.main();
+    if main >= protos.len() {
+        return Err(module_err(format!("main is function {main} of {}", protos.len())));
+    }
+    if module.slot_types().len() != module.slots().len() {
+        return Err(module_err("a slot without a type".into()));
+    }
+    let info = ModuleInfo { protos, slots: module.slots().len(), slot_types: module.slot_types(), atoms: crate::rt::atom_count() };
+    for (s, t) in module.slot_types().iter().enumerate() {
+        if let SlotTy::Fn(f) = *t
+            && !protos.get(f as usize).and_then(|p| p.sig.as_ref()).is_some_and(|sig| sig.typed())
+        {
+            return Err(module_err(format!("slot {s} holds fn#{f}, which is no typed function of the module")));
+        }
+    }
+    let m = &protos[main];
+    if !m.upvals.is_empty() || m.flags & (GENERATOR | ASYNC | CLASS) != 0 || m.sig.as_ref().is_some_and(|s| s.typed()) {
+        return Err(fn_err(main, fail(None, "the main function captures variables, or is a generator, a class or typed".into())));
+    }
+
+    // Every function's structure, reachable or not.
+    let mut decoded = Vec::with_capacity(protos.len());
+    for (i, p) in protos.iter().enumerate() {
+        decoded.push(structure::decode(&info, p).map_err(|f| fn_err(i, f))?);
+    }
+
+    // The dataflow, from `main` to the functions it makes closures of: a function's captured
+    // variables are known from its makers. A function no reachable instruction makes a closure
+    // of never runs, and gets no dataflow.
+    let mut ups: Vec<Option<Vec<Content>>> = vec![None; protos.len()];
+    ups[main] = Some(Vec::new());
+    let mut work = vec![main];
+    while let Some(f) = work.pop() {
+        let mine = ups[f].clone().unwrap();
+        let sites = flow::run(&info, &protos[f], &decoded[f], &mine).map_err(|e| fn_err(f, e))?;
+        for site in sites {
+            match &ups[site.proto] {
+                None => {
+                    ups[site.proto] = Some(site.ups);
+                    work.push(site.proto);
+                }
+                Some(known) if *known == site.ups => {}
+                Some(_) => {
+                    let what = format!("closures of fn#{} capture cells of different kinds", site.proto);
+                    return Err(fn_err(f, fail(None, what)));
+                }
+            }
+        }
+    }
+    Ok(())
+}

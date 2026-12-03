@@ -1,0 +1,14 @@
+[5,4,3,2,1] true [1,2,3,4,5] [] [1] [2,1] [4,3,2,1]
+b a
+c b a 3
+[null,null,null,null,null] [0,0,0,0,0] [1,2,0,0,0] [1,2,3,0,0] [1,0,0,4,5] [1,0,0,0,5] [1,2,0,0,5] [1,2,3,4,5]
+[1,2,3,4,5] [9,9,9,9,9] [1,2,3,4,5] [1,9,3,4,5] [1,9,9,9,9] [9,9,3,4,5]
+true true false {"0":"z","1":"z","length":2}
+c f f
+[1,2,3,4,5] [1,2,3,4,5] [1,1,2,3,4] [4,5,3,4,5] [1,1,2,3,4] [2,3,4,5,5] [1,2,3,3,4] [2,2,3,4,5] [1,2,1,2,3]
+[1,2,3,1,2] [4,2,3,4,5] [1,2,3,4,5] [1,2,3,4,5] [1,2,3,4,5] [1,2,3,4,5] [3,4,5,4,5] [1,1,2,3,4]
+c d c d
+TypeError: Cannot convert undefined or null to object
+TypeError: Cannot convert undefined or null to object
+TypeError: Cannot convert undefined or null to object
+0 1 2

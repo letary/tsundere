@@ -1,0 +1,24 @@
+before 0 0 0
+7 7 number 7 number
+true 1 number 1 number
+null 0 number 0 number
+undefined NaN number 0 number
+x NaN number 0 number
+[object Object] 4.5 number 4 number
+1099511627779 1099511627779 number 3 number
+-0.5 -0.5 number 0 number
+2.5 number
+caught no number -0.5
+11 12.5 -3 number
+21 number
+22 number
+TypeError true
+TypeError true
+TypeError true
+TypeError true
+false true false false
+prototype true
+true 40
+frozen true 21 40
+before 0 0 0
+8 number 1 12

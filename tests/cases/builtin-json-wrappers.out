@@ -1,0 +1,15 @@
+8.5 "str" false true
+{"a":1,"b":["x"]}
+[7,"t"]
+{"toString":2} {"1":"one"}
+{
+  "a": [
+    1
+  ]
+} {
+--"a": [
+----1
+--]
+}
+[object Number] [object String] [object Boolean]
+5

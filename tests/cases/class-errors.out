@@ -1,0 +1,20 @@
+this before super ReferenceError Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+super twice ReferenceError Super constructor may only be called once
+no super ReferenceError Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+returns a primitive TypeError Derived constructors may only return object or undefined
+1
+returns undefined ok
+2
+a base class may return a primitive ok
+this in an arrow before super ReferenceError Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+super.method before super ReferenceError Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+extends a number TypeError Class extends value 5 is not a constructor or null
+extends an arrow TypeError 
+extends a bad prototype TypeError Class extends value does not have valid prototype property 3
+call without new TypeError Class constructor C cannot be invoked without 'new'
+derived call without new TypeError Class constructor C cannot be invoked without 'new'
+getter only TypeError Cannot set property v of #<C> which has only a getter
+getter only on a literal TypeError Cannot set property v of #<Object> which has only a getter
+throwing constructor RangeError from ctor
+throwing field TypeError from field
+throwing super Error from parent

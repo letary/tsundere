@@ -1,0 +1,21 @@
+[1,2,3] ["x0"] a:open b:open
+RangeError: map at 2 c:open c:closed@2
+[10,20] [[0,5],[1,6]] []
+["a","😀","b"] ["p",null]
+["q"] TypeError: %Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function
+TypeError: Result of the Symbol.iterator method is not an object TypeError: Iterator result 7 is not an object
+true TypeError: number 3 is not a function c:open c:closed@2 d:open
+[1] 1 f:open
+Error: next failed 0
+TypeError: from map TypeError: Iterator value 1 is not an entry object
+[1,2,1,2] 4
+["replaced"] TypeError: Iterator value replaced is not an entry object
+[1,2] 1
+{"a":1,"b":2} {"x":1} h:open
+TypeError: Iterator value 5 is not an entry object i:open i:closed@2
+RangeError: key getter j:open j:closed@2
+SyntaxError: key conversion k:open k:closed@1
+s n 1
+TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator)) TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+{} TypeError: Iterator value a is not an entry object {}
+{"p":1,"q":2} TypeError: symbol is not iterable (cannot read property Symbol(Symbol.iterator))
