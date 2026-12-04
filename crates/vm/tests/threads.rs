@@ -44,7 +44,7 @@ fn an_engine_continues_on_another_thread_with_all_it_holds() {
             let ctx = engine.context();
             let calls = Rc::new(Cell::new(0));
             let seen = calls.clone();
-            let count = ctx.function("count", 0, move |_, _, _| {
+            let count = ctx.function_untyped("count", 0, move |_, _, _| {
                 seen.set(seen.get() + 1);
                 Ok(Value::undefined())
             });

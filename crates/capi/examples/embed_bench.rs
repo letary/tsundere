@@ -357,7 +357,7 @@ fn rust() {
     let names: Vec<_> = (0..729).map(|i| (format!("fn{i}"), ctx.name(&format!("fn{i}")))).collect();
     row("729 native functions installed (function + set)", time(50, || {
         for (text, name) in &names {
-            let f = ctx.function(text, 1, |_, _, args| Ok(args.first().cloned().unwrap_or_default()));
+            let f = ctx.function_untyped(text, 1, |_, _, args| Ok(args.first().cloned().unwrap_or_default()));
             target.set(&ctx, *name, f).unwrap();
         }
     }));

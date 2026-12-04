@@ -31,6 +31,14 @@
 //! overflow array, at the offset every kind has it). A read past the end is
 //! undefined and a write past the end does nothing, as in JS. Elements are in the machine's
 //! byte order.
+//!
+//! **The BigInts' types** (`BigInt64Array`, `BigUint64Array`: `Elem::is_bigint`) hold 64-bit
+//! words. A read makes a BigInt in its small form (`bigint::of_word`: one cell, out of line), a
+//! store converts with ToBigInt and keeps the low 64 bits (`bigint::low_word`), so the two types
+//! differ only in how a read sees the word. No number's path takes them: `load_f64`, `load_i32`,
+//! `store_f64` and `store_i32` refuse them (a guarded instruction misses, a fast path falls to the
+//! generic one, which converts and raises as JS does), and `storable` keeps the elements of one
+//! content type out of an array of the other.
 
 use crate::js::Js;
 use crate::object::{Header, Obj, decref, decref_if_heap, host_data, incref};
@@ -53,11 +61,14 @@ pub enum Elem {
     Uint32,
     Float32,
     Float64,
+    /// `BigInt64Array`: its elements are BigInts, not numbers (`is_bigint`).
+    BigInt64,
+    BigUint64,
 }
 
 impl Elem {
     /// Every element type, in the order of their numbers.
-    pub const ALL: [Elem; 9] = [
+    pub const ALL: [Elem; 11] = [
         Elem::Int8,
         Elem::Uint8,
         Elem::Uint8Clamped,
@@ -67,6 +78,8 @@ impl Elem {
         Elem::Uint32,
         Elem::Float32,
         Elem::Float64,
+        Elem::BigInt64,
+        Elem::BigUint64,
     ];
 
     /// The bytes of one element.
@@ -75,8 +88,16 @@ impl Elem {
             Elem::Int8 | Elem::Uint8 | Elem::Uint8Clamped => 1,
             Elem::Int16 | Elem::Uint16 => 2,
             Elem::Int32 | Elem::Uint32 | Elem::Float32 => 4,
-            Elem::Float64 => 8,
+            Elem::Float64 | Elem::BigInt64 | Elem::BigUint64 => 8,
         }
+    }
+
+    /// Whether the elements are BigInts (the content type BigInt): a store converts with ToBigInt
+    /// and keeps the low 64 bits; an array of this content type and one of the other never meet
+    /// (a TypeError where one would take the other's elements).
+    #[inline(always)]
+    pub const fn is_bigint(self) -> bool {
+        matches!(self, Elem::BigInt64 | Elem::BigUint64)
     }
 
     /// The name of the typed arrays of this type (`Float32Array`).
@@ -91,11 +112,13 @@ impl Elem {
             Elem::Uint32 => "Uint32Array",
             Elem::Float32 => "Float32Array",
             Elem::Float64 => "Float64Array",
+            Elem::BigInt64 => "BigInt64Array",
+            Elem::BigUint64 => "BigUint64Array",
         }
     }
 
     fn of(byte: u8) -> Elem {
-        debug_assert!(byte <= Elem::Float64 as u8);
+        debug_assert!(byte <= Elem::BigUint64 as u8);
         // SAFETY: `hdr.a` of a `Typed` was written from an `Elem`.
         unsafe { core::mem::transmute(byte) }
     }
@@ -328,18 +351,35 @@ pub(crate) unsafe fn fresh(shape: *mut Shape, elem: Elem, len: usize) -> Value {
     }
 }
 
-/// A new typed array of `elem` (of the empty shape `shape`) holding the numbers of `src` converted
-/// (`store_source`), when they can be read at once: every element a number, at most `MAX_BYTES`
-/// of them, and (`iterated`) iterating the source `x` runs no code (`realm::plain_iteration`).
-/// `None` otherwise, with nothing made.
+/// A new typed array of `elem` (of the empty shape `shape`) holding the elements of `src`
+/// converted (`store_source`), when they can be read at once: every element what the type stores
+/// with no code run (`storable`), at most `MAX_BYTES` of them, and (`iterated`) iterating the
+/// source `x` runs no code (`realm::plain_iteration`). `None` otherwise, with nothing made.
 pub(crate) unsafe fn from_numbers(shape: *mut Shape, elem: Elem, x: Value, iterated: bool) -> Option<Value> {
     unsafe {
         let src = source_of(x)?;
-        if src.len() > MAX_BYTES / elem.size() || (iterated && !crate::realm::plain_iteration(x)) || !all_numbers(src) {
+        if elem.is_bigint() {
+            return from_bigints(shape, elem, x, src, iterated);
+        }
+        if src.len() > MAX_BYTES / elem.size() || (iterated && !crate::realm::plain_iteration(x)) || !numbers(src) {
             return None;
         }
         let t = fresh(shape, elem, src.len());
         // Nothing between: the source is as it was read.
+        store_source(t.ptr::<Typed>(), 0, src);
+        Some(t)
+    }
+}
+
+/// `from_numbers` for the BigInts' types, out of line: the numbers' path keeps its registers.
+#[cold]
+#[inline(never)]
+unsafe fn from_bigints(shape: *mut Shape, elem: Elem, x: Value, src: Source, iterated: bool) -> Option<Value> {
+    unsafe {
+        if src.len() > MAX_BYTES / elem.size() || (iterated && !crate::realm::plain_iteration(x)) || !storable(elem, src) {
+            return None;
+        }
+        let t = fresh(shape, elem, src.len());
         store_source(t.ptr::<Typed>(), 0, src);
         Some(t)
     }
@@ -415,6 +455,12 @@ pub(crate) unsafe fn as_typed(v: Value) -> Option<*mut Typed> {
     unsafe { (v.is_object() && (*v.ptr::<Header>()).kind == KIND_TYPED).then(|| v.ptr::<Typed>()) }
 }
 
+/// The element type of the typed array `t`.
+#[inline(always)]
+pub(crate) unsafe fn elem_of(t: *const Typed) -> Elem {
+    unsafe { Elem::of((*t).obj.hdr.a) }
+}
+
 /// The element type of the typed array `v`, where its elements are and how many.
 pub(crate) unsafe fn data(v: Value) -> Option<(Elem, *mut u8, usize)> {
     unsafe { as_typed(v).map(|t| (Elem::of((*t).obj.hdr.a), (*t).data, (*t).len as usize)) }
@@ -425,13 +471,15 @@ pub(crate) unsafe fn info(v: Value) -> Option<(Elem, usize)> {
     unsafe { as_typed(v).map(|t| (Elem::of((*t).obj.hdr.a), (*t).len as usize)) }
 }
 
-/// Element `i` (below the length) as a value: the generic element read's fast path.
+/// Element `i` (below the length) as a value (owned: a BigInt's element is a new cell): the generic
+/// element read's fast path.
 #[inline(always)]
 pub(crate) unsafe fn load_value(t: *const Typed, i: usize) -> Value {
     unsafe { load(t, i) }
 }
 
-/// Element `i` (below the length) as a value.
+/// Element `i` (below the length) as a value, owned: a number, or for the BigInts' types a BigInt
+/// in its small form (`bigint::of_word`, out of line).
 #[inline(always)]
 unsafe fn load(t: *const Typed, i: usize) -> Value {
     unsafe {
@@ -445,16 +493,20 @@ unsafe fn load(t: *const Typed, i: usize) -> Value {
             Elem::Uint32 => Value::integer((p as *const u32).read_unaligned() as i64),
             Elem::Float32 => Value::number((p as *const f32).read_unaligned() as f64),
             Elem::Float64 => Value::number((p as *const f64).read_unaligned()),
+            Elem::BigInt64 => crate::bigint::of_word((p as *const u64).read_unaligned(), true),
+            Elem::BigUint64 => crate::bigint::of_word((p as *const u64).read_unaligned(), false),
         }
     }
 }
 
-/// Element `i` (below the length) as a double: what the guarded read `GetTypedF` gives.
+/// Element `i` (below the length) as a double: what the guarded read `GetTypedF` gives. `None`
+/// for the BigInts' types, whose elements are no numbers: the read misses, and the code as written
+/// meets the BigInt.
 #[inline(always)]
-pub(crate) unsafe fn load_f64(t: *const Typed, i: usize) -> f64 {
+pub(crate) unsafe fn load_f64(t: *const Typed, i: usize) -> Option<f64> {
     unsafe {
         let p = (*t).data.add(i * Elem::of((*t).obj.hdr.a).size());
-        match Elem::of((*t).obj.hdr.a) {
+        Some(match Elem::of((*t).obj.hdr.a) {
             Elem::Int8 => *(p as *const i8) as f64,
             Elem::Uint8 | Elem::Uint8Clamped => *p as f64,
             Elem::Int16 => (p as *const i16).read_unaligned() as f64,
@@ -463,12 +515,14 @@ pub(crate) unsafe fn load_f64(t: *const Typed, i: usize) -> f64 {
             Elem::Uint32 => (p as *const u32).read_unaligned() as f64,
             Elem::Float32 => (p as *const f32).read_unaligned() as f64,
             Elem::Float64 => (p as *const f64).read_unaligned(),
-        }
+            Elem::BigInt64 | Elem::BigUint64 => return None,
+        })
     }
 }
 
 /// Element `i` (below the length) as an int32, for the element types whose values are int32s
-/// (`None` for `Uint32` and the floats): what the guarded read `GetTypedW` gives.
+/// (`None` for `Uint32`, the floats and the BigInts' types): what the guarded read `GetTypedW`
+/// gives.
 #[inline(always)]
 pub(crate) unsafe fn load_i32(t: *const Typed, i: usize) -> Option<i32> {
     unsafe {
@@ -479,22 +533,23 @@ pub(crate) unsafe fn load_i32(t: *const Typed, i: usize) -> Option<i32> {
             Elem::Int16 => (p as *const i16).read_unaligned() as i32,
             Elem::Uint16 => (p as *const u16).read_unaligned() as i32,
             Elem::Int32 => (p as *const i32).read_unaligned(),
-            Elem::Uint32 | Elem::Float32 | Elem::Float64 => return None,
+            Elem::Uint32 | Elem::Float32 | Elem::Float64 | Elem::BigInt64 | Elem::BigUint64 => return None,
         })
     }
 }
 
 /// Writes the double `f` to element `i` (below the length), as a write of the number does: the
-/// guarded write `SetTypedF`.
+/// guarded write `SetTypedF`. `false`, with nothing written, for the BigInts' types (a number is
+/// ToBigInt's TypeError there: the generic write's to raise).
 #[inline(always)]
-pub(crate) unsafe fn store_f64(t: *mut Typed, i: usize, f: f64) {
+pub(crate) unsafe fn store_f64(t: *mut Typed, i: usize, f: f64) -> bool {
     unsafe { store(t, i, f) }
 }
 
 /// Writes the int32 `n` to element `i` (below the length), as a write of the number does: the
-/// guarded write `SetTypedW`.
+/// guarded write `SetTypedW`. `false`, with nothing written, for the BigInts' types.
 #[inline(always)]
-pub(crate) unsafe fn store_i32(t: *mut Typed, i: usize, n: i32) {
+pub(crate) unsafe fn store_i32(t: *mut Typed, i: usize, n: i32) -> bool {
     unsafe {
         let elem = Elem::of((*t).obj.hdr.a);
         let p = (*t).data.add(i * elem.size());
@@ -502,15 +557,17 @@ pub(crate) unsafe fn store_i32(t: *mut Typed, i: usize, n: i32) {
             Elem::Int8 | Elem::Uint8 => *p = n as u8,
             Elem::Int16 | Elem::Uint16 => (p as *mut u16).write_unaligned(n as u16),
             Elem::Int32 | Elem::Uint32 => (p as *mut u32).write_unaligned(n as u32),
-            _ => store(t, i, n as f64),
+            _ => return store(t, i, n as f64),
         }
+        true
     }
 }
 
 /// Writes the number `f` to element `i` (below the length), converted as the element type
-/// converts (modulo 2^n for the integers, clamped and rounded to even for `Uint8Clamped`).
+/// converts (modulo 2^n for the integers, clamped and rounded to even for `Uint8Clamped`): `true`;
+/// `false`, with nothing written, for the BigInts' types.
 #[inline(always)]
-unsafe fn store(t: *mut Typed, i: usize, f: f64) {
+unsafe fn store(t: *mut Typed, i: usize, f: f64) -> bool {
     unsafe {
         let elem = Elem::of((*t).obj.hdr.a);
         let p = (*t).data.add(i * elem.size());
@@ -522,7 +579,20 @@ unsafe fn store(t: *mut Typed, i: usize, f: f64) {
             Elem::Int32 | Elem::Uint32 => (p as *mut u32).write_unaligned(int() as u32),
             Elem::Float32 => (p as *mut f32).write_unaligned(f as f32),
             Elem::Float64 => (p as *mut f64).write_unaligned(f),
+            Elem::BigInt64 | Elem::BigUint64 => return false,
         }
+        true
+    }
+}
+
+/// Writes the 64-bit word `w` to element `i` (below the length) of an array of the BigInts' types:
+/// the low bits of a BigInt, which both types keep as they are (ToBigInt64 and ToBigUint64 wrap
+/// modulo 2^64).
+#[inline(always)]
+pub(crate) unsafe fn store_word(t: *mut Typed, i: usize, w: u64) {
+    unsafe {
+        debug_assert!(Elem::of((*t).obj.hdr.a).is_bigint());
+        ((*t).data as *mut u64).add(i).write_unaligned(w);
     }
 }
 
@@ -597,6 +667,8 @@ unsafe fn store_run(t: *mut Typed, at: usize, n: usize, get: impl Fn(usize) -> O
                 Num::I(n) => n as f64,
                 Num::F(f) => f,
             }),
+            // No number is a BigInt's (`storable`).
+            Elem::BigInt64 | Elem::BigUint64 => return false,
         }
         true
     }
@@ -646,32 +718,67 @@ pub(crate) unsafe fn source_of(x: Value) -> Option<Source> {
     }
 }
 
-/// Whether every element of `src` is a number: what makes a source of `Values` convertible with no
-/// code run (ToNumber of anything else may run the program's, or is the slow path's to do).
-pub(crate) unsafe fn all_numbers(src: Source) -> bool {
+/// Whether the elements of `src` can be written into an array of `elem` at once (`store_source`):
+/// of the same content type, with nothing to convert that could run code or raise. For the
+/// numbers' types: a typed array of numbers, a dense array, or an array whose every element is a
+/// number (ToNumber of anything else may run the program's code, or is the slow path's to do).
+/// For the BigInts' types: a typed array of BigInts, or an array whose every element is a BigInt
+/// (a number there is ToBigInt's TypeError). A typed array of the other content type is the
+/// caller's TypeError, or the slow path's.
+#[inline(always)]
+pub(crate) unsafe fn storable(elem: Elem, src: Source) -> bool {
     unsafe {
+        if !elem.is_bigint() {
+            return numbers(src);
+        }
         match src {
-            Source::Values(p, n) => (0..n).all(|i| { let v = *p.add(i); v.is_int() || v.is_double() }),
-            _ => true,
+            Source::Typed(s) => elem_of(s).is_bigint(),
+            Source::Values(p, n) => (0..n).all(|i| (*p.add(i)).is_bigint()),
+            Source::Doubles(..) | Source::Ints(..) => false,
         }
     }
 }
 
-/// Writes the numbers of `src` (`all_numbers`) into `t` from element `at` (they fit), converted as
-/// the element type converts each: what writing them one by one as values does, to the bit (an
-/// element of a typed source is read as its value is, a NaN the canonical one). A typed source
-/// whose bytes overlap `t`'s is read first, as `set` reads a source before it writes.
+/// `storable` for the numbers' types.
+#[inline(always)]
+unsafe fn numbers(src: Source) -> bool {
+    unsafe {
+        match src {
+            Source::Values(p, n) => (0..n).all(|i| {
+                let v = *p.add(i);
+                v.is_int() || v.is_double()
+            }),
+            Source::Typed(s) => !elem_of(s).is_bigint(),
+            Source::Doubles(..) | Source::Ints(..) => true,
+        }
+    }
+}
+
+/// Writes the elements of `src` (`storable` into `t`'s type) into `t` from element `at` (they
+/// fit), converted as the element type converts each: what writing them one by one as values
+/// does, to the bit (an element of a typed source is read as its value is, a NaN the canonical
+/// one). A typed source whose bytes overlap `t`'s is read first, as `set` reads a source before it
+/// writes. Between the BigInts' types an element's bits stay what they are (both wrap modulo
+/// 2^64): their bytes are moved as one block, which reads an overlapping source first too.
 pub(crate) unsafe fn store_source(t: *mut Typed, at: usize, src: Source) -> bool {
     unsafe {
         let n = src.len();
         match src {
             Source::Doubles(p, _) => store_run(t, at, n, |i| Some(Num::F(*p.add(i)))),
             Source::Ints(p, _) => store_run(t, at, n, |i| Some(Num::I((*p.add(i)).as_int()))),
+            Source::Values(p, _) if elem_of(t).is_bigint() => {
+                (0..n).for_each(|i| store_word(t, at + i, crate::bigint::low_word(*p.add(i))));
+                true
+            }
             Source::Values(p, _) => store_run(t, at, n, |i| Num::of(*p.add(i))),
+            Source::Typed(s) if elem_of(s).is_bigint() => {
+                core::ptr::copy((*s).data, (*t).data.add(at * 8), n * 8);
+                true
+            }
             Source::Typed(s) => {
-                let read = |i: usize| {
-                    let f = load_f64(s, i);
-                    if f.is_nan() { f64::NAN } else { f }
+                let read = |i: usize| match load_f64(s, i) {
+                    Some(f) if !f.is_nan() => f,
+                    _ => f64::NAN,
                 };
                 let size = Elem::of((*t).obj.hdr.a).size();
                 let (dst, dst_end) = ((*t).data.add(at * size), (*t).data.add((at + n) * size));
@@ -746,13 +853,16 @@ pub(crate) unsafe fn get_elem(t: *const Typed, key: Value) -> Option<Value> {
 }
 
 /// `t[key] = v` for a key that is numeric (`numeric_key`): `Some(UNDEFINED)` once written (or
-/// ignored, past the end or for a number that is no index), `Some(EXCEPTION)` when ToNumber of
-/// `v` threw, `None` for any other key.
+/// ignored, past the end or for a number that is no index), `Some(EXCEPTION)` when the conversion
+/// of `v` threw (ToNumber, or ToBigInt for the BigInts' types), `None` for any other key.
 #[inline]
 pub(crate) unsafe fn set_elem(js: Js, t: *mut Typed, key: Value, v: Value) -> Option<Value> {
     unsafe {
         // A number that is no index is converted all the same, then ignored.
         let i = numeric_key(key)?.unwrap_or(u32::MAX);
+        if Elem::of((*t).obj.hdr.a).is_bigint() {
+            return Some(set_bigint(js, t, i, v));
+        }
         let f = match v.to_f64() {
             Some(f) => f,
             None => match convert::to_number(js, v) {
@@ -765,6 +875,30 @@ pub(crate) unsafe fn set_elem(js: Js, t: *mut Typed, key: Value, v: Value) -> Op
             store(t, i as usize, f);
         }
         Some(Value::UNDEFINED)
+    }
+}
+
+/// `set_elem` of an array of the BigInts' types: ToBigInt of `v` (a number is its TypeError), its
+/// low 64 bits written when `i` is below the length. `UNDEFINED`, or `EXCEPTION`.
+#[inline(never)]
+unsafe fn set_bigint(js: Js, t: *mut Typed, i: u32, v: Value) -> Value {
+    unsafe {
+        let w = if v.is_bigint() {
+            crate::bigint::low_word(v)
+        } else {
+            match convert::to_bigint(js, v) {
+                Ok(b) => {
+                    let w = crate::bigint::low_word(b);
+                    decref(b);
+                    w
+                }
+                Err(_) => return Value::EXCEPTION,
+            }
+        };
+        if i < (*t).len {
+            store_word(t, i as usize, w);
+        }
+        Value::UNDEFINED
     }
 }
 

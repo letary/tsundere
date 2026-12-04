@@ -1,0 +1,4 @@
+10000
+TypeError: Cannot convert a BigInt value to a number TypeError: Cannot convert a BigInt value to a number TypeError: Cannot convert a BigInt value to a number NaN NaN
+TypeError: Cannot convert a BigInt value to a number TypeError: Cannot convert a BigInt value to a number TypeError: Cannot convert a BigInt value to a number NaN NaN
+-2 -2 3 1.5

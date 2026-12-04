@@ -1,0 +1,15 @@
+1.1068046444225735e+22
+-46116860184273827502 55340232221128717434 62589 55340232221128717434 55340232221128717434 55340232221128717434
+1,-1,3 18446744073709551615 1,-1,3 1,18446744073709551614,9223372036854775807
+TypeError: Cannot convert 1 to a BigInt TypeError: Cannot convert 0 to a BigInt TypeError: Cannot convert a BigInt value to a number TypeError: Cannot convert a BigInt value to a number
+5,1 9,8 
+7,-7,0,0 1,18446744073709551614,9223372036854775807 1,-1,3 TypeError: Cannot convert 1 to a BigInt
+TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions RangeError: offset is out of bounds
+bigint:1,bigint:-2,bigint:9223372036854775807 bigint:1,bigint:18446744073709551615,bigint:3 1,-2,9223372036854775807 18446744073709551615,3
+9223372036854775806 18446744073709551619 TypeError: Cannot mix BigInt and other types, use explicit conversions 3
+-5,-5 18446744073709551611,18446744073709551611 TypeError: Cannot convert 5 to a BigInt 6,6
+9223372036854775807 bigint undefined TypeError: Cannot convert 1 to a BigInt 1,18446744073709551615,3 1,-2,9223372036854775807
+1,2,3,4,5,6 18446744073709551615,18446744073709551615,18446744073709551615,18446744073709551615,18446744073709551615,18446744073709551615 0,0,0,,,
+TypeError: Cannot convert 1.5 to a BigInt TypeError: Cannot convert 3 to a BigInt TypeError: Cannot convert 1.5 to a BigInt TypeError: Cannot convert 3 to a BigInt
+TypeError: Cannot convert 1.5 to a BigInt TypeError: Cannot convert 3 to a BigInt 1.5,2 3,4
+-9223372036854710275 1.5 44,255 number:0.5 9 2

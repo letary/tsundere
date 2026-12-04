@@ -1,0 +1,21 @@
+14652000
+BigInt64Array TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions NaN NaN
+5 bigint -2 8 -1
+TypeError 0 8
+TypeError: Cannot convert 1.5 to a BigInt TypeError: Cannot convert 3 to a BigInt TypeError: Cannot convert 1 to a BigInt TypeError: Cannot convert 2 to a BigInt 5,-2,9223372036854775807,7
+5,-2,9223372036854775807,7 TypeError: Cannot convert undefined to a BigInt 5,-2,9223372036854775807,7
+TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert 5 to a BigInt undefined 5,-2,9223372036854775807,7
+TypeError: Cannot mix BigInt and other types, use explicit conversions 5,-2,9223372036854775807,7 TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert NaN to a BigInt TypeError: Cannot mix BigInt and other types, use explicit conversions 0 5,-2,9223372036854775807,7
+TypeError: Cannot convert a BigInt value to a number NaN TypeError: Cannot convert a BigInt value to a number 321 321
+bigint 5,bigint -2,bigint 9223372036854775807,bigint 7 5,2,3,
+BigUint64Array TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions NaN NaN
+5 bigint 18446744073709551614 10 -1
+TypeError 0 8
+TypeError: Cannot convert 1.5 to a BigInt TypeError: Cannot convert 3 to a BigInt TypeError: Cannot convert 1 to a BigInt TypeError: Cannot convert 2 to a BigInt 5,18446744073709551614,1,9
+5,18446744073709551614,1,9 TypeError: Cannot convert undefined to a BigInt 5,18446744073709551614,1,9
+TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert 5 to a BigInt undefined 5,18446744073709551614,1,9
+TypeError: Cannot mix BigInt and other types, use explicit conversions 5,18446744073709551614,1,9 TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert NaN to a BigInt TypeError: Cannot mix BigInt and other types, use explicit conversions 0 5,18446744073709551614,1,9
+TypeError: Cannot convert a BigInt value to a number NaN TypeError: Cannot convert a BigInt value to a number 321 321
+bigint 5,bigint 18446744073709551614,bigint 1,bigint 9 5,2,3,
+3990
+9223372036854775817 18446744073709551629 TypeError: Cannot mix BigInt and other types, use explicit conversions 3

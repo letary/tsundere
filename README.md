@@ -53,11 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program::from_bytes(&std::fs::read("app.tsb")?)?;
     let engine = Engine::new()?;
     let ctx = engine.context();
-    let log = ctx.function("log", 1, |ctx, _this, args| {
-        let text = args.first().map_or(Ok(String::new()), |a| a.to_string(ctx))?;
-        println!("{text}");
-        Ok(Value::undefined())
-    });
+    // A typed function: its arguments converted by their types, its signature kept as data.
+    let log = ctx.function("log", |text: &str| println!("{text}"));
     ctx.global().set(&ctx, "log", log)?;
     ctx.run(&program)?;
     ctx.run_jobs()?; // promise reactions run when the host says
@@ -73,9 +70,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   outlive their engine nor leave its thread; one engine exists in a process at a time. Reading
   what a value is runs no JS; what can run JS (`get`, `set`, `call`, `to_string`, ...) takes the
   context it runs in and fails with the `Exception` JS threw, with its message and its stack.
-- **Native functions** are `'static` Rust closures; `Err(value)` throws. They may be re-entered
-  (they call JS that calls them), so their state is in a `Cell` or a `RefCell`. A panic in one
-  unwinds the JS below it as an exception and comes back to the host's call into the engine.
+- **Native functions** are `'static` Rust closures of typed parameters (`|id: u32, xs: &[f32],
+  name: Option<&str>|`), each argument converted by one documented rule and the result made by
+  its type; `Err` throws. One that takes its arguments as they are is `function_untyped`. They
+  may be re-entered (they call JS that calls them), so their state is in a `Cell` or a
+  `RefCell`. A panic in one unwinds the JS below it as an exception and comes back to the host's
+  call into the engine.
 - **Host classes** (`ctx.class::<T>(name)`): JS objects that own a Rust `T`, dropped exactly once
   when JS and the host are done with the object: how a host hands out native resources with no
   `dispose()`. Methods and accessors on the class's prototype get the instance's `&T`.
@@ -133,7 +133,7 @@ version reads the files of its minor version.
 
 ## Conformance
 
-[test262](https://github.com/tc39/test262): **33,468 of 35,449 tests pass, 94.4 %** of the scope
+[test262](https://github.com/tc39/test262): **34,141 of 36,231 tests pass, 94.2 %** of the scope
 the engine means to cover (December 2026).
 
 The scope is fixed in `tests/test262.ts`, so the number moves only with the engine. Outside it,
@@ -144,14 +144,12 @@ on purpose, and not run:
 - code from text at run time (`eval`, `Function(text)`): the engine runs what a compiler made
   ahead;
 - the features listed as `OUT_OF_SCOPE` there: shared memory and `Atomics`, Temporal,
-  decorators, several realms, the proposals not in the language yet;
-- BigInt's typed arrays and DataView accessors (`BigInt64Array`, `BigUint64Array`,
-  `getBigInt64` and its siblings), which the engine does not have yet: BigInt itself is in.
+  decorators, several realms, the proposals not in the language yet.
 
-That is 12,279 of the suite's 47,728 tests.
+That is 11,497 of the suite's 47,728 tests.
 
 What still fails inside the scope: array elements that are accessors or not writable, some
-Proxy invariants, the global object as `this`, a part of the early errors.
+Proxy invariants, the global object as `this`, detached buffers, a part of the early errors.
 
 ## Working on the engine
 

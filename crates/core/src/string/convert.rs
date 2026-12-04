@@ -461,6 +461,48 @@ pub(crate) fn string_to_bigint(s: Value) -> Option<Value> {
     crate::bigint::parse(unsafe { units(s.ptr()) })
 }
 
+/// ToBigInt (owned): a BigInt as it is, a boolean as 1n or 0n, a string through StringToBigInt
+/// (a SyntaxError for a text that is none); an object through ToPrimitive with the hint number.
+/// Undefined, null, a number and a symbol are TypeErrors (V8's messages). What a store into a
+/// typed array of BigInts converts with, and `Cx::to_bigint`.
+pub(crate) fn to_bigint(js: Js, v: Value) -> Result<Value, Stop> {
+    unsafe {
+        if v.is_bigint() {
+            incref(v);
+            return Ok(v);
+        }
+        let p = if v.is_object() { to_primitive(js, v, Hint::Number)? } else { v };
+        let r = primitive_bigint(js.vm, p);
+        if v.is_object() {
+            decref_if_heap(p);
+        }
+        r
+    }
+}
+
+/// ToBigInt of a primitive (borrowed): no JS runs.
+fn primitive_bigint(vm: *mut crate::vm::Vm, p: Value) -> Result<Value, Stop> {
+    unsafe {
+        if p.is_bigint() {
+            incref(p);
+            return Ok(p);
+        }
+        if p == Value::TRUE || p == Value::FALSE {
+            return Ok(crate::bigint::of_i64((p == Value::TRUE) as i64));
+        }
+        if p.is_string() {
+            if let Some(b) = string_to_bigint(p) {
+                return Ok(b);
+            }
+            (*vm).throw_error(error::Kind::Syntax, &format!("Cannot convert {} to a BigInt", display(p)));
+            return Err(Stop);
+        }
+        let text = if p.is_symbol() { rt::symbol_text(p.symbol_key()) } else { error::describe(p) };
+        (*vm).throw_type_error(&format!("Cannot convert {text} to a BigInt"));
+        Err(Stop)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Property keys
 

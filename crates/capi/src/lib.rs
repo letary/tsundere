@@ -563,7 +563,7 @@ pub unsafe extern "C" fn tsun_function(
     unsafe {
         let name = c_text(name);
         // A function's shape is its context's (`Function.prototype`).
-        enter(ctx, |_| into_bits(host::function(&name, length.clamp(0, 255) as u8, HostFn { context: ctx as *mut c_void, call, data, magic, finalizer })))
+        enter(ctx, |_| into_bits(host::function(&name, length.clamp(0, 255) as u8, HostFn { context: ctx as *mut c_void, call, data, magic, finalizer, signature: core::ptr::null() })))
     }
 }
 

@@ -1,0 +1,1691 @@
+//! Typed native functions: a host function declared with Rust types ([`TypedFn`]), its arguments
+//! converted by each parameter's type ([`Param`]) and its result made by its type ([`IntoJs`]),
+//! with the signature kept as data on the function ([`Signature`]). The rules each type converts
+//! by are the crate's contract ("Typed functions" in its documentation); they are written once,
+//! here, and are what compiled code will do inline when it calls such a function directly.
+//!
+//! How a call goes (`TypedFn::invoke`, one body per arity, monomorphised for the closure): the
+//! count of arguments against the required one, then every parameter *held* in order (the
+//! conversions, which may run JS: an object's `valueOf`, a getter of a struct's field; what one
+//! throws is thrown on), then every one *lent* (the views of typed arrays borrowed by buffer,
+//! from here on no JS may run), the closure called, its result made into a value, the views given
+//! back.
+//!
+//! The traits are public for their bounds; what they are made of is hidden: a type outside this
+//! crate takes part through [`Struct`](crate::Struct) and [`host_type!`](crate::host_type).
+
+use core::ffi::{CStr, c_void};
+use std::borrow::Cow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+
+use tsundere_core::host::{HostFn, Signature, TypeDesc, TypeKind};
+use tsundere_core::native::{Cx, Handle, Throw as Pending};
+
+use crate::engine::{Inner, LEAF, bar, finalize, finish, panicked, unbar};
+use crate::value::View;
+use crate::{Class, Context, Error, ErrorKind, Exception, Persistent, Type, TypedArrayKind, Value};
+
+// ---------------------------------------------------------------------------------------------
+// A call, and what a parameter refuses
+
+/// A call of a typed function as its parameters read it.
+#[doc(hidden)]
+pub struct Call<'c, 'e> {
+    pub(crate) ctx: &'c Context<'e>,
+    pub(crate) this: &'c Value<'e>,
+    pub(crate) args: &'c [Value<'e>],
+    pub(crate) name: &'c str,
+    /// The function promised not to enter the engine (`FunctionOptions::leaf`).
+    pub(crate) leaf: bool,
+    /// Too few arguments answer the result's empty value (`Missing::Empty`).
+    pub(crate) empty: bool,
+}
+
+/// Why a parameter refused its argument.
+#[doc(hidden)]
+pub enum Bad<'e> {
+    /// What a conversion threw (an object's `valueOf`, a getter): thrown on as it is.
+    Threw(Value<'e>),
+    /// Not what the parameter takes: "a number", "a Float32Array".
+    Not(&'static str),
+    /// Not an instance of the struct or the host type named.
+    NotA(&'static str),
+    /// A view of a buffer another view of this call borrows, one of them mutably.
+    Shared,
+    /// A view whose elements are not aligned for the host's type (an external buffer's).
+    Unaligned,
+}
+
+/// The place `this` is at, for the messages.
+const THIS_PLACE: usize = usize::MAX;
+
+/// What a missing argument reads as: undefined (only an optional parameter ever reads it).
+const UNDEFINED: &Value<'static> = &Value::undefined();
+
+/// A value as a message names it: its type, an array's or a typed array's kind.
+pub(crate) fn kind_word(v: &Value<'_>) -> Cow<'static, str> {
+    Cow::Borrowed(match v.type_of() {
+        Type::Undefined => "undefined",
+        Type::Null => "null",
+        Type::Boolean => "a boolean",
+        Type::Number => "a number",
+        Type::String => "a string",
+        Type::Symbol => "a symbol",
+        Type::BigInt => "a BigInt",
+        Type::Function => "a function",
+        Type::Object if v.is_array() => "an array",
+        Type::Object => match v.typed_array_kind() {
+            // `an Int8Array`, `a Uint8Array`, `a Float32Array`, `a BigInt64Array`.
+            Some(kind) => {
+                let name = format!("{kind:?}Array");
+                let an = if name.starts_with('I') { "an" } else { "a" };
+                return Cow::Owned(format!("{an} {name}"));
+            }
+            None if crate::shared::array_buffer_data(v.handle()).is_some() => "an ArrayBuffer",
+            None => "an object",
+        },
+    })
+}
+
+/// The TypeError of an argument a parameter refused, naming the function and the argument (or
+/// the value a conversion threw).
+#[cold]
+#[inline(never)]
+fn refuse<'e>(call: &Call<'_, 'e>, place: usize, v: &Value<'e>, bad: Bad<'e>) -> Value<'e> {
+    let at = if place == THIS_PLACE { "this".to_string() } else { format!("argument {}", place + 1) };
+    let name = call.name;
+    let message = match bad {
+        Bad::Threw(e) => return e,
+        Bad::Not(what) => format!("{name}: {at} is {}, not {what}", kind_word(v)),
+        Bad::NotA(what) => format!("{name}: {at} is {}, not a {what}", kind_word(v)),
+        Bad::Shared => format!("{name}: {at} views a buffer another argument views, and one of the two is written"),
+        Bad::Unaligned => format!("{name}: the elements of {at} are not aligned in memory for the host's type"),
+    };
+    call.ctx.error(ErrorKind::Type, &message)
+}
+
+/// The answer to a call with fewer arguments than the function requires.
+#[cold]
+#[inline(never)]
+fn missing<'e, O: IntoJs<'e>>(call: &Call<'_, 'e>, required: usize) -> Result<Value<'e>, Value<'e>> {
+    if call.empty {
+        return Ok(empty_value(call.ctx, O::EMPTY));
+    }
+    let s = if required == 1 { "" } else { "s" };
+    let message = format!("{}: {required} argument{s} required, {} passed", call.name, call.args.len());
+    Err(call.ctx.error(ErrorKind::Type, &message))
+}
+
+/// A result made with the lifetime the closure's arguments were lent for, as the engine's value
+/// it is (a value's lifetime is its engine's; the call's is only shorter).
+#[inline(always)]
+fn rebind<'x, 'y>(r: Result<Value<'x>, Value<'x>>) -> Result<Value<'y>, Value<'y>> {
+    match r {
+        Ok(v) => Ok(Value::new(v.into_handle())),
+        Err(e) => Err(Value::new(e.into_handle())),
+    }
+}
+
+/// The engine barred while a leaf function runs (`FunctionOptions::leaf`).
+struct LeafBar(bool);
+
+impl LeafBar {
+    #[inline(always)]
+    fn new(on: bool) -> LeafBar {
+        if on {
+            bar(LEAF);
+        }
+        LeafBar(on)
+    }
+}
+
+impl Drop for LeafBar {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.0 {
+            unbar(LEAF);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The conversions: the contract's rules, once
+
+/// What a conversion that entered the engine threw, as a refusal.
+#[inline]
+fn converted<'e, T>(ctx: &Context<'e>, js: bool, f: impl FnOnce(&mut Cx) -> Result<T, Pending>) -> Result<T, Bad<'e>> {
+    ctx.enter(js, |cx| f(cx).map_err(|t| cx.catch(t))).map_err(|h| Bad::Threw(Value::new(h)))
+}
+
+/// A number parameter's rule: a number as it is; a symbol or a BigInt refused (ToNumber would
+/// throw a TypeError naming neither the function nor the argument); anything else ToNumber, an
+/// object through its `valueOf` (JS runs, and what it throws is thrown on).
+#[inline(always)]
+pub(crate) fn number<'e>(ctx: &Context<'e>, v: &Value<'e>) -> Result<f64, Bad<'e>> {
+    match v.as_number() {
+        Some(x) => Ok(x),
+        None => number_slow(ctx, v),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn number_slow<'e>(ctx: &Context<'e>, v: &Value<'e>) -> Result<f64, Bad<'e>> {
+    let h = v.handle();
+    if h.is_symbol() || h.is_bigint() {
+        return Err(Bad::Not("a number"));
+    }
+    converted(ctx, h.is_object(), |cx| cx.to_number(h))
+}
+
+/// ToInt32 of a parameter: an int32 as it is, any other number reduced modulo 2^32 (NaN and the
+/// infinities 0). The narrower integers are this, cut to their width (ToUint8 and the others).
+#[inline(always)]
+fn int32<'e>(ctx: &Context<'e>, v: &Value<'e>) -> Result<i32, Bad<'e>> {
+    match v.handle().as_i32() {
+        Some(i) => Ok(i),
+        None => Ok(tsundere_core::number::to_int32(number(ctx, v)?)),
+    }
+}
+
+/// A string parameter's rule: a string's text; a symbol refused; anything else ToString (an
+/// object through its `toString`: JS runs).
+pub(crate) fn text<'e>(ctx: &Context<'e>, v: &Value<'e>) -> Result<String, Bad<'e>> {
+    if let Some(s) = v.with_str(str::to_owned) {
+        return Ok(s);
+    }
+    if v.handle().is_symbol() {
+        return Err(Bad::Not("a string"));
+    }
+    converted(ctx, v.is_object(), |cx| cx.to_rust_string(v.handle()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parameters
+
+/// A type a typed function's parameter can have: the conversion of an argument into it, by the
+/// rule of the crate's table ("Typed functions"). Implemented here for the numbers, `bool`,
+/// text, values, views of typed arrays, `Option`, callbacks, the context and `this`, a
+/// [`Struct`](crate::Struct), and a host type declared with [`host_type!`](crate::host_type).
+pub trait Param {
+    /// The parameter as the closure gets it, for the call (`&'a str`, `&'a [f32]`, `u32`).
+    #[doc(hidden)]
+    type Item<'a>;
+    /// What the argument is converted into before anything is lent.
+    #[doc(hidden)]
+    type Hold<'e>;
+    /// The parameter as compiled code passes it, or `NoRaw`.
+    #[doc(hidden)]
+    type Raw: Copy;
+    /// Its type in the function's signature.
+    #[doc(hidden)]
+    const TYPE: TypeDesc;
+    /// Whether it has a raw form (a number or a boolean).
+    #[doc(hidden)]
+    const RAW: bool;
+    /// Converts the argument `v` (undefined when it is missing); `at` is its place (where the
+    /// rest begins, for `Rest`).
+    #[doc(hidden)]
+    fn hold<'e>(call: &Call<'_, 'e>, v: &Value<'e>, at: usize) -> Result<Self::Hold<'e>, Bad<'e>>;
+    /// Lends what was held for the call.
+    #[doc(hidden)]
+    fn lend<'a, 'e: 'a>(hold: &'a mut Self::Hold<'e>, call: &'a Call<'a, 'e>) -> Result<Self::Item<'a>, Bad<'e>>;
+    /// The parameter of its raw form.
+    #[doc(hidden)]
+    fn from_raw(raw: Self::Raw) -> Self::Item<'static>;
+}
+
+/// The raw form of a type that has none: no value.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum NoRaw {}
+
+/// Where parameter `P` reads from: `this`, the next argument (undefined when the call passed
+/// fewer), or nothing (the context, the rest).
+#[inline(always)]
+fn source<'c, 'e, P: Param>(call: &Call<'c, 'e>, at: &mut usize) -> (&'c Value<'e>, usize) {
+    let t = P::TYPE;
+    if t.flags & TypeDesc::THIS != 0 {
+        (call.this, THIS_PLACE)
+    } else if matches!(t.kind, TypeKind::Context | TypeKind::Rest) {
+        (UNDEFINED, *at)
+    } else {
+        let i = *at;
+        *at += 1;
+        (call.args.get(i).unwrap_or(UNDEFINED), i)
+    }
+}
+
+/// Whether a parameter of type `t` takes an argument.
+const fn is_arg(t: TypeDesc) -> bool {
+    !matches!(t.kind, TypeKind::Context | TypeKind::Rest) && t.flags & TypeDesc::THIS == 0
+}
+
+/// The arguments a function of these parameters requires: up to its last one that is not
+/// optional.
+const fn required(params: &[TypeDesc]) -> u8 {
+    let (mut i, mut args, mut required) = (0, 0, 0);
+    while i < params.len() {
+        let t = params[i];
+        if is_arg(t) {
+            args += 1;
+            if t.flags & TypeDesc::OPTIONAL == 0 {
+                required = args;
+            }
+        }
+        i += 1;
+    }
+    required
+}
+
+/// A parameter that converts into a value of its own, which the closure gets as it is.
+macro_rules! owned_param {
+    ($t:ty, $desc:expr, |$ctx:ident, $v:ident| $conv:expr) => {
+        impl Param for $t {
+            type Item<'a> = $t;
+            type Hold<'e> = Option<$t>;
+            type Raw = NoRaw;
+            const TYPE: TypeDesc = $desc;
+            const RAW: bool = false;
+            #[inline(always)]
+            fn hold<'e>(call: &Call<'_, 'e>, $v: &Value<'e>, _: usize) -> Result<Option<$t>, Bad<'e>> {
+                let $ctx = call.ctx;
+                $conv.map(Some)
+            }
+            #[inline(always)]
+            fn lend<'a, 'e: 'a>(hold: &'a mut Option<$t>, _: &'a Call<'a, 'e>) -> Result<$t, Bad<'e>> {
+                Ok(hold.take().expect("a parameter lent once"))
+            }
+            fn from_raw(raw: NoRaw) -> $t {
+                match raw {}
+            }
+        }
+
+        impl<'e> FromJs<'e> for $t {
+            fn from_js($ctx: &Context<'e>, $v: &Value<'e>) -> Result<$t, Bad<'e>> {
+                $conv
+            }
+        }
+    };
+}
+
+/// A number or a boolean: its raw form is itself.
+macro_rules! scalar_param {
+    ($t:ty, $kind:ident, |$ctx:ident, $v:ident| $conv:expr) => {
+        impl Param for $t {
+            type Item<'a> = $t;
+            type Hold<'e> = $t;
+            type Raw = $t;
+            const TYPE: TypeDesc = TypeDesc::of(TypeKind::$kind);
+            const RAW: bool = true;
+            #[inline(always)]
+            fn hold<'e>(call: &Call<'_, 'e>, $v: &Value<'e>, _: usize) -> Result<$t, Bad<'e>> {
+                let $ctx = call.ctx;
+                $conv
+            }
+            #[inline(always)]
+            fn lend<'a, 'e: 'a>(hold: &'a mut $t, _: &'a Call<'a, 'e>) -> Result<$t, Bad<'e>> {
+                Ok(*hold)
+            }
+            #[inline(always)]
+            fn from_raw(raw: $t) -> $t {
+                raw
+            }
+        }
+
+        impl<'e> FromJs<'e> for $t {
+            #[inline(always)]
+            fn from_js($ctx: &Context<'e>, $v: &Value<'e>) -> Result<$t, Bad<'e>> {
+                $conv
+            }
+        }
+    };
+}
+
+scalar_param!(f64, F64, |ctx, v| number(ctx, v));
+scalar_param!(f32, F32, |ctx, v| number(ctx, v).map(|x| x as f32));
+scalar_param!(i32, I32, |ctx, v| int32(ctx, v));
+scalar_param!(u32, U32, |ctx, v| int32(ctx, v).map(|i| i as u32));
+scalar_param!(i16, I16, |ctx, v| int32(ctx, v).map(|i| i as i16));
+scalar_param!(u16, U16, |ctx, v| int32(ctx, v).map(|i| i as u16));
+scalar_param!(i8, I8, |ctx, v| int32(ctx, v).map(|i| i as i8));
+scalar_param!(u8, U8, |ctx, v| int32(ctx, v).map(|i| i as u8));
+// Rust's `as`: toward zero, saturating at the type's ends, NaN 0.
+scalar_param!(i64, I64, |ctx, v| number(ctx, v).map(|x| x as i64));
+scalar_param!(u64, U64, |ctx, v| number(ctx, v).map(|x| x as u64));
+scalar_param!(bool, Bool, |ctx, v| {
+    let _ = ctx;
+    Ok(v.to_bool())
+});
+
+owned_param!(String, TypeDesc::of(TypeKind::String), |ctx, v| text(ctx, v));
+owned_param!(Persistent, TypeDesc::of(TypeKind::Persistent), |ctx, v| Ok(ctx.persist(v)));
+
+/// The text of a string argument, lent for the call: where the string keeps it (ASCII), or
+/// converted into a string of the host's.
+#[doc(hidden)]
+pub enum StrHold {
+    Lent(*const u8, usize),
+    Own(String),
+}
+
+impl Param for &str {
+    type Item<'a> = &'a str;
+    type Hold<'e> = StrHold;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Str);
+    const RAW: bool = false;
+    #[inline]
+    fn hold<'e>(call: &Call<'_, 'e>, v: &Value<'e>, _: usize) -> Result<StrHold, Bad<'e>> {
+        if let Some(units) = v.handle().as_units() {
+            return Ok(match crate::value::ascii(units) {
+                // The argument's string keeps the text: the caller's frame holds it for the call.
+                Some(a) => StrHold::Lent(a.as_ptr(), a.len()),
+                None => {
+                    let mut own = String::new();
+                    crate::value::utf8_into(units, &mut own);
+                    StrHold::Own(own)
+                }
+            });
+        }
+        text(call.ctx, v).map(StrHold::Own)
+    }
+    #[inline]
+    fn lend<'a, 'e: 'a>(hold: &'a mut StrHold, _: &'a Call<'a, 'e>) -> Result<&'a str, Bad<'e>> {
+        Ok(match hold {
+            // SAFETY: ASCII text of a string the caller's frame keeps alive for the call (strings
+            // never change).
+            StrHold::Lent(p, n) => unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(*p, *n)) },
+            StrHold::Own(s) => s.as_str(),
+        })
+    }
+    fn from_raw(raw: NoRaw) -> &'static str {
+        match raw {}
+    }
+}
+
+/// The text of an argument as a C string for the call: the text and a NUL, in a buffer of the
+/// call's (in the hold itself up to `CStrHold::INLINE` bytes, the heap beyond). A NUL inside the
+/// text ends it there for C.
+#[doc(hidden)]
+pub struct CStrHold {
+    inline: [u8; CStrHold::INLINE],
+    heap: Vec<u8>,
+    len: usize,
+}
+
+impl CStrHold {
+    const INLINE: usize = 128;
+
+    fn of(text: &str) -> CStrHold {
+        let bytes = text.as_bytes();
+        let mut h = CStrHold { inline: [0; CStrHold::INLINE], heap: Vec::new(), len: bytes.len() };
+        if bytes.len() < CStrHold::INLINE {
+            h.inline[..bytes.len()].copy_from_slice(bytes);
+        } else {
+            h.heap.reserve_exact(bytes.len() + 1);
+            h.heap.extend_from_slice(bytes);
+            h.heap.push(0);
+        }
+        h
+    }
+
+    fn get(&self) -> &CStr {
+        let with_nul = if self.len < CStrHold::INLINE { &self.inline[..self.len + 1] } else { &self.heap[..] };
+        CStr::from_bytes_until_nul(with_nul).expect("a C string ends with a NUL")
+    }
+}
+
+/// The text a C engine's `const char*` takes: the `&str` rule, the text copied with a NUL after it
+/// (`TypeKind::Str`, `elem` 1).
+impl Param for &CStr {
+    type Item<'a> = &'a CStr;
+    type Hold<'e> = CStrHold;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = TypeDesc { kind: TypeKind::Str, elem: 1, flags: 0 };
+    const RAW: bool = false;
+    #[inline]
+    fn hold<'e>(call: &Call<'_, 'e>, v: &Value<'e>, at: usize) -> Result<CStrHold, Bad<'e>> {
+        let text = <&str as Param>::hold(call, v, at)?;
+        Ok(match &text {
+            // SAFETY: as `&str`'s lend: the string is alive for the call.
+            StrHold::Lent(p, n) => CStrHold::of(unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(*p, *n)) }),
+            StrHold::Own(s) => CStrHold::of(s),
+        })
+    }
+    #[inline]
+    fn lend<'a, 'e: 'a>(hold: &'a mut CStrHold, _: &'a Call<'a, 'e>) -> Result<&'a CStr, Bad<'e>> {
+        Ok(hold.get())
+    }
+    fn from_raw(raw: NoRaw) -> &'static CStr {
+        match raw {}
+    }
+}
+
+impl Param for Value<'_> {
+    type Item<'a> = Value<'a>;
+    type Hold<'e> = Value<'e>;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Value);
+    const RAW: bool = false;
+    #[inline(always)]
+    fn hold<'e>(_: &Call<'_, 'e>, v: &Value<'e>, _: usize) -> Result<Value<'e>, Bad<'e>> {
+        Ok(v.clone())
+    }
+    #[inline(always)]
+    fn lend<'a, 'e: 'a>(hold: &'a mut Value<'e>, _: &'a Call<'a, 'e>) -> Result<Value<'a>, Bad<'e>> {
+        Ok(core::mem::take(hold))
+    }
+    fn from_raw(raw: NoRaw) -> Value<'static> {
+        match raw {}
+    }
+}
+
+impl<'e2> FromJs<'e2> for Value<'e2> {
+    #[inline(always)]
+    fn from_js(_: &Context<'e2>, v: &Value<'e2>) -> Result<Value<'e2>, Bad<'e2>> {
+        Ok(v.clone())
+    }
+}
+
+impl Param for &Value<'_> {
+    type Item<'a> = &'a Value<'a>;
+    /// Its place: an argument's index, or `THIS_PLACE`.
+    type Hold<'e> = usize;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Value);
+    const RAW: bool = false;
+    #[inline(always)]
+    fn hold<'e>(_: &Call<'_, 'e>, _: &Value<'e>, at: usize) -> Result<usize, Bad<'e>> {
+        Ok(at)
+    }
+    #[inline(always)]
+    fn lend<'a, 'e: 'a>(hold: &'a mut usize, call: &'a Call<'a, 'e>) -> Result<&'a Value<'a>, Bad<'e>> {
+        Ok(if *hold == THIS_PLACE { call.this } else { call.args.get(*hold).unwrap_or(UNDEFINED) })
+    }
+    fn from_raw(raw: NoRaw) -> &'static Value<'static> {
+        match raw {}
+    }
+}
+
+impl Param for &Context<'_> {
+    type Item<'a> = &'a Context<'a>;
+    type Hold<'e> = ();
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Context);
+    const RAW: bool = false;
+    #[inline(always)]
+    fn hold<'e>(_: &Call<'_, 'e>, _: &Value<'e>, _: usize) -> Result<(), Bad<'e>> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn lend<'a, 'e: 'a>(_: &'a mut (), call: &'a Call<'a, 'e>) -> Result<&'a Context<'a>, Bad<'e>> {
+        Ok(call.ctx)
+    }
+    fn from_raw(raw: NoRaw) -> &'static Context<'static> {
+        match raw {}
+    }
+}
+
+impl<P: Param> Param for Option<P> {
+    type Item<'a> = Option<P::Item<'a>>;
+    type Hold<'e> = Option<P::Hold<'e>>;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = {
+        let t = P::TYPE;
+        assert!(is_arg(t), "an `Option` of a parameter that takes no argument");
+        TypeDesc { flags: t.flags | TypeDesc::OPTIONAL, ..t }
+    };
+    const RAW: bool = false;
+    #[inline(always)]
+    fn hold<'e>(call: &Call<'_, 'e>, v: &Value<'e>, at: usize) -> Result<Self::Hold<'e>, Bad<'e>> {
+        if v.is_undefined() || v.is_null() {
+            return Ok(None);
+        }
+        P::hold(call, v, at).map(Some)
+    }
+    #[inline(always)]
+    fn lend<'a, 'e: 'a>(hold: &'a mut Self::Hold<'e>, call: &'a Call<'a, 'e>) -> Result<Self::Item<'a>, Bad<'e>> {
+        match hold {
+            Some(h) => P::lend(h, call).map(Some),
+            None => Ok(None),
+        }
+    }
+    fn from_raw(raw: NoRaw) -> Self::Item<'static> {
+        match raw {}
+    }
+}
+
+impl<'e2, T: FromJs<'e2>> FromJs<'e2> for Option<T> {
+    fn from_js(ctx: &Context<'e2>, v: &Value<'e2>) -> Result<Option<T>, Bad<'e2>> {
+        if v.is_undefined() || v.is_null() {
+            return Ok(None);
+        }
+        T::from_js(ctx, v).map(Some)
+    }
+}
+
+impl<'e2> FromJs<'e2> for () {
+    /// Any value, ignored: a callback whose result does not matter.
+    fn from_js(_: &Context<'e2>, _: &Value<'e2>) -> Result<(), Bad<'e2>> {
+        Ok(())
+    }
+}
+
+/// `this`, read by `P`'s rule: `|this: This<&Value>, ...|`, `|s: This<&Sprite>|`.
+#[derive(Clone, Copy, Debug)]
+pub struct This<P>(pub P);
+
+impl<P> core::ops::Deref for This<P> {
+    type Target = P;
+    fn deref(&self) -> &P {
+        &self.0
+    }
+}
+
+impl<P: Param> Param for This<P> {
+    type Item<'a> = This<P::Item<'a>>;
+    type Hold<'e> = P::Hold<'e>;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = {
+        let t = P::TYPE;
+        assert!(is_arg(t), "`This` of a parameter that takes no argument");
+        TypeDesc { flags: t.flags | TypeDesc::THIS, ..t }
+    };
+    const RAW: bool = false;
+    #[inline(always)]
+    fn hold<'e>(call: &Call<'_, 'e>, v: &Value<'e>, at: usize) -> Result<Self::Hold<'e>, Bad<'e>> {
+        P::hold(call, v, at)
+    }
+    #[inline(always)]
+    fn lend<'a, 'e: 'a>(hold: &'a mut Self::Hold<'e>, call: &'a Call<'a, 'e>) -> Result<Self::Item<'a>, Bad<'e>> {
+        P::lend(hold, call).map(This)
+    }
+    fn from_raw(raw: NoRaw) -> Self::Item<'static> {
+        match raw {}
+    }
+}
+
+/// The arguments from this parameter's place on, as they are: a function of any number of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Rest<'a>(pub &'a [Value<'a>]);
+
+impl<'a> core::ops::Deref for Rest<'a> {
+    type Target = [Value<'a>];
+    fn deref(&self) -> &[Value<'a>] {
+        self.0
+    }
+}
+
+impl Param for Rest<'_> {
+    type Item<'a> = Rest<'a>;
+    type Hold<'e> = usize;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Rest);
+    const RAW: bool = false;
+    #[inline(always)]
+    fn hold<'e>(_: &Call<'_, 'e>, _: &Value<'e>, at: usize) -> Result<usize, Bad<'e>> {
+        Ok(at)
+    }
+    #[inline(always)]
+    fn lend<'a, 'e: 'a>(hold: &'a mut usize, call: &'a Call<'a, 'e>) -> Result<Rest<'a>, Bad<'e>> {
+        Ok(Rest(&call.args[(*hold).min(call.args.len())..]))
+    }
+    fn from_raw(raw: NoRaw) -> Rest<'static> {
+        match raw {}
+    }
+}
+
+// --- views of typed arrays
+
+/// An element type of a typed array a view parameter (`&[T]`, `&mut [T]`) or a result of numbers
+/// (`[T; N]`, `Vec<T>`) has: `f32` a `Float32Array`'s, `u8` a `Uint8Array`'s (or a
+/// `Uint8ClampedArray`'s, or an `ArrayBuffer`'s bytes), and so on.
+pub trait Elem: Copy + 'static {
+    /// The kind of typed array of these elements.
+    #[doc(hidden)]
+    const KIND: TypedArrayKind;
+    /// Another kind a view takes (`Uint8ClampedArray` for `u8`).
+    #[doc(hidden)]
+    const ALSO: Option<TypedArrayKind> = None;
+    /// Whether a view takes an `ArrayBuffer`'s bytes.
+    #[doc(hidden)]
+    const BUFFER: bool = false;
+    /// What a refusal says it takes.
+    #[doc(hidden)]
+    const WHAT: &'static str;
+}
+
+macro_rules! elem {
+    ($t:ty, $kind:ident, $what:literal $(, $also:ident, $buffer:literal)?) => {
+        impl Elem for $t {
+            const KIND: TypedArrayKind = TypedArrayKind::$kind;
+            $(const ALSO: Option<TypedArrayKind> = Some(TypedArrayKind::$also);
+            const BUFFER: bool = $buffer;)?
+            const WHAT: &'static str = $what;
+        }
+    };
+}
+
+elem!(i8, Int8, "an Int8Array");
+elem!(u8, Uint8, "a Uint8Array (or a Uint8ClampedArray, an ArrayBuffer)", Uint8Clamped, true);
+elem!(i16, Int16, "an Int16Array");
+elem!(u16, Uint16, "a Uint16Array");
+elem!(i32, Int32, "an Int32Array");
+elem!(u32, Uint32, "a Uint32Array");
+elem!(f32, Float32, "a Float32Array");
+elem!(f64, Float64, "a Float64Array");
+elem!(i64, BigInt64, "a BigInt64Array");
+elem!(u64, BigUint64, "a BigUint64Array");
+
+/// A view's argument before it is lent: its elements, and the bytes of its whole buffer (what
+/// the borrow is by), then the borrow itself.
+#[doc(hidden)]
+pub struct ViewHold {
+    ptr: *mut u8,
+    len: usize,
+    start: usize,
+    end: usize,
+    view: Option<View>,
+}
+
+/// Reads a view's argument: a typed array of `T`'s kind (or what else `T` takes).
+fn view_hold<'e, T: Elem>(v: &Value<'e>) -> Result<ViewHold, Bad<'e>> {
+    let h = v.handle();
+    let (ptr, bytes) = match crate::shared::typed_array_data(h) {
+        Some((kind, p, bytes)) if kind == T::KIND || Some(kind) == T::ALSO => (p, bytes),
+        None if T::BUFFER && crate::shared::array_buffer_data(h).is_some() => crate::shared::array_buffer_data(h).unwrap(),
+        _ => return Err(Bad::Not(T::WHAT)),
+    };
+    let len = bytes / size_of::<T>();
+    let ptr = if len == 0 { core::ptr::NonNull::<T>::dangling().as_ptr() as *mut u8 } else { ptr };
+    if !(ptr as usize).is_multiple_of(align_of::<T>()) {
+        return Err(Bad::Unaligned);
+    }
+    let (p, n) = tsundere_core::host::buffer_extent(h).unwrap_or((ptr, 0));
+    Ok(ViewHold { ptr, len, start: p as usize, end: p as usize + n, view: None })
+}
+
+/// Borrows a view's buffer for the call (by buffer, as `Value::with_bytes` does).
+fn view_lend<'e>(hold: &mut ViewHold, mutable: bool) -> Result<(), Bad<'e>> {
+    hold.view = Some(View::try_lend(hold.start, hold.end, mutable).map_err(|_| Bad::Shared)?);
+    Ok(())
+}
+
+impl<T: Elem> Param for &[T] {
+    type Item<'a> = &'a [T];
+    type Hold<'e> = ViewHold;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: 0 };
+    const RAW: bool = false;
+    #[inline]
+    fn hold<'e>(_: &Call<'_, 'e>, v: &Value<'e>, _: usize) -> Result<ViewHold, Bad<'e>> {
+        view_hold::<T>(v)
+    }
+    #[inline]
+    fn lend<'a, 'e: 'a>(hold: &'a mut ViewHold, _: &'a Call<'a, 'e>) -> Result<&'a [T], Bad<'e>> {
+        view_lend(hold, false)?;
+        // SAFETY: `len` aligned elements of a live buffer (the caller's frame holds the array),
+        // which never moves or shrinks; borrowed by buffer until the hold is dropped, after the
+        // call, and no JS runs meanwhile (`View`).
+        Ok(unsafe { core::slice::from_raw_parts(hold.ptr as *const T, hold.len) })
+    }
+    fn from_raw(raw: NoRaw) -> &'static [T] {
+        match raw {}
+    }
+}
+
+impl<T: Elem> Param for &mut [T] {
+    type Item<'a> = &'a mut [T];
+    type Hold<'e> = ViewHold;
+    type Raw = NoRaw;
+    const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: TypeDesc::MUTABLE };
+    const RAW: bool = false;
+    #[inline]
+    fn hold<'e>(_: &Call<'_, 'e>, v: &Value<'e>, _: usize) -> Result<ViewHold, Bad<'e>> {
+        view_hold::<T>(v)
+    }
+    #[inline]
+    fn lend<'a, 'e: 'a>(hold: &'a mut ViewHold, _: &'a Call<'a, 'e>) -> Result<&'a mut [T], Bad<'e>> {
+        view_lend(hold, true)?;
+        // SAFETY: as for `&[T]`, and no other view of the buffer is out (`View`).
+        Ok(unsafe { core::slice::from_raw_parts_mut(hold.ptr as *mut T, hold.len) })
+    }
+    fn from_raw(raw: NoRaw) -> &'static mut [T] {
+        match raw {}
+    }
+}
+
+// --- host types
+
+/// The type of a host type's parameter in a signature, and of a method's `this`.
+#[doc(hidden)]
+pub const HOST: TypeDesc = TypeDesc::of(TypeKind::Host);
+const HOST_THIS: TypeDesc = TypeDesc { kind: TypeKind::Host, elem: 0, flags: TypeDesc::THIS };
+
+/// An instance of a host class held for the call: its object (so that its `T` lives through
+/// whatever the function runs) and where the `T` is.
+#[doc(hidden)]
+pub struct HostHold<'e, T: 'static> {
+    _object: Value<'e>,
+    at: *const T,
+}
+
+impl<T: 'static> HostHold<'_, T> {
+    #[doc(hidden)]
+    pub fn get(&self) -> &T {
+        // SAFETY: the `T` of the object this holds, alive while it is, never borrowed mutably.
+        unsafe { &*self.at }
+    }
+}
+
+/// Reads a host type's parameter: an instance of any [`Class`] of `T`.
+#[doc(hidden)]
+pub fn host_hold<'e, T: 'static>(v: &Value<'e>) -> Result<HostHold<'e, T>, Bad<'e>> {
+    let data = tsundere_core::host::data(v.handle()).ok_or(Bad::NotA(short_name::<T>()))?;
+    // SAFETY: the object is alive while `v` is borrowed; the record is only read.
+    let at = unsafe { (*data).downcast_ref::<crate::class::Host<T>>() }.map(|h| h.value).ok_or(Bad::NotA(short_name::<T>()))?;
+    Ok(HostHold { _object: v.clone(), at })
+}
+
+/// A Rust type's last name (`Sprite` of `game::Sprite`), for the messages.
+fn short_name<T>() -> &'static str {
+    let full = core::any::type_name::<T>();
+    let base = full.split('<').next().unwrap_or(full);
+    base.rsplit("::").next().unwrap_or(base)
+}
+
+/// Declares Rust types whose values JS objects own (instances of a [`Class`](crate::Class) of
+/// them) as parameters of typed functions: `&T` is then a parameter that takes an instance of
+/// any class of `T` (a TypeError for any other value) and lends its `T` for the call, the object
+/// held meanwhile. A [`Class`](crate::Class)'s methods get their instance's `&T` without it.
+///
+/// ```
+/// # use std::cell::Cell;
+/// # use tsundere_vm::Engine;
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// struct Body {
+///     x: Cell<f64>,
+/// }
+/// tsundere_vm::host_type!(Body);
+///
+/// let engine = Engine::new()?;
+/// let ctx = engine.context();
+/// let body = ctx.class::<Body>("Body");
+/// let g = ctx.global();
+/// g.set(&ctx, "a", body.wrap(&ctx, Body { x: Cell::new(1.0) }))?;
+/// g.set(&ctx, "b", body.wrap(&ctx, Body { x: Cell::new(4.0) }))?;
+/// g.set(&ctx, "gap", ctx.function("gap", |a: &Body, b: &Body| b.x.get() - a.x.get()))?;
+/// ctx.eval("globalThis.r = gap(a, b);", "app.js")?;
+/// assert_eq!(g.get(&ctx, "r")?.as_number(), Some(3.0));
+/// // Anything else is refused, naming the type.
+/// let e = ctx.eval("gap(a, {})", "app.js").unwrap_err();
+/// assert_eq!(e.to_string(), "Uncaught TypeError: gap: argument 2 is an object, not a Body");
+/// # Ok(())
+/// # }
+/// ```
+#[macro_export]
+macro_rules! host_type {
+    ($($t:ty),+ $(,)?) => {$(
+        impl $crate::Param for &$t {
+            type Item<'a> = &'a $t;
+            type Hold<'e> = $crate::__private::HostHold<'e, $t>;
+            type Raw = $crate::__private::NoRaw;
+            const TYPE: $crate::TypeDesc = $crate::__private::HOST;
+            const RAW: bool = false;
+            #[inline]
+            fn hold<'e>(_: &$crate::__private::Call<'_, 'e>, v: &$crate::Value<'e>, _: usize) -> ::core::result::Result<Self::Hold<'e>, $crate::__private::Bad<'e>> {
+                $crate::__private::host_hold::<$t>(v)
+            }
+            #[inline]
+            fn lend<'a, 'e: 'a>(hold: &'a mut Self::Hold<'e>, _: &'a $crate::__private::Call<'a, 'e>) -> ::core::result::Result<&'a $t, $crate::__private::Bad<'e>> {
+                ::core::result::Result::Ok(hold.get())
+            }
+            fn from_raw(raw: $crate::__private::NoRaw) -> &'static $t {
+                match raw {}
+            }
+        }
+    )+};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Owned conversions: a callback's result, a struct's field
+
+/// A type a JS value converts into by the rules of the parameters, owned: what a
+/// [`Callback`](crate::Callback)'s result is read as (`()` takes any value and ignores it).
+pub trait FromJs<'e>: Sized {
+    #[doc(hidden)]
+    fn from_js(ctx: &Context<'e>, v: &Value<'e>) -> Result<Self, Bad<'e>>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Results
+
+/// What a typed function answers when it is not called (`Missing::Empty`).
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Empty {
+    Undefined,
+    Null,
+    False,
+    Zero,
+    EmptyString,
+}
+
+fn empty_value<'e>(ctx: &Context<'e>, e: Empty) -> Value<'e> {
+    match e {
+        Empty::Undefined => Value::undefined(),
+        Empty::Null => Value::null(),
+        Empty::False => Value::from(false),
+        Empty::Zero => Value::from(0),
+        Empty::EmptyString => ctx.string("").unwrap_or_default(),
+    }
+}
+
+/// A type a typed function can return, and a [`Callback`](crate::Callback)'s argument: how it
+/// becomes a JS value (the crate's table, "Typed functions").
+pub trait IntoJs<'a> {
+    /// Its type in the function's signature.
+    #[doc(hidden)]
+    const TYPE: TypeDesc;
+    /// What a call that is not made answers (`Missing::Empty`).
+    #[doc(hidden)]
+    const EMPTY: Empty;
+    /// It can throw (a `Result`).
+    #[doc(hidden)]
+    const FALLIBLE: bool;
+    /// It has a raw form.
+    #[doc(hidden)]
+    const RAW: bool;
+    #[doc(hidden)]
+    type Raw: Copy;
+    /// The value, or (`Err`) a value to throw.
+    #[doc(hidden)]
+    fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>>;
+    /// The raw form, or a value to throw.
+    #[doc(hidden)]
+    fn into_raw(self, ctx: &Context<'a>) -> Result<Self::Raw, Value<'a>>;
+}
+
+/// A result of no raw form.
+macro_rules! no_raw {
+    ($a:lifetime) => {
+        const RAW: bool = false;
+        type Raw = NoRaw;
+        fn into_raw(self, _: &Context<$a>) -> Result<NoRaw, Value<$a>> {
+            unreachable!("a result of no raw form")
+        }
+    };
+}
+
+/// A number or a boolean result: raw as itself.
+macro_rules! scalar_result {
+    ($t:ty, $kind:ident, $empty:ident, |$x:ident| $make:expr) => {
+        impl<'a> IntoJs<'a> for $t {
+            const TYPE: TypeDesc = TypeDesc::of(TypeKind::$kind);
+            const EMPTY: Empty = Empty::$empty;
+            const FALLIBLE: bool = false;
+            const RAW: bool = true;
+            type Raw = $t;
+            #[inline(always)]
+            fn into_js(self, _: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+                let $x = self;
+                Ok(Value::new($make))
+            }
+            #[inline(always)]
+            fn into_raw(self, _: &Context<'a>) -> Result<$t, Value<'a>> {
+                Ok(self)
+            }
+        }
+    };
+}
+
+scalar_result!(f64, F64, Zero, |x| Handle::number(x));
+scalar_result!(f32, F32, Zero, |x| Handle::number(x as f64));
+scalar_result!(i32, I32, Zero, |x| Handle::int(x));
+scalar_result!(u32, U32, Zero, |x| Handle::integer(x as i64));
+scalar_result!(i16, I16, Zero, |x| Handle::int(x as i32));
+scalar_result!(u16, U16, Zero, |x| Handle::int(x as i32));
+scalar_result!(i8, I8, Zero, |x| Handle::int(x as i32));
+scalar_result!(u8, U8, Zero, |x| Handle::int(x as i32));
+scalar_result!(i64, I64, Zero, |x| Handle::integer(x));
+scalar_result!(u64, U64, Zero, |x| if x <= i64::MAX as u64 { Handle::integer(x as i64) } else { Handle::number(x as f64) });
+scalar_result!(bool, Bool, False, |x| Handle::bool(x));
+
+impl<'a> IntoJs<'a> for () {
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Undefined);
+    const EMPTY: Empty = Empty::Undefined;
+    const FALLIBLE: bool = false;
+    const RAW: bool = true;
+    type Raw = ();
+    #[inline(always)]
+    fn into_js(self, _: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        Ok(Value::undefined())
+    }
+    #[inline(always)]
+    fn into_raw(self, _: &Context<'a>) -> Result<(), Value<'a>> {
+        Ok(())
+    }
+}
+
+/// A string of this text: a RangeError past the engine's longest string.
+fn string<'a>(ctx: &Context<'a>, s: &str) -> Result<Value<'a>, Value<'a>> {
+    ctx.string(s).map_err(Exception::into_value)
+}
+
+macro_rules! text_result {
+    ($($t:ty => |$s:ident| $text:expr),* $(,)?) => {$(
+        impl<'a> IntoJs<'a> for $t {
+            const TYPE: TypeDesc = TypeDesc::of(TypeKind::String);
+            const EMPTY: Empty = Empty::EmptyString;
+            const FALLIBLE: bool = false;
+            fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+                let $s = self;
+                string(ctx, $text)
+            }
+            no_raw!('a);
+        }
+    )*};
+}
+
+text_result! {
+    String => |s| &s,
+    &str => |s| s,
+    Box<str> => |s| &s,
+    Cow<'_, str> => |s| &s,
+    // A C string's bytes, those that are not UTF-8 replaced (U+FFFD).
+    &CStr => |s| &s.to_string_lossy(),
+}
+
+impl<'a> IntoJs<'a> for Value<'a> {
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Value);
+    const EMPTY: Empty = Empty::Undefined;
+    const FALLIBLE: bool = false;
+    #[inline(always)]
+    fn into_js(self, _: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        Ok(self)
+    }
+    no_raw!('a);
+}
+
+impl<'a, T: IntoJs<'a>> IntoJs<'a> for Option<T> {
+    const TYPE: TypeDesc = { TypeDesc { flags: T::TYPE.flags | TypeDesc::OPTIONAL, ..T::TYPE } };
+    const EMPTY: Empty = Empty::Null;
+    const FALLIBLE: bool = T::FALLIBLE;
+    /// `None` is null.
+    #[inline(always)]
+    fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        match self {
+            Some(x) => x.into_js(ctx),
+            None => Ok(Value::null()),
+        }
+    }
+    no_raw!('a);
+}
+
+impl<'a, T: IntoJs<'a>, E: IntoThrow<'a>> IntoJs<'a> for Result<T, E> {
+    const TYPE: TypeDesc = T::TYPE;
+    const EMPTY: Empty = T::EMPTY;
+    const FALLIBLE: bool = true;
+    const RAW: bool = T::RAW;
+    type Raw = T::Raw;
+    /// `Err` is thrown.
+    #[inline(always)]
+    fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        match self {
+            Ok(x) => x.into_js(ctx),
+            Err(e) => Err(e.into_thrown(ctx)),
+        }
+    }
+    #[inline(always)]
+    fn into_raw(self, ctx: &Context<'a>) -> Result<T::Raw, Value<'a>> {
+        match self {
+            Ok(x) => x.into_raw(ctx),
+            Err(e) => Err(e.into_thrown(ctx)),
+        }
+    }
+}
+
+/// A fresh typed array of `T`'s kind over a copy of these elements.
+fn typed_of<'a, T: Elem>(ctx: &Context<'a>, items: &[T]) -> Result<Value<'a>, Value<'a>> {
+    // SAFETY: numbers read as their bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(items.as_ptr() as *const u8, size_of_val(items)) };
+    ctx.typed_array(T::KIND, bytes).map_err(Exception::into_value)
+}
+
+impl<'a, T: Elem, const N: usize> IntoJs<'a> for [T; N] {
+    const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: 0 };
+    const EMPTY: Empty = Empty::Undefined;
+    const FALLIBLE: bool = false;
+    /// A fresh typed array of the elements' kind (`[f32; 3]`: a `Float32Array` of 3).
+    fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        typed_of(ctx, &self)
+    }
+    no_raw!('a);
+}
+
+impl<'a, T: Elem> IntoJs<'a> for Vec<T> {
+    const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: 0 };
+    const EMPTY: Empty = Empty::Undefined;
+    const FALLIBLE: bool = false;
+    fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        typed_of(ctx, &self)
+    }
+    no_raw!('a);
+}
+
+impl<'a, T: Elem> IntoJs<'a> for Box<[T]> {
+    const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: 0 };
+    const EMPTY: Empty = Empty::Undefined;
+    const FALLIBLE: bool = false;
+    fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        typed_of(ctx, &self)
+    }
+    no_raw!('a);
+}
+
+macro_rules! tuple_result {
+    ($n:literal; $($t:ident $x:ident),+) => {
+        impl<'a, $($t: IntoJs<'a>),+> IntoJs<'a> for ($($t,)+) {
+            const TYPE: TypeDesc = TypeDesc { kind: TypeKind::Array, elem: $n, flags: 0 };
+            const EMPTY: Empty = Empty::Undefined;
+            const FALLIBLE: bool = false $(|| $t::FALLIBLE)+;
+            /// A fresh array of the values.
+            fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+                let ($($x,)+) = self;
+                Ok(ctx.array_of([$($x.into_js(ctx)?),+]))
+            }
+            no_raw!('a);
+        }
+    };
+}
+
+tuple_result!(1; A a);
+tuple_result!(2; A a, B b);
+tuple_result!(3; A a, B b, C c);
+tuple_result!(4; A a, B b, C c, D d);
+
+impl<'a> IntoJs<'a> for Persistent {
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Made);
+    const EMPTY: Empty = Empty::Undefined;
+    const FALLIBLE: bool = false;
+    /// The value it keeps (no longer kept by it).
+    fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        Ok(self.get(ctx))
+    }
+    no_raw!('a);
+}
+
+/// A result made with the call's context, by a closure: what a typed closure returns for a value
+/// it makes (a host object, an object of its own), since a closure's result cannot borrow the
+/// context it was given (Rust cannot say that it lives as long as the arguments; a `fn` can, and
+/// returns the `Value`). See [`make`].
+pub struct Make<F>(F);
+
+/// A result made with the call's context: `make(move |ctx| sprite.wrap(ctx, Sprite::at(x)))`.
+/// The closure runs after the function, when its result is made; it may make values, and may
+/// not run JS while a view the function was lent is out.
+pub fn make<F>(f: F) -> Make<F>
+where
+    F: for<'b> FnOnce(&Context<'b>) -> Value<'b>,
+{
+    Make(f)
+}
+
+impl<'a, F> IntoJs<'a> for Make<F>
+where
+    F: for<'b> FnOnce(&Context<'b>) -> Value<'b>,
+{
+    const TYPE: TypeDesc = TypeDesc::of(TypeKind::Made);
+    const EMPTY: Empty = Empty::Undefined;
+    const FALLIBLE: bool = false;
+    fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
+        Ok((self.0)(ctx))
+    }
+    no_raw!('a);
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a function throws
+
+/// A type a typed function's `Err` can be: how it becomes the value thrown. Implemented for a
+/// [`Value`], an [`Exception`] (its value, with its stack), an [`Error`], a [`Throw`], and text
+/// (`String`, `&str`, a boxed `std::error::Error`: a new `Error` of that message). A host's own
+/// error type implements it too.
+pub trait IntoThrow<'a> {
+    /// The value to throw, made in `ctx` when it is new.
+    fn into_thrown(self, ctx: &Context<'a>) -> Value<'a>;
+}
+
+impl<'a> IntoThrow<'a> for Value<'a> {
+    fn into_thrown(self, _: &Context<'a>) -> Value<'a> {
+        self
+    }
+}
+
+impl<'a> IntoThrow<'a> for Exception<'a> {
+    fn into_thrown(self, _: &Context<'a>) -> Value<'a> {
+        self.into_value()
+    }
+}
+
+impl<'a> IntoThrow<'a> for Error<'a> {
+    fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
+        self.into_value(ctx)
+    }
+}
+
+impl<'a> IntoThrow<'a> for String {
+    fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
+        ctx.error(ErrorKind::Error, &self)
+    }
+}
+
+impl<'a> IntoThrow<'a> for &str {
+    fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
+        ctx.error(ErrorKind::Error, self)
+    }
+}
+
+impl<'a> IntoThrow<'a> for Box<dyn std::error::Error> {
+    fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
+        ctx.error(ErrorKind::Error, &self.to_string())
+    }
+}
+
+impl<'a> IntoThrow<'a> for Box<dyn std::error::Error + Send + Sync> {
+    fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
+        ctx.error(ErrorKind::Error, &self.to_string())
+    }
+}
+
+/// A value a typed function throws, with no lifetime: a new error of a kind and a message, or the
+/// value of an [`Exception`] kept (`?` on an operation of the engine converts into it). What a
+/// typed closure's `Result` carries, since a closure's result cannot borrow its context.
+///
+/// ```
+/// # use tsundere_vm::{Context, Engine, Throw};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let engine = Engine::new()?;
+/// let ctx = engine.context();
+/// let sqrt = ctx.function("sqrt", |x: f64| if x >= 0.0 { Ok(x.sqrt()) } else { Err(Throw::range_error("sqrt of a number >= 0")) });
+/// // `?` keeps what JS threw.
+/// let twice = ctx.function("twice", |ctx: &Context, f: tsundere_vm::Value| -> Result<f64, Throw> {
+///     let once = f.call(ctx, &tsundere_vm::Value::undefined(), &[])?.to_number(ctx)?;
+///     Ok(once * 2.0)
+/// });
+/// let g = ctx.global();
+/// g.set(&ctx, "sqrt", sqrt)?;
+/// g.set(&ctx, "twice", twice)?;
+/// ctx.eval("try { sqrt(-1) } catch (e) { globalThis.seen = e.name }", "app.js")?;
+/// assert_eq!(g.get(&ctx, "seen")?.to_string(&ctx)?, "RangeError");
+/// ctx.eval("try { twice(() => { throw 7 }) } catch (e) { globalThis.kept = e }", "app.js")?;
+/// assert_eq!(g.get(&ctx, "kept")?.as_number(), Some(7.0));
+/// # Ok(())
+/// # }
+/// ```
+pub struct Throw(Thrown);
+
+enum Thrown {
+    New(ErrorKind, Cow<'static, str>),
+    Kept(Persistent),
+}
+
+impl Throw {
+    /// A new error of `kind` with `message`, made when it is thrown.
+    pub fn new(kind: ErrorKind, message: impl Into<Cow<'static, str>>) -> Throw {
+        Throw(Thrown::New(kind, message.into()))
+    }
+
+    /// A new `Error`.
+    pub fn error(message: impl Into<Cow<'static, str>>) -> Throw {
+        Throw::new(ErrorKind::Error, message)
+    }
+
+    /// A new `TypeError`.
+    pub fn type_error(message: impl Into<Cow<'static, str>>) -> Throw {
+        Throw::new(ErrorKind::Type, message)
+    }
+
+    /// A new `RangeError`.
+    pub fn range_error(message: impl Into<Cow<'static, str>>) -> Throw {
+        Throw::new(ErrorKind::Range, message)
+    }
+
+    /// The value to throw, in `ctx`.
+    pub fn into_value<'e>(self, ctx: &Context<'e>) -> Value<'e> {
+        match self.0 {
+            Thrown::New(kind, message) => ctx.error(kind, &message),
+            Thrown::Kept(p) => p.get(ctx),
+        }
+    }
+}
+
+impl<'a> IntoThrow<'a> for Throw {
+    fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
+        self.into_value(ctx)
+    }
+}
+
+impl From<Exception<'_>> for Throw {
+    /// The exception's value, kept (it is thrown as it was, its stack with it).
+    fn from(e: Exception<'_>) -> Throw {
+        Throw(Thrown::Kept(Persistent::live(e.value().handle())))
+    }
+}
+
+impl From<Error<'_>> for Throw {
+    /// A thrown value kept; a compile or load error as the SyntaxError of its text
+    /// ([`Error::into_value`]); anything else as an `Error` of its text.
+    fn from(e: Error<'_>) -> Throw {
+        match e {
+            Error::Thrown(e) => Throw::from(e),
+            Error::Compile(m) | Error::Load(m) => Throw::new(ErrorKind::Syntax, m),
+            e => Throw::error(e.to_string()),
+        }
+    }
+}
+
+impl From<&str> for Throw {
+    /// An `Error` of this message.
+    fn from(message: &str) -> Throw {
+        Throw::error(message.to_owned())
+    }
+}
+
+impl From<String> for Throw {
+    /// An `Error` of this message.
+    fn from(message: String) -> Throw {
+        Throw::error(message)
+    }
+}
+
+impl core::fmt::Debug for Throw {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            Thrown::New(kind, message) => f.debug_struct("Throw").field("kind", kind).field("message", message).finish(),
+            Thrown::Kept(p) => f.debug_tuple("Throw").field(p).finish(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The functions
+
+/// What a typed function does when it is called with fewer arguments than it requires (the
+/// count of its parameters up to its last one that is not an `Option`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Missing {
+    /// A TypeError naming the function and the counts (the default).
+    #[default]
+    Throw,
+    /// The function is not called: the call answers its result type's empty value (undefined
+    /// for `()` and most others, `false`, `0`, `""`, null for an `Option`). The rule of the C++
+    /// bridges of a host this API grew from, where a handler checks its argument count first.
+    Empty,
+}
+
+/// How [`Context::function_with`] makes a typed function.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FunctionOptions {
+    missing: Missing,
+    leaf: bool,
+    length: Option<u8>,
+}
+
+impl FunctionOptions {
+    /// The defaults: too few arguments a TypeError, not a leaf, the `length` of the arguments
+    /// required.
+    pub const fn new() -> FunctionOptions {
+        FunctionOptions { missing: Missing::Throw, leaf: false, length: None }
+    }
+
+    /// What a call with too few arguments gets.
+    pub const fn missing(self, missing: Missing) -> FunctionOptions {
+        FunctionOptions { missing, ..self }
+    }
+
+    /// The function is a leaf: it promises not to enter the engine while its closure runs (no
+    /// value made, nothing called, no context made or dropped), and the engine holds it to that
+    /// (an entry panics). What compiled code may call with no exit path (ARCHITECTURE.md, "Direct
+    /// calls of typed natives"). Its arguments are converted and its result made outside the
+    /// promise, as for any typed function.
+    pub const fn leaf(self) -> FunctionOptions {
+        FunctionOptions { leaf: true, ..self }
+    }
+
+    /// The function's `length` as JS reads it, in place of the count of the arguments it
+    /// requires.
+    pub const fn length(self, length: u8) -> FunctionOptions {
+        FunctionOptions { length: Some(length), ..self }
+    }
+}
+
+/// A typed function: a closure or a `fn` whose parameters are [`Param`]s and whose result is an
+/// [`IntoJs`], made into a JS function by [`Context::function`]. `M` is the form of its
+/// parameters (`fn(u32, &str)`), which Rust infers: a closure's parameters are written with
+/// their types (`|id: u32, name: &str|`), and its result is any [`IntoJs`].
+///
+/// A closure's result cannot borrow what it was lent (its context, a value, text): Rust gives
+/// a closure's parameters lifetimes of their own and cannot tie its result to them. A result it
+/// makes with the context is a [`Make`]; an error it throws a [`Throw`]; a `fn` (with its
+/// lifetime named) returns a `Value` or an `Exception` as it is.
+pub trait TypedFn<M>: 'static {
+    /// The signature: the parameters' types and the result's, the raw entry.
+    #[doc(hidden)]
+    const SIGNATURE: Signature;
+    /// The call: the arguments converted, the closure run, its result made.
+    #[doc(hidden)]
+    fn invoke<'e>(&self, call: &Call<'_, 'e>) -> Result<Value<'e>, Value<'e>>;
+}
+
+/// A typed method of a [`Class`]: a closure or a `fn` of the instance's `&T` and [`Param`]s,
+/// whose result is an [`IntoJs`] (as a [`TypedFn`]'s).
+pub trait TypedMethod<T: 'static, M>: 'static {
+    #[doc(hidden)]
+    const SIGNATURE: Signature;
+    #[doc(hidden)]
+    fn invoke<'e>(&self, this: &T, call: &Call<'_, 'e>) -> Result<Value<'e>, Value<'e>>;
+}
+
+/// What every typed function's state starts with.
+pub(crate) struct Head {
+    /// The function's signature: `HostFn::signature` points here.
+    signature: Signature,
+    name: Box<str>,
+    leaf: bool,
+    empty: bool,
+    inner: *const Inner,
+    context: u32,
+}
+
+/// A typed function's state, shared by its calls (`Rc`: one more owner for each call, since the
+/// function object can be freed by what it runs).
+pub(crate) struct State<X> {
+    head: Head,
+    x: X,
+}
+
+/// A method's: its class, the message of a `this` that is no instance, the closure.
+pub(crate) struct Method<T: 'static, F> {
+    class: Class<T>,
+    what: String,
+    f: F,
+}
+
+/// The `HostFn` of a typed function and its `length`.
+pub(crate) fn host_fn<F: TypedFn<M>, M>(ctx: &Context<'_>, name: &str, options: FunctionOptions, f: F) -> (HostFn, u8) {
+    let signature = F::SIGNATURE;
+    let length = options.length.unwrap_or(signature.required);
+    let host = host_of::<F>(ctx, name, signature, options, f, call_fn::<F, M>);
+    (host, length)
+}
+
+/// The `HostFn` of a typed method of `class` and its `length`.
+pub(crate) fn host_method<T: 'static, F: TypedMethod<T, M>, M>(ctx: &Context<'_>, name: &str, class: Class<T>, what: String, f: F) -> (HostFn, u8) {
+    let signature = F::SIGNATURE;
+    let length = signature.required;
+    let host = host_of::<Method<T, F>>(ctx, name, signature, FunctionOptions::new(), Method { class, what, f }, call_method::<T, F, M>);
+    (host, length)
+}
+
+fn host_of<X: 'static>(ctx: &Context<'_>, name: &str, mut signature: Signature, options: FunctionOptions, x: X, call: tsundere_core::host::HostCall) -> HostFn {
+    let empty = options.missing == Missing::Empty;
+    if options.leaf {
+        signature.flags |= Signature::LEAF;
+    }
+    if empty {
+        signature.flags |= Signature::MISSING_EMPTY;
+    }
+    let head = Head { signature, name: name.into(), leaf: options.leaf, empty, inner: ctx.inner, context: ctx.id };
+    let p = Rc::into_raw(Rc::new(State { head, x }));
+    HostFn {
+        context: ctx.inner as *const Inner as *mut c_void,
+        call,
+        data: p as *mut c_void,
+        magic: ctx.id as i32,
+        finalizer: Some(drop_state::<X>),
+        // SAFETY: the state lives until its finalizer runs, with the function object.
+        signature: unsafe { &raw const (*p).head.signature },
+    }
+}
+
+/// Drops a typed function's state (`HostFn::finalizer`), with its function object.
+unsafe extern "C" fn drop_state<X: 'static>(data: *mut c_void) {
+    // SAFETY: the `Rc` `host_of` made, its own count given back once.
+    finalize(|| drop(unsafe { Rc::from_raw(data as *const State<X>) }));
+}
+
+/// The call of a typed function's state: the VM's call of a host function (`HostFn::call`), as
+/// the untyped one's (`engine::call_native`).
+///
+/// # Safety
+///
+/// The VM's call of the `HostFn` `host_of` made with this `X`.
+#[inline(always)]
+unsafe fn entered<X: 'static>(
+    context: *mut c_void,
+    data: *mut c_void,
+    magic: i32,
+    this: u64,
+    argc: i32,
+    argv: *const u64,
+    run: impl for<'c, 'e> FnOnce(&X, &Call<'c, 'e>) -> Result<Value<'e>, Value<'e>>,
+) -> u64 {
+    // SAFETY: the engine lives while any of its functions can be called, and `data` is the
+    // state, alive while the function object is: one more owner for the call.
+    let inner = unsafe { &*(context as *const Inner) };
+    let p = data as *const State<X>;
+    let state = unsafe {
+        Rc::increment_strong_count(p);
+        Rc::from_raw(p)
+    };
+    let ctx = Context::view(inner, magic as u32);
+    // SAFETY: `this` and the arguments are alive for the call (the caller's frame holds them).
+    let (this, args) = unsafe { (Value::borrow_bits(&this), Value::borrow_all(argv, argc)) };
+    let head = &state.head;
+    let call = Call { ctx: &ctx, this, args, name: &head.name, leaf: head.leaf, empty: head.empty };
+    let r = catch_unwind(AssertUnwindSafe(|| run(&state.x, &call)));
+    finish(inner, magic as u32, r)
+}
+
+/// `HostFn::call` of a typed function.
+unsafe extern "C" fn call_fn<F: TypedFn<M>, M>(context: *mut c_void, data: *mut c_void, magic: i32, this: u64, argc: i32, argv: *const u64) -> u64 {
+    // SAFETY: the VM calls the `HostFn` `host_fn` made.
+    unsafe { entered::<F>(context, data, magic, this, argc, argv, |f, call| f.invoke(call)) }
+}
+
+/// `HostFn::call` of a typed method.
+unsafe extern "C" fn call_method<T: 'static, F: TypedMethod<T, M>, M>(context: *mut c_void, data: *mut c_void, magic: i32, this: u64, argc: i32, argv: *const u64) -> u64 {
+    // SAFETY: the VM calls the `HostFn` `host_method` made.
+    unsafe {
+        entered::<Method<T, F>>(context, data, magic, this, argc, argv, |m, call| {
+            // The instance is held for the call, so that its `T` lives through whatever the
+            // method runs.
+            let this = call.this.clone();
+            match this.downcast(m.class) {
+                Some(t) => m.f.invoke(t, call),
+                None => Err(call.ctx.error(ErrorKind::Type, &m.what)),
+            }
+        })
+    }
+}
+
+/// The typed functions and methods of each arity: the raw entry, `TypedFn` and `TypedMethod`.
+macro_rules! typed {
+    ($raw:ident; $($p:ident $h:ident $r:ident $v:ident $l:ident,)*) => {
+        /// The raw entry of a typed function of these parameters (`Signature::raw`): the
+        /// arguments in their raw forms, the result in its.
+        ///
+        /// # Safety
+        ///
+        /// `data` is the function's (`HostFn::data`), `status` points at a word; the caller keeps
+        /// the contract of `Signature::raw` (the VM ready to be entered unless the function is a
+        /// leaf that cannot throw).
+        #[allow(improper_ctypes_definitions, clippy::too_many_arguments, unused_variables)]
+        unsafe extern "C" fn $raw<F, $($p,)*>(data: *mut c_void, status: *mut u32, $($r: $p::Raw,)*) -> <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::Raw
+        where
+            F: for<'a> Fn<($($p::Item<'a>,)*)> + 'static,
+            for<'a> <F as FnOnce<($($p::Item<'a>,)*)>>::Output: IntoJs<'a>,
+            $($p: Param,)*
+        {
+            let p = data as *const State<F>;
+            // SAFETY: the state `host_fn` made, alive while its function is: one more owner for
+            // the call, as `entered` takes.
+            let state = unsafe {
+                Rc::increment_strong_count(p);
+                Rc::from_raw(p)
+            };
+            let head = &state.head;
+            let leaf = LeafBar::new(head.leaf);
+            let r = catch_unwind(AssertUnwindSafe(|| Fn::call(&state.x, ($($p::from_raw($r),)*))));
+            drop(leaf);
+            // SAFETY: the engine lives while its functions can be called; the context view and
+            // what it makes are used only here, before the call returns.
+            let inner: &'static Inner = unsafe { &*head.inner };
+            match r {
+                Ok(out) => {
+                    let ctx = Context::view(inner, head.context);
+                    match out.into_raw(&ctx) {
+                        Ok(raw) => raw,
+                        // SAFETY: the VM's state is the caller's to keep enterable (above); the
+                        // raw result is a number (zero is one of its values).
+                        Err(e) => unsafe {
+                            (*inner.vm()).set_pending(e.into_handle());
+                            *status = 1;
+                            core::mem::zeroed()
+                        },
+                    }
+                }
+                Err(panic) => {
+                    panicked(inner, head.context, panic);
+                    // SAFETY: as above.
+                    unsafe {
+                        *status = 2;
+                        core::mem::zeroed()
+                    }
+                }
+            }
+        }
+
+        impl<F, $($p,)*> TypedFn<fn($($p,)*)> for F
+        where
+            F: Fn<($($p,)*)> + 'static,
+            F: for<'a> Fn<($($p::Item<'a>,)*)>,
+            for<'a> <F as FnOnce<($($p::Item<'a>,)*)>>::Output: IntoJs<'a>,
+            $($p: Param,)*
+        {
+            const SIGNATURE: Signature = Signature {
+                params: &[$($p::TYPE,)*],
+                result: <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::TYPE,
+                required: required(&[$($p::TYPE,)*]),
+                flags: if <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::FALLIBLE { Signature::FALLIBLE } else { 0 },
+                raw: if $($p::RAW &&)* <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::RAW {
+                    $raw::<F, $($p,)*> as *const ()
+                } else {
+                    core::ptr::null()
+                },
+            };
+
+            #[inline(always)]
+            #[allow(unused_mut, unused_variables)]
+            fn invoke<'e>(&self, call: &Call<'_, 'e>) -> Result<Value<'e>, Value<'e>> {
+                let required = <Self as TypedFn<fn($($p,)*)>>::SIGNATURE.required as usize;
+                if call.args.len() < required {
+                    return missing::<<F as FnOnce<($($p::Item<'e>,)*)>>::Output>(call, required);
+                }
+                let mut at = 0usize;
+                $(
+                    let ($v, $l) = source::<$p>(call, &mut at);
+                    let mut $h = match $p::hold(call, $v, $l) {
+                        Ok(h) => h,
+                        Err(bad) => return Err(refuse(call, $l, $v, bad)),
+                    };
+                )*
+                $(
+                    let $r = match $p::lend(&mut $h, call) {
+                        Ok(x) => x,
+                        Err(bad) => return Err(refuse(call, $l, $v, bad)),
+                    };
+                )*
+                let leaf = LeafBar::new(call.leaf);
+                let out = Fn::call(self, ($($r,)*));
+                drop(leaf);
+                rebind(out.into_js(call.ctx))
+            }
+        }
+
+        impl<T: 'static, F, $($p,)*> TypedMethod<T, fn(&T, $($p,)*)> for F
+        where
+            F: Fn<(&'static T, $($p,)*)> + 'static,
+            F: for<'a> Fn<(&'a T, $($p::Item<'a>,)*)>,
+            for<'a> <F as FnOnce<(&'a T, $($p::Item<'a>,)*)>>::Output: IntoJs<'a>,
+            $($p: Param,)*
+        {
+            const SIGNATURE: Signature = Signature {
+                params: &[HOST_THIS, $($p::TYPE,)*],
+                result: <<F as FnOnce<(&'static T, $($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::TYPE,
+                required: required(&[$($p::TYPE,)*]),
+                flags: if <<F as FnOnce<(&'static T, $($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::FALLIBLE { Signature::FALLIBLE } else { 0 },
+                raw: core::ptr::null(),
+            };
+
+            #[inline(always)]
+            #[allow(unused_mut, unused_variables)]
+            fn invoke<'e>(&self, this: &T, call: &Call<'_, 'e>) -> Result<Value<'e>, Value<'e>> {
+                let required = <Self as TypedMethod<T, fn(&T, $($p,)*)>>::SIGNATURE.required as usize;
+                if call.args.len() < required {
+                    return missing::<<F as FnOnce<(&'e T, $($p::Item<'e>,)*)>>::Output>(call, required);
+                }
+                let mut at = 0usize;
+                $(
+                    let ($v, $l) = source::<$p>(call, &mut at);
+                    let mut $h = match $p::hold(call, $v, $l) {
+                        Ok(h) => h,
+                        Err(bad) => return Err(refuse(call, $l, $v, bad)),
+                    };
+                )*
+                $(
+                    let $r = match $p::lend(&mut $h, call) {
+                        Ok(x) => x,
+                        Err(bad) => return Err(refuse(call, $l, $v, bad)),
+                    };
+                )*
+                let leaf = LeafBar::new(call.leaf);
+                let out = Fn::call(self, (this, $($r,)*));
+                drop(leaf);
+                rebind(out.into_js(call.ctx))
+            }
+        }
+    };
+}
+
+/// `typed!` for every arity up to the list's length: each step adds a parameter.
+macro_rules! arities {
+    ([$($done:tt)*];) => {};
+    ([$($done:tt)*]; $raw:ident $p:ident $h:ident $r:ident $v:ident $l:ident, $($rest:tt)*) => {
+        typed!($raw; $($done)* $p $h $r $v $l,);
+        arities!([$($done)* $p $h $r $v $l,]; $($rest)*);
+    };
+}
+
+typed!(raw0;);
+arities!([];
+    raw1 P1 h1 r1 v1 l1,
+    raw2 P2 h2 r2 v2 l2,
+    raw3 P3 h3 r3 v3 l3,
+    raw4 P4 h4 r4 v4 l4,
+    raw5 P5 h5 r5 v5 l5,
+    raw6 P6 h6 r6 v6 l6,
+    raw7 P7 h7 r7 v7 l7,
+    raw8 P8 h8 r8 v8 l8,
+    raw9 P9 h9 r9 v9 l9,
+    raw10 P10 h10 r10 v10 l10,
+    raw11 P11 h11 r11 v11 l11,
+    raw12 P12 h12 r12 v12 l12,
+    raw13 P13 h13 r13 v13 l13,
+    raw14 P14 h14 r14 v14 l14,
+    raw15 P15 h15 r15 v15 l15,
+    raw16 P16 h16 r16 v16 l16,
+);

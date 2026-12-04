@@ -50,7 +50,7 @@ fn values_what_they_are_and_conversions() {
         assert_eq!(s.to_string(&ctx).unwrap(), "héllo");
         let o = ctx.object();
         let a = ctx.array();
-        let f = ctx.function("f", 0, |_, _, _| Ok(Value::undefined()));
+        let f = ctx.function_untyped("f", 0, |_, _, _| Ok(Value::undefined()));
         assert_eq!((o.type_of(), a.type_of(), f.type_of()), (Type::Object, Type::Object, Type::Function));
         assert!(o.is_object() && a.is_array() && f.is_function() && !o.is_array() && !o.is_function());
         let e = ctx.error(ErrorKind::Range, "far");
@@ -187,7 +187,7 @@ fn native_functions_return_throw_and_call_back_into_js() {
         let ctx = engine.context();
         let g = ctx.global();
         // Arguments as passed, `this` as called.
-        let args_of = ctx.function("argsOf", 0, |ctx, this, args| {
+        let args_of = ctx.function_untyped("argsOf", 0, |ctx, this, args| {
             let a = ctx.array();
             a.set(ctx, 0, this)?;
             a.set(ctx, 1, args.len() as i32)?;
@@ -196,7 +196,7 @@ fn native_functions_return_throw_and_call_back_into_js() {
         g.set(&ctx, "argsOf", &args_of).unwrap();
         assert_eq!(args_of.get(&ctx, "name").unwrap().to_string(&ctx).unwrap(), "argsOf");
         // Throwing: a value of its own, a new error, an exception of a call let through.
-        let thrower = ctx.function("thrower", 1, |ctx, _, args| match args.first().and_then(Value::as_number) {
+        let thrower = ctx.function_untyped("thrower", 1, |ctx, _, args| match args.first().and_then(Value::as_number) {
             Some(1.0) => Err(Value::from(1)),
             Some(2.0) => ctx.throw(ErrorKind::Type, "two"),
             _ => {
@@ -229,7 +229,7 @@ fn native_functions_return_throw_and_call_back_into_js() {
         let depth = Rc::new(Cell::new(0));
         let deepest = Rc::new(Cell::new(0));
         let (d, deep) = (depth.clone(), deepest.clone());
-        let down = ctx.function("down", 1, move |ctx, _, args| {
+        let down = ctx.function_untyped("down", 1, move |ctx, _, args| {
             d.set(d.get() + 1);
             deep.set(deep.get().max(d.get()));
             let n = args[0].as_number().unwrap();
@@ -273,7 +273,7 @@ fn contexts_keep_their_globals_and_share_values() {
         assert_eq!(b.global().get(&b, "total").unwrap().as_number(), Some(6.0));
         // A native function is given the context it was made in, whoever calls it: what it makes
         // there has that context's builtins.
-        let made_in = a.function("madeIn", 0, |ctx, _, _| {
+        let made_in = a.function_untyped("madeIn", 0, |ctx, _, _| {
             let arr = ctx.array();
             Ok(Value::from(arr.get(ctx, "sum")?.is_function()))
         });
@@ -283,7 +283,7 @@ fn contexts_keep_their_globals_and_share_values() {
         // Which context a native function was made in, as the host knows its handles.
         let (id_a, id_b) = (a.id(), b.id());
         assert_ne!(id_a, id_b);
-        let which = a.function("which", 0, move |ctx, _, _| Ok(Value::from(ctx.id() == id_a)));
+        let which = a.function_untyped("which", 0, move |ctx, _, _| Ok(Value::from(ctx.id() == id_a)));
         assert!(which.call(&b, &Value::undefined(), &[]).unwrap().to_bool());
         let _ = id_b;
         // Dropping A frees its globals; its values the host or B holds stay good.
@@ -327,19 +327,19 @@ fn host_objects_are_dropped_exactly_once() {
         let ctx = engine.context();
         let class = ctx.class::<Res>("Res");
         let other = ctx.class::<Res>("Other");
-        class.method(&ctx, "hit", 0, |_, r, _| {
+        class.method_untyped(&ctx, "hit", 0, |_, r, _| {
             r.hits.set(r.hits.get() + 1);
             Ok(Value::from(r.hits.get() as i32))
         });
-        class.getter(&ctx, "id", |_, r| Ok(Value::from(r.id as i32)));
-        class.setter(&ctx, "hits", |ctx, r, v| {
+        class.getter_untyped(&ctx, "id", |_, r| Ok(Value::from(r.id as i32)));
+        class.setter_untyped(&ctx, "hits", |ctx, r, v| {
             r.hits.set(v.to_number(ctx)? as u32);
             Ok(())
         });
-        class.getter(&ctx, "hits", |_, r| Ok(Value::from(r.hits.get() as i32)));
+        class.getter_untyped(&ctx, "hits", |_, r| Ok(Value::from(r.hits.get() as i32)));
         let make = {
             let drops = drops.clone();
-            ctx.function("res", 1, move |ctx, _, args| {
+            ctx.function_untyped("res", 1, move |ctx, _, args| {
                 let id = args.first().and_then(Value::as_number).unwrap_or(0.0) as u32;
                 Ok(class.wrap(ctx, Res { id, drops: drops.clone(), hits: Cell::new(0) }))
             })
@@ -631,7 +631,7 @@ fn a_panic_in_a_native_function_unwinds_js_and_comes_back_to_the_host() {
     let engine = Engine::new().unwrap();
     {
         let ctx = engine.context();
-        let boom = ctx.function("boom", 0, |_, _, _| panic!("boom went the host"));
+        let boom = ctx.function_untyped("boom", 0, |_, _, _| panic!("boom went the host"));
         ctx.global().set(&ctx, "boom", boom).unwrap();
         // JS's `finally` runs as the panic's exception unwinds it; JS can catch it, and the panic
         // still comes back to the host's call.
@@ -660,7 +660,7 @@ fn persistent_values_outlive_their_scope_not_their_engine() {
         {
             let ctx = engine.context();
             let k = kept.clone();
-            let keep = ctx.function("keep", 1, move |ctx, _, args| {
+            let keep = ctx.function_untyped("keep", 1, move |ctx, _, args| {
                 k.borrow_mut().push(ctx.persist(&args[0]));
                 Ok(Value::undefined())
             });
@@ -691,7 +691,7 @@ fn values_made_without_a_context_and_the_global_object() {
         assert_eq!(m.as_number(), Some(7.5));
         // A computed property on any object, as a bridge object has them.
         let device = ctx.object();
-        let platform = ctx.function("platform", 0, |ctx, _, _| Ok(ctx.string("test")?));
+        let platform = ctx.function_untyped("platform", 0, |ctx, _, _| Ok(ctx.string("test")?));
         device.define_accessor(&ctx, "platform", Some(&platform), None).unwrap();
         g.set(&ctx, "device", &device).unwrap();
         ctx.eval("globalThis.seen = device.platform + ' ' + Object.keys(device).join();", "g.js").unwrap();
@@ -791,7 +791,7 @@ fn strings_are_lent_and_names_interned_once() {
         o.set(&ctx, x, 1).unwrap();
         assert_eq!(o.get(&ctx, x).unwrap().as_number(), Some(1.0));
         assert!(o.has(&ctx, x).unwrap() && !o.has(&ctx, y).unwrap());
-        let twice = ctx.function("twice", 0, |ctx, this, _| Ok((this.get(ctx, ctx.name("x"))?.to_number(ctx)? * 2.0).into()));
+        let twice = ctx.function_untyped("twice", 0, |ctx, this, _| Ok((this.get(ctx, ctx.name("x"))?.to_number(ctx)? * 2.0).into()));
         o.define_accessor(&ctx, y, Some(&twice), None).unwrap();
         assert_eq!(o.get(&ctx, y).unwrap().as_number(), Some(2.0));
         assert!(o.delete(&ctx, x).unwrap() && !o.has(&ctx, x).unwrap());
@@ -817,9 +817,9 @@ fn strings_are_lent_and_names_interned_once() {
         struct Bag(Vec<f64>);
         let bag = ctx.class::<Bag>("Bag");
         let size = ctx.name("size");
-        bag.getter(&ctx, size, |_, b| Ok((b.0.len() as f64).into()));
+        bag.getter_untyped(&ctx, size, |_, b| Ok((b.0.len() as f64).into()));
         let iterator = g.get(&ctx, "Symbol").unwrap().get(&ctx, "iterator").unwrap();
-        bag.method(&ctx, &iterator, 0, |ctx, b, _| {
+        bag.method_untyped(&ctx, &iterator, 0, |ctx, b, _| {
             let items = ctx.array_of(b.0.iter().copied());
             items.get(ctx, ctx.name("values"))?.call(ctx, &items, &[]).map_err(Value::from)
         });
@@ -839,7 +839,7 @@ fn persistent_values_as_numbers_and_lent() {
         let ctx = engine.context();
         let calls = Rc::new(Cell::new(0));
         let seen = calls.clone();
-        let tick = ctx.function("tick", 1, move |_, _, args| {
+        let tick = ctx.function_untyped("tick", 1, move |_, _, args| {
             seen.set(seen.get() + 1);
             Ok(args.first().cloned().unwrap_or_default())
         });
@@ -894,7 +894,7 @@ fn json_in_and_out_and_compile_errors_as_values() {
         let v = ctx.parse_json(r#"{"a": [1, 2.5, "x"], "b": null, "c": {"d": true}}"#).unwrap();
         assert_eq!(v.get(&ctx, "a").unwrap().array_len(), Some(3));
         assert_eq!(v.to_json(&ctx).unwrap().as_deref(), Some(r#"{"a":[1,2.5,"x"],"b":null,"c":{"d":true}}"#));
-        assert_eq!(ctx.function("f", 0, |_, _, _| Ok(Value::undefined())).to_json(&ctx).unwrap(), None);
+        assert_eq!(ctx.function_untyped("f", 0, |_, _, _| Ok(Value::undefined())).to_json(&ctx).unwrap(), None);
         let e = thrown(ctx.parse_json("{bad"));
         assert!(e.to_string().starts_with("SyntaxError"), "{e}");
         ctx.eval("globalThis.loop = {}; loop.self = loop;", "loop.js").unwrap();
@@ -924,7 +924,7 @@ fn the_engine_collects_by_itself_as_the_host_says() {
         }
         let count = ctx.class::<Count>("Count");
         let f = freed.clone();
-        let make = ctx.function("counted", 0, move |ctx, _, _| Ok(count.wrap(ctx, Count(f.clone()))));
+        let make = ctx.function_untyped("counted", 0, move |ctx, _, _| Ok(count.wrap(ctx, Count(f.clone()))));
         ctx.global().set(&ctx, "counted", make).unwrap();
         // Garbage in cycles, each with a host object, then megabytes more.
         let churn = "for (let i = 0; i < 50; i++) { const o = { c: counted() }; o.self = o; }\
@@ -1069,7 +1069,7 @@ fn a_whole_value_is_built_in_one_entry() {
     let engine = Engine::new().unwrap();
     {
         let ctx = engine.context();
-        let f = ctx.function("f", 0, |_, _, _| Ok(Value::from(5)));
+        let f = ctx.function_untyped("f", 0, |_, _, _| Ok(Value::from(5)));
         let raw = ctx.persist(&f).into_raw(&ctx);
         let (n, s, list) = (ctx.name("n"), ctx.name("s"), ctx.name("list"));
         let v = ctx
@@ -1337,7 +1337,7 @@ fn a_build_abandoned_anywhere_releases_what_it_made() {
     let engine = Engine::new().unwrap();
     {
         let ctx = engine.context();
-        let f = ctx.function("f", 0, |_, _, _| Ok(Value::undefined()));
+        let f = ctx.function_untyped("f", 0, |_, _, _| Ok(Value::undefined()));
         let events = [
             Object,
             Key("a"),
@@ -1489,7 +1489,7 @@ fn values_json_and_bytes_in_a_build() {
         let ctx = engine.context();
         // One value in several places: one more owner each, the same object.
         let one = ctx.object();
-        let f = ctx.function("f", 0, |_, _, _| Ok(Value::from(1)));
+        let f = ctx.function_untyped("f", 0, |_, _, _| Ok(Value::from(1)));
         let v = ctx
             .build(|b| -> Result<(), BuildFailed> {
                 b.array(4)?;
@@ -1567,7 +1567,7 @@ fn a_build_runs_where_the_host_may_enter_and_its_driver_may_not() {
         let ctx = engine.context();
         // In a native function, called from JS: the result goes back to JS.
         let item = ctx.name("item");
-        let make = ctx.function("make", 1, move |ctx, _, args| {
+        let make = ctx.function_untyped("make", 1, move |ctx, _, args| {
             let n = args.first().and_then(Value::as_number).unwrap_or(0.0) as i32;
             ctx.build(|b| -> Result<(), BuildFailed> {
                 b.array(n as u32)?;

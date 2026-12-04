@@ -19,8 +19,8 @@ use tsundere_core::native::{Cx, Handle, Throw};
 
 use crate::{Class, Error, ErrorKind, Exception, Key, Name, Program, TypedArrayKind, Value, shared};
 
-/// A native function as the engine keeps it.
-type NativeFn = dyn for<'a> Fn(&Context<'a>, &Value<'a>, &[Value<'a>]) -> Result<Value<'a>, Value<'a>>;
+/// An untyped native function as the engine keeps it.
+type UntypedFn = dyn for<'a> Fn(&Context<'a>, &Value<'a>, &[Value<'a>]) -> Result<Value<'a>, Value<'a>>;
 
 /// The listener for rejections.
 type RejectionFn = dyn for<'a> Fn(&Context<'a>, &Value<'a>, &Value<'a>, bool);
@@ -31,8 +31,9 @@ thread_local! {
     /// engine, `FINALIZER`, counted): the engine must not be entered from one; a walk's visitor
     /// running (`WALK`) or a build's driver (`BUILD`): an entry at the host's level inside theirs
     /// would start the register stack and the bound on the native stack over under them; bytes
-    /// lent (`LENT`, counted): JS must not run, which could write them. All zero when the engine
-    /// changes threads (`Engine::adopt_thread`).
+    /// lent (`LENT`, counted): JS must not run, which could write them; a leaf function running
+    /// (`LEAF`, `FunctionOptions::leaf`): it promised not to enter the engine at all. All zero
+    /// when the engine changes threads (`Engine::adopt_thread`).
     static BARRED: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -41,6 +42,7 @@ pub(crate) const FINALIZER: u64 = 1;
 pub(crate) const WALK: u64 = 1 << 16;
 pub(crate) const BUILD: u64 = 1 << 24;
 pub(crate) const LENT: u64 = 1 << 32;
+pub(crate) const LEAF: u64 = 1 << 56;
 
 /// Adds (`bar`) or takes back (`unbar`) one of `BARRED`'s parts.
 pub(crate) fn bar(by: u64) {
@@ -173,6 +175,12 @@ pub(crate) struct Inner {
     /// What a build works with, kept for the next one (`Context::build`): its stacks, empty
     /// between builds, and the literals of the names objects were built with.
     pub(crate) building: RefCell<crate::build::Parts>,
+    /// The struct classes the host named (`Context::struct_class`): a context, the Rust type, its
+    /// constructor. A context's go when it is freed.
+    pub(crate) structs: RefCell<Vec<(u32, core::any::TypeId, Handle)>>,
+    /// The shapes of the plain objects a struct type's results are in a context (`host::Literal`,
+    /// good while the context is), found once each. A context's go when it is freed.
+    pub(crate) literals: RefCell<Vec<(u32, core::any::TypeId, host::Literal)>>,
 }
 
 impl Engine {
@@ -191,6 +199,8 @@ impl Engine {
             rejection: RefCell::new(None),
             kept: RefCell::new(Kept::default()),
             building: RefCell::new(crate::build::Parts::default()),
+            structs: RefCell::new(Vec::new()),
+            literals: RefCell::new(Vec::new()),
         });
         LIVE.store(&*inner as *const Inner as *mut Inner, Ordering::Release);
         LIVE_VM.store(inner.vm, Ordering::Release);
@@ -406,6 +416,7 @@ impl Drop for Engine {
         drop(kept);
         let classes = core::mem::take(&mut *inner.classes.borrow_mut());
         drop(classes);
+        drop(core::mem::take(&mut *inner.structs.borrow_mut()));
         drop(core::mem::take(&mut *inner.building.borrow_mut()));
         // SAFETY: the VM is alive until the next statement.
         unsafe { (*inner.vm).set_rejection_hook(None, core::ptr::null_mut()) };
@@ -465,9 +476,26 @@ impl Inner {
     fn free_deferred(&self) {
         let deferred = core::mem::take(&mut *self.deferred.borrow_mut());
         for id in deferred {
+            self.forget_structs(id);
             // SAFETY: as `enter`; no JS runs, so no context is in use by JS.
             unsafe { (*self.vm()).free_context(id) };
         }
+    }
+
+    /// Lets go of the struct classes the host named in context `id` (`Context::struct_class`) and
+    /// of the shapes of its struct results.
+    fn forget_structs(&self, id: u32) {
+        self.literals.borrow_mut().retain(|(c, _, _)| *c != id);
+        let gone: Vec<_> = {
+            let mut structs = self.structs.borrow_mut();
+            if structs.is_empty() {
+                return;
+            }
+            let (gone, kept) = core::mem::take(&mut *structs).into_iter().partition(|(c, _, _)| *c == id);
+            *structs = kept;
+            gone
+        };
+        drop(gone);
     }
 
     /// Releases the values of the `Persistent`s dropped on other threads (`RELEASED`); the
@@ -530,6 +558,7 @@ impl Inner {
         if inside || unsafe { (*self.vm()).is_running() } {
             self.deferred.borrow_mut().push(id);
         } else {
+            self.forget_structs(id);
             // SAFETY: as above.
             unsafe { (*self.vm()).free_context(id) };
         }
@@ -548,6 +577,9 @@ fn refuse(barred: u64, js: bool) {
     }
     if barred & (LENT - BUILD) != 0 {
         panic!("the engine was entered from the driver of a build (`Context::build`): during a build only its builder makes values");
+    }
+    if barred >= LEAF {
+        panic!("the engine was entered from a leaf function (`FunctionOptions::leaf`), which promised not to");
     }
     if js {
         panic!("JS cannot run while the bytes of a buffer are lent out (`Value::with_bytes`)");
@@ -654,7 +686,13 @@ impl<'e> Context<'e> {
     #[inline]
     pub(crate) fn is_late(&self, f: &Handle) -> bool {
         let Some(id) = host::function_context(f) else { return false };
-        // `is_live`, with the engine at hand. SAFETY: as `is_live`.
+        self.is_freed(id)
+    }
+
+    /// Whether the host has freed context `id` (`is_live`, with the engine at hand).
+    #[inline]
+    pub(crate) fn is_freed(&self, id: u32) -> bool {
+        // SAFETY: as `is_live`.
         if !unsafe { (*self.inner.vm()).context_live(id) } {
             return true;
         }
@@ -726,7 +764,7 @@ impl<'e> Context<'e> {
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let engine = Engine::new()?;
     /// let ctx = engine.context();
-    /// let run = ctx.function("run", 1, |ctx, _, args| {
+    /// let run = ctx.function_untyped("run", 1, |ctx, _, args| {
     ///     let source = args.first().and_then(|s| s.with_str(str::to_owned)).unwrap_or_default();
     ///     ctx.eval(&source, "inner.js").map_err(|e| e.into_value(ctx))
     /// });
@@ -911,9 +949,24 @@ impl<'e> Context<'e> {
         Err(self.error(kind, message))
     }
 
-    /// A function named `name` with `length` (its declared parameters, as JS reads it) that runs
-    /// `f` with this context, `this` and the arguments (as many as the call passed); `Ok` is its
-    /// result, `Err` a value it throws.
+    /// A typed function named `name`: a Rust closure or `fn` whose parameters and result are Rust
+    /// types ([`TypedFn`](crate::TypedFn)), each argument converted by its type's rule and the
+    /// result made into a value ("Typed functions" in the crate's documentation has the table).
+    /// The function carries its [`Signature`](crate::Signature). Its `length` is the count of
+    /// the arguments it requires; a call with fewer is a TypeError (see
+    /// [`function_with`](Context::function_with) for the other answers).
+    ///
+    /// ```
+    /// # use tsundere_vm::Engine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// ctx.global().set(&ctx, "hypot", ctx.function("hypot", |x: f64, y: f64| x.hypot(y)))?;
+    /// ctx.eval("globalThis.r = hypot(3, 4);", "app.js")?;
+    /// assert_eq!(ctx.global().get(&ctx, "r")?.as_number(), Some(5.0));
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// `f` is `'static`: it owns what it keeps (state shared with the host goes in an `Rc`), and
     /// it can keep no [`Value`] (one to keep goes in a [`Persistent`]). It is dropped when the
@@ -921,15 +974,107 @@ impl<'e> Context<'e> {
     /// calls it), so it is `Fn`: what it changes is in a `Cell` or a `RefCell`. A panic in it
     /// becomes a JS exception that unwinds the JS below it, and is resumed when control comes
     /// back to the host's call into the engine.
-    pub fn function<F>(&self, name: &str, length: u8, f: F) -> Value<'e>
+    pub fn function<M, F: crate::TypedFn<M>>(&self, name: &str, f: F) -> Value<'e> {
+        self.function_with(name, crate::FunctionOptions::new(), f)
+    }
+
+    /// [`function`](Context::function) with options: what a call with too few arguments gets,
+    /// whether the function is a leaf, its `length`.
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, FunctionOptions, Missing};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// // A bridge's way: too few arguments answer the result's empty value (0 here), uncalled.
+    /// let options = FunctionOptions::new().missing(Missing::Empty).length(2);
+    /// let add = ctx.function_with("add", options, |a: u32, b: u32| a.wrapping_add(b));
+    /// ctx.global().set(&ctx, "add", add)?;
+    /// ctx.eval("globalThis.r = [add(1, 2), add(1), add.length].join();", "app.js")?;
+    /// assert_eq!(ctx.global().get(&ctx, "r")?.to_string(&ctx)?, "3,0,2");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn function_with<M, F: crate::TypedFn<M>>(&self, name: &str, options: crate::FunctionOptions, f: F) -> Value<'e> {
+        let (host, length) = crate::typed::host_fn::<F, M>(self, name, options, f);
+        // A function's shape is its context's (`Function.prototype`).
+        Value::new(self.enter(false, |_| host::function(name, length, host)))
+    }
+
+    /// A function named `name` with `length` (its declared parameters, as JS reads it) that takes
+    /// its arguments as they are: it runs `f` with this context, `this` and the arguments (as
+    /// many as the call passed); `Ok` is its result, `Err` a value it throws. What a function of
+    /// any number of arguments of any kinds is written as (a `log`), and a closure that makes its
+    /// result with the context it is given (a typed closure cannot: "Typed functions" in the
+    /// crate's documentation). The rules of [`function`](Context::function) for `f` hold.
+    pub fn function_untyped<F>(&self, name: &str, length: u8, f: F) -> Value<'e>
     where
         F: for<'a> Fn(&Context<'a>, &Value<'a>, &[Value<'a>]) -> Result<Value<'a>, Value<'a>> + 'static,
     {
-        let f: Rc<NativeFn> = Rc::new(f);
+        let f: Rc<UntypedFn> = Rc::new(f);
         let data = Box::into_raw(Box::new(f)) as *mut c_void;
-        let host = HostFn { context: self.inner as *const Inner as *mut c_void, call: call_native, data, magic: self.id as i32, finalizer: Some(drop_native) };
+        let host = HostFn {
+            context: self.inner as *const Inner as *mut c_void,
+            call: call_native,
+            data,
+            magic: self.id as i32,
+            finalizer: Some(drop_native),
+            signature: core::ptr::null(),
+        };
         // A function's shape is its context's (`Function.prototype`).
         Value::new(self.enter(false, |_| host::function(name, length, host)))
+    }
+
+    /// Names the struct class `T` is in this context: `ctor` is the class's constructor (a class
+    /// that `implements Struct`, its number fields `T::FIELDS` in that order), whose instances a
+    /// typed function's `T` result is from now on (without one named, a `T` result is a plain
+    /// object of the fields). A TypeError when `ctor` is no such class. A later call replaces the
+    /// class; the context lets it go when it is dropped. See [`Struct`](crate::Struct).
+    pub fn struct_class<T: crate::Struct>(&self, ctor: &Value<'e>) -> Result<(), Exception<'e>> {
+        let names = crate::structs::names::<T>(self);
+        let fits = host::struct_fields(ctor.handle()).is_some_and(|fields| {
+            fields.len() == names.len() && fields.iter().zip(names.iter()).all(|((name, number), want)| *number && *name == want.0)
+        });
+        if !fits {
+            let message = format!("{}: not the constructor of a struct class with the number fields {}", T::NAME, T::FIELDS.join(", "));
+            return Err(self.exception(self.error(ErrorKind::Type, &message).into_handle()));
+        }
+        let id = core::any::TypeId::of::<T>();
+        let old = {
+            let mut structs = self.inner.structs.borrow_mut();
+            match structs.iter_mut().find(|(c, t, _)| *c == self.id && *t == id) {
+                Some(entry) => Some(core::mem::replace(&mut entry.2, ctor.handle().clone())),
+                None => {
+                    structs.push((self.id, id, ctor.handle().clone()));
+                    None
+                }
+            }
+        };
+        drop(old);
+        Ok(())
+    }
+
+    /// The constructor of the struct class `T` named in this context.
+    pub(crate) fn struct_ctor<T: 'static>(&self) -> Option<Handle> {
+        let id = core::any::TypeId::of::<T>();
+        let structs = self.inner.structs.borrow();
+        if structs.is_empty() {
+            return None;
+        }
+        structs.iter().find(|(c, t, _)| *c == self.id && *t == id).map(|(_, _, h)| h.clone())
+    }
+
+    /// The shape of the plain objects of `names` in this context, for the struct type `T`'s
+    /// results: found once (`host::literal`), kept until the context is freed. `None` for names
+    /// that repeat or are too many.
+    pub(crate) fn struct_literal<T: 'static>(&self, names: &[tsundere_core::native::Name]) -> Option<host::Literal> {
+        let id = core::any::TypeId::of::<T>();
+        if let Some((_, _, l)) = self.inner.literals.borrow().iter().find(|(c, t, _)| *c == self.id && *t == id) {
+            return Some(*l);
+        }
+        let literal = self.enter(false, |_| host::literal(names))?;
+        self.inner.literals.borrow_mut().push((self.id, id, literal));
+        Some(literal)
     }
 
     /// A new class of host objects whose instances own a `T` ([`Class`]). `name` is what
@@ -995,33 +1140,50 @@ unsafe extern "C" fn call_native(context: *mut c_void, data: *mut c_void, magic:
     let inner = unsafe { &*(context as *const Inner) };
     // One more owner for the call: the function object can be freed by what it runs (its last
     // reference dropped), and the closure must outlive the call.
-    let f = unsafe { (*(data as *const Rc<NativeFn>)).clone() };
+    let f = unsafe { (*(data as *const Rc<UntypedFn>)).clone() };
     let ctx = Context::view(inner, magic as u32);
     // SAFETY: `this` and the arguments are alive for the call (the caller's frame holds them).
     let (this, args) = unsafe { (Value::borrow_bits(&this), Value::borrow_all(argv, argc)) };
     let r = catch_unwind(AssertUnwindSafe(|| f(&ctx, this, args)));
-    // SAFETY: as `Inner::enter`: this is the VM's call of a native function.
-    let vm = unsafe { &mut *inner.vm() };
+    finish(inner, magic as u32, r)
+}
+
+/// The word a native function's call returns to the VM (`HostFn::call`): the result's, or
+/// `EXCEPTION` with what it threw pending (a panic: an Error, the panic kept for the host's
+/// outermost entry).
+#[inline(always)]
+pub(crate) fn finish(inner: &Inner, context: u32, r: std::thread::Result<Result<Value<'_>, Value<'_>>>) -> u64 {
     match r {
         Ok(Ok(v)) => host::into_bits(v.into_handle()),
         Ok(Err(e)) => {
-            vm.set_pending(e.into_handle());
+            // SAFETY: as `Inner::enter`: this is the VM's call of a native function.
+            unsafe { (*inner.vm()).set_pending(e.into_handle()) };
             EXCEPTION
         }
         Err(p) => {
-            let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
-            inner.stash(p);
-            let msg = format!("a native function panicked: {what}");
-            vm.enter_in(magic as u32, |cx| drop(cx.error(tsundere_core::native::ErrorKind::Error, &msg)));
+            panicked(inner, context, p);
             EXCEPTION
         }
     }
 }
 
+/// A native function panicked: the panic kept for the outermost entry, an Error pending in its
+/// place.
+#[cold]
+#[inline(never)]
+pub(crate) fn panicked(inner: &Inner, context: u32, p: Box<dyn Any + Send>) {
+    let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+    inner.stash(p);
+    let msg = format!("a native function panicked: {what}");
+    // SAFETY: as `Inner::enter`: this is the VM's call of a native function.
+    let vm = unsafe { &mut *inner.vm() };
+    vm.enter_in(context, |cx| drop(cx.error(tsundere_core::native::ErrorKind::Error, &msg)));
+}
+
 /// Drops a native function's closure (`HostFn::finalizer`), with its function object.
 unsafe extern "C" fn drop_native(data: *mut c_void) {
-    // SAFETY: the box `Context::function` made, dropped once.
-    finalize(|| drop(unsafe { Box::from_raw(data as *mut Rc<NativeFn>) }));
+    // SAFETY: the box `Context::function_untyped` made, dropped once.
+    finalize(|| drop(unsafe { Box::from_raw(data as *mut Rc<UntypedFn>) }));
 }
 
 /// Runs an external buffer's release, once.
@@ -1069,7 +1231,7 @@ pub(crate) unsafe fn rejection(vm: *mut Vm, promise: u64, reason: u64, handled: 
 /// // `later(f)` keeps `f`; the host calls it when it chooses.
 /// let waiting: Rc<RefCell<Vec<Persistent>>> = Rc::default();
 /// let keep = waiting.clone();
-/// let later = ctx.function("later", 1, move |ctx, _, args| {
+/// let later = ctx.function_untyped("later", 1, move |ctx, _, args| {
 ///     keep.borrow_mut().extend(args.first().map(|f| ctx.persist(f)));
 ///     Ok(Value::undefined())
 /// });
@@ -1105,6 +1267,18 @@ struct Place {
 }
 
 impl Persistent {
+    /// Keeps `h` through the live engine, for code that has a value of it but no context (a
+    /// `Throw` made of an exception). On the engine's thread.
+    pub(crate) fn live(h: &Handle) -> Persistent {
+        let p = LIVE.load(Ordering::Acquire);
+        assert!(!p.is_null(), "a value kept with no engine");
+        // SAFETY: the live engine; a value of it exists, so it is not being dropped, and this is
+        // its thread (values are `!Send`).
+        let inner = unsafe { &*p };
+        let (slot, generation) = inner.keep(h.clone());
+        Persistent { engine: inner.serial, slot, generation, _not_send: PhantomData }
+    }
+
     /// The value, for this engine (panics for a context of another engine).
     pub fn get<'e>(&self, ctx: &Context<'e>) -> Value<'e> {
         Value::new(self.with_handle(ctx, Handle::clone))
@@ -1143,7 +1317,7 @@ impl Persistent {
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let engine = Engine::new()?;
     /// let ctx = engine.context();
-    /// let callback = ctx.function("onTap", 0, |_, _, _| Ok(Value::from(1)));
+    /// let callback = ctx.function_untyped("onTap", 0, |_, _, _| Ok(Value::from(1)));
     /// let id: u64 = ctx.persist(&callback).into_raw(&ctx);
     /// // ... the number goes to the platform and comes back, on the engine's thread:
     /// let callback = Persistent::from_raw(&ctx, id).expect("a number into_raw gave");

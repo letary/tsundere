@@ -124,6 +124,8 @@ const GLOBALS: &[Global] = &[
     Global::Function("decodeURI", uri::decode_uri, 1),
     Global::Function("decodeURIComponent", uri::decode_uri_component, 1),
     Global::Function("eval", global::eval, 1),
+    Global::Class(&typedarray::BIGINT64_ARRAY),
+    Global::Class(&typedarray::BIGUINT64_ARRAY),
 ];
 
 /// Everything a program starts with: the globals, `Function.prototype`'s methods (the VM makes it

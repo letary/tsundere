@@ -557,9 +557,14 @@ impl<'e> Value<'e> {
             }
             return Ok(out);
         }
-        if let Some((kind, p, bytes)) = crate::shared::typed_array_data(&self.h) {
+        // A typed array of numbers at once; one of BigInts as an array-like (each element a BigInt).
+        if let Some((kind, p, bytes)) = crate::shared::typed_array_data(&self.h).filter(|(k, _, _)| !k.is_bigint()) {
             let mut out = Vec::with_capacity(bytes / kind.size());
-            // SAFETY: the elements of a live typed array, read before anything can run JS.
+            // Read as a view is: not while the buffer is lent mutably (a typed function's
+            // `&mut [T]`, `with_bytes_mut`), which panics.
+            let _view = View::lend(&self.h, false);
+            // SAFETY: the elements of a live typed array, read before anything can run JS, no
+            // mutable view of them out.
             unsafe { typed_numbers(kind, p, bytes, |x| out.push(Value::from(x))) };
             return Ok(out);
         }
@@ -571,7 +576,9 @@ impl<'e> Value<'e> {
     /// into `out` from its start: as many as fit, and the count the value has (so a caller sees
     /// a short or a long list). An array of numbers (an `f64[]` or any other) and a typed array
     /// are read with no context entered and no value made; an element that is no number
-    /// converts (which can run JS: an object's `valueOf`).
+    /// converts (which can run JS: an object's `valueOf`). A typed array is read as a view of its
+    /// buffer is ([`with_bytes`](Value::with_bytes)): not while the buffer is lent mutably (that
+    /// panics).
     ///
     /// ```
     /// # use tsundere_vm::Engine;
@@ -598,9 +605,13 @@ impl<'e> Value<'e> {
             }
             return Ok(n as usize);
         }
-        if let Some((kind, p, bytes)) = crate::shared::typed_array_data(&self.h) {
+        // A typed array of BigInts as an array-like: ToNumber of a BigInt is the TypeError.
+        if let Some((kind, p, bytes)) = crate::shared::typed_array_data(&self.h).filter(|(k, _, _)| !k.is_bigint()) {
             let mut slots = out.iter_mut();
-            // SAFETY: the elements of a live typed array, read before anything can run JS.
+            // As `elements`: not while the buffer is lent mutably.
+            let _view = View::lend(&self.h, false);
+            // SAFETY: the elements of a live typed array, read before anything can run JS, no
+            // mutable view of them out.
             unsafe {
                 typed_numbers(kind, p, bytes, |x| {
                     if let Some(slot) = slots.next() {
@@ -665,6 +676,29 @@ impl<'e> Value<'e> {
     /// has freed it since (a late callback).
     pub fn context_id(&self) -> Option<ContextId> {
         host::function_context(&self.h).map(ContextId)
+    }
+
+    /// The signature of a typed function ([`Context::function`], a [`Class`]'s typed method):
+    /// its parameters' types and its result's, as the function carries them; `None` for any
+    /// other value. No JS runs.
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, TypeKind};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let f = ctx.function("move", |id: u32, x: f32, label: Option<&str>| id as f32 + x + label.map_or(0.0, |l| l.len() as f32));
+    /// let sig = f.signature().unwrap();
+    /// let kinds: Vec<TypeKind> = sig.params.iter().map(|p| p.kind).collect();
+    /// assert_eq!(kinds, [TypeKind::U32, TypeKind::F32, TypeKind::Str]);
+    /// assert_eq!((sig.result.kind, sig.required), (TypeKind::F32, 2));
+    /// assert!(ctx.function_untyped("any", 0, |_, _, _| Ok(tsundere_vm::Value::undefined())).signature().is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn signature(&self) -> Option<&crate::Signature> {
+        // SAFETY: the signature lives as long as the function object, which `self` holds.
+        host::signature(&self.h).map(|s| unsafe { &*s })
     }
 
     // --- host objects
@@ -918,7 +952,7 @@ fn member_threw<E>(t: Throw, key: &Handle, text: &mut String) -> Stop<E> {
 }
 
 /// The units of a string as text when they are ASCII (as they are, no copy).
-fn ascii(units: tsundere_core::native::Units<'_>) -> Option<&str> {
+pub(crate) fn ascii(units: tsundere_core::native::Units<'_>) -> Option<&str> {
     match units {
         // SAFETY: ASCII is UTF-8.
         tsundere_core::native::Units::Narrow(b) if b.is_ascii() => Some(unsafe { core::str::from_utf8_unchecked(b) }),
@@ -927,7 +961,7 @@ fn ascii(units: tsundere_core::native::Units<'_>) -> Option<&str> {
 }
 
 /// The units of a string as UTF-8 into `out` (emptied first; a lone surrogate as U+FFFD).
-fn utf8_into(units: tsundere_core::native::Units<'_>, out: &mut String) {
+pub(crate) fn utf8_into(units: tsundere_core::native::Units<'_>, out: &mut String) {
     use tsundere_core::native::Units;
     out.clear();
     match units {
@@ -936,11 +970,12 @@ fn utf8_into(units: tsundere_core::native::Units<'_>, out: &mut String) {
     }
 }
 
-/// Calls `f` with each element of a typed array, as a number.
+/// Calls `f` with each element of a typed array of numbers, as a number.
 ///
 /// # Safety
 ///
-/// `p` and `bytes` are a live typed array's elements of `kind` (`shared::typed_array_data`).
+/// `p` and `bytes` are a live typed array's elements of `kind` (`shared::typed_array_data`), not
+/// a kind of BigInts.
 unsafe fn typed_numbers(kind: TypedArrayKind, p: *mut u8, bytes: usize, mut f: impl FnMut(f64)) {
     let n = bytes / kind.size();
     macro_rules! each {
@@ -961,6 +996,7 @@ unsafe fn typed_numbers(kind: TypedArrayKind, p: *mut u8, bytes: usize, mut f: i
         TypedArrayKind::Uint32 => each!(u32),
         TypedArrayKind::Float32 => each!(f32),
         TypedArrayKind::Float64 => each!(f64),
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!("typed_numbers of BigInts"),
     }
 }
 
@@ -979,28 +1015,35 @@ thread_local! {
 }
 
 /// A view of a buffer's bytes being lent (`VIEWS`), given back when dropped.
-struct View((usize, usize, bool));
+pub(crate) struct View((usize, usize, bool));
 
 impl View {
     /// Lends the bytes of the buffer `v` is or views: panics when a view of them is out that
     /// this one would alias (any for a mutable one, a mutable one for a shared one).
     fn lend(v: &Handle, mutable: bool) -> View {
         let (p, n) = tsundere_core::host::buffer_extent(v).unwrap_or((core::ptr::null_mut(), 0));
-        let this = (p as usize, p as usize + n, mutable);
+        match View::try_lend(p as usize, p as usize + n, mutable) {
+            Ok(view) => view,
+            Err(true) => panic!("the bytes of this buffer are borrowed mutably (`with_bytes_mut`)"),
+            Err(false) => panic!("the bytes of this buffer are borrowed already (`with_bytes`)"),
+        }
+    }
+
+    /// Lends the bytes `start..end`, or says why not: a view is out that this one would alias,
+    /// mutable (`Err(true)`) or shared while this one is mutable (`Err(false)`).
+    pub(crate) fn try_lend(start: usize, end: usize, mutable: bool) -> Result<View, bool> {
+        let this = (start, end, mutable);
         VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             // An empty buffer shares no byte with any.
             let overlaps = |&(start, end, _): &(usize, usize, bool)| this.0 < this.1 && start < end && start < this.1 && this.0 < end;
             if let Some(&(_, _, other)) = views.iter().find(|w| overlaps(w) && (mutable || w.2)) {
-                if other {
-                    panic!("the bytes of this buffer are borrowed mutably (`with_bytes_mut`)");
-                }
-                panic!("the bytes of this buffer are borrowed already (`with_bytes`)");
+                return Err(other);
             }
             views.push(this);
             crate::engine::bar(crate::engine::LENT);
-        });
-        View(this)
+            Ok(View(this))
+        })
     }
 }
 
@@ -1008,7 +1051,11 @@ impl Drop for View {
     fn drop(&mut self) {
         let _ = VIEWS.try_with(|views| {
             let mut views = views.borrow_mut();
-            if let Some(at) = views.iter().rposition(|w| *w == self.0) {
+            // Views are given back in the order they were lent, most of the time: the last one.
+            if views.last() == Some(&self.0) {
+                views.pop();
+                crate::engine::unbar(crate::engine::LENT);
+            } else if let Some(at) = views.iter().rposition(|w| *w == self.0) {
                 views.remove(at);
                 crate::engine::unbar(crate::engine::LENT);
             }
@@ -1088,6 +1135,7 @@ pub trait Key: sealed::Sealed {}
 /// # }
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
 pub struct Name(pub(crate) tsundere_core::native::Name);
 
 impl sealed::Sealed for Name {
@@ -1160,11 +1208,15 @@ pub enum TypedArrayKind {
     Float32,
     /// `Float64Array`
     Float64,
+    /// `BigInt64Array`: elements that are BigInts, each an `i64`
+    BigInt64,
+    /// `BigUint64Array`: elements that are BigInts, each a `u64`
+    BigUint64,
 }
 
 impl TypedArrayKind {
     /// In the C API's order (`TSUN_I8` = 0, ...).
-    pub(crate) const ALL: [TypedArrayKind; 9] = [
+    pub(crate) const ALL: [TypedArrayKind; 11] = [
         TypedArrayKind::Int8,
         TypedArrayKind::Uint8,
         TypedArrayKind::Uint8Clamped,
@@ -1174,6 +1226,8 @@ impl TypedArrayKind {
         TypedArrayKind::Uint32,
         TypedArrayKind::Float32,
         TypedArrayKind::Float64,
+        TypedArrayKind::BigInt64,
+        TypedArrayKind::BigUint64,
     ];
 
     /// The bytes of one element.
@@ -1182,7 +1236,12 @@ impl TypedArrayKind {
             TypedArrayKind::Int8 | TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => 1,
             TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
             TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
-            TypedArrayKind::Float64 => 8,
+            TypedArrayKind::Float64 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 8,
         }
+    }
+
+    /// Whether the elements are BigInts.
+    pub(crate) const fn is_bigint(self) -> bool {
+        matches!(self, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)
     }
 }

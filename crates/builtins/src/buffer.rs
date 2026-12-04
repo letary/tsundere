@@ -1,8 +1,9 @@
 //! `ArrayBuffer` (the constructor, `isView`, `byteLength`, `slice`) and `DataView`: a view of a
-//! buffer's bytes read and written as numbers of any of the eight types, in either byte order.
-//! The buffers are the VM's (`tsundere_core`'s `typedarray.rs`); a DataView is an object with native
-//! data (its buffer, where it starts, how long it is), whose methods reach the bytes through
-//! `Cx::with_buffer`. Not here: resizable buffers, `transfer`, the `BigInt` accessors.
+//! buffer's bytes read and written as numbers of any of the eight types, or as BigInts of 64 bits
+//! (`getBigInt64` / `getBigUint64` and their setters), in either byte order. The buffers are the
+//! VM's (`tsundere_core`'s `typedarray.rs`); a DataView is an object with native data (its buffer,
+//! where it starts, how long it is), whose methods reach the bytes through `Cx::with_buffer`. Not
+//! here: resizable buffers, `transfer`.
 
 use crate::message_text;
 use crate::typedarray::{byte_count, relative};
@@ -102,8 +103,8 @@ impl tsundere_core::native::Trace for View {
     }
 }
 
-/// The number types a DataView reads and writes.
-#[derive(Clone, Copy)]
+/// The types a DataView reads and writes: eight of numbers, two of BigInts.
+#[derive(Clone, Copy, PartialEq)]
 enum Num {
     Int8,
     Uint8,
@@ -113,6 +114,8 @@ enum Num {
     Uint32,
     Float32,
     Float64,
+    BigInt64,
+    BigUint64,
 }
 
 impl Num {
@@ -121,11 +124,16 @@ impl Num {
             Num::Int8 | Num::Uint8 => 1,
             Num::Int16 | Num::Uint16 => 2,
             Num::Int32 | Num::Uint32 | Num::Float32 => 4,
-            Num::Float64 => 8,
+            Num::Float64 | Num::BigInt64 | Num::BigUint64 => 8,
         }
     }
 
-    /// The number the bytes (little-endian) stand for.
+    fn is_bigint(self) -> bool {
+        matches!(self, Num::BigInt64 | Num::BigUint64)
+    }
+
+    /// The number the bytes (little-endian) stand for. The BigInts' types never come here
+    /// (`get_value` makes their BigInt of the word), nor to `encode`.
     fn decode(self, b: [u8; 8]) -> f64 {
         let [b0, b1, b2, b3, ..] = b;
         match self {
@@ -136,7 +144,7 @@ impl Num {
             Num::Int32 => i32::from_le_bytes([b0, b1, b2, b3]) as f64,
             Num::Uint32 => u32::from_le_bytes([b0, b1, b2, b3]) as f64,
             Num::Float32 => f32::from_le_bytes([b0, b1, b2, b3]) as f64,
-            Num::Float64 => f64::from_le_bytes(b),
+            Num::Float64 | Num::BigInt64 | Num::BigUint64 => f64::from_le_bytes(b),
         }
     }
 
@@ -149,7 +157,7 @@ impl Num {
             Num::Int16 | Num::Uint16 => b[..2].copy_from_slice(&(to_int32(f) as u16).to_le_bytes()),
             Num::Int32 | Num::Uint32 => b[..4].copy_from_slice(&(to_int32(f) as u32).to_le_bytes()),
             Num::Float32 => b[..4].copy_from_slice(&(f as f32).to_le_bytes()),
-            Num::Float64 => b = f.to_le_bytes(),
+            Num::Float64 | Num::BigInt64 | Num::BigUint64 => b = f.to_le_bytes(),
         }
         b
     }
@@ -179,6 +187,8 @@ accessors!(
     (get_uint32, set_uint32, Uint32, "getUint32", "setUint32"),
     (get_float32, set_float32, Float32, "getFloat32", "setFloat32"),
     (get_float64, set_float64, Float64, "getFloat64", "setFloat64"),
+    (get_bigint64, set_bigint64, BigInt64, "getBigInt64", "setBigInt64"),
+    (get_biguint64, set_biguint64, BigUint64, "getBigUint64", "setBigUint64"),
 );
 
 pub static DATA_VIEW: Class = Class {
@@ -250,20 +260,29 @@ fn get_value(cx: &mut Cx, this: &Handle, args: Args, num: Num, method: &str) -> 
     if !little {
         b[..n].reverse();
     }
+    if num.is_bigint() {
+        return Ok(cx.bigint_of_word(u64::from_le_bytes(b), num == Num::BigInt64));
+    }
     Ok(Handle::number(num.decode(b)))
 }
 
-/// SetViewValue: ToNumber(value) stored as type `num` at `byteOffset` of the view.
+/// SetViewValue: ToNumber(value) (ToBigInt for the BigInts' types, its low 64 bits) stored as type
+/// `num` at `byteOffset` of the view.
 fn set_value(cx: &mut Cx, this: &Handle, args: Args, num: Num, method: &str) -> Result<Handle, Throw> {
     let (buffer, offset, len) = this_view(cx, this, method)?;
     let at = to_index(cx, args.get(0), &|_| OUTSIDE.to_string())?;
-    let f = cx.to_number(args.get(1))?;
+    let mut b = if num.is_bigint() {
+        let v = cx.to_bigint(args.get(1))?;
+        cx.bigint_word(&v).to_le_bytes()
+    } else {
+        let f = cx.to_number(args.get(1))?;
+        num.encode(f)
+    };
     let little = args.get(2).to_boolean();
     let n = num.size();
     if at.saturating_add(n) > len {
         return Err(cx.range_error(OUTSIDE));
     }
-    let mut b = num.encode(f);
     if !little {
         b[..n].reverse();
     }

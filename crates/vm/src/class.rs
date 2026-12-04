@@ -19,8 +19,10 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 ///   nothing else holds, or the engine dropped), exactly once.
 /// - [`Value::downcast`] gives the `T` of an instance back, shared (`&T`).
 /// - [`method`](Class::method), [`getter`](Class::getter) and [`setter`](Class::setter) put
-///   functions on the class's prototype, which every instance inherits from, each given the
-///   `&T` of the instance it was called on (a TypeError for any other `this`).
+///   typed functions on the class's prototype, which every instance inherits from, each given
+///   the `&T` of the instance it was called on (a TypeError for any other `this`), and its
+///   arguments converted ([`Context::function`]'s rules); `method_untyped` and the others take
+///   the arguments as they are.
 ///
 /// A `Class` is a number (`Copy`, `'static`): a native function can keep one to make instances
 /// or to downcast its arguments. Its prototype is the engine's, made in the context that made
@@ -42,12 +44,8 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 /// let engine = Engine::new()?;
 /// let ctx = engine.context();
 /// let counter = ctx.class::<Counter>("Counter");
-/// counter.method(&ctx, "add", 1, |ctx, c, args| {
-///     let by = args.first().map_or(Ok(1.0), |v| v.to_number(ctx))?;
-///     c.n.set(c.n.get() + by as i32);
-///     Ok(Value::undefined())
-/// });
-/// counter.getter(&ctx, "n", |_, c| Ok(c.n.get().into()));
+/// counter.method(&ctx, "add", |c: &Counter, by: Option<i32>| c.n.set(c.n.get() + by.unwrap_or(1)));
+/// counter.getter(&ctx, "n", |c: &Counter| c.n.get());
 /// ctx.global().set(&ctx, "c", counter.wrap(&ctx, Counter { n: Cell::new(0) }))?;
 /// ctx.eval("c.add(); c.add(4); globalThis.n = c.n;", "app.js")?;
 /// assert_eq!(ctx.global().get(&ctx, "n")?.as_number(), Some(5.0));
@@ -140,42 +138,103 @@ impl<T: 'static> Class<T> {
         Value::new(self.prototype_of(ctx.inner))
     }
 
-    /// A method on the prototype: `name(...args)` called on an instance runs `f` with that
-    /// instance's `T`; called on anything else it throws a TypeError. Not enumerable, as a
-    /// class's methods in JS. The name is any key (text, a [`Name`](crate::Name), a symbol);
-    /// the function's own `name` is its text (`[description]` for a symbol).
-    pub fn method<F>(&self, ctx: &Context<'_>, name: impl Key, length: u8, f: F)
+    /// A typed method on the prototype: `name(...args)` called on an instance runs `f` with that
+    /// instance's `&T` and the arguments converted as a typed function's are
+    /// ([`Context::function`]); called on anything else it throws a TypeError. Not enumerable,
+    /// as a class's methods in JS. The name is any key (text, a [`Name`](crate::Name), a
+    /// symbol); the function's own `name` is its text (`[description]` for a symbol).
+    ///
+    /// ```
+    /// # use std::cell::Cell;
+    /// # use tsundere_vm::Engine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// struct Counter {
+    ///     n: Cell<i32>,
+    /// }
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let counter = ctx.class::<Counter>("Counter");
+    /// counter.method(&ctx, "add", |c: &Counter, by: Option<i32>| c.n.set(c.n.get() + by.unwrap_or(1)));
+    /// counter.getter(&ctx, "n", |c: &Counter| c.n.get());
+    /// counter.setter(&ctx, "n", |c: &Counter, n: i32| c.n.set(n));
+    /// ctx.global().set(&ctx, "c", counter.wrap(&ctx, Counter { n: Cell::new(0) }))?;
+    /// ctx.eval("c.add(); c.add(4); c.n *= 10; globalThis.n = c.n;", "app.js")?;
+    /// assert_eq!(ctx.global().get(&ctx, "n")?.as_number(), Some(50.0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn method<M, F: crate::TypedMethod<T, M>>(&self, ctx: &Context<'_>, name: impl Key, f: F) {
+        let Some((key, name)) = key_and_text(ctx, name) else { return };
+        let what = format!("{name} called on an object that is not an instance of its class");
+        let m = self.typed(ctx, &name, what, f);
+        self.define(ctx, &key, &m);
+    }
+
+    /// A typed getter on the prototype: reading `name` of an instance runs `f` with its `&T`.
+    /// Configurable, not enumerable; with no setter, a write to it is a TypeError in strict
+    /// code ([`setter`](Class::setter) adds one). The name is any key, as a method's.
+    pub fn getter<M, F: crate::TypedMethod<T, M>>(&self, ctx: &Context<'_>, name: impl Key, f: F) {
+        let Some((key, name)) = key_and_text(ctx, name) else { return };
+        let what = format!("the getter of {name} called on an object that is not an instance of its class");
+        let g = self.typed(ctx, &name, what, f);
+        self.accessor(ctx, &key, Some(&g), None);
+    }
+
+    /// A typed setter on the prototype: writing `name` of an instance runs `f` with its `&T` and
+    /// the value written, converted by its parameter's type. Kept beside a getter of the same
+    /// name.
+    pub fn setter<M, F: crate::TypedMethod<T, M>>(&self, ctx: &Context<'_>, name: impl Key, f: F) {
+        let Some((key, name)) = key_and_text(ctx, name) else { return };
+        let what = format!("the setter of {name} called on an object that is not an instance of its class");
+        let s = self.typed(ctx, &name, what, f);
+        self.accessor(ctx, &key, None, Some(&s));
+    }
+
+    /// The function of a typed method.
+    fn typed<'e, M, F: crate::TypedMethod<T, M>>(&self, ctx: &Context<'e>, name: &str, what: String, f: F) -> Value<'e> {
+        let (host, length) = crate::typed::host_method::<T, F, M>(ctx, name, *self, what, f);
+        Value::new(ctx.enter(false, |_| tsundere_core::host::function(name, length, host)))
+    }
+
+    /// Defines a method on the prototype.
+    fn define(&self, ctx: &Context<'_>, key: &Handle, m: &Value<'_>) {
+        let proto = self.prototype(ctx);
+        // A fresh prototype accepts it; what could fail is dropped.
+        ctx.enter(false, |cx| {
+            let _ = crate::shared::define_value(cx, proto.handle(), key, m.handle(), false).map_err(|t| drop(cx.catch(t)));
+        });
+    }
+
+    /// A method on the prototype that takes its arguments as they are
+    /// ([`Context::function_untyped`]): `f` gets the context, the instance's `T` and the
+    /// arguments. Called on anything but an instance it throws a TypeError.
+    pub fn method_untyped<F>(&self, ctx: &Context<'_>, name: impl Key, length: u8, f: F)
     where
         F: for<'a> Fn(&Context<'a>, &T, &[Value<'a>]) -> Result<Value<'a>, Value<'a>> + 'static,
     {
         let class = *self;
         let Some((key, name)) = key_and_text(ctx, name) else { return };
         let what = format!("{name} called on an object that is not an instance of its class");
-        let m = ctx.function(&name, length, move |ctx, this, args| {
+        let m = ctx.function_untyped(&name, length, move |ctx, this, args| {
             // The instance is held for the call, so that its `T` lives through whatever the
             // method runs.
             let this = this.clone();
             let Some(t) = this.downcast(class) else { return ctx.throw(ErrorKind::Type, &what) };
             f(ctx, t, args)
         });
-        let proto = self.prototype(ctx);
-        // A fresh prototype accepts it; what could fail is dropped.
-        ctx.enter(false, |cx| {
-            let _ = crate::shared::define_value(cx, proto.handle(), &key, m.handle(), false).map_err(|t| drop(cx.catch(t)));
-        });
+        self.define(ctx, &key, &m);
     }
 
-    /// A getter on the prototype: reading `name` of an instance runs `f` with its `T`.
-    /// Configurable, not enumerable; with no setter, a write to it is a TypeError in strict
-    /// code ([`setter`](Class::setter) adds one). The name is any key, as a method's.
-    pub fn getter<F>(&self, ctx: &Context<'_>, name: impl Key, f: F)
+    /// A getter on the prototype that makes its value itself: `f` gets the context and the
+    /// instance's `T`.
+    pub fn getter_untyped<F>(&self, ctx: &Context<'_>, name: impl Key, f: F)
     where
         F: for<'a> Fn(&Context<'a>, &T) -> Result<Value<'a>, Value<'a>> + 'static,
     {
         let class = *self;
         let Some((key, name)) = key_and_text(ctx, name) else { return };
         let what = format!("the getter of {name} called on an object that is not an instance of its class");
-        let g = ctx.function(&name, 0, move |ctx, this, _| {
+        let g = ctx.function_untyped(&name, 0, move |ctx, this, _| {
             let this = this.clone();
             let Some(t) = this.downcast(class) else { return ctx.throw(ErrorKind::Type, &what) };
             f(ctx, t)
@@ -183,16 +242,15 @@ impl<T: 'static> Class<T> {
         self.accessor(ctx, &key, Some(&g), None);
     }
 
-    /// A setter on the prototype: writing `name` of an instance runs `f` with its `T` and the
-    /// value written. Kept beside a getter of the same name.
-    pub fn setter<F>(&self, ctx: &Context<'_>, name: impl Key, f: F)
+    /// A setter on the prototype that takes the value written as it is.
+    pub fn setter_untyped<F>(&self, ctx: &Context<'_>, name: impl Key, f: F)
     where
         F: for<'a> Fn(&Context<'a>, &T, &Value<'a>) -> Result<(), Value<'a>> + 'static,
     {
         let class = *self;
         let Some((key, name)) = key_and_text(ctx, name) else { return };
         let what = format!("the setter of {name} called on an object that is not an instance of its class");
-        let s = ctx.function(&name, 1, move |ctx, this, args| {
+        let s = ctx.function_untyped(&name, 1, move |ctx, this, args| {
             let this = this.clone();
             let Some(t) = this.downcast(class) else { return ctx.throw(ErrorKind::Type, &what) };
             f(ctx, t, args.first().unwrap_or(&Value::undefined())).map(|()| Value::undefined())

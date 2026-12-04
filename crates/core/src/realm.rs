@@ -73,7 +73,7 @@ pub(crate) struct State {
     array_next: Value,
     /// The empty shape of the typed arrays of each element type (`Elem` order), whose prototype is
     /// the realm's class of that type: found once (`typed_shape`), read by compiled code too.
-    typed_shapes: [*mut Shape; 9],
+    typed_shapes: [*mut Shape; crate::typedarray::Elem::ALL.len()],
     /// The global object, made with the globals (a count; undefined until then).
     global_this: Value,
     /// The values of the global bindings (counts), made when first asked for (`globals`).
@@ -100,7 +100,7 @@ impl State {
         has_instance: Value::UNDEFINED,
         typed_iterator: Value::UNDEFINED,
         array_next: Value::UNDEFINED,
-        typed_shapes: [core::ptr::null_mut(); 9],
+        typed_shapes: [core::ptr::null_mut(); crate::typedarray::Elem::ALL.len()],
         global_this: Value::UNDEFINED,
         globals: Vec::new(),
         iter_result: core::ptr::null_mut(),
@@ -388,7 +388,7 @@ pub(crate) fn release() {
         decref_if_heap(core::mem::replace(&mut (*st).has_instance, Value::UNDEFINED));
         decref_if_heap(core::mem::replace(&mut (*st).typed_iterator, Value::UNDEFINED));
         decref_if_heap(core::mem::replace(&mut (*st).array_next, Value::UNDEFINED));
-        (*st).typed_shapes = [core::ptr::null_mut(); 9];
+        (*st).typed_shapes = [core::ptr::null_mut(); crate::typedarray::Elem::ALL.len()];
         decref_if_heap(core::mem::replace(&mut (*st).global_this, Value::UNDEFINED));
         for v in core::mem::take(&mut (*st).globals) {
             decref_if_heap(v);

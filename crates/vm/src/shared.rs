@@ -285,6 +285,8 @@ fn elem(kind: TypedArrayKind) -> (Elem, &'static Class) {
         TypedArrayKind::Uint32 => (Elem::Uint32, &UINT32_ARRAY),
         TypedArrayKind::Float32 => (Elem::Float32, &FLOAT32_ARRAY),
         TypedArrayKind::Float64 => (Elem::Float64, &FLOAT64_ARRAY),
+        TypedArrayKind::BigInt64 => (Elem::BigInt64, &BIGINT64_ARRAY),
+        TypedArrayKind::BigUint64 => (Elem::BigUint64, &BIGUINT64_ARRAY),
     }
 }
 
@@ -336,8 +338,14 @@ fn view(cx: &mut Cx, kind: TypedArrayKind, buffer: Handle, bytes: usize) -> Resu
     whole.then(|| cx.typed_array(class, e, &buffer, 0, bytes / e.size())).flatten().ok_or_else(|| cx.range_error("Invalid typed array length"))
 }
 
-/// A new typed array of `kind` over a copy of `bytes` (a whole number of elements).
+/// A new typed array of `kind` over a copy of `bytes` (a whole number of elements): a small one
+/// with its bytes in its own cell (one allocation, as `new T(n)` makes it), a larger one over a
+/// buffer.
 pub fn typed_array(cx: &mut Cx, kind: TypedArrayKind, bytes: &[u8]) -> Result<Handle, Throw> {
+    let (e, class) = elem(kind);
+    if let Some(t) = host::typed_array_copy(class, e, bytes) {
+        return Ok(t);
+    }
     let b = array_buffer(cx, bytes)?;
     view(cx, kind, b, bytes.len())
 }
@@ -373,6 +381,20 @@ pub fn json_stringify(cx: &mut Cx, value: &Handle) -> Result<Handle, Throw> {
 /// the tests that show objects built apart sharing their shape.
 pub fn shape_of(v: &crate::Value<'_>) -> Option<usize> {
     host::shape_of(v.handle())
+}
+
+/// The data a typed function's raw entry takes first (`Signature::raw`), for a test that calls
+/// the entry as compiled code would: `None` for any value but a host function.
+pub fn function_data(v: &crate::Value<'_>) -> Option<*mut c_void> {
+    host::function_data(v.handle())
+}
+
+/// The exception pending in the VM, no longer pending (undefined when none is): what a raw entry
+/// that set `status` left, for a test.
+pub fn take_pending<'e>(ctx: &crate::Context<'e>) -> crate::Value<'e> {
+    ctx.inner.check(false);
+    // SAFETY: the engine's VM, on its thread.
+    crate::Value::new(unsafe { (*ctx.inner.vm()).take_pending() })
 }
 
 /// `name in obj`.

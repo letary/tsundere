@@ -19,8 +19,10 @@
 //! the compiler's to take. A write past the length misses (an append is the generic write's).
 //!
 //! A typed array is read as the element type it has, whatever the program predicted: `GetTypedF`
-//! as a double (every type), `GetTypedW` as an int32 (the types whose values fit one: not
-//! `Uint32`, `Float32`, `Float64`, which miss); a write converts as the element type does.
+//! as a double (every type of numbers), `GetTypedW` as an int32 (the types whose values fit one:
+//! not `Uint32`, `Float32`, `Float64`, which miss); a write converts as the element type does. A
+//! `BigInt64Array` or `BigUint64Array`, whose elements are no numbers, misses every one of them
+//! (and `SetNumF` / `SetNumW` take the generic write): the code as written meets the BigInt.
 //!
 //! A gate of an element, `f64(a[i])` / `i32(a[i])`, is one instruction, which needs no prediction
 //! and no region: it means `+a[i]` / `a[i] | 0` whatever `a` is, the element read and converted
@@ -225,8 +227,9 @@ unsafe fn typed(x: Value, ix: Value) -> Option<(*mut typedarray::Typed, u32)> {
     }
 }
 
-/// The number at index `ix` of `x`, when `x` is an array without holes or a typed array that has
-/// one there: a gate of an element's fast path (`GetNumF`, `GetNumW`).
+/// The number at index `ix` of `x`, when `x` is an array without holes or a typed array of
+/// numbers that has one there: a gate of an element's fast path (`GetNumF`, `GetNumW`). A BigInt's
+/// element is none: the generic read and the gate's conversion meet it (ToNumber's TypeError).
 #[inline(always)]
 unsafe fn number_at(x: Value, ix: Value) -> Option<f64> {
     unsafe {
@@ -239,7 +242,7 @@ unsafe fn number_at(x: Value, ix: Value) -> Option<f64> {
             return if n < (*arr).len { (*(*arr).elems.add(n as usize)).to_f64() } else { None };
         }
         let t = typedarray::as_typed(x)?;
-        (n < (*t).len).then(|| typedarray::load_f64(t, n as usize))
+        if n < (*t).len { typedarray::load_f64(t, n as usize) } else { None }
     }
 }
 
@@ -322,8 +325,8 @@ pub(super) unsafe fn op_getnumsf(s: &mut St, i: u32) -> Ctl {
 }
 
 /// `GetNumsF`'s fast path: the elements `start..start + n` of `x` into `dst..` when `x` is a dense
-/// `f64[]` array or a typed array that has them all (each a double: as `Value::number` gives it,
-/// the canonical NaN).
+/// `f64[]` array or a typed array of numbers that has them all (each a double: as `Value::number`
+/// gives it, the canonical NaN). A typed array of BigInts takes the element-by-element path.
 #[inline(always)]
 unsafe fn dense_run(x: Value, start: usize, n: usize, dst: *mut Value) -> bool {
     unsafe {
@@ -333,11 +336,11 @@ unsafe fn dense_run(x: Value, start: usize, n: usize, dst: *mut Value) -> bool {
         }
         if (&raw const (*x.ptr::<Header>()).kind as *const u16).read_unaligned() != want {
             let Some(t) = typedarray::as_typed(x) else { return false };
-            if start + n > (*t).len as usize {
+            if start + n > (*t).len as usize || typedarray::elem_of(t).is_bigint() {
                 return false;
             }
             for k in 0..n {
-                set(dst.add(k), Value::number(typedarray::load_f64(t, start + k)));
+                set(dst.add(k), Value::number(typedarray::load_f64(t, start + k).unwrap_or(f64::NAN)));
             }
             return true;
         }
@@ -364,13 +367,14 @@ pub(super) unsafe fn op_getnumwi(s: &mut St, i: u32) -> Ctl {
     unsafe { get_num(s, i, Value::int(crate::opcode::sc(i)), true) }
 }
 
-/// `GetTypedF A B C` + miss: R[A] = the element R[B][R[C]] of a typed array, as a double.
+/// `GetTypedF A B C` + miss: R[A] = the element R[B][R[C]] of a typed array of numbers, as a
+/// double; a typed array of BigInts misses.
 #[inline(always)]
 pub(super) unsafe fn op_gettypedf(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let hit = typed(*reg(s, b(i)), *reg(s, c(i)));
-        if let Some((t, n)) = hit {
-            set(reg(s, a(i)), Value::number(typedarray::load_f64(t, n as usize)));
+        let hit = typed(*reg(s, b(i)), *reg(s, c(i))).and_then(|(t, n)| typedarray::load_f64(t, n as usize));
+        if let Some(f) = hit {
+            set(reg(s, a(i)), Value::number(f));
         }
         go(s, hit.is_some())
     }
@@ -389,29 +393,30 @@ pub(super) unsafe fn op_gettypedw(s: &mut St, i: u32) -> Ctl {
     }
 }
 
-/// `SetTypedF A B C` + miss: the element R[A][R[B]] of a typed array = the double R[C], converted
-/// as its element type converts.
+/// `SetTypedF A B C` + miss: the element R[A][R[B]] of a typed array of numbers = the double
+/// R[C], converted as its element type converts; a typed array of BigInts misses (the code as
+/// written raises ToBigInt's TypeError).
 #[inline(always)]
 pub(super) unsafe fn op_settypedf(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let hit = typed(*reg(s, a(i)), *reg(s, b(i)));
-        if let Some((t, n)) = hit {
-            typedarray::store_f64(t, n as usize, (*reg(s, c(i))).as_double());
-        }
-        go(s, hit.is_some())
+        let hit = match typed(*reg(s, a(i)), *reg(s, b(i))) {
+            Some((t, n)) => typedarray::store_f64(t, n as usize, (*reg(s, c(i))).as_double()),
+            None => false,
+        };
+        go(s, hit)
     }
 }
 
-/// `SetTypedW A B C` + miss: the element R[A][R[B]] of a typed array = the int32 R[C], converted
-/// as its element type converts.
+/// `SetTypedW A B C` + miss: the element R[A][R[B]] of a typed array of numbers = the int32 R[C],
+/// converted as its element type converts; a typed array of BigInts misses.
 #[inline(always)]
 pub(super) unsafe fn op_settypedw(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let hit = typed(*reg(s, a(i)), *reg(s, b(i)));
-        if let Some((t, n)) = hit {
-            typedarray::store_i32(t, n as usize, (*reg(s, c(i))).as_int());
-        }
-        go(s, hit.is_some())
+        let hit = match typed(*reg(s, a(i)), *reg(s, b(i))) {
+            Some((t, n)) => typedarray::store_i32(t, n as usize, (*reg(s, c(i))).as_int()),
+            None => false,
+        };
+        go(s, hit)
     }
 }
 
@@ -439,12 +444,10 @@ unsafe fn set_num(s: &mut St, i: u32, v: Value) -> Ctl {
                     *p = value_of_kind(Ty::I32, v).unwrap_or(v);
                     return next(s);
                 }
-            } else if let Some((t, n)) = typed(x, ix) {
-                if v.is_int() {
-                    typedarray::store_i32(t, n as usize, v.as_int());
-                } else {
-                    typedarray::store_f64(t, n as usize, v.as_double());
-                }
+            } else if let Some((t, n)) = typed(x, ix)
+                && (if v.is_int() { typedarray::store_i32(t, n as usize, v.as_int()) } else { typedarray::store_f64(t, n as usize, v.as_double()) })
+            {
+                // A typed array of BigInts wrote nothing: the generic write raises.
                 return next(s);
             }
         }

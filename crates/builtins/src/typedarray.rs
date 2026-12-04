@@ -182,9 +182,11 @@ typed!(INT32_ARRAY, int32_array, "Int32Array", Int32);
 typed!(UINT32_ARRAY, uint32_array, "Uint32Array", Uint32);
 typed!(FLOAT32_ARRAY, float32_array, "Float32Array", Float32);
 typed!(FLOAT64_ARRAY, float64_array, "Float64Array", Float64);
+typed!(BIGINT64_ARRAY, bigint64_array, "BigInt64Array", BigInt64);
+typed!(BIGUINT64_ARRAY, biguint64_array, "BigUint64Array", BigUint64);
 
 /// The element types, each with its constructor.
-const CONSTRUCTORS: [(Elem, NativeFn); 9] = [
+const CONSTRUCTORS: [(Elem, NativeFn); Elem::ALL.len()] = [
     (Elem::Int8, int8_array),
     (Elem::Uint8, uint8_array),
     (Elem::Uint8Clamped, uint8_clamped_array),
@@ -194,6 +196,8 @@ const CONSTRUCTORS: [(Elem, NativeFn); 9] = [
     (Elem::Uint32, uint32_array),
     (Elem::Float32, float32_array),
     (Elem::Float64, float64_array),
+    (Elem::BigInt64, bigint64_array),
+    (Elem::BigUint64, biguint64_array),
 ];
 
 /// The class of the typed arrays of an element type.
@@ -208,7 +212,30 @@ pub(crate) fn class_of(elem: Elem) -> &'static Class {
         Elem::Uint32 => &UINT32_ARRAY,
         Elem::Float32 => &FLOAT32_ARRAY,
         Elem::Float64 => &FLOAT64_ARRAY,
+        Elem::BigInt64 => &BIGINT64_ARRAY,
+        Elem::BigUint64 => &BIGUINT64_ARRAY,
     }
+}
+
+/// V8's TypeError where elements of one content type would go into a typed array of the other
+/// (a `BigInt64Array`'s into a `Float64Array`, or the reverse): `new T(typedArray)`, `set`, a
+/// species constructor's array of the other content type.
+pub(crate) const MIX: &str = "Cannot mix BigInt and other types, use explicit conversions";
+
+/// The TypeError of a typed array whose elements are of the other content type than `elem`'s
+/// (`Elem::is_bigint`), when `other` is one. Out of line: the callers ask it off their fast paths.
+#[inline(never)]
+pub(crate) fn same_content(cx: &mut Cx, elem: Elem, other: &Handle) -> Result<(), Throw> {
+    match cx.typed_array_info(other) {
+        Some((e, _)) if e.is_bigint() != elem.is_bigint() => Err(cx.type_error(MIX)),
+        _ => Ok(()),
+    }
+}
+
+/// What a value converts to before it is stored into a typed array of `elem` (the value a
+/// `fill` or a `with` stores): ToBigInt for the BigInts' types, ToNumber for the others.
+pub(crate) fn to_element(cx: &mut Cx, elem: Elem, v: &Handle) -> Result<Handle, Throw> {
+    if elem.is_bigint() { cx.to_bigint(v) } else { Ok(Handle::number(cx.to_number(v)?)) }
 }
 
 /// ToIndex of `v` as a count of elements of `size` bytes, within what a buffer can hold.
@@ -281,25 +308,31 @@ fn construct(cx: &mut Cx, class: &'static Class, elem: Elem, args: Args) -> Resu
         if n > MAX_BYTES / elem.size() {
             return Err(cx.range_error("Array buffer allocation failed"));
         }
-        return Ok(cx.typed_array_from(class, elem, first, false).expect("a typed array's numbers"));
+        same_content(cx, elem, first)?;
+        return Ok(cx.typed_array_from(class, elem, first, false).expect("a typed array's elements of the same content type"));
     }
     if let Some(t) = cx.typed_array_from(class, elem, first, true) {
         return Ok(t);
     }
     // The values of an iterable (an array's, another typed array's, a generator's), or of an
     // array-like, converted one by one.
-    let values = list(cx, first)?;
+    let values = list(cx, first, "TypedArray's constructor")?;
     of_values(cx, elem, &values)
 }
 
 /// The values of an iterable or an array-like, in order (V8's TypeError for undefined and null).
-fn list(cx: &mut Cx, source: &Handle) -> Result<Vec<Handle>, Throw> {
+/// A `[Symbol.iterator]` that is neither nullish nor callable is GetMethod's TypeError (V8's
+/// message names `caller`).
+fn list(cx: &mut Cx, source: &Handle, caller: &str) -> Result<Vec<Handle>, Throw> {
     if source.is_nullish() {
         let what = cx.describe(source);
         return Err(cx.type_error(&format!("{what} is not iterable (cannot read property Symbol(Symbol.iterator))")));
     }
     let mut values = Vec::new();
     let method = cx.get_key(source, &Handle::well_known(WellKnown::Iterator))?;
+    if !method.is_nullish() && !method.is_callable() {
+        return Err(cx.type_error(&format!("{caller} requires that the property of the first argument, items[Symbol.iterator], when exists, be a function")));
+    }
     if method.is_callable() {
         cx.iterate(source, method, |_, v| {
             values.push(v);
@@ -359,7 +392,7 @@ pub fn from(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     {
         return Ok(t);
     }
-    let values = list(cx, args.get(0))?;
+    let values = list(cx, args.get(0), "%TypedArray%.from")?;
     let elem = abstract_class(cx, elem)?;
     let t = fresh(cx, elem, values.len())?;
     if map.is_none() && cx.store_numbers(&t, 0, &values) {
@@ -424,26 +457,32 @@ pub fn set(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     if offset + n as f64 > len as f64 {
         return Err(cx.range_error("offset is out of bounds"));
     }
-    // An array's or a typed array's numbers at once (a view of the same bytes read first).
+    // An array's or a typed array's elements at once (a view of the same bytes read first): any
+    // typed array of the same content type.
     if cx.set_from(this, offset as usize, source) {
         return Ok(Handle::undefined());
     }
-    // The source's values are read first: it may be a view of the same buffer.
-    let values = match cx.array_numbers(source) {
-        Some(v) => v,
-        None => {
-            let mut values = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                values.push(cx.get_index(source, i)?);
-            }
-            values
-        }
-    };
-    if cx.store_numbers(this, offset as usize, &values) {
+    set_slow(cx, this, offset as u64, source, n)
+}
+
+/// `set`'s other sources (out of line: the fast path above stays lean): a typed array of the other
+/// content type is the TypeError (SetTypedArrayFromTypedArray); an array of numbers is written at
+/// once (its elements run no code); anything else element by element, each read, then written
+/// (SetTypedArrayFromArrayLike: a getter sees the elements written before it, and an error stops
+/// the writing there).
+#[inline(never)]
+fn set_slow(cx: &mut Cx, this: &Handle, offset: u64, source: &Handle, n: u64) -> Result<Handle, Throw> {
+    if let Some((elem, _)) = cx.typed_array_info(this) {
+        same_content(cx, elem, source)?;
+    }
+    if let Some(values) = cx.array_numbers(source)
+        && cx.store_numbers(this, offset as usize, &values)
+    {
         return Ok(Handle::undefined());
     }
-    for (i, v) in values.iter().enumerate() {
-        cx.set_index(this, offset as u64 + i as u64, v)?;
+    for i in 0..n {
+        let v = cx.get_index(source, i)?;
+        cx.set_index(this, offset + i, &v)?;
     }
     Ok(Handle::undefined())
 }
@@ -456,17 +495,20 @@ pub fn subarray(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw>
     let buffer = cx.get(this, "buffer")?;
     let base = cx.get(this, "byteOffset")?.as_f64().unwrap_or(0.0) as usize;
     let offset = base + from * elem.size();
-    match species(cx, this, elem)? {
+    let made = match species(cx, this, elem)? {
         Species::Elem(e) if e == elem => {
-            Ok(cx.typed_array(class_of(elem), elem, &buffer, offset, to - from).expect("a view inside the view it was taken from"))
+            return Ok(cx.typed_array(class_of(elem), elem, &buffer, offset, to - from).expect("a view inside the view it was taken from"));
         }
         // Another type's constructor checks the view as `new` does (its alignment, its bounds).
         Species::Elem(e) => {
             let ctor = cx.class_constructor(class_of(e));
-            construct_result(cx, &ctor, &[buffer, Handle::integer(offset as i64), Handle::integer((to - from) as i64)], None)
+            construct_result(cx, &ctor, &[buffer, Handle::integer(offset as i64), Handle::integer((to - from) as i64)], None)?
         }
-        Species::Ctor(c) => construct_result(cx, &c, &[buffer, Handle::integer(offset as i64), Handle::integer((to - from) as i64)], None),
-    }
+        Species::Ctor(c) => construct_result(cx, &c, &[buffer, Handle::integer(offset as i64), Handle::integer((to - from) as i64)], None)?,
+    };
+    // TypedArraySpeciesCreate: the species' array is of the receiver's content type.
+    same_content(cx, elem, &made)?;
+    Ok(made)
 }
 
 /// `slice(start, end)`: a new typed array (TypedArraySpeciesCreate) with a copy of the elements:
@@ -520,10 +562,13 @@ pub(crate) fn species(cx: &mut Cx, o: &Handle, elem: Elem) -> Result<Species, Th
 /// TypedArraySpeciesCreate(o, « len »): a new typed array of `len` elements made by `o`'s
 /// species constructor.
 pub(crate) fn species_create(cx: &mut Cx, o: &Handle, elem: Elem, len: usize) -> Result<Handle, Throw> {
-    match species(cx, o, elem)? {
-        Species::Elem(e) => fresh(cx, e, len),
-        Species::Ctor(c) => construct_result(cx, &c, &[Handle::integer(len as i64)], Some(len)),
-    }
+    let made = match species(cx, o, elem)? {
+        Species::Elem(e) => fresh(cx, e, len)?,
+        Species::Ctor(c) => construct_result(cx, &c, &[Handle::integer(len as i64)], Some(len))?,
+    };
+    // Of the receiver's content type, or the TypeError.
+    same_content(cx, elem, &made)?;
+    Ok(made)
 }
 
 /// TypedArrayCreateFromConstructor: `new c(...args)`, which must be a typed array, at least
@@ -537,13 +582,13 @@ fn construct_result(cx: &mut Cx, c: &Handle, args: &[Handle], len: Option<usize>
     }
 }
 
-/// `fill(value, start, end)`: the value, converted once, in every element of the range.
+/// `fill(value, start, end)`: the value, converted once (ToNumber, or ToBigInt for the BigInts'
+/// types), in every element of the range.
 pub fn fill(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
-    let (_, len) = this_typed(cx, this)?;
-    let n = cx.to_number(args.get(0))?;
+    let (elem, len) = this_typed(cx, this)?;
+    let v = to_element(cx, elem, args.get(0))?;
     let from = relative(cx, args.get(1), len, 0)?;
     let to = relative(cx, args.get(2), len, len)?;
-    let v = Handle::number(n);
     for i in from..to {
         cx.set_index(this, i as u64, &v)?;
     }

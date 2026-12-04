@@ -175,12 +175,14 @@ impl Cx {
     }
 
     /// A new typed array of `elem` (an instance of `class`, the realm's class of `elem`) holding the
-    /// numbers of `source` converted, when they can be read at once: an array without holes or a
-    /// typed array, every element a number, at most `MAX_BYTES` of them, and, when the caller
-    /// would iterate it (`iterated`: `from`, the constructor given an array), one whose iteration
-    /// runs no code (`realm::plain_iteration`). One pass, one conversion loop per element type
-    /// (`typedarray::store_source`), what converting the values one by one gives to the bit.
-    /// `None` otherwise, with nothing made: the caller takes the iterator protocol.
+    /// elements of `source` converted, when they can be read at once: an array without holes or a
+    /// typed array whose every element is of `elem`'s content type (`typedarray::storable`: a
+    /// number, or a BigInt for a `BigInt64Array` / `BigUint64Array`), at most `MAX_BYTES` of them,
+    /// and, when the caller would iterate it (`iterated`: `from`, the constructor given an array),
+    /// one whose iteration runs no code (`realm::plain_iteration`). One pass, one conversion loop
+    /// per element type (`typedarray::store_source`), what converting the values one by one gives
+    /// to the bit. `None` otherwise, with nothing made: the caller takes the iterator protocol (or
+    /// raises the content type's TypeError for a typed array of the other).
     pub fn typed_array_from(&mut self, class: &'static Class, elem: super::Elem, source: &Handle, iterated: bool) -> Option<Handle> {
         let shape = crate::realm::typed_shape(class, elem);
         unsafe { crate::typedarray::from_numbers(shape, elem, source.raw(), iterated) }.map(Handle::from_raw)
@@ -193,17 +195,18 @@ impl Cx {
         unsafe { crate::typedarray::to_array(source.raw()) }.map(Handle::from_raw)
     }
 
-    /// `t.set(source)` from element `offset`, the source's length fitting there: the numbers of an
-    /// array without holes or of a typed array, converted at once (a source whose bytes overlap
+    /// `t.set(source)` from element `offset`, the source's length fitting there: the elements of
+    /// an array without holes or of a typed array, converted at once (a source whose bytes overlap
     /// `t`'s read before any is written), what writing the values one by one gives to the bit.
-    /// `false`, with nothing done, when `t` is no typed array, the source is neither, or one of its
-    /// elements is no number: the caller reads it as an array-like.
+    /// `false`, with nothing done, when `t` is no typed array, the source is neither, or its
+    /// elements are not all of `t`'s content type (`typedarray::storable`: numbers, or BigInts for
+    /// a `BigInt64Array` / `BigUint64Array`): the caller reads it as an array-like, or raises.
     pub fn set_from(&mut self, t: &Handle, offset: usize, source: &Handle) -> bool {
         unsafe {
             let Some(ta) = crate::typedarray::as_typed(t.raw()) else { return false };
             let Some(src) = crate::typedarray::source_of(source.raw()) else { return false };
             let len = (*ta).len as usize;
-            if offset > len || src.len() > len - offset || !crate::typedarray::all_numbers(src) {
+            if offset > len || src.len() > len - offset || !crate::typedarray::storable(crate::typedarray::elem_of(ta), src) {
                 return false;
             }
             crate::typedarray::store_source(ta, offset, src)
@@ -212,14 +215,26 @@ impl Cx {
 
     /// Writes `values` to the typed array `t` from element `offset` on, each converted as its
     /// element type converts: the bulk path of `set`, `from` and `of` when every value is a number
-    /// (no conversion can run code). `false`, with nothing written, when `t` is no typed array,
-    /// the values do not fit from `offset`, or one of them is no number: the caller then writes
-    /// them one by one.
+    /// (no conversion can run code), or for a `BigInt64Array` / `BigUint64Array` a BigInt (its low
+    /// 64 bits). `false`, with nothing written, when `t` is no typed array, the values do not fit
+    /// from `offset`, or one of them is not of that kind: the caller then writes them one by one.
     pub fn store_numbers(&mut self, t: &Handle, offset: usize, values: &[Handle]) -> bool {
         unsafe {
             let Some(ta) = crate::typedarray::as_typed(t.raw()) else { return false };
             let len = (*ta).len as usize;
-            if offset > len || values.len() > len - offset || values.iter().any(|v| v.raw().to_f64().is_none()) {
+            if offset > len || values.len() > len - offset {
+                return false;
+            }
+            if crate::typedarray::elem_of(ta).is_bigint() {
+                if values.iter().any(|v| !v.raw().is_bigint()) {
+                    return false;
+                }
+                for (i, v) in values.iter().enumerate() {
+                    crate::typedarray::store_word(ta, offset + i, crate::bigint::low_word(v.raw()));
+                }
+                return true;
+            }
+            if values.iter().any(|v| v.raw().to_f64().is_none()) {
                 return false;
             }
             for (i, v) in values.iter().enumerate() {

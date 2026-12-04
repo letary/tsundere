@@ -329,6 +329,15 @@ int main(void) {
   tsun_release(f32);
   CHECK(tsun_typed_array(vm, TSUN_F32, floats, 3) == TSUN_EXCEPTION);
   tsun_release(tsun_take_exception(vm));
+  /* A BigInt64Array of the host's words: its elements are BigInts, its bytes the host's to read. */
+  const int64_t words[2] = { -2, 7 };
+  tsun_value i64s = tsun_typed_array(vm, TSUN_I64, words, sizeof words);
+  int64_t* wview = tsun_typed_array_data(i64s, &elem, &count);
+  CHECK(wview != NULL && elem == TSUN_I64 && count == 2 && wview[0] == -2);
+  tsun_value w0 = tsun_get_index(vm, i64s, 0);
+  CHECK(tsun_type(w0) == TSUN_T_BIGINT);
+  tsun_release(w0);
+  tsun_release(i64s);
   tsun_value buf = tsun_array_buffer(vm, "abcd", 4);
   size_t bytes = 0;
   char* raw = tsun_array_buffer_data(buf, &bytes);

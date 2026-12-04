@@ -213,13 +213,13 @@ pub enum Builtin {
 /// element type), their constructors' `Native::f`, `Array`'s and the three builtins'.
 struct Known {
     realm: *const crate::native::Realm,
-    classes: [Option<&'static crate::native::Class>; 9],
-    ctors: [usize; 9],
+    classes: [Option<&'static crate::native::Class>; Elem::ALL.len()],
+    ctors: [usize; Elem::ALL.len()],
     array: usize,
     builtins: [usize; 3],
 }
 
-static mut KNOWN: Known = Known { realm: core::ptr::null(), classes: [None; 9], ctors: [0; 9], array: 0, builtins: [0; 3] };
+static mut KNOWN: Known = Known { realm: core::ptr::null(), classes: [None; Elem::ALL.len()], ctors: [0; Elem::ALL.len()], array: 0, builtins: [0; 3] };
 
 /// `KNOWN` for the realm of the VM that runs.
 fn known() -> &'static Known {
@@ -323,14 +323,14 @@ pub unsafe extern "C" fn typed_from(this: u64, source: u64) -> u64 {
 }
 
 /// `t.set(source)` with one argument (the callee's `Native::f` compiled code checked): when `t` is
-/// a typed array and the source an array without holes or a typed array of numbers that fits it,
-/// the numbers converted at once (`Cx::set_from`), and 1; 0, with nothing done, for anything else
-/// (the call, which raises what it raises).
+/// a typed array and the source an array without holes or a typed array of its content type that
+/// fits it (`typedarray::storable`), the elements converted at once (`Cx::set_from`), and 1; 0,
+/// with nothing done, for anything else (the call, which raises what it raises).
 pub unsafe extern "C" fn typed_set(this: u64, source: u64) -> u32 {
     unsafe {
         let Some(t) = crate::typedarray::as_typed(Value(this)) else { return 0 };
         let Some(src) = crate::typedarray::source_of(Value(source)) else { return 0 };
-        if src.len() > (*t).len as usize || !crate::typedarray::all_numbers(src) {
+        if src.len() > (*t).len as usize || !crate::typedarray::storable(crate::typedarray::elem_of(t), src) {
             return 0;
         }
         crate::typedarray::store_source(t, 0, src) as u32

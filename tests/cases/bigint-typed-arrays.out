@@ -1,0 +1,64 @@
+BigInt64Array 3 8 8 true
+BigInt64Array[] BigInt64Array[0,0,0] BigInt64Array[5,-1] BigInt64Array[1,-2,3] BigInt64Array[7,1,9] TypeError: Cannot convert undefined to a BigInt
+BigInt64Array[-1,2] BigInt64Array[-1,4]
+2 8 16 true BigInt64Array[0,0,0,0] BigInt64Array[0,0]
+TypeError: Constructor BigInt64Array requires 'new' TypeError: Cannot convert a BigInt value to a number TypeError: Cannot convert 1 to a BigInt TypeError: Cannot convert 2 to a BigInt
+RangeError: start offset of BigInt64Array should be a multiple of 8 RangeError: byte length of BigInt64Array should be a multiple of 8 RangeError: Start offset 40 is outside the bounds of the buffer RangeError: Invalid typed array length: 4
+TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: TypedArray's constructor requires that the property of the first argument, items[Symbol.iterator], when exists, be a function
+BigInt64Array[1,-1,7,1] TypeError: Cannot convert 2 to a BigInt BigInt64Array[1,2] BigInt64Array[10,-22,36]
+BigInt64Array[3,0] TypeError: Cannot convert 1.5 to a BigInt TypeError: Cannot convert 0 to a BigInt BigInt64Array[8]
+BigUint64Array 3 8 8 true
+BigUint64Array[] BigUint64Array[0,0,0] BigUint64Array[5,18446744073709551615] BigUint64Array[1,18446744073709551614,3] BigUint64Array[7,1,9] TypeError: Cannot convert undefined to a BigInt
+BigUint64Array[18446744073709551615,2] BigUint64Array[18446744073709551615,4]
+2 8 16 true BigUint64Array[0,0,0,0] BigUint64Array[0,0]
+TypeError: Constructor BigUint64Array requires 'new' TypeError: Cannot convert a BigInt value to a number TypeError: Cannot convert 1 to a BigInt TypeError: Cannot convert 2 to a BigInt
+RangeError: start offset of BigUint64Array should be a multiple of 8 RangeError: byte length of BigUint64Array should be a multiple of 8 RangeError: Start offset 40 is outside the bounds of the buffer RangeError: Invalid typed array length: 4
+TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: TypedArray's constructor requires that the property of the first argument, items[Symbol.iterator], when exists, be a function
+BigUint64Array[1,18446744073709551615,7,1] TypeError: Cannot convert 2 to a BigInt BigUint64Array[1,2] BigUint64Array[10,18446744073709551594,36]
+BigUint64Array[3,0] TypeError: Cannot convert 1.5 to a BigInt TypeError: Cannot convert 0 to a BigInt BigUint64Array[8]
+0 1 -1 9223372036854775807 -9223372036854775808 -9223372036854775808 9223372036854775807 -1 0 5 0 3 -7
+0 1 18446744073709551615 9223372036854775807 9223372036854775808 9223372036854775808 9223372036854775807 18446744073709551615 0 5 0 3 18446744073709551609
+true
+bigint 12
+bigint 16
+bigint -3
+bigint 0
+bigint 1
+bigint 0
+bigint 5
+bigint -6
+bigint 77
+TypeError: Cannot convert 1 to a BigInt
+TypeError: Cannot convert 1.5 to a BigInt
+TypeError: Cannot convert NaN to a BigInt
+TypeError: Cannot convert undefined to a BigInt
+TypeError: Cannot convert null to a BigInt
+TypeError: Cannot convert Symbol(s) to a BigInt
+SyntaxError: Cannot convert 1.5 to a BigInt
+SyntaxError: Cannot convert x to a BigInt
+SyntaxError: Cannot convert [object Object] to a BigInt
+1
+undefined undefined undefined false 0,1 TypeError: Cannot convert 1 to a BigInt SyntaxError: Cannot convert z to a BigInt
+bigint true 2 TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert a BigInt value to a number 1 18446744073709551615 true true
+4609434218613702656 3ff8000000000000 0,0,0,0,0,0,248,63,254,255,255,255,255,255,255,255 18446744073709551614 NaN
+9223372036854775806 9223372036854775806 9223372036854775806 true 8
+1,0,4294967294,4294967295 true 1,-2
+TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert 1 to a BigInt RangeError: offset is out of bounds
+BigInt64Array[7,8,-1]
+BigInt64Array[7,7,8]
+TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions
+BigUint64Array[1,2] BigUint64Array[18446744073709551615,18446744073709551614] BigUint64Array[2]
+TypeError: Cannot mix BigInt and other types, use explicit conversions
+BigInt64Array[3,-1,2,4,4] TypeError: Cannot convert 1 to a BigInt BigUint64Array[18446744073709551615,18446744073709551615,18446744073709551615] BigInt64Array[0,5,5]
+true false 1 4 -1 4 3 | -1 | 2 | 4 | 4 3,-1,2,4,4 3,18446744073709551615,2
+BigInt64Array[-1,2] BigInt64Array[4,4] BigInt64Array[9,1,4,16,16] BigInt64Array[3,2,4,4] TypeError: Cannot convert 1 to a BigInt
+true true 4 2 -1 -1
+12 -4 112
+0:3:true 1:-1:true 2:2:true 3:4:true 4:4:true
+0,1,2,3,4 3,-1,2,4,4 0,3 1,-1 2,2 3,4 4,4 3,-1,2,4,4 3,18446744073709551615,2
+BigInt64Array[4,4,2,-1,3] BigInt64Array[-5,-1,2,4,4] BigInt64Array[3,-1,2,4,6] TypeError: Cannot convert 1 to a BigInt RangeError: Invalid typed array index
+BigInt64Array[4,4,2,-1,3] BigInt64Array[-1,3,2,-1,3] BigUint64Array[1,1,2,4]
+[object BigInt64Array] BigInt64Array BigUint64Array 5 40 true
+{"value":"1n","writable":true,"enumerable":true,"configurable":true}
+9 TypeError: Cannot convert 1 to a BigInt TypeError: Cannot freeze array buffer views with elements true
+TypeError: Do not know how to serialize a BigInt one 2

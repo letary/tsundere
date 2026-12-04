@@ -1,0 +1,27 @@
+ff ff ff ff ff ff ff fe 08 07 06 05 04 03 02 05 00 00 00 00 00 00 80 00
+-2 18446744073709551614 -72057594037927937 18374686479671623679
+807060504030205 502030405060708 -9223372036854775803 9223372036854775813 32768
+0 0 0 0
+3 3333333333333333 3689348814741910323 3689348814741910323
+6 6666666666666666 7378697629483820646 7378697629483820646
+9 9999999999999999 -7378697629483820647 -7378697629483820647
+12 cccccccccccccccc -3689348814741910324 -3689348814741910324
+15 ffffffffffffffff -1 -1
+0 0 0 0
+-1 -1 18446744073709551615 -1
+18446744073709551616 0 0 0
+18446744073709551617 1 1 1
+-9223372036854775809 9223372036854775807 9223372036854775807 9223372036854775807
+1267650600228229401496703205375 -1 18446744073709551615 -1
+true 1 1 1
+0x7f 127 127 127
+[object Object] -3 18446744073709551613 -3
+0,-5,-72057594037927937,0 0,18446744073709551611,18374686479671623679,0 251,255,255,255,255,255,255,255 -2 8
+8000000000000000 128 -9223372036854775808
+RangeError: Offset is outside the bounds of the DataView index,value
+TypeError: Cannot convert 1 to a BigInt TypeError: Cannot convert 1.5 to a BigInt SyntaxError: Cannot convert x to a BigInt TypeError: Cannot convert undefined to a BigInt TypeError: Cannot convert Symbol(q) to a BigInt
+RangeError: Offset is outside the bounds of the DataView RangeError: Offset is outside the bounds of the DataView RangeError: Offset is outside the bounds of the DataView RangeError: Offset is outside the bounds of the DataView true 3746431940018831359
+TypeError: Cannot convert 1 to a BigInt RangeError: Offset is outside the bounds of the DataView 0
+TypeError: Method DataView.prototype.getBigInt64 called on incompatible receiver [object BigInt64Array] TypeError: Method DataView.prototype.setBigUint64 called on incompatible receiver #<Object>
+1 2 getBigUint64 setBigUint64
+undefined bigint

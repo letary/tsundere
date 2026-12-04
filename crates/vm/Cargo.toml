@@ -53,3 +53,7 @@ required-features = ["compiler"]
 [[test]]
 name = "embed"
 required-features = ["compiler"]
+
+[[test]]
+name = "typed"
+required-features = ["compiler"]

@@ -48,6 +48,262 @@ pub struct HostFn {
     pub data: *mut c_void,
     pub magic: i32,
     pub finalizer: Option<Finalizer>,
+    /// The function's signature when the embedder declared one (a typed function of
+    /// `tsundere-vm`), null otherwise. It lives as long as `data` (whose owner keeps it), so as
+    /// long as the function object: what compiled code reads to call the function directly.
+    pub signature: *const Signature,
+}
+
+/// What a parameter of a typed host function is, or its result: the declaration an embedder makes
+/// once (`tsundere-vm`'s typed functions), and what compiled code would convert inline to call the
+/// function with raw numbers. Which JS values each kind accepts, and how they convert, is the
+/// embedder's contract (`tsundere-vm`, "Typed functions").
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum TypeKind {
+    /// Not an argument: the context the function was made in.
+    Context,
+    /// Not one argument: all those from its place on.
+    Rest,
+    /// A number, as a double (ToNumber).
+    F64,
+    /// A number, as the nearest single (ToNumber, then rounded).
+    F32,
+    /// ToInt32.
+    I32,
+    /// ToUint32.
+    U32,
+    /// ToInt16.
+    I16,
+    /// ToUint16.
+    U16,
+    /// ToInt8.
+    I8,
+    /// ToUint8.
+    U8,
+    /// A number truncated to a 64-bit integer, saturating (NaN is 0).
+    I64,
+    /// The same, unsigned.
+    U64,
+    /// ToBoolean.
+    Bool,
+    /// ToString, the text lent for the call (`elem` 1: copied with a NUL after it, a C string).
+    Str,
+    /// ToString, the text the host's own.
+    String,
+    /// Any value, as it is.
+    Value,
+    /// The elements of a typed array (`elem`: its element kind, `Elem`'s number), lent for the
+    /// call; `MUTABLE` when written.
+    View,
+    /// An instance of a host class.
+    Host,
+    /// A function, kept for later calls.
+    Callback,
+    /// Any value, kept for later.
+    Persistent,
+    /// An object read as a struct's numbers (`elem`: how many fields).
+    Struct,
+    /// A result only: undefined.
+    Undefined,
+    /// A result only: an array of `elem` values (a tuple).
+    Array,
+    /// A result only: a value made in the call's context (a host object, a kept value, ...).
+    Made,
+}
+
+/// A parameter's or a result's type in a `Signature`: its kind, the element kind of a view
+/// (`Elem`'s number) or the size of a struct or a tuple, and its flags (`OPTIONAL`, `MUTABLE`,
+/// `THIS`).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct TypeDesc {
+    pub kind: TypeKind,
+    pub elem: u8,
+    pub flags: u8,
+}
+
+impl TypeDesc {
+    /// A parameter that may be absent, undefined or null (a Rust `Option`).
+    pub const OPTIONAL: u8 = 1;
+    /// A view the function writes.
+    pub const MUTABLE: u8 = 2;
+    /// Read from `this`, not from the arguments.
+    pub const THIS: u8 = 4;
+
+    pub const fn of(kind: TypeKind) -> TypeDesc {
+        TypeDesc { kind, elem: 0, flags: 0 }
+    }
+}
+
+/// A typed host function's signature (`HostFn::signature`): its parameters in order (those of
+/// kind `Context`, `Rest` and those flagged `THIS` take no argument), its result, how many
+/// arguments it requires, and what it does when called with fewer.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Signature {
+    pub params: &'static [TypeDesc],
+    pub result: TypeDesc,
+    /// The arguments before which none is optional: a call with fewer is refused or answered
+    /// without a call (`MISSING_EMPTY`).
+    pub required: u8,
+    /// `LEAF`, `FALLIBLE`, `MISSING_EMPTY`.
+    pub flags: u8,
+    /// The function as compiled code would call it, or null when its parameters are not all
+    /// numbers and booleans: `extern "C" fn(data, status: *mut u32, a1, ..., an) -> r`, each
+    /// argument and the result in its raw form (`F64` a double, `F32` a single, `I32` / `U32` /
+    /// ... an integer of that width, `Bool` a byte 0 or 1, `Undefined` nothing). `data` is the
+    /// `HostFn`'s; `status` is left alone on success and set to 1 when the function threw (the
+    /// exception pending in the VM) or 2 when it panicked (the panic kept for the host's
+    /// outermost call). The contract a caller keeps is the embedder's (`tsundere-vm`'s
+    /// ARCHITECTURE.md section on direct calls).
+    pub raw: *const (),
+}
+
+impl Signature {
+    /// The function promises not to enter the engine (it makes no value, calls nothing): the
+    /// embedder bars every entry while it runs.
+    pub const LEAF: u8 = 1;
+    /// The function can throw (its result is a Rust `Result`).
+    pub const FALLIBLE: u8 = 2;
+    /// A call with fewer arguments than `required` is answered with the result type's empty value
+    /// (undefined, 0, false, "", null) and the function is not called; without the flag it is a
+    /// TypeError.
+    pub const MISSING_EMPTY: u8 = 4;
+}
+
+// SAFETY: a signature is immutable data: its pointers are to static data and to a function.
+unsafe impl Sync for Signature {}
+unsafe impl Send for Signature {}
+
+/// The signature of a host function made with one (`HostFn::signature`); `None` for any other
+/// value. Good while the function lives.
+pub fn signature(f: &Handle) -> Option<*const Signature> {
+    let v = f.raw();
+    if !v.is_object() {
+        return None;
+    }
+    unsafe {
+        if (*v.ptr::<Header>()).kind != KIND_NATIVE {
+            return None;
+        }
+        let host = (*v.ptr::<Native>()).host;
+        (!host.is_null() && !(*host).signature.is_null()).then(|| (*host).signature)
+    }
+}
+
+/// The `HostFn::data` of a host function: what a raw entry (`Signature::raw`) takes first. `None`
+/// for any other value.
+pub fn function_data(f: &Handle) -> Option<*mut c_void> {
+    let v = f.raw();
+    if !v.is_object() {
+        return None;
+    }
+    unsafe {
+        if (*v.ptr::<Header>()).kind != KIND_NATIVE {
+            return None;
+        }
+        let host = (*v.ptr::<Native>()).host;
+        (!host.is_null()).then(|| (*host).data)
+    }
+}
+
+/// Reads the first `names.len()` properties of `v` into `out` when `v` is an ordinary object
+/// whose shape's first keys are those names, in order, each an inline data slot that holds a
+/// number: a struct class's instance, or an object literal of those names. False, `out` partly
+/// written, for anything else (the caller reads the properties the generic way). No JS runs.
+pub fn numbers_of(v: &Handle, names: &[crate::native::Name], out: &mut [f64]) -> bool {
+    let x = v.raw();
+    if !x.is_object() || names.len() > out.len() {
+        return false;
+    }
+    unsafe {
+        if (*x.ptr::<Header>()).kind != crate::object::KIND_OBJECT {
+            return false;
+        }
+        let o = x.ptr::<crate::object::Object>();
+        let shape = &*(*o).obj.shape;
+        if shape.dict || names.len() > shape.inline_cap as usize || shape.keys.len() < names.len() {
+            return false;
+        }
+        for (i, n) in names.iter().enumerate() {
+            if shape.keys[i] != n.0 || shape.is_accessor(i) {
+                return false;
+            }
+            match (*crate::object::inline_slots(o).add(i)).to_f64() {
+                Some(f) => out[i] = f,
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+/// The fields of a struct class (ARCHITECTURE.md, "Struct classes"), when `ctor` is its
+/// constructor: each field's name and whether it holds a number (`f64` / `i32`, not a
+/// reference), in slot order. `None` for any other value. No JS runs.
+pub fn struct_fields(ctor: &Handle) -> Option<Vec<(crate::native::Name, bool)>> {
+    let v = ctor.raw();
+    if !v.is_object() {
+        return None;
+    }
+    unsafe {
+        if (*v.ptr::<Header>()).kind != crate::object::KIND_CLOSURE {
+            return None;
+        }
+        let p = (*v.ptr::<crate::object::Closure>()).proto;
+        if p.is_null() {
+            return None;
+        }
+        let fields = &(*p).struct_fields;
+        if fields.is_empty() {
+            return None;
+        }
+        Some(fields.iter().map(|&(atom, ty)| (crate::native::Name(atom), ty != crate::vm::Ty::Dyn)).collect())
+    }
+}
+
+/// A new instance of the struct class `ctor` (`struct_fields` gives its fields) as `new` makes
+/// one, of the context that is current, its constructor not run: its first fields these numbers,
+/// each as its slot holds one (a double, or the int32 `x | 0`), any other field at its zero. What
+/// a host makes when it returns a struct class's value. `None` when `ctor` is no struct class's
+/// constructor, has fewer number fields first than `values`, or its instances get another shape
+/// (its `prototype` is no object). No JS runs.
+pub fn new_struct(ctor: &Handle, values: &[f64]) -> Option<Handle> {
+    let c = ctor.raw();
+    if !c.is_object() {
+        return None;
+    }
+    unsafe {
+        if (*c.ptr::<Header>()).kind != crate::object::KIND_CLOSURE {
+            return None;
+        }
+        let p = (*c.ptr::<crate::object::Closure>()).proto;
+        if p.is_null() {
+            return None;
+        }
+        let fields = &(*p).struct_fields;
+        if fields.is_empty() || fields.len() < values.len() || fields[..values.len()].iter().any(|(_, ty)| *ty == crate::vm::Ty::Dyn) {
+            return None;
+        }
+    }
+    unsafe {
+        let o = crate::func::new_this(ctor.raw());
+        let h = Handle::from_raw(o);
+        if (*o.ptr::<Header>()).kind != crate::object::KIND_OBJECT {
+            return None;
+        }
+        let obj = o.ptr::<crate::object::Object>();
+        let shape = (*obj).obj.shape;
+        let kinds = (*shape).kinds.as_deref()?;
+        if kinds.len() < values.len() {
+            return None;
+        }
+        for (i, x) in values.iter().enumerate() {
+            *crate::object::inline_slots(obj).add(i) = crate::structs::of_kind(kinds[i], *x);
+        }
+        Some(h)
+    }
 }
 
 impl Drop for HostFn {
@@ -409,6 +665,27 @@ pub fn array_take(items: &mut Vec<Handle>, from: usize) -> Option<Handle> {
 /// pointer is good while the array lives (its buffer is never moved or resized).
 pub fn typed_array_data(v: &Handle) -> Option<(crate::native::Elem, *mut u8, usize)> {
     unsafe { typedarray::data(v.raw()) }
+}
+
+/// A new typed array of `class` (one of the realm's typed arrays' constructors, of elements
+/// `elem`) over a copy of `bytes`, its bytes in its own cell as `new T(n)` makes a small one (one
+/// allocation, its `ArrayBuffer` made when the program asks for it): what a host's small result
+/// is. `None` when the bytes are no whole number of elements or more than a cell takes
+/// (`typedarray::OWN_MAX`): the caller makes a buffer and a view of it. No JS runs.
+pub fn typed_array_copy(class: &'static Class, elem: crate::native::Elem, bytes: &[u8]) -> Option<Handle> {
+    if !bytes.len().is_multiple_of(elem.size()) {
+        return None;
+    }
+    unsafe {
+        let shape = crate::realm::typed_shape(class, elem);
+        let t = Handle::from_raw(typedarray::new_own(shape, elem, bytes.len() / elem.size())?);
+        if let Some((_, data, _)) = typed_array_data(&t)
+            && !bytes.is_empty()
+        {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+        }
+        Some(t)
+    }
 }
 
 /// The bytes of an ArrayBuffer, good while it lives.

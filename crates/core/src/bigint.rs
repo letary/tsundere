@@ -129,6 +129,42 @@ pub(crate) fn of_i64(i: i64) -> Value {
     of_i128(i as i128)
 }
 
+/// The BigInt of a 64-bit word (owned): its two's complement `i64` (`signed`) or its `u64`. A
+/// `BigInt64Array`'s or a `BigUint64Array`'s element as a read gives it, and DataView's
+/// `getBigInt64` / `getBigUint64`: the small form written at once (a cell of the smallest size
+/// class, or the header alone for 0n), with no slice and no 128-bit value. Out of line: the typed
+/// arrays' element reads inline their other types around it.
+#[inline(never)]
+pub(crate) fn of_word(w: u64, signed: bool) -> Value {
+    let neg = signed && (w as i64) < 0;
+    let m = if neg { w.wrapping_neg() } else { w };
+    let n = (m != 0) as usize;
+    unsafe {
+        let h = rt::alloc(cell_size(n)) as *mut Header;
+        h.write(Header { rc: 1, kind: KIND_BIGINT, a: neg as u8, b: n as u8, c: 0 });
+        if n != 0 {
+            *((h as *mut u8).add(HEAD) as *mut u64) = m;
+        }
+        Value::bigint(h)
+    }
+}
+
+/// The low 64 bits of the BigInt's two's complement form: what ToBigInt64 and ToBigUint64 keep (a
+/// typed array's element, DataView's `setBigInt64` / `setBigUint64`), for a value of any size: the
+/// magnitude's low limb, negated for a negative value (-x modulo 2^64 is -(x modulo 2^64)).
+///
+/// # Safety
+///
+/// `x` is a live BigInt.
+#[inline]
+pub(crate) unsafe fn low_word(x: Value) -> u64 {
+    unsafe {
+        let h = x.ptr::<Header>();
+        let m = if len(h) == 0 { 0 } else { *((h as *const u8).add(HEAD) as *const u64) };
+        if (*h).a != 0 { m.wrapping_neg() } else { m }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The operators. Each takes BigInts (borrowed) and returns the result (owned), or `EXCEPTION`
 // with the RangeError raised.

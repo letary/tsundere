@@ -33,8 +33,8 @@ is treated as any other.
   (methods, accessors, computed keys, spread), property get / set, `in`, `delete`, arrays,
   `print`, a clock; `throw`, `try` / `catch` / `finally`, the error constructors, `new`,
   `instanceof`, classes (see "Exceptions", "Classes and objects"); the builtins on the native
-  contract (see 12); BigInt (see 15; not its typed arrays, `BigInt64Array` and
-  `BigUint64Array`, nor DataView's BigInt accessors).
+  contract (see 12); BigInt (see 15), with its typed arrays (`BigInt64Array`,
+  `BigUint64Array`) and DataView's BigInt accessors.
 - Not in the engine: modules (a bundler links the program), `eval` and `Function()` from
   source, `with`, `Temporal`. A runtime error is a JS exception; what is not supported yet is
   rejected when the program is compiled, or prints a message and exits.
@@ -707,10 +707,14 @@ is an ordinary array's (`Array.isArray`, iteration, spread, JSON, `length`, ever
 **Typed arrays** get the same guarded element instructions from an annotation with the class's
 name (`Float32Array`, `Uint8ClampedArray`, ...: `GetTypedF` / `GetTypedW`, `SetTypedF` /
 `SetTypedW`). A read gives the element as its type has it, whatever the program predicted: a
-double (`GetTypedF`, every type) or an int32 (`GetTypedW`, the types whose values are int32s; the
-others miss); a write converts as the element type does (wraps, clamps and rounds to even,
-rounds to a float). An index past the end, negative or no integer misses: a read is undefined, a
-write does nothing, as the untyped text does.
+double (`GetTypedF`, every type of numbers) or an int32 (`GetTypedW`, the types whose values are
+int32s; the others miss); a write converts as the element type does (wraps, clamps and rounds to
+even, rounds to a float). An index past the end, negative or no integer misses: a read is
+undefined, a write does nothing, as the untyped text does. A `BigInt64Array` or `BigUint64Array`
+given where one of these was predicted misses every guarded read and write (its elements are no
+numbers), and `SetNumF` / `SetNumW` take the generic write: the code as written meets the BigInt
+("15. BigInt", "Its typed arrays"). The compiler knows no hint by their names: a place declared
+with one is dynamic.
 
 **Wider predictions** (`compile/structs.rs`): an array declared `Vec3[]` predicts its elements, so
 `pos[i].x` is a guarded read; a class's field (a struct's or an ordinary class's) and an annotated
@@ -1827,6 +1831,100 @@ the same 33,104 passes, test for test and message for message (the typed arrays'
 1,592 that run among them, `DataView`'s included; `new T(typedArray)` not iterating its source
 changed no outcome).
 
+**Direct calls of typed natives** (designed, not built; what it rests on is built: `tsundere-vm`'s
+typed functions, 2026-12-04). A host function declared with Rust types (`ctx.function("setPosition",
+|id: u32, x: f32, y: f32, z: f32| ...)`) carries its signature as data, `HostFn::signature`
+(`host::Signature`): each parameter's kind (`TypeKind`: the numbers by width, `Bool`, `Str`, `View`
+with its element type, `Value`, `Struct`, the context, `this`, the rest; flags `OPTIONAL`, `MUTABLE`,
+`THIS`), the result's, how many arguments it requires, its flags (`LEAF`, `FALLIBLE`,
+`MISSING_EMPTY`), and, when every parameter and the result is a number or a boolean, `raw`: a
+monomorphised `extern "C" fn(data, status: *mut u32, a1, ..., an) -> r` that takes the raw scalars
+(`f32` a single in a float register, `u32` an integer register, `bool` a byte) and returns the raw
+result, the closure inlined into it; `data` is the `HostFn`'s. The signature lives in the
+function's own state, so it lives as long as the function object. The conversion rules each kind
+stands for are written once, in `tsundere-vm`'s typed functions (the crate's table): they are what
+compiled code does inline.
+
+- *Which calls qualify.* A call whose callee is a host function with a `raw` entry and whose
+  arguments at the site are at least `required` (fewer: the generic call, which throws or answers
+  the empty value). Strings, values, structs, callbacks and the context are not raw: converting
+  them can run JS or needs the engine, so those functions take the generic call (they gain from
+  the typed form all the same, below). Views are the next kind to make raw: a pointer and a length
+  per view, two words, with the checks the typed call makes (the element type, the alignment, and
+  no buffer written by one view and lent to another in the same call, which compiled code tests by
+  the arrays' extents at the call, or the entry by registering the views as it does now).
+- *The guard*, as the `Math` intrinsics' (`plan::intrinsics`): a call whose callee was read from a
+  module slot or a property that holds such a function when the caller is compiled is only a hint.
+  At run time: the callee is an object of kind `NATIVE`, its `Native::f` is the host trampoline (a
+  constant), its `Native::host->signature` is the descriptor seen when compiling (the address of the
+  function's own signature: two loads and a compare), so the raw entry and the representations are
+  known constants. Each argument converts by its kind: from a register whose representation is an
+  int or a double with no test (`f32`: `fdemote`; `i32` and the narrower: the int's own bits, a
+  double's `to_int32` with NaN, the infinities and out-of-range values out of line), from boxed bits
+  after an is-a-number test, and anything else (a string, an object, whose conversion may run JS)
+  jumps to the generic call before anything was done. `bool` takes ToBoolean of a number inline.
+- *What the callee may do.* A **leaf** (`FunctionOptions::leaf`, `Signature::LEAF`) promised not to
+  enter the engine: no value made, nothing called, no context made or dropped. The raw entry holds
+  it to that (it bars every entry for the call, as a build's driver is barred: an entry panics), so
+  compiled code calls it with nothing synced: its registers stay in machine registers, nothing it
+  knows (a shape, a slot) is invalidated, and the call is as cheap as a call of a Rust function plus
+  the status test. A **non-leaf** function may make values, call JS (which may run anything, a
+  collection included) or throw: compiled code makes the VM enterable first, as `vmj::call` does
+  (the frame's heap values are stored already, by the representations' rule; the native stack top
+  above the frame, the instruction's index for a stack trace), and treats the call as one that may
+  run anything; the window, the trampoline and the boxing of arguments and result are what it saves.
+- *Throws and panics.* `status` is a word in the caller's frame, left alone on success: 1 when the
+  function threw (its `Result::Err`, or the empty-check of nothing: a raw call has its arguments),
+  the exception pending in the VM; 2 when it panicked (an Error pending, the panic kept for the
+  host's outermost call, as the typed call does). Either leaves compiled code with `JIT_THROW` at
+  the call instruction, as a failing `vmj::call` does; the result word is then meaningless. A leaf
+  whose result is no `Result` can only set 2.
+- *Results in registers.* `f64` is a double register (the `Float` representation), `f32` one
+  promoted, `i32` and the narrower an int (`Int`), `u32` an int when it fits and a double
+  otherwise, `i64` / `u64` a double, `bool` the boxed boolean or the truthiness a branch tests,
+  `()` undefined. A vector result (the bridges' `@out N`, a typed function's `[f32; N]`) is
+  returned through a pointer to N slots in the caller's frame (a hidden first argument: one form on
+  every ABI, where two floats in `xmm0:xmm1` would be one ABI's); compiled code then makes the
+  `Float32Array` inline as it makes `new T(n)` (the cell off its free list, the floats stored from
+  the slots), or, where the plan proves the array never escapes (`const p = getPosition(id)` read
+  by index and dropped: the SDK's `worldPosition`), reads the slots and makes no array (an escape
+  analysis the plan does not have yet). A `Struct` result the same way into `NewStruct`'s inline
+  instance. The `@into` form (`|id: u32, out: &mut [f32]|`) needs no result at all once views are
+  raw: the program's array's data pointer is the argument.
+
+What the typed form gives before any of it (`crates/capi/examples/native_calls.rs`: a typed loop
+calls the function, read into a local, 2,000,000 times; ns a call on Windows x64, the best of 7
+interleaved rounds, the loop included; instructions a call in user space on Linux x64, `perf stat`
+of 1,000,000 calls less 0, the best of 3, the loop included):
+
+| a call of | interpreted: ns, instructions | compiled loop: ns, instructions |
+|---|---|---|
+| nothing (the loop alone) | 2.7, 66 | 0.2, 8 |
+| an empty JS function of 4 arguments | 9.0, 291 | 8.6, 246 |
+| a setter of 4 numbers, untyped with the bridges' hand decoding | 16.3, 472 (474 before this step) | 13.2, 380 (382) |
+| the same, typed (`\|id: u32, x: f32, y: f32, z: f32\|`) | 11.4, 343 | 8.0, 251 |
+| the same, typed, a leaf | 11.9, 348 | 8.5, 256 |
+| the same through the C API (`tsun_number_of`, `tsun_to_number`) | 11.2, 329 | 8.0, 237 |
+| a sum of a `Float32Array(4)` (`&[f32]`) | 16.1, 474 | 15.0, 427 |
+| a 3-vector as a `Float32Array`, untyped (`ctx.typed_array`) | 25.4, 661 (1,710 before) | 23.0, 609 (1,658) |
+| the same, typed (`[f32; 3]`) | 22.8, 618 | 21.2, 566 |
+| a 3-vector as an array (`(f32, f32, f32)`) | 36.0, 677 | 37.1, 625 |
+| a 3-vector as an object of its fields (a `Struct`, no class named) | 23.5, 688 | 22.0, 636 |
+| a 3-vector as an instance of its struct class | 25.6, 768 | 23.9, 716 |
+| a 3-vector written into the program's `Float32Array` (`&mut [f32]`, `@into`) | 17.1, 520 | 16.0, 462 |
+
+The host's call of a kept function of one number (Rust loop, no JS loop): `Callback<(f64,), f64>`
+19.8 ns, 597 instructions; `Persistent::with` and `Value::call` 20.3, 599. What changed besides the
+typed path: a host's small typed array is one cell (`host::typed_array_copy`, used by
+`Context::typed_array`, a build's bytes and the C API's `tsun_typed_array`: 1,710 to 661
+instructions for the untyped vector), a struct result's object shape is found once per context
+(`Context::struct_literal`), and the last view given back is popped, not searched. What is left of a
+typed call over an empty JS function's is about 50 instructions (the trampoline, the function's
+`Rc`, the conversions); the rest is the call protocol both pay, which only a direct call removes. An
+interpreter-side shortcut (a call of a raw entry from `call_native`) would take the trampoline and
+the boxing, 20 to 40 instructions of 280, and needs a dispatch per signature the core cannot
+generate: not built.
+
 ### 14. Strings
 
 - **A string is a refcounted heap cell tagged `0xFFF9`**, never an object for `is_object`: the
@@ -1940,9 +2038,9 @@ from and written to a hex text (`tests/cases/bigint-app-masks.js`).
   `BigInt.prototype` (`toString(radix)`, `toLocaleString` with no locale data, `valueOf`,
   `@@toStringTag`), wrappers (`Object(1n)`), `Number(x)`, `JSON.stringify` (`toJSON` first, then
   the TypeError), `console.log` as node prints one (`5n`). The VM's side is `Cx::to_bigint`,
-  `number_to_bigint`, `bigint_to_string`, `bigint_as_n`, `to_numeric`; no other API does
-  arithmetic on BigInts. Deferred, absent: `BigInt64Array`, `BigUint64Array`, DataView's
-  `getBigInt64` and its siblings, `Atomics`.
+  `number_to_bigint`, `bigint_to_string`, `bigint_as_n`, `to_numeric` (and for the 64-bit
+  views `bigint_of_word`, `bigint_word`, below); no other API does arithmetic on BigInts. Absent:
+  `Atomics` (out of the scope, as shared memory is).
 - **Typed code.** No typed instruction reads a BigInt; where one meets a place declared to hold
   numbers, the conversion throws the TypeError the untyped text throws: a gate (`f64(x)` is `+x`:
   ToNumber's; `i32(x)` is `x | 0`: the mixing one), a converting read (`GetNumF` is `+a[i]`,
@@ -2015,6 +2113,106 @@ from and written to a hex text (`tests/cases/bigint-app-masks.js`).
   The small form is where an app is, and it is faster than QuickJS's: every operation is a cell of
   16 bytes from a free list, no buffer. The large form is the schoolbook's: decimal text of a
   large value is quadratic, a division of 128 bits by 64 per limb (`__udivti3`), 3.7x node's.
+
+**Its typed arrays** (`BigInt64Array`, `BigUint64Array`, DataView's `getBigInt64`,
+`getBigUint64`, `setBigInt64`, `setBigUint64`; deferred when BigInt came, built after):
+
+- **Two element types after the nine** (`Elem::BigInt64`, `Elem::BigUint64`: `hdr.a` 9 and 10;
+  `Elem::is_bigint` is the content type), 8 bytes an element, kept where any type keeps them: in
+  the array's own cell with the buffer made when asked for, or in a buffer, which a view of
+  another type may share (the bytes agree: `tests/cases/bigint-typed-arrays.js`). A read makes a
+  BigInt in its small form (`bigint::of_word`: the 16-byte cell, or the header alone for 0n,
+  written at once, out of line); a store converts with ToBigInt (`convert::to_bigint`, now the
+  VM's, `Cx::to_bigint` its door) and keeps the low 64 bits (`bigint::low_word`: the low limb,
+  negated for a negative value, of a value of any size), so the two types wrap alike at 2^63 and
+  2^64 and differ only in how a read sees the word.
+- **No number's path takes them.** `load_f64` and `load_i32` give `None` for them and
+  `store_f64` / `store_i32` write nothing (`false`): the guarded reads and writes of typed regions
+  miss (the code as written meets the BigInt), `SetNumF` / `SetNumW` and `SetElem`'s typed fast
+  path go on to the generic write (ToBigInt's TypeError of a number), the gates `GetNumF` /
+  `GetNumsF` take the generic read and ToNumber's TypeError. Each of these functions already
+  matched on the element type: two more arms in a jump table, no instruction more for the
+  numbers' types. Compiled code names the types it inlines and sends any other to the handler,
+  so it needed nothing: its inline `new T(n)` makes these two as the others (zero bytes are 0n),
+  its lean `from` / `set` / `Array.from` go through the same core functions, and a typed array
+  known at a function's entry of one of these types is read and written through the handler.
+- **The content type.** `typedarray::storable(elem, src)` replaces `all_numbers` as the
+  condition of the one-pass fills (`from`, `new T(x)`, `set`, the lean forms): numbers into the
+  numbers' types, BigInts (an array of them, or a typed array of either BigInts' type) into the
+  BigInts'. Between the two BigInts' types an element's bits stay what they are, so those fills
+  move the bytes as one block (`ptr::copy`, which reads an overlapping view first, as `set`
+  must). A typed array of the other content type is V8's TypeError ("Cannot mix BigInt and
+  other types, use explicit conversions") in `new T(typedArray)`, `set(typedArray)` and for the
+  species' array of `slice`, `subarray`, `map` and `filter` (TypedArraySpeciesCreate's check,
+  test262's; V8 makes it in `slice` only, so the net's cases keep to that one). The BigInts'
+  side of a fill is out of line (`from_bigints`, `set_slow`): the first build tested the element
+  type where the numbers' path had its registers full, 6 to 9 instructions a call.
+- **The builtins**: `fill` and `with` convert with ToBigInt; `sort`'s default order is the
+  values' (each element's word, `Cx::bigint_word`, an `i64`'s with its sign bit flipped); DataView
+  has its four accessors (`Cx::bigint_of_word`, `Cx::bigint_word`; the index, then ToBigInt of the
+  value, then the bounds, as SetViewValue orders them). The methods borrowed from
+  `Array.prototype` needed nothing (`includes` and `indexOf` compare BigInts by value, `join`
+  takes their text). Two fixes for every type on the way, each with test262's tests: `set` of an
+  array-like reads an element and writes it before it reads the next (it read them all first),
+  and a `[Symbol.iterator]` that is neither nullish nor callable is GetMethod's TypeError in
+  `new T(x)` and `from` (it took the array-like path).
+- **Typed code**: the compiler knows no hint by these names (a place declared `BigInt64Array` is
+  dynamic). One given where a typed array of numbers was predicted computes what the text does
+  (`bigint-typed-regions.ts`, interpreted and compiled, every guarded form), except where
+  "Inference" makes the place a number: an inferred `f64` sum `s += a[i]`, an `f64` local or
+  result read from the element, consecutive reads of a place declared `f64[]` (`GetNumsF`) are
+  the gate `+a[i]`, ToNumber's TypeError where the text throws the mixing one or computes with
+  the BigInt (`bigint-views-strict.ts`, the engine's own output). The element's bits are never
+  read as a number.
+- **Embedding**: `TypedArrayKind::BigInt64` / `BigUint64` (the C API's `TSUN_I64` = 9,
+  `TSUN_U64` = 10): made from the host's bytes or over its memory, `with_bytes` / `raw_bytes`;
+  `Value::elements` gives their BigInts and `read_numbers` ToNumber's TypeError
+  (`crates/vm/tests/bigint_views.rs`; the C test makes one).
+- **test262**: the 793 tests the `BIGINT_VIEWS` rule kept outside by their text are in (11 of
+  them stay out as sloppy mode). Of the 782 that run, 670 pass. The 112 others fail for causes
+  the numbers' types share (their twins fail alike): 95 detach a buffer
+  (`$262.detachArrayBuffer`: the engine has no detached buffers), 10 make a typed array of a
+  subclass's constructor with `from` or `of` (unsupported), 4 put an ordinary object with a
+  setter or a `has` in the chain ("internals/Set", "internals/HasProperty"), 1 asks for an array
+  past the memory limit, and `BigInt64Array/prop-desc.js`, `BigUint64Array/prop-desc.js` read the
+  global object as `this`, as every global's `prop-desc.js` does. Of the 35,449 tests of the scope before, none passes
+  less and 3 more pass (the two fixes above). Total: 34,141 of 36,231 (94.2 %).
+- **What it cost the rest** (instructions, Linux x64, `perf stat` in user space; the engine
+  before and after): the programs of `bench/run.ts`, plain, typed and with the JIT, within
+  0.03 % (a constant 50,000 at start: the realm's two classes and DataView's four methods), some
+  0.07 to 0.24 % fewer. The typed step's benchmark (its apps' bundled text, interpreted and with
+  every function compiled; their bytecode files are of the opcode table before BigInt): the
+  fills of 16 (`from`, `new T(array)`, `set`, `toFloat32Array`) 4 to 6 instructions a call more
+  (0.2 to 0.7 %), the reads of a typed array's run (`Array.from`, a spread, `GetElems`) 60 fewer
+  (3 to 5 %), the rest within 0.1 %.
+- **Size**: `tsun-dev` 4,028,928 to 4,033,024 bytes (+4 KB, 0.10 %), the C API's DLL 3,899,392 to
+  3,902,464 (+3 KB; Windows x64); Linux x64 `tsun-dev` 5,190,968 to 5,196,472 (+5.4 KB). About
+  330 lines of Rust with their doc comments.
+- **Speed** (Windows x64, ns an operation, the best of five loops of a million in an untyped
+  function, the loop's own cost included; the minimum of three runs interleaved with the other
+  engines; "compiled" is `TSUN_DERE_ALL=1`, every function compiled):
+
+  | | tsun | compiled | QuickJS | node --jitless | node |
+  |---|---|---|---|---|---|
+  | the loop alone | 4.9 | 3.3 | 12.1 | 6.3 | 0.2 |
+  | `f64[i]`, a `Float64Array`'s (for scale) | 8.1 | 5.9 | 16.2 | 12.3 | 0.4 |
+  | `b64[i]` | 9.7 | 11.5 | 14.7 | 10.2 | 2.0 |
+  | `b64[i] = x` | 10.0 | 11.6 | 22.0 | 9.7 | 0.3 |
+  | `u64[i] = -x` (wraps) | 9.9 | 12.5 | 22.1 | 10.0 | 0.3 |
+  | `b64[i] = b64[j] + 1n` | 30.3 | 34.5 | 30.7 | 20.2 | 0.6 |
+  | `new BigInt64Array(16)` | 22.5 | 9.6 | 133.2 | 201.2 | 173.3 |
+  | `BigInt64Array.from(bigint[16])` | 42.9 | 37.4 | 1,265 | 546.1 | 513.0 |
+  | `BigUint64Array.from(BigInt64Array of 16)` | 33.1 | 27.0 | 1,160 | 226.7 | 205.6 |
+  | `t.set(bigint[16])` | 26.2 | 19.7 | 206.2 | 297.3 | 277.8 |
+  | `dv.getBigInt64(k)` | 25.1 | 24.6 | 30.5 | 14.8 | 1.0 |
+  | `dv.setBigInt64(k, x)` | 21.6 | 21.7 | 31.2 | 14.6 | 0.4 |
+  | `dv.getFloat64(k)` (for scale) | 25.0 | 23.9 | 30.5 | 15.2 | 0.4 |
+  | `sort()` of 64 | 1,412 | 1,252 | 207.1 | 49.4 | 36.0 |
+
+  An element is a BigInt cell made or read where it is; compiled code reaches it through the
+  handler, a step slower than the interpreter's own. `sort` reads each element as a BigInt and
+  writes it back through ToBigInt, as it reads and writes a `Float64Array`'s numbers (1,266 ns
+  for 64 shuffled doubles): a sort of the words where they are is not built, for either.
 
 ## Benchmarks
 
@@ -2455,6 +2653,13 @@ their own: `BigInt/prop-desc.js` reads the global object as `this`, as every glo
 the string's, before the BigInt's); `Array.prototype.toString` of a proxy of an array; and
 `JSON.rawJSON`, which the engine lacks.
 
+With BigInt's typed arrays and DataView's accessors in the scope too (the rule that kept those 793
+outside by their text gone; `Atomics` stays out by its feature): 34,141 of 36,231 (94.2 %). The
+35,449 tests of the scope before pass test for test and message for message as they did, and 3
+that failed pass (`set` of an array-like reads and writes in order, a `[Symbol.iterator]` that is
+no function is GetMethod's TypeError); 670 of the 782 that came in pass, the others for causes the
+numbers' types share ("15. BigInt", "Its typed arrays").
+
 Next: chisel (what it needs is built: "The bytecode verifier", "The bytecode file").
 
 ### Where the compiler runs (decided 2026-12-01)
@@ -2819,7 +3024,7 @@ details.
   or a number's text (`-1`, `1.5`, `"-0"`: `typedarray::numeric_key`), is an element or
   nothing, never an ordinary property: read it is undefined, written it is ignored (the value
   still converted), `in` and `hasOwnProperty` say false, and an element cannot be deleted.
-  `length`, `byteLength`, `byteOffset` and `buffer` are answered by the cell; the nine prototypes inherit from
+  `length`, `byteLength`, `byteOffset` and `buffer` are answered by the cell; the eleven prototypes inherit from
   %TypedArray%.prototype, which borrows the `Array.prototype` methods that work on any
   array-like and has the typed arrays' own (`set`, `subarray`, `slice`, `fill`, `map`, `filter`,
   `sort`, `toSorted`, `toReversed`, `with`, `copyWithin`; `builtins/typedarray*.rs`), the
@@ -2827,11 +3032,12 @@ details.
   class whose prototype extends another's has its constructor inherit from that one), has `of`
   and `from` and cannot be called; no global binding names it (`Global::Hidden`). A `DataView`
   (`builtins/buffer.rs`) is an object with native data (its buffer, offset, length) whose
-  accessors reach the bytes through `Cx::with_buffer`. Not yet: subclasses (`T.from` and `T.of`
-  of one), resizable buffers, detached buffers, the `BigInt` types (deferred: no
-  `BigInt64Array`, `BigUint64Array`, `getBigInt64` and its siblings). Not as JS has it: a typed
-  array given to the constructor of its own type is copied by its values, so a NaN's payload
-  becomes the canonical NaN's, where JS copies the bytes.
+  accessors reach the bytes through `Cx::with_buffer`. The eleven types include the BigInts'
+  two, `BigInt64Array` and `BigUint64Array`, and DataView their four accessors ("15. BigInt",
+  "Its typed arrays"). Not yet: subclasses (`T.from` and `T.of` of one), resizable buffers,
+  detached buffers. Not as JS has it: a typed array given to the constructor of its own type is
+  copied by its values, so a NaN's payload becomes the canonical NaN's, where JS copies the
+  bytes.
 - **Regular expressions** (`builtins/regexp*.rs`, `string_regexp.rs`). The matcher is the
   engine's own (`crates/regexp`, "Regular expressions") behind `regexp_engine.rs` (compile,
   exec, the group names), a dependency of the builtins and of the compiler only: the VM knows no

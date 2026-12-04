@@ -153,7 +153,7 @@ unsafe fn get_elem(s: &mut St, i: u32, ix: Value) -> Ctl {
             && let Some(t) = typedarray::as_typed(x)
             && (ix.as_int() as u32) < (*t).len
         {
-            // A typed array's element (a number: nothing to count).
+            // A typed array's element (owned: a number, or a new BigInt).
             typedarray::load_value(t, ix.as_int() as usize)
         } else {
             check!(s, get_elem_op(s.vm, s.base, x, ix))
@@ -430,9 +430,10 @@ pub(super) unsafe fn op_setelem(s: &mut St, i: u32) -> Ctl {
             && let Some(t) = typedarray::as_typed(x)
             && (ix.as_int() as u32) < (*t).len
             && let Some(f) = v.to_f64()
+            && typedarray::store_f64(t, ix.as_int() as usize, f)
         {
-            // A typed array's element: a number converted as its type converts.
-            typedarray::store_f64(t, ix.as_int() as usize, f);
+            // A typed array's element: a number converted as its type converts (written by the
+            // test; a typed array of BigInts writes none, and the generic write raises).
         } else {
             check!(s, set_elem_op(s.vm, s.base, x, ix, v));
         }

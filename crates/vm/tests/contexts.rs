@@ -150,7 +150,7 @@ fn the_host_runs_a_function_in_its_own_context() {
         let made = og.get(&old, "make").unwrap();
         let failing = og.get(&old, "fail").unwrap();
         let (keep, keep_fail) = (new.persist(&made), new.persist(&failing));
-        let probe = new.function("probe", 0, move |ctx, _, _| {
+        let probe = new.function_untyped("probe", 0, move |ctx, _, _| {
             let a = keep.with(ctx, |f| f.call(ctx, &Value::undefined(), &[]))?;
             let e = keep_fail.with(ctx, |f| f.call(ctx, &Value::undefined(), &[])).unwrap_err();
             Ok(ctx.string(&format!("{} {}", a.to_string(ctx)?, e.message())).unwrap())
@@ -210,7 +210,7 @@ fn a_job_runs_in_the_context_that_queued_it() {
         // Queued by the old context, which the host then frees: dropped.
         let hits = std::rc::Rc::new(std::cell::Cell::new(0));
         let count = hits.clone();
-        let hit = old.function("hit", 0, move |_, _, _| {
+        let hit = old.function_untyped("hit", 0, move |_, _, _| {
             count.set(count.get() + 1);
             Ok(Value::undefined())
         });
@@ -247,7 +247,7 @@ fn a_late_call_is_told_and_not_run() {
         assert_eq!(og.get(&old, "bound").unwrap().context_id(), Some(old.id()), "a bound function: its target's");
         assert_eq!(made.context_id(), Some(old.id()), "a class");
         assert_eq!(og.get(&old, "max").unwrap().context_id(), None, "a builtin");
-        assert_eq!(active.function("f", 0, |_, _, _| Ok(Value::undefined())).context_id(), None, "a native function");
+        assert_eq!(active.function_untyped("f", 0, |_, _, _| Ok(Value::undefined())).context_id(), None, "a native function");
         assert_eq!(Value::from(1).context_id(), None);
         assert!(active.is_live(old.id()) && active.is_live(active.id()));
         // What JS throws is no refusal.
@@ -281,12 +281,12 @@ fn nested_entries_put_the_context_back() {
         b.eval("Array.prototype.mark = 'b'; globalThis.inB = () => [].mark;", "b.js").unwrap();
         let (in_a, throw_a) = (a.persist(&a.global().get(&a, "inA").unwrap()), a.persist(&a.global().get(&a, "throwA").unwrap()));
         let in_b = b.persist(&b.global().get(&b, "inB").unwrap());
-        let both = a.function("both", 0, move |ctx, _, _| {
+        let both = a.function_untyped("both", 0, move |ctx, _, _| {
             let x = in_a.with(ctx, |f| f.call(ctx, &Value::undefined(), &[]))?.to_string(ctx)?;
             let y = in_b.with(ctx, |f| f.call(ctx, &Value::undefined(), &[]))?.to_string(ctx)?;
             ctx.string(&format!("{x}{y}")).map_err(Value::from)
         });
-        let raise = a.function("raise", 0, move |ctx, _, _| throw_a.with(ctx, |f| f.call(ctx, &Value::undefined(), &[])).map_err(Value::from));
+        let raise = a.function_untyped("raise", 0, move |ctx, _, _| throw_a.with(ctx, |f| f.call(ctx, &Value::undefined(), &[])).map_err(Value::from));
         b.global().set(&b, "both", both).unwrap();
         b.global().set(&b, "raise", raise).unwrap();
         b.eval(
@@ -299,7 +299,7 @@ fn nested_entries_put_the_context_back() {
         // B's function calls A's native, which calls B's function again through the host, ...
         let again: std::rc::Rc<std::cell::RefCell<Option<tsundere_vm::Persistent>>> = Default::default();
         let next = again.clone();
-        let deeper = a.function("deeper", 1, move |ctx, _, args| {
+        let deeper = a.function_untyped("deeper", 1, move |ctx, _, args| {
             let n = args.first().and_then(Value::as_number).unwrap_or(0.0);
             let f = next.borrow().as_ref().map(|p| p.get(ctx)).unwrap();
             f.call(ctx, &Value::undefined(), &[(n + 1.0).into()]).map_err(Value::from)

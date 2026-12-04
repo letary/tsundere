@@ -1,13 +1,14 @@
 //! The typed arrays' methods that make a typed array from another (`map`, `filter`, `toSorted`,
 //! `toReversed`, `with`) or move its elements (`sort`, `copyWithin`). The new array is of the
-//! receiver's type (no `Symbol.species`). The elements are numbers, so reading one runs no JS;
-//! the callbacks, the conversions of the arguments and of what a callback returns do.
+//! receiver's type (`map` and `filter` ask its species). The elements are numbers or BigInts, so
+//! reading one runs no JS; the callbacks, the conversions of the arguments and of what a callback
+//! returns do.
 
 use crate::array_sort::{comparator, merge_sort};
 use crate::message_text;
-use crate::typedarray::{of_values, relative, species_create, this_typed, this_typed_for};
+use crate::typedarray::{of_values, relative, species_create, this_typed, this_typed_for, to_element};
 use core::cmp::Ordering;
-use tsundere_core::native::{Args, Cx, Handle, Throw};
+use tsundere_core::native::{Args, Cx, Elem, Handle, Throw};
 
 /// A callback argument: a TypeError unless it is callable (V8's message for the typed arrays'
 /// methods: "1 is not a function").
@@ -67,9 +68,9 @@ fn numeric(a: f64, b: f64) -> Ordering {
     }
 }
 
-/// The elements in TypedArray's SortCompare order: numeric, or by the comparator (its result
-/// through ToNumber, NaN as 0), stable.
-fn sorted(cx: &mut Cx, values: Vec<Handle>, cmp: Option<&Handle>) -> Result<Vec<Handle>, Throw> {
+/// The elements of a typed array of `elem` in TypedArray's SortCompare order: numeric (a BigInt's
+/// by its value), or by the comparator (its result through ToNumber, NaN as 0), stable.
+fn sorted(cx: &mut Cx, elem: Elem, values: Vec<Handle>, cmp: Option<&Handle>) -> Result<Vec<Handle>, Throw> {
     let order = match cmp {
         Some(f) => {
             let this = Handle::undefined();
@@ -77,6 +78,13 @@ fn sorted(cx: &mut Cx, values: Vec<Handle>, cmp: Option<&Handle>) -> Result<Vec<
                 let r = cx.call(f, &this, &[values[a].clone(), values[b].clone()])?;
                 Ok(cx.to_number(&r)? < 0.0)
             })?
+        }
+        // An element of the BigInts' types is its word, whose order as a `u64` is the values' (each
+        // was read from one), an `i64`'s with its sign bit flipped.
+        None if elem.is_bigint() => {
+            let flip = if elem == Elem::BigInt64 { 1 << 63 } else { 0 };
+            let n: Vec<u64> = values.iter().map(|v| cx.bigint_word(v) ^ flip).collect();
+            merge_sort(values.len(), |a, b| Ok(n[a] < n[b]))?
         }
         None => {
             let n: Vec<f64> = values.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect();
@@ -89,9 +97,9 @@ fn sorted(cx: &mut Cx, values: Vec<Handle>, cmp: Option<&Handle>) -> Result<Vec<
 /// `sort(comparefn)`: the elements sorted in place; `this`.
 pub fn sort(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     let cmp = comparator(cx, args.get(0))?;
-    let (_, len) = this_typed_for(cx, this, "sort")?;
+    let (elem, len) = this_typed_for(cx, this, "sort")?;
     let values = elements(cx, this, len)?;
-    for (k, v) in sorted(cx, values, cmp)?.iter().enumerate() {
+    for (k, v) in sorted(cx, elem, values, cmp)?.iter().enumerate() {
         cx.set_index(this, k as u64, v)?;
     }
     Ok(this.clone())
@@ -102,7 +110,7 @@ pub fn to_sorted(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw
     let cmp = comparator(cx, args.get(0))?;
     let (elem, len) = this_typed_for(cx, this, "toSorted")?;
     let values = elements(cx, this, len)?;
-    let values = sorted(cx, values, cmp)?;
+    let values = sorted(cx, elem, values, cmp)?;
     of_values(cx, elem, &values)
 }
 
@@ -115,12 +123,13 @@ pub fn to_reversed(cx: &mut Cx, this: &Handle, _args: Args) -> Result<Handle, Th
 }
 
 /// `with(index, value)`: a copy with the element at `index` (from the end when negative) set to
-/// ToNumber(value), which is converted before the index is checked.
+/// ToNumber(value) (ToBigInt for the BigInts' types), which is converted before the index is
+/// checked.
 pub fn with(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     let (elem, len) = this_typed(cx, this)?;
     let rel = cx.to_integer_or_infinity(args.get(0))?;
     let at = if rel < 0.0 { len as f64 + rel } else { rel };
-    let v = Handle::number(cx.to_number(args.get(1))?);
+    let v = to_element(cx, elem, args.get(1))?;
     if !(0.0..len as f64).contains(&at) {
         return Err(cx.range_error("Invalid typed array index"));
     }

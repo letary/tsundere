@@ -304,7 +304,7 @@ void* tsun_opaque(tsun_value v, uint32_t cls);
 
 enum {
   TSUN_I8 = 0, TSUN_U8 = 1, TSUN_U8C = 2, TSUN_I16 = 3, TSUN_U16 = 4, TSUN_I32 = 5, TSUN_U32 = 6,
-  TSUN_F32 = 7, TSUN_F64 = 8
+  TSUN_F32 = 7, TSUN_F64 = 8, TSUN_I64 = 9 /* BigInt64Array */, TSUN_U64 = 10 /* BigUint64Array */
 };
 /** A new ArrayBuffer over its own copy of `bytes` bytes. */
 tsun_value tsun_array_buffer(tsun_context* ctx, const void* data, size_t bytes);

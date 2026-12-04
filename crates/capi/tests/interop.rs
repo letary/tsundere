@@ -117,7 +117,7 @@ fn functions_values_and_exceptions_pass_between_the_two_apis() {
 
             // A Rust function, called by C: the context it gets is the one it was made in.
             let home = ctx.id();
-            let rmul = ctx.function("rmul", 2, move |ctx, _, args| {
+            let rmul = ctx.function_untyped("rmul", 2, move |ctx, _, args| {
                 assert_eq!(ctx.id(), home);
                 match (args.first().and_then(Value::as_number), args.get(1).and_then(Value::as_number)) {
                     (Some(a), Some(b)) => Ok((a * b).into()),
@@ -283,7 +283,7 @@ fn host_objects_of_either_api_and_one_listener_each() {
             drop(thing);
             // A Rust class's instance in C: its method called through the C API.
             let sprite = ctx.class::<Sprite>("Sprite");
-            sprite.method(&ctx, "moveBy", 1, |ctx, s, args| {
+            sprite.method_untyped(&ctx, "moveBy", 1, |ctx, s, args| {
                 s.x.set(s.x.get() + args.first().map_or(Ok(0.0), |v| v.to_number(ctx))?);
                 Ok(Value::undefined())
             });
@@ -320,7 +320,7 @@ fn a_rust_panic_under_a_c_call_waits_for_the_next_rust_call() {
     {
         let ctx = engine.context();
         let c = interop::c_context(&ctx);
-        let boom = interop::into_word(ctx.function("boom", 0, |_, _, _| panic!("boom")));
+        let boom = interop::into_word(ctx.function_untyped("boom", 0, |_, _, _| panic!("boom")));
         unsafe {
             // The C call cannot unwind: it returns the exception the panic became.
             assert_eq!(tsun_call(c, boom, UNDEFINED, 0, core::ptr::null()), EXCEPTION);

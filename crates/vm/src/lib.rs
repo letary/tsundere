@@ -54,29 +54,28 @@
 //!
 //! # Expose a function
 //!
-//! A native function is a Rust closure ([`Context::function`]): it gets the context, `this` and
-//! the arguments, and returns its result or (`Err`) the value it throws. Put it where JS finds it,
-//! the global object for instance.
+//! A native function is a Rust closure or `fn` of typed parameters ([`Context::function`]): each
+//! argument converted by its type, the result made into a value, an `Err` thrown ("Typed
+//! functions", below, has the rules). One that takes its arguments as they are, any number of
+//! them, gets the context, `this` and the arguments ([`Context::function_untyped`]). Put it
+//! where JS finds it, the global object for instance.
 //!
 //! ```
 //! use std::{cell::RefCell, rc::Rc};
-//! use tsundere_vm::{Engine, ErrorKind, Value};
+//! use tsundere_vm::{Engine, Throw, Value};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let engine = Engine::new()?;
 //! let ctx = engine.context();
+//! let sqrt = ctx.function("sqrt", |x: f64| if x >= 0.0 { Ok(x.sqrt()) } else { Err(Throw::range_error("sqrt of a number >= 0")) });
 //! let lines = Rc::new(RefCell::new(Vec::new()));
 //! let out = lines.clone();
-//! let log = ctx.function("log", 1, move |ctx, _this, args| {
+//! let log = ctx.function_untyped("log", 1, move |ctx, _this, args| {
 //!     let mut line = Vec::new();
 //!     for a in args {
 //!         line.push(a.to_string(ctx)?); // `?` throws on what a conversion threw
 //!     }
 //!     out.borrow_mut().push(line.join(" "));
 //!     Ok(Value::undefined())
-//! });
-//! let sqrt = ctx.function("sqrt", 1, |ctx, _, args| match args.first().and_then(Value::as_number) {
-//!     Some(x) if x >= 0.0 => Ok(x.sqrt().into()),
-//!     _ => ctx.throw(ErrorKind::Range, "sqrt of a number >= 0"),
 //! });
 //! let global = ctx.global();
 //! global.set(&ctx, "log", log)?;
@@ -86,6 +85,91 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Typed functions
+//!
+//! A typed function's parameters say what each argument is converted into, once, by the rules
+//! below: the host writes no decoding, and the function carries its [`Signature`] (what compiled
+//! code will read to call it with the numbers in registers). The rules are those of JS's own
+//! conversions, so a typed function answers as a JS function that converted its arguments would.
+//!
+//! | Parameter | Takes | Converted by |
+//! |---|---|---|
+//! | `f64` | any value | ToNumber: a number as it is, a string parsed, `undefined` NaN, `null` / `false` 0, an object through its `valueOf` (JS runs; what it throws is thrown on); a symbol or a BigInt a TypeError |
+//! | `f32` | any value | as `f64`, then the nearest single (past its range an infinity) |
+//! | `i32` `u32` `i16` `u16` `i8` `u8` | any value | as `f64`, then ToInt32 / ToUint32 / ...: the integer part modulo 2^N (`u8` of 300 is 44, of -1 is 255), NaN and the infinities 0 |
+//! | `i64` `u64` | any value | as `f64`, then toward zero, saturating at the type's ends, NaN 0 |
+//! | `bool` | any value | ToBoolean (never throws) |
+//! | `&str`, `String`, `&CStr` | any value | ToString: a string as it is (`&str` lent where the string keeps ASCII text, with no copy; `&CStr` copied with a NUL after it, on the stack up to 127 bytes, for a C function's `const char*`: a NUL inside ends it there), an object through its `toString`; a symbol a TypeError |
+//! | `Value`, `&Value` | any value | none |
+//! | `Option<T>` | any value | `None` for a missing argument, `undefined` and `null`; `T`'s rule otherwise |
+//! | `&[T]`, `&mut [T]` (`T` an [`Elem`]) | a typed array of `T` (`Float32Array` for `f32`, `BigInt64Array` for `i64`; for `u8` a `Uint8Array`, a `Uint8ClampedArray` or an `ArrayBuffer`) | its elements lent for the call, borrowed by buffer as [`Value::with_bytes`] lends them: no JS runs meanwhile, and a buffer lent mutably once and anywhere else in the call is a TypeError |
+//! | [`Callback<A, R>`] | a function | kept for later calls |
+//! | [`Persistent`] | any value | kept |
+//! | `T` a [`Struct`] | an object | a struct instance's fields, an array's elements, or `v.x ?? v[0]` per field |
+//! | `&T` (`T` declared with [`host_type!`]) | an instance of a [`Class<T>`] | its `T` lent, the object held |
+//! | `&Context` | nothing | the context the function was made in |
+//! | [`This<P>`] | `this` | `P`'s rule |
+//! | [`Rest`] | the arguments from its place on | none |
+//!
+//! - **Arguments.** Every parameter that is not an `Option` is required: a call with fewer
+//!   arguments than the last of them is a TypeError naming the function and the counts, or, with
+//!   [`Missing::Empty`] ([`Context::function_with`]), answers the result type's empty value
+//!   without the call. Arguments past the parameters are ignored, as in JS. The function's
+//!   `length` is the count it requires.
+//! - **Refusals** are TypeErrors that name the function and the argument (`setPosition: argument
+//!   2 is a symbol, not a number`); what a conversion's JS throws is thrown as it is.
+//! - **Order.** The arguments are converted first, in order (a conversion may run JS), then the
+//!   views are lent, then the closure runs; its result is made before the views are given back.
+//!
+//! | Result | Is |
+//! |---|---|
+//! | `()` | undefined |
+//! | `bool`, the numbers | a boolean, a number (an `i64` past 2^53 rounded) |
+//! | `String`, `&str`, `Box<str>`, `Cow<str>`, `&CStr` | a string (a C string's bytes that are not UTF-8 replaced) |
+//! | `Value` | itself |
+//! | `Option<T>` | `None` null, `Some(t)` `t`'s |
+//! | `Result<T, E>` (`E` an [`IntoThrow`]: [`Throw`], `Exception`, `Value`, `Error`, `String`, ...) | `t`'s, or `e` thrown |
+//! | `[T; N]`, `Vec<T>`, `Box<[T]>` (`T` an [`Elem`]) | a new typed array of `T` (`[f32; 2]` a `Float32Array` of 2) |
+//! | a tuple of results (up to four) | a new array |
+//! | `T` a [`Struct`] | an instance of the struct class named ([`Context::struct_class`]), else an object of the fields |
+//! | [`Make`] ([`make`]), [`Persistent`], [`Callback`] | the value made in the call's context, or kept |
+//!
+//! A closure's result cannot borrow what the closure was lent, its context included (Rust gives a
+//! closure's parameters lifetimes of their own and cannot tie the result to them): a value it
+//! makes is a [`make`], what it throws a [`Throw`] (which `?` converts an [`Exception`] into).
+//! A `fn` names the lifetime and returns a `Value` or an `Exception` as it is.
+//!
+//! ```
+//! use tsundere_vm::{Context, Engine, Exception, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! fn label<'e>(ctx: &Context<'e>, id: u32, name: &str) -> Result<Value<'e>, Exception<'e>> {
+//!     ctx.string(&format!("{name}#{id}"))
+//! }
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! let g = ctx.global();
+//! g.set(&ctx, "label", ctx.function("label", label))?;
+//! // A view written in place, a vector out.
+//! g.set(&ctx, "scale", ctx.function("scale", |k: f32, xs: &mut [f32]| xs.iter_mut().for_each(|x| *x *= k)))?;
+//! g.set(&ctx, "cross", ctx.function("cross", |a: &[f32], b: &[f32]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]))?;
+//! ctx.eval(
+//!     "const v = new Float32Array([1, 2, 3]); scale(2, v);\
+//!      globalThis.out = [label(7, 'node'), v.join(), cross(new Float32Array([1, 0, 0]), new Float32Array([0, 1, 0])).join()].join(' ');",
+//!     "app.js",
+//! )?;
+//! assert_eq!(g.get(&ctx, "out")?.to_string(&ctx)?, "node#7 2,4,6 0,0,1");
+//! // Two buffers, one read and one written; the same buffer twice so is refused, nothing called.
+//! g.set(&ctx, "copy", ctx.function("copy", |dst: &mut [f32], src: &[f32]| dst.copy_from_slice(src)))?;
+//! let e = ctx.eval("const w = new Float32Array(3); copy(w, new Float32Array([1, 2, 3])); copy(w, w);", "app.js").unwrap_err();
+//! assert_eq!(e.to_string(), "Uncaught TypeError: copy: argument 2 views a buffer another argument views, and one of the two is written");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A JS function kept for later is a [`Callback`]: typed arguments and result, and a distinct
+//! answer for a function whose context the host has dropped since ([`CallError::ContextGone`]).
+//! A Rust type that is a struct class's value implements [`Struct`].
 //!
 //! # Call JS
 //!
@@ -262,12 +346,12 @@
 //!
 //! A JS object can own a Rust value: an instance of a [`Class`]. The value is dropped when JS
 //! and the host are done with the object; that is how a host hands out its native resources
-//! ("owned handles"), with no `dispose()`. Methods and accessors on the class's prototype get
-//! the instance's Rust value.
+//! ("owned handles"), with no `dispose()`. Methods and accessors on the class's prototype are
+//! typed functions whose first parameter is the instance's Rust value.
 //!
 //! ```
 //! use std::cell::Cell;
-//! use tsundere_vm::{Engine, Value};
+//! use tsundere_vm::{Engine, make};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! struct Sprite {
 //!     x: Cell<f64>,
@@ -276,18 +360,12 @@
 //! let engine = Engine::new()?;
 //! let ctx = engine.context();
 //! let sprite = ctx.class::<Sprite>("Sprite");
-//! sprite.getter(&ctx, "x", |_, s| Ok(s.x.get().into()));
-//! sprite.method(&ctx, "moveBy", 1, |ctx, s, args| {
-//!     let dx = args.first().map_or(Ok(0.0), |v| v.to_number(ctx))?;
-//!     s.x.set(s.x.get() + dx);
-//!     Ok(Value::undefined())
-//! });
-//! // A factory for JS: a `Class` is `Copy`, a native function keeps it.
-//! let make = ctx.function("sprite", 1, move |ctx, _, args| {
-//!     let x = args.first().and_then(Value::as_number).unwrap_or(0.0);
-//!     Ok(sprite.wrap(ctx, Sprite { x: Cell::new(x) }))
-//! });
-//! ctx.global().set(&ctx, "sprite", make)?;
+//! sprite.getter(&ctx, "x", |s: &Sprite| s.x.get());
+//! sprite.method(&ctx, "moveBy", |s: &Sprite, dx: f64| s.x.set(s.x.get() + dx));
+//! // A factory for JS: a `Class` is `Copy`, a native function keeps it; the instance is made in
+//! // the call's context.
+//! let new = ctx.function("sprite", move |x: Option<f64>| make(move |ctx| sprite.wrap(ctx, Sprite { x: Cell::new(x.unwrap_or(0.0)) })));
+//! ctx.global().set(&ctx, "sprite", new)?;
 //! ctx.eval("const s = sprite(1); s.moveBy(2); globalThis.s = s; globalThis.text = String(s) + ' ' + s.x;", "app.js")?;
 //! let s = ctx.global().get(&ctx, "s")?;
 //! assert_eq!(s.downcast(sprite).map(|s| s.x.get()), Some(3.0));
@@ -317,7 +395,12 @@
 //!   that can run JS (which could write them) may be asked of the engine, which panics instead.
 //!   They are borrowed by buffer, as a `RefCell` is: a buffer read while another is written, not
 //!   while the same one is. [`Value::raw_bytes`] gives the pointer itself, for code that takes
-//!   one, under the same rules, kept by hand.
+//!   one, under the same rules, kept by hand. A typed function's views (`&[f32]`, `&mut [u8]`)
+//!   are lent by the same rules for its call, and what it was lent (views, text, values, its
+//!   context) cannot outlive the call: its parameters are higher-ranked, as an untyped
+//!   function's arguments are.
+//! - **Leaf functions** ([`FunctionOptions::leaf`]) promised not to enter the engine: an entry
+//!   while one runs panics.
 //! - **Walks and builds** run the host's code inside one entry into the engine: a walk's visitor
 //!   ([`Value::walk`]) and a build's driver ([`Context::build`]) may not enter it again (anything
 //!   of a context or the engine that would panics), and a context either drops is freed when the
@@ -374,7 +457,15 @@
 //! let engine = tsundere_vm::Engine::new().unwrap();
 //! let ctx = engine.context();
 //! let v = ctx.object();
-//! ctx.function("f", 0, move |_, _, _| Ok(v.clone()));
+//! ctx.function_untyped("f", 0, move |_, _, _| Ok(v.clone()));
+//! ```
+//!
+//! ```compile_fail,E0597
+//! // A typed function keeping a value of its engine.
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! let v = ctx.object();
+//! ctx.function("f", move |x: f64| { let _ = &v; x });
 //! ```
 //!
 //! ```compile_fail,E0521
@@ -384,10 +475,46 @@
 //! let engine = tsundere_vm::Engine::new().unwrap();
 //! let ctx = engine.context();
 //! let out: &'static RefCell<Option<Value>> = Box::leak(Box::new(RefCell::new(None)));
-//! ctx.function("f", 1, |_, _, args| {
+//! ctx.function_untyped("f", 1, |_, _, args| {
 //!     *out.borrow_mut() = Some(args[0].clone());
 //!     Ok(Value::undefined())
 //! });
+//! ```
+//!
+//! ```compile_fail,E0521
+//! // A typed function keeping the text it was lent beyond its call.
+//! use std::cell::RefCell;
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! let out: &'static RefCell<Option<&'static str>> = Box::leak(Box::new(RefCell::new(None)));
+//! ctx.function("f", |s: &str| { *out.borrow_mut() = Some(s); });
+//! ```
+//!
+//! ```compile_fail,E0521
+//! // A typed function keeping a view of a buffer beyond its call.
+//! use std::cell::RefCell;
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! let out: &'static RefCell<Option<&'static mut [f32]>> = Box::leak(Box::new(RefCell::new(None)));
+//! ctx.function("f", |v: &mut [f32]| { *out.borrow_mut() = Some(v); });
+//! ```
+//!
+//! ```compile_fail,E0521
+//! // A typed function keeping the value it was given.
+//! use std::cell::RefCell;
+//! use tsundere_vm::Value;
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! let out: &'static RefCell<Option<Value<'static>>> = Box::leak(Box::new(RefCell::new(None)));
+//! ctx.function("f", |v: Value| { *out.borrow_mut() = Some(v); });
+//! ```
+//!
+//! ```compile_fail
+//! // A typed closure returning what it was lent: its result cannot borrow its arguments (a
+//! // closure returns a `make` of a value, or is written as a `fn`).
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! ctx.function("f", |ctx: &tsundere_vm::Context| ctx.object());
 //! ```
 //!
 //! # A host that lives as long as the process
@@ -403,20 +530,19 @@
 //!
 //! ```
 //! use std::cell::RefCell;
-//! use tsundere_vm::{Context, Engine, Value};
+//! use tsundere_vm::{Context, Engine};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let engine: &'static Engine = Engine::new()?.leak();
 //! thread_local! {
 //!     static WORLD: RefCell<Option<Context<'static>>> = const { RefCell::new(None) };
 //! }
 //! let shell = engine.context();
-//! let launch = shell.function("launch", 1, move |ctx, _, args| {
-//!     let source = args.first().and_then(|s| s.with_str(str::to_owned)).unwrap_or_default();
+//! let launch = shell.function("launch", move |source: &str| -> Result<(), tsundere_vm::Throw> {
 //!     let project = engine.context();
-//!     project.eval(&source, "project.js").map_err(|e| e.into_value(ctx))?;
+//!     project.eval(source, "project.js")?;
 //!     // The project before it, if any, goes (freed when this call into the engine returns).
 //!     WORLD.with(|w| w.replace(Some(project)));
-//!     Ok(Value::undefined())
+//!     Ok(())
 //! });
 //! shell.global().set(&shell, "launch", launch)?;
 //! shell.eval("launch('globalThis.title = \"one\"'); launch('globalThis.title = \"two\"');", "shell.js")?;
@@ -474,12 +600,21 @@
 //! [`Context::run_jobs`]); weak references to JS objects; symbols made from Rust (a symbol JS
 //! made is a key as any value); a constructor for a host class that JS can `new` (instances are
 //! made by [`Class::wrap`], in a native function for JS); a build ([`Context::build`]) through the
-//! C API (a C host makes values container by container).
+//! C API (a C host makes values container by container). Of typed functions: a derive of
+//! [`Struct`] (its impl is written by hand), views of the 64-bit typed arrays, a `Vec` of values
+//! or of text as a JS array (a `fn` makes one with [`Context::array_of`]), conversions of the
+//! host's own parameter types (a newtype is converted in the closure, or is a [`Struct`]), and
+//! compiled code's direct call of a typed function (its signature is there for it: the
+//! repository's ARCHITECTURE.md, "Direct calls of typed natives").
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// A typed function's closure is bound by the form of its arguments as a tuple (`Fn<Args>`), with
+// its result's type left open: what `Fn(A) -> R` cannot say.
+#![feature(unboxed_closures, fn_traits)]
 #![warn(missing_docs)]
 
 mod build;
+mod callback;
 mod class;
 mod engine;
 mod error;
@@ -489,14 +624,29 @@ pub mod interop;
 mod program;
 #[doc(hidden)]
 pub mod shared;
+mod structs;
+mod typed;
 mod value;
 
 pub use build::{BuildError, BuildFailed, Builder};
+pub use callback::{CallArgs, CallError, Callback};
 pub use class::Class;
 pub use engine::{Context, ContextId, Engine, Handover, Persistent};
 pub use error::{Error, ErrorKind, Exception};
 pub use program::Program;
+pub use structs::Struct;
+pub use typed::{Elem, FromJs, FunctionOptions, IntoJs, IntoThrow, Make, Missing, Param, Rest, This, Throw, TypedFn, TypedMethod, make};
 pub use value::{Key, Name, Type, TypedArrayKind, Value, Visit, WalkError};
+/// A typed function's signature as the function carries it ([`Value::signature`]): the types of
+/// its parameters and of its result, the arguments it requires, its flags, its raw entry.
+#[doc(inline)]
+pub use tsundere_core::host::{Signature, TypeDesc, TypeKind};
+
+/// What [`host_type!`] expands to names: not part of the API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::typed::{Bad, Call, HOST, HostHold, NoRaw, host_hold};
+}
 
 /// Compiles a program to its bytecode file, verified: what a build writes
 /// ([`Program::to_bytes`]) and an engine of this version runs ([`Context::run`]).

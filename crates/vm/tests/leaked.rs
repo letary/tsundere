@@ -35,7 +35,7 @@ fn a_native_function_makes_runs_and_drops_contexts() {
         let launch = {
             let world = world.clone();
             let (old_freed, scratch) = (old_freed.clone(), scratch_freed.clone());
-            old.function("launch", 0, move |ctx, _, _| {
+            old.function_untyped("launch", 0, move |ctx, _, _| {
                 // (a) A context made inside a native function, while JS runs in another.
                 let project = engine.context();
                 assert_ne!(project.id(), ctx.id());
@@ -74,7 +74,7 @@ fn a_native_function_makes_runs_and_drops_contexts() {
     let start = {
         let w = world.borrow();
         let old = w.as_ref().unwrap();
-        old.function("start", 0, |ctx, _, _| {
+        old.function_untyped("start", 0, |ctx, _, _| {
             let go = ctx.global().get(ctx, "go")?;
             go.call(ctx, &Value::undefined(), &[]).map_err(Value::from)
         })
