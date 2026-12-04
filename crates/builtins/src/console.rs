@@ -44,11 +44,17 @@ fn push_number(cx: &mut Cx, b: &mut StrBuf, x: f64) -> Result<(), Throw> {
 }
 
 /// A value outside the format string: a string as it is, a number by `push_number`, a symbol as
-/// `Symbol(description)`, anything else by ToString.
+/// `Symbol(description)`, a BigInt as its digits and `n` (node's inspector), anything else by
+/// ToString.
 fn push_value(cx: &mut Cx, b: &mut StrBuf, v: &Handle) -> Result<(), Throw> {
     if v.is_symbol() {
         let s = cx.symbol_string(v);
         return cx.append_string(b, &s);
+    }
+    if v.is_bigint() {
+        cx.append_string(b, v)?;
+        b.push_latin1(b"n");
+        return Ok(());
     }
     match v.as_f64() {
         Some(x) => push_number(cx, b, x),
@@ -84,6 +90,11 @@ fn format(cx: &mut Cx, args: Args) -> Result<String, Throw> {
                         0x64 | 0x69 | 0x66 /* d i f */ if args.get(a + 1).is_symbol() => {
                             a += 1;
                             item.push_latin1(b"NaN");
+                        }
+                        // A BigInt as `%s` gives it (`%f` parses its text, below).
+                        0x64 | 0x69 /* d i */ if args.get(a + 1).is_bigint() => {
+                            a += 1;
+                            push_value(cx, &mut item, args.get(a))?;
                         }
                         0x64 /* d */ => {
                             a += 1;

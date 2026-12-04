@@ -26,7 +26,7 @@ use super::{StrBuf, Units, atom_of, find_atom, len, units, units_to_utf8_lossy};
 use crate::error;
 use crate::js::Js;
 use crate::native::Throw;
-use crate::object::{Array, Header, KIND_ARRAY, Obj, decref, decref_if_heap, incref, incref_if_heap, inherits, is_function_kind, lookup};
+use crate::object::{Array, Header, KIND_ARRAY, Obj, decref, decref_if_heap, incref, incref_if_heap, is_function_kind, lookup};
 use crate::property::read_slot;
 use crate::rt::{
     self, ATOM_BOOLEAN, ATOM_FUNCTION, ATOM_MESSAGE, ATOM_NAME, ATOM_NUMBER, ATOM_OBJECT, ATOM_STRING, ATOM_UNDEFINED,
@@ -87,6 +87,8 @@ fn push(mode: Mode, b: &mut StrBuf, v: Value) -> Result<(), Stop> {
                 },
                 None => push_default(mode, b, v)?,
             }
+        } else if v.is_bigint() {
+            push_bigint(b, v);
         } else if v.is_cell() {
             error::cell_leak();
         } else if v.is_symbol() {
@@ -111,6 +113,11 @@ fn push(mode: Mode, b: &mut StrBuf, v: Value) -> Result<(), Stop> {
         }
     }
     if b.is_over() { Err(fail(mode, ConvError::TooLong)) } else { Ok(()) }
+}
+
+#[inline(never)]
+fn push_bigint(b: &mut StrBuf, v: Value) {
+    unsafe { crate::bigint::with_text(v, 10, |t| b.push_latin1(t)) }
 }
 
 /// The fixed text of an object, what JS's default `toString` of its kind gives: an array's
@@ -247,10 +254,10 @@ unsafe fn push_array(mode: Mode, b: &mut StrBuf, a: *const Array) -> Result<(), 
 }
 
 /// An error is `Error.prototype` or an object that inherits from it: its ToString is
-/// `Error.prototype.toString`, the method JS would find on it or on its prototype chain.
+/// `Error.prototype.toString`, the method JS would find on it or on its prototype chain. Any
+/// context's (`error::is_error_object`).
 unsafe fn is_error(o: *mut Obj) -> bool {
-    let proto = error::error_prototype();
-    !proto.is_null() && (o == proto || unsafe { inherits(o, proto) })
+    unsafe { error::is_error_prototype(o) || error::inherits_error(o) }
 }
 
 /// `o[atom]` through the prototype chain, owned: a getter runs in ToString mode; in display mode an
@@ -322,9 +329,19 @@ pub(crate) fn to_string(js: Js, v: Value) -> Result<Value, Stop> {
     if v.is_double() {
         return Ok(super::from_latin1(ryu_js::Buffer::new().format(v.as_double()).as_bytes()));
     }
+    if v.is_bigint() {
+        return Ok(bigint_string(v));
+    }
     let mut b = StrBuf::default();
     push_value(js, &mut b, v)?;
     b.finish().map_err(|e| fail(Some(js), e))
+}
+
+/// The decimal text of a BigInt (owned). Out of line: its buffer would cost `to_string` a register
+/// on every call.
+#[inline(never)]
+fn bigint_string(v: Value) -> Value {
+    unsafe { crate::bigint::with_text(v, 10, super::from_latin1) }
 }
 
 /// ToString as Rust text (a lone surrogate as U+FFFD): what `print` writes.
@@ -368,16 +385,24 @@ pub(crate) fn to_number(js: Js, v: Value) -> Result<f64, Stop> {
     primitive_number(js.vm, v)
 }
 
-/// ToNumber of a value that is not an object: no JS runs. A symbol has no number (a TypeError).
+/// ToNumber of a value that is not an object: no JS runs. A symbol and a BigInt have no number (a
+/// TypeError; `Number(x)` converts a BigInt itself).
 pub(crate) fn primitive_number(vm: *mut crate::vm::Vm, v: Value) -> Result<f64, Stop> {
     if v.is_symbol() {
         unsafe { (*vm).throw_type_error("Cannot convert a Symbol value to a number") };
         return Err(Stop);
     }
+    if v.is_bigint() {
+        unsafe { (*vm).throw_type_error(BIGINT_NUMBER) };
+        return Err(Stop);
+    }
     Ok(plain_number(v))
 }
 
-/// ToNumber of a value that is neither an object nor a symbol: it cannot fail.
+/// ToNumber's TypeError of a BigInt (V8's message).
+pub(crate) const BIGINT_NUMBER: &str = "Cannot convert a BigInt value to a number";
+
+/// ToNumber of a value that is neither an object, a symbol nor a BigInt: it cannot fail.
 pub(crate) fn plain_number(v: Value) -> f64 {
     if let Some(f) = v.to_f64() {
         return f;
@@ -390,8 +415,50 @@ pub(crate) fn plain_number(v: Value) -> f64 {
         Value::NULL | Value::FALSE => 0.0,
         Value::TRUE => 1.0,
         _ if v.is_cell() => error::cell_leak(),
-        _ => unreachable!("ToNumber of an object or a symbol"),
+        _ => unreachable!("ToNumber of an object, a symbol or a BigInt"),
     }
+}
+
+/// What ToNumeric gives: a number, or a BigInt (owned: `release` gives its count back).
+#[derive(Clone, Copy)]
+pub(crate) enum Numeric {
+    Num(f64),
+    Big(Value),
+}
+
+impl Numeric {
+    pub(crate) fn release(self) {
+        if let Numeric::Big(b) = self {
+            unsafe { decref(b) }
+        }
+    }
+}
+
+/// ToNumeric: a number or a BigInt as it is (a BigInt with one more count), anything else
+/// ToNumber's; an object through ToPrimitive with the hint number, whose result may be a BigInt.
+pub(crate) fn to_numeric(js: Js, v: Value) -> Result<Numeric, Stop> {
+    if let Some(f) = v.to_f64() {
+        return Ok(Numeric::Num(f));
+    }
+    if v.is_bigint() {
+        unsafe { incref(v) };
+        return Ok(Numeric::Big(v));
+    }
+    if v.is_object() {
+        let p = unsafe { to_primitive(js, v, Hint::Number)? };
+        if p.is_bigint() {
+            return Ok(Numeric::Big(p));
+        }
+        let n = primitive_number(js.vm, p);
+        unsafe { decref_if_heap(p) };
+        return n.map(Numeric::Num);
+    }
+    primitive_number(js.vm, v).map(Numeric::Num)
+}
+
+/// StringToBigInt of a string value: the BigInt (owned), `None` when its text is none.
+pub(crate) fn string_to_bigint(s: Value) -> Option<Value> {
+    crate::bigint::parse(unsafe { units(s.ptr()) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -478,6 +545,7 @@ pub(crate) fn existing_key(js: Js, v: Value) -> Result<Option<u32>, Stop> {
 
 /// A key as an array index: an int32, a double that is one, or a string that is a canonical one
 /// (`index_of_units`). The one definition the element paths use.
+#[inline]
 pub(crate) fn array_index(v: Value) -> Option<u32> {
     if v.is_int() {
         return (v.as_int() >= 0).then_some(v.as_int() as u32);
@@ -485,7 +553,17 @@ pub(crate) fn array_index(v: Value) -> Option<u32> {
     if v.is_string() {
         return index_of_units(unsafe { units(v.ptr()) });
     }
-    crate::number::array_index(v.to_f64()?)
+    match v.to_f64() {
+        Some(f) => crate::number::array_index(f),
+        None if v.is_bigint() => bigint_index(v),
+        None => None,
+    }
+}
+
+/// `array_index` of a BigInt: out of line, so that the function stays as small as it was.
+#[inline(never)]
+fn bigint_index(v: Value) -> Option<u32> {
+    unsafe { crate::bigint::array_index(v) }
 }
 
 /// The array index a string names: a canonical decimal integer below 2^32 - 1 (`"0"`, `"12"`;
@@ -526,6 +604,10 @@ pub(crate) fn type_of(v: Value) -> Value {
         error::cell_leak();
     } else if v.is_symbol() {
         rt::ATOM_SYMBOL
+    } else if v.is_bigint() {
+        // Interned when first asked for, not with the predefined names: those keep the atoms (and
+        // so the hash tables' layouts) they had before BigInt.
+        rt::intern("bigint")
     } else {
         match v {
             Value::UNDEFINED => ATOM_UNDEFINED,

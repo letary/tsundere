@@ -1,0 +1,15 @@
+6040000
+10 6 8 8 3
+12 7 9 9 3
+2 2 4 4 3
+0 1 3 3 3
+NaN 1 NaN 3 3
+TypeError: Cannot convert a BigInt value to a number TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert a BigInt value to a number TypeError: Cannot mix BigInt and other types, use explicit conversions 3
+TypeError: Cannot convert a BigInt value to a number TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert a BigInt value to a number TypeError: Cannot mix BigInt and other types, use explicit conversions 3
+TypeError: Cannot convert a BigInt value to a number TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert a BigInt value to a number TypeError: Cannot mix BigInt and other types, use explicit conversions 3
+TypeError: Cannot convert a BigInt value to a number TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot convert a BigInt value to a number TypeError: Cannot mix BigInt and other types, use explicit conversions 3
+20 11 13 13 3
+4.5,12,16,bigint 6,-55340232221128654848,340282366920938463463374607431768211456,bigint TypeError: Cannot mix BigInt and other types, use explicit conversions
+2475,2535301200456458802993406410651 TypeError: Cannot mix BigInt and other types, use explicit conversions
+6000 1112333333
+70,1180591620717411303424,1180591620717411303427,-1180591620717411303428,1180591620717411303428,bigint 70,1180591620717411303424,-1,0,0,bigint TypeError: Cannot mix BigInt and other types, use explicit conversions

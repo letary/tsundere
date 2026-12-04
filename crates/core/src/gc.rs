@@ -18,8 +18,9 @@
 //! **What a cell holds** is `children`, which must mirror `object::free_one`: every value that
 //! function releases, this one names, once per count. The rule that keeps the collector sound
 //! is the one of `native::Trace`: naming a value the cell does not hold a count on would free it
-//! under its owner; leaving one out only keeps it (and what it reaches) alive. Strings hold
-//! nothing and are never named: a dead cell's strings are released when it is emptied.
+//! under its owner; leaving one out only keeps it (and what it reaches) alive. Strings and BigInts
+//! hold nothing and are never named: a dead cell's strings and BigInts are released when it is
+//! emptied.
 //!
 //! **Finding the cells** is `rt::cells`: the heap's pages are of one size class each, so they
 //! are walked with no help from the cells; a mutator pays nothing for the collector.
@@ -62,10 +63,10 @@ fn holds(kind: u8) -> bool {
     matches!(kind, KIND_CLOSURE | KIND_NATIVE | KIND_OBJECT | KIND_ARRAY | KIND_CELL | KIND_BOUND | KIND_ACCESSOR | KIND_PROXY | KIND_TYPED)
 }
 
-/// The cell of a value that can hold references (anything on the heap but a string).
+/// The cell of a value that can hold references (anything on the heap but a string or a BigInt).
 #[inline(always)]
 fn cell_of(v: Value) -> Option<*mut Header> {
-    (v.is_heap() && !v.is_string()).then(|| v.ptr::<Header>() as *mut Header)
+    (v.is_heap() && !v.is_string() && !v.is_bigint()).then(|| v.ptr::<Header>() as *mut Header)
 }
 
 /// The named properties of an object, a function, an array or a typed array, and the count its

@@ -296,7 +296,7 @@ unsafe fn define_found(o: *mut Obj, atom: u32, found: Option<usize>, v: Value, d
                 let kind = field.unwrap();
                 let n = match v.to_f64() {
                     Some(n) => n,
-                    None if v.is_object() || v.is_symbol() => f64::NAN,
+                    None if v.is_object() || v.is_symbol() || v.is_bigint() => f64::NAN,
                     None => convert::plain_number(v),
                 };
                 decref_if_heap(v);

@@ -333,8 +333,10 @@ pub(crate) fn tag_string(cx: &mut Cx, this: &Handle) -> Result<Handle, Throw> {
             "String"
         } else if p.is_number() {
             "Number"
-        } else {
+        } else if p.is_bool() {
             "Boolean"
+        } else {
+            "Object"
         }
     } else {
         builtin_tag(cx, this)

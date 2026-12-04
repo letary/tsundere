@@ -179,6 +179,51 @@ fn functions_values_and_exceptions_pass_between_the_two_apis() {
     balanced();
 }
 
+/// A late callback across the APIs: a function of a context one API freed is told and refused by
+/// the other (the Rust API's drop, the C API's `tsun_context_free`), and a call of a live one runs
+/// in its own context, whichever context the call names.
+#[test]
+fn late_calls_are_told_by_either_api() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let active = engine.context();
+        let c = interop::c_context(&active);
+        active.eval("Array.prototype.mark = 'active';", "active.js").unwrap();
+        unsafe {
+            // A context the Rust API drops: the C API sees its function as late.
+            let old = engine.context();
+            old.eval("Array.prototype.mark = 'old'; globalThis.f = () => [].mark;", "old.js").unwrap();
+            let f = old.global().get(&old, "f").unwrap();
+            let word = interop::as_word(&f);
+            let r = tsun_call(c, word, UNDEFINED, 0, core::ptr::null());
+            assert_eq!(interop::from_word(&active, r).to_string(&active).unwrap(), "old", "in its own context");
+            let home = tsun_function_context(c, word);
+            assert_eq!(home, interop::c_context(&old));
+            assert_eq!(tsun_context_live(home), 1);
+            drop(old);
+            assert_eq!(tsun_context_live(home), 0);
+            assert_eq!(tsun_call(c, word, UNDEFINED, 0, core::ptr::null()), EXCEPTION);
+            tsun_release(tsun_take_exception(c));
+            // A context the C API frees: the Rust API sees its function as late.
+            let c2 = tsun_context_new(c);
+            let code = "globalThis.g = () => 1;";
+            assert_ne!(tsun_eval(c2, code.as_ptr() as *const _, code.len(), c"c2.js".as_ptr()), EXCEPTION);
+            let g2 = tsun_global(c2);
+            let g = interop::from_word(&active, tsun_get(c2, g2, c"g".as_ptr(), 1));
+            tsun_release(g2);
+            let id = g.context_id().unwrap();
+            assert!(active.is_live(id));
+            tsun_context_free(c2);
+            assert!(!active.is_live(id));
+            assert!(g.call(&active, &Value::undefined(), &[]).unwrap_err().context_freed());
+            drop((f, g));
+        }
+    }
+    drop(engine);
+    balanced();
+}
+
 #[test]
 fn contexts_made_by_either_api_are_the_other_s() {
     let _t = turn();

@@ -18,6 +18,8 @@
 //! dropped. A context is freed by the API that made it, a `Context` by its drop (deferred while JS
 //! runs, as always), a C context by `tsun_context_free`; freed through both, the second does
 //! nothing. A handle is made once per context and never freed, as every handle of the C API.
+//! Either API sees a context the other freed as freed at once ([`Context::is_live`],
+//! `tsun_context_live`), a deferred drop included, and refuses a late call of its functions.
 //!
 //! **Values.** A [`Value`] is a `tsun_value` word that owns one count:
 //! - [`as_word`]: the word, borrowed: no count moves, good while the value lives;

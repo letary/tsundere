@@ -304,7 +304,23 @@ impl Compiler {
                 self.emit(enc_abc(Op::ToKey, r as u32, r as u32, 1));
                 Err(r)
             }
-            PropName::BigInt(b) => return Err(self.err(b.span, "BigInt is not supported")),
+            // The key of its text: an index is an element, as a number's.
+            PropName::BigInt(b) => {
+                let text = b.value.to_string();
+                match text.parse::<u32>() {
+                    Ok(n) if n < u32::MAX => {
+                        let r = self.key_reg(slot, b.span)?;
+                        self.load_num(r, n as f64)?;
+                        Err(r)
+                    }
+                    _ => {
+                        if let Some(s) = slot {
+                            self.load_str(s, &text.encode_utf16().collect::<Vec<u16>>())?;
+                        }
+                        Ok(tsundere_core::build::intern(&text))
+                    }
+                }
+            }
         };
         let read = From::Fetch(Box::new(move |c: &mut Compiler, v: usize| {
             match k {

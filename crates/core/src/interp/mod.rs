@@ -237,7 +237,7 @@ pub use generator::{GenStep, ResumeMode, YIELD_DELEGATED};
 pub(crate) use generator::resume as resume_generator;
 pub(crate) use spread::REST;
 pub(crate) use numbers::strict_eq;
-pub use ops::{TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPEOF_NAMES, TYPEOF_NUMBER, TYPEOF_OBJECT, TYPEOF_STRING, TYPEOF_SYMBOL, TYPEOF_UNDEFINED};
+pub use ops::{TYPEOF_BIGINT, TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPEOF_NAMES, TYPEOF_NUMBER, TYPEOF_OBJECT, TYPEOF_STRING, TYPEOF_SYMBOL, TYPEOF_UNDEFINED};
 pub use typed::{mul_wrap, remf};
 
 /// The opcodes, in the order of their numbers: the name, the words an instruction occupies (the
@@ -477,6 +477,8 @@ macro_rules! for_each_op {
             NewStruct(5, abc(Reg, Count, Reg).aux(Aux::Struct)) => calls::op_newstruct,
             GetNumsF(1, abc(Reg, Reg, Mode)) => elements::op_getnumsf,
             GetElems(1, abc(Reg, Reg, Mode)) => elems::op_getelems,
+            Incr(1, abc(Reg, Reg, Imm)) => numbers::op_incr,
+            ToNumeric(1, abc(Reg, Reg, No)) => coerce::op_tonumeric,
         }
     };
 }

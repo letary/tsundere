@@ -176,7 +176,7 @@ pub(crate) unsafe fn prototype_of(x: Value) -> Option<Value> {
             realm::string_prototype()
         } else if x.is_object() {
             (*(*x.ptr::<Obj>()).shape).proto
-        } else if x.to_f64().is_some() || x == Value::TRUE || x == Value::FALSE || x.is_symbol() {
+        } else if x.to_f64().is_some() || x == Value::TRUE || x == Value::FALSE || x.is_symbol() || x.is_bigint() {
             realm::number_or_boolean_prototype(x)
         } else {
             core::ptr::null_mut()

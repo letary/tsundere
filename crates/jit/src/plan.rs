@@ -277,7 +277,7 @@ pub enum Class {
     LoadI,
     /// `LoadK` of a number.
     LoadK,
-    /// `LoadK` of a heap constant (a string).
+    /// `LoadK` of a heap constant (a string, a BigInt) or a primitive.
     LoadKRef,
     LoadPrim,
     Ret,
@@ -517,6 +517,8 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::Sub => Arith(AOp::Sub, Rhs::Reg),
         Op::SubK if p.k.get(opcode::c(w)).is_some_and(|v| v.to_f64().is_some()) => Arith(AOp::Sub, Rhs::K),
         Op::SubI => Arith(AOp::Sub, Rhs::Imm),
+        // `++` / `--`: `SubI` on numbers; a string or a BigInt is the handler's.
+        Op::Incr => Arith(AOp::Sub, Rhs::Imm),
         Op::Mul => Arith(AOp::Mul, Rhs::Reg),
         Op::MulK if p.k.get(opcode::c(w)).is_some_and(|v| v.to_f64().is_some()) => Arith(AOp::Mul, Rhs::K),
         Op::Div => Arith(AOp::Div, Rhs::Reg),
@@ -569,7 +571,7 @@ pub fn effects(w: u32) -> Effects {
         Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | UShr | InstanceOf | In | GetElem | DelElem
         | GetElemF | GetElemW | GetElemV | GetTypedF | GetTypedW | GetNumF | GetNumW => e(&[b, c], &[a]),
         GetNumsF | GetElems => e(&[b], &range(a, (c >> 4) + 1)),
-        Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | ToNum | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
+        Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
         | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW => e(&[b], &[a]),
         JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread
         | DefProp | CopyProps | SetCell => e(&[a, b], &[]),
@@ -1195,16 +1197,18 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
                 write(st, r, Rep::Loaded)?;
             }
         }
-        Class::Arith(op, rhs) => {
+        Class::Arith(_, rhs) => {
             let x = load(st, i.b())?;
             let y = if rhs == Rhs::Reg { load(st, i.c())? } else { Rep::Int };
-            // A sum may be a string; of numbers and primitives, it is a number.
+            // Of numbers and primitives, a number; anything else may give a string (a sum) or a
+            // BigInt, which are the frame's. A constant operand is a number (`classify`).
             let num = |r: Rep| matches!(r, Rep::Int | Rep::Float | Rep::Boxed);
-            write(st, i.a(), if op != AOp::Add || (num(x) && num(y)) { Rep::Boxed } else { Rep::Loaded })?;
+            write(st, i.a(), if num(x) && num(y) { Rep::Boxed } else { Rep::Loaded })?;
         }
         Class::Neg => {
-            load(st, i.b())?;
-            write(st, i.a(), Rep::Boxed)?;
+            // `-x` of a BigInt is one.
+            let x = load(st, i.b())?;
+            write(st, i.a(), if matches!(x, Rep::Int | Rep::Float | Rep::Boxed) { Rep::Boxed } else { Rep::Loaded })?;
         }
         Class::NewArr | Class::NewObj => {
             // The values move into the array: R[B..] are undefined after it.

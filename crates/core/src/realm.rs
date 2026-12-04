@@ -33,15 +33,19 @@ use crate::vm::{new_constructor, new_native};
 /// what a constructor sets (an error's `message`) without an overflow array.
 pub(crate) const INSTANCE_SLOTS: u32 = 4;
 
+/// The mark of each context's `Error.prototype` (its `hdr.c`, which a plain object does not
+/// use otherwise): what makes an object an error in every context (`error::is_error_object`).
+pub(crate) const ERROR_PROTOTYPE: u8 = 1;
+
 /// Where the optional intrinsics start: after the arrays', strings', numbers' and booleans'
 /// prototypes and one per error kind (the optional kinds' among them).
 const OPTIONAL: usize = 4 + KINDS;
 
 /// The prototypes of arrays, strings, numbers, booleans and of each error kind, then the
-/// twenty optional ones (`ObjectPrototype`, `FunctionPrototype`, `SymbolPrototype`, the eight
+/// twenty-one optional ones (`ObjectPrototype`, `FunctionPrototype`, `SymbolPrototype`, the eight
 /// iterator prototypes, `GeneratorPrototype`, `TypedArrayPrototype`, the three of generator and
-/// async functions, the async iterators' three, `ArrayBufferPrototype`).
-const INTRINSICS: usize = OPTIONAL + 20;
+/// async functions, the async iterators' three, `ArrayBufferPrototype`, `BigIntPrototype`).
+const INTRINSICS: usize = OPTIONAL + 21;
 
 pub(crate) struct State {
     realm: Option<&'static Realm>,
@@ -123,6 +127,12 @@ impl State {
         }
     }
 
+    /// The global object (borrowed) of a context that is not the current one (`global_this` is the
+    /// current one's): undefined after `release_globals`.
+    pub(crate) fn global_this(&self) -> Value {
+        self.global_this
+    }
+
     /// The prototypes made from the realm, a count each: all the state still holds of a freed
     /// context (`gc.rs`).
     pub(crate) fn owned(&self) -> &[Value] {
@@ -173,6 +183,7 @@ fn index(i: Intrinsic) -> usize {
         Intrinsic::AsyncGeneratorPrototype => OPTIONAL + 17,
         Intrinsic::AsyncFromSyncIteratorPrototype => OPTIONAL + 18,
         Intrinsic::ArrayBufferPrototype => OPTIONAL + 19,
+        Intrinsic::BigIntPrototype => OPTIONAL + 20,
     }
 }
 
@@ -272,6 +283,10 @@ pub(crate) fn init(realm: &'static Realm) {
         }
         for i in Intrinsic::ALL {
             assert!(intrinsic(i).is_object(), "the realm has no {i:?}");
+        }
+        let ep = intrinsic_obj(Intrinsic::ErrorPrototype(Kind::Error));
+        if !ep.is_null() && (*ep).hdr.kind == KIND_OBJECT {
+            (*ep).hdr.c = ERROR_PROTOTYPE;
         }
         (*rt::rt()).array_shape = root_shape(intrinsic(Intrinsic::ArrayPrototype).ptr(), 0);
         for k in Kind::ALL {
@@ -564,22 +579,19 @@ pub(crate) fn string_prototype() -> *mut Obj {
     intrinsic_obj(Intrinsic::StringPrototype)
 }
 
-/// `Number.prototype`, `Boolean.prototype` or `Symbol.prototype` for a number, a boolean or a
-/// symbol `x`: where a property read on it looks; null outside a VM's life, and for a symbol in a
-/// realm without `Symbol`.
+/// `Number.prototype`, `Boolean.prototype`, `Symbol.prototype` or `BigInt.prototype` for a number,
+/// a boolean, a symbol or a BigInt `x`: where a property read on it looks; null outside a VM's
+/// life, and for a symbol or a BigInt in a realm without `Symbol` or `BigInt`.
 pub(crate) fn number_or_boolean_prototype(x: Value) -> *mut Obj {
     intrinsic_obj(if x.is_symbol() {
         Intrinsic::SymbolPrototype
+    } else if x.is_bigint() {
+        Intrinsic::BigIntPrototype
     } else if x == Value::TRUE || x == Value::FALSE {
         Intrinsic::BooleanPrototype
     } else {
         Intrinsic::NumberPrototype
     })
-}
-
-/// The prototype of errors of `kind`; null outside a VM's life.
-pub(crate) fn error_prototype(kind: Kind) -> *mut Obj {
-    intrinsic_obj(Intrinsic::ErrorPrototype(kind))
 }
 
 /// The shape of a new error of `kind`, with or without its own `message`.

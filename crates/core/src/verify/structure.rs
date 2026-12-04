@@ -24,18 +24,19 @@ pub(super) struct Decoded {
     pub(super) handler: Vec<u32>,
 }
 
-/// The constants a function may have: numbers, the four primitives `LoadPrim` makes, strings.
+/// The constants a function may have: numbers, the four primitives `LoadPrim` makes, strings,
+/// BigInts.
 /// Nothing a program could not write as a literal: no object, cell, symbol, raw pointer, and none
 /// of the VM's own patterns (`EXCEPTION`, a hole). A NaN is one of the two the VM makes
 /// (`Value::number`'s and the hardware's default): a positive NaN with a payload is a double, but
 /// `-x` flips its sign bit (`op_neg`, `Value::double`), which makes it a tagged pointer.
 pub(super) fn valid_constant(v: Value) -> bool {
     let canonical = |v: Value| !v.as_double().is_nan() || v.0 == f64::NAN.to_bits() || v.0 == crate::value::DEFAULT_NAN;
-    (v.is_double() && canonical(v)) || v.is_int() || v.is_string() || (v.0 >> 48 == 0xFFFC && v.0 & 0xFFFF_FFFF_FFFF <= 3)
+    (v.is_double() && canonical(v)) || v.is_int() || v.is_string() || v.is_bigint() || (v.0 >> 48 == 0xFFFC && v.0 & 0xFFFF_FFFF_FFFF <= 3)
 }
 
-/// The values an array template may hold: a constant's, but no string (`NewArrK` copies them
-/// without a count).
+/// The values an array template may hold: a constant's, but no string or BigInt (`NewArrK`
+/// copies them without a count).
 pub(super) fn valid_element(v: Value) -> bool {
     valid_constant(v) && !v.is_heap()
 }
@@ -87,7 +88,7 @@ pub(super) fn decode(m: &ModuleInfo, p: &Proto) -> Result<Decoded, Fail> {
     header(m, p)?;
     for (i, v) in p.k.iter().enumerate() {
         if !valid_constant(*v) {
-            return Err(fail(None, format!("constant {i} is not a number, a primitive or a string ({v:?})")));
+            return Err(fail(None, format!("constant {i} is not a number, a primitive, a string or a BigInt ({v:?})")));
         }
     }
     for (t, values) in p.arrays.iter().enumerate() {

@@ -27,7 +27,7 @@ impl Walker<'_> {
             }
 
             // The opcodes on values: `values.rs`.
-            Add | Sub | Mul | Div | Mod | Pow | Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | ToNum
+            Add | Sub | Mul | Div | Mod | Pow | Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric
             | BitAnd | BitOr | BitXor | Shl | Shr | UShr | InstanceOf | In | GetElem | GetElemI | GetElemKey | DelElem | BitNot | JLt
             | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | JLtK | JLeK | JGtK | JGeK | JNLtK | JNLeK
             | JNGtK | JNGeK | JEqK | JNeK | AddF | SubF | MulF | DivF | ModF | AddKF | SubKF | MulKF | DivKF

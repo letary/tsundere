@@ -33,10 +33,11 @@ is treated as any other.
   (methods, accessors, computed keys, spread), property get / set, `in`, `delete`, arrays,
   `print`, a clock; `throw`, `try` / `catch` / `finally`, the error constructors, `new`,
   `instanceof`, classes (see "Exceptions", "Classes and objects"); the builtins on the native
-  contract (see 12).
+  contract (see 12); BigInt (see 15; not its typed arrays, `BigInt64Array` and
+  `BigUint64Array`, nor DataView's BigInt accessors).
 - Not in the engine: modules (a bundler links the program), `eval` and `Function()` from
-  source, `with`, BigInt, `Temporal`. A runtime error is a JS exception; what is not supported
-  yet prints a message and exits.
+  source, `with`, `Temporal`. A runtime error is a JS exception; what is not supported yet is
+  rejected when the program is compiled, or prints a message and exits.
 
 ## Layout
 
@@ -80,8 +81,8 @@ bun bench/run.ts [filter]    # the table; engines whose binary is missing are sk
   16-bit tag + 48-bit payload.
 - Tags: int32, the specials (undefined, null, false, true, and the reserved `EXCEPTION`), object,
   string, closure cell (`0xFFFA`: refcounted, never an object; only the cell opcodes and closure
-  creation handle one), one reserved heap tag, and a symbol (its property key, an immediate:
-  "Symbols"). Heap tags are grouped so that "is refcounted" is one unsigned compare.
+  creation handle one), BigInt (`0xFFFB`, "15. BigInt"), and a symbol (its property key, an
+  immediate: "Symbols"). Heap tags are grouped so that "is refcounted" is one unsigned compare.
 - The hardware default NaN (`0xFFF8_0000_0000_0000`) stays a double and the tags start right
   above it, so results of `+ - * /` are stored without a NaN check. Doubles from anywhere else go
   through `Value::number`.
@@ -1455,14 +1456,14 @@ anywhere; and each guarded access tests what an earlier one in the same iteratio
 **The cheap part of that list, built** (items 2 to 5; item 1, the calls, is the next step's):
 
 - *`typeof x === "literal"` as a test of the tag* (`JTypeOf` / `JNTypeOf A B` + jump,
-  `interp/ops.rs`): B names one of the seven strings `typeof` gives (`TYPEOF_NAMES`), and the
+  `interp/ops.rs`): B names one of the eight strings `typeof` gives (`TYPEOF_NAMES`), and the
   instruction jumps when `typeof R[A]` is (is not) that one: a number is an int32 or a double tag, a
-  string and a symbol their tag, a boolean `TRUE` / `FALSE`, "object" `null` or an object that is not
+  string, a symbol and a BigInt their tag, a boolean `TRUE` / `FALSE`, "object" `null` or an object that is not
   callable, "function" a function's kind (a closure, a native, a bound one) or a proxy of a callable;
   no string is made. The compiler emits it for `typeof x` compared with a string literal by `===`,
   `!==`, `==` or `!=` in either order (`typeof` gives a string, so the loose forms are the strict
   ones), as a condition and as a value, wherever it appears, the narrowing of inference included; a
-  string `typeof` never gives (`"bigint"`: the engine has none) folds to unequal with the operand
+  string `typeof` never gives folds to unequal with the operand
   still evaluated (a name in its dead zone still raises), and a name declared nowhere still reads the
   global object (`GetGlobal` with C = 1). Compiled code tests the tag inline (a compiled number is a
   number at compile time). The SDK's `Vec3` / `Quat` constructors (`"number" == typeof x ? ...`)
@@ -1848,8 +1849,8 @@ changed no outcome).
   constants call it.
 - **The numeric fast paths are unchanged.** An operand that is not a number takes the out-of-line
   slow path that used to be a fatal error (`interp/coerce.rs`): ToNumber for `- * / %`, the
-  comparisons, unary `-` and `+`, the bitwise operators, `++` / `--` (`x++` is emitted as
-  `x - (-1)`: `+` would concatenate); for `+` with a string or an object on either side,
+  comparisons, unary `-` and `+`, the bitwise operators, `++` / `--` (`Incr`: ToNumeric and a
+  step of one, where `+` would concatenate; "15. BigInt"); for `+` with a string or an object on either side,
   concatenation. An object converts through ToPrimitive (`string/primitive.rs`), which calls the
   program's `valueOf` / `toString` (see "Classes and objects"); where the realm has no such
   method yet, an object's fixed text (`[object Object]`, an array's join, an error's `name:
@@ -1878,6 +1879,142 @@ changed no outcome).
   of a run so that the count balance sees nothing live.
 - Known differences from JS, each a skip-marked case: ToString of a function is a fixed text, not
   the source (`str-function-tostring`); four string methods only (`str-methods`).
+
+### 15. BigInt
+
+Added for a published app whose bundle the engine refused: interest masks of up to 64 bits built
+with `e | 1n << BigInt(t)`, tested with `(M & n) === n`, toggled with `M ^= i` and `M & ~n`, read
+from and written to a hex text (`tests/cases/bigint-app-masks.js`).
+
+- **A BigInt is a refcounted, immutable heap cell tagged `0xFFFB`** (the heap tag that was
+  reserved), never an object and never a number: the common header (kind `KIND_BIGINT`, `a` the
+  sign, `b | c << 8` the count of limbs), then the magnitude in 64-bit limbs, least significant
+  first, with no zero limb at the top; zero has no limb and no sign (`crates/core/src/bigint.rs`).
+  A cell of up to 63 limbs comes from the size classes, a larger one is a block of its own that,
+  like a long string's, no list names: a BigInt holds no reference, so the collector never looks
+  at one (`gc.rs`), and the heap walk passes over it.
+- **Two forms, one cell.** A value of at most one limb (|x| < 2^64 in either sign: every mask of
+  up to 64 bits, an id, a timestamp) is a 16-byte cell, the smallest size class, and an operation
+  whose operands are both of that form computes in 128-bit integers, where none of them
+  overflows: a sum, a difference, the product of two magnitudes, `/` and `%` (truncated, the
+  remainder with the dividend's sign, as JS's), the bitwise operators (an `i128` is a two's
+  complement form), a shift by less than 64 one way and by any count the other, `**` while the
+  power fits 128 bits; a quotient and a remainder of magnitudes below 2^128 too (`x * k % m`).
+  Anything else works on magnitudes of any length (`bigint/mag.rs`, 450 lines
+  with its tests): schoolbook addition, subtraction and multiplication, Knuth's algorithm D
+  for division (128-bit intermediates), square-and-multiply, the bitwise operators limb by limb on
+  the two's complement forms one limb longer than the longer operand, shifts by limbs and bits (a
+  right shift of a negative value rounds toward -infinity: one further from zero when a set bit is
+  shifted out). A result is made without zero limbs at the top, so it is in the small form again
+  as soon as it fits one.
+- **The limit is 2^20 bits** (315,653 decimal digits, 128 KB a value): a result past it is a
+  RangeError ("Maximum BigInt size exceeded", V8's message for its own limit of 2^30 bits), raised
+  before the work when the size is known first (a shift, a power, a product). A literal past it is
+  a compile error, a text past it no BigInt (`BigInt(s)`'s SyntaxError). The schoolbook algorithms
+  are quadratic: correctness over speed for the large form, which no app of the platform needs.
+- **Text and numbers.** ToString is the decimal digits (a small value's written on the stack: radix
+  10 by a constant divisor, a power of two by shifts); a large value's `toString(radix)` divides by the largest power of the radix a limb holds, again and
+  again, and StringToBigInt multiplies and adds by the same power. To a number: the top 64 bits
+  with a sticky bit below the rounding position, converted by the hardware's ties-to-even and
+  scaled (exact; an infinity past the largest double). From a number: its mantissa shifted, for an
+  integral one (anything else is NumberToBigInt's RangeError).
+- **Where the engine meets one** is where it met any value that is no number: no fast path
+  changed. The arithmetic and bitwise opcodes' slow paths take ToNumeric (`interp/coerce.rs`,
+  `string::convert::to_numeric`): two BigInts compute a BigInt, a BigInt and a number are V8's
+  TypeError ("Cannot mix BigInt and other types, use explicit conversions"); ToNumber of one
+  (unary `+`, `Math.f`, a typed array's store) is a TypeError, and so is `>>>`. `<` and `==`
+  compare a BigInt with a number by mathematical value and with a string through StringToBigInt;
+  `===`, SameValue and SameValueZero compare BigInts by value; `0n` is falsy; `typeof` is
+  `"bigint"`, a tag test like the others (`JTypeOf`). A bitwise operator converts a double operand
+  out of line as it did, and sends anything else to one call for both operands (it was one per
+  operand). `++` and `--` are an opcode
+  of their own, `Incr A B C` (ToNumeric, then `- C`, C encoded as `SubI`'s; a BigInt steps by the
+  BigInt of -C): they were `SubI` (`x - (-1)`, so that a string converts), which a BigInt meets
+  with the mixing TypeError; a postfix update's old value is `ToNumeric`, where it was `ToNum`
+  (unary `+`). On numbers both are what `SubI` and `ToNum` were, instruction for instruction.
+- **Keys and collections.** A BigInt key is its decimal text, an array's element when that is an
+  index (`a[1n]`); `{ 1n: x }` names "1". `Map` and `Set` key a BigInt by its value (a hash of its
+  limbs), `includes` and `indexOf` compare values.
+- **The builtins** (`builtins/bigint.rs`): `BigInt(x)` (a TypeError with `new`), `asIntN` /
+  `asUintN` (the low bits of the two's complement form, a result past the limit a RangeError),
+  `BigInt.prototype` (`toString(radix)`, `toLocaleString` with no locale data, `valueOf`,
+  `@@toStringTag`), wrappers (`Object(1n)`), `Number(x)`, `JSON.stringify` (`toJSON` first, then
+  the TypeError), `console.log` as node prints one (`5n`). The VM's side is `Cx::to_bigint`,
+  `number_to_bigint`, `bigint_to_string`, `bigint_as_n`, `to_numeric`; no other API does
+  arithmetic on BigInts. Deferred, absent: `BigInt64Array`, `BigUint64Array`, DataView's
+  `getBigInt64` and its siblings, `Atomics`.
+- **Typed code.** No typed instruction reads a BigInt; where one meets a place declared to hold
+  numbers, the conversion throws the TypeError the untyped text throws: a gate (`f64(x)` is `+x`:
+  ToNumber's; `i32(x)` is `x | 0`: the mixing one), a converting read (`GetNumF` is `+a[i]`,
+  `GetNumW` `a[i] | 0`), a struct's number field and a dense array's element (as a
+  `Float64Array`'s element converts: ToNumber's), in the interpreter and from compiled code alike
+  (`tests/cases/bigint-typed.ts`). The accepted deviation stays the one of "Inference": a method's
+  typed parameter is a gate at its entry, so it throws ToNumber's TypeError where the text throws
+  the mixing one at the first arithmetic; making an array dense, which runs no code, turns a BigInt
+  element into NaN (0 for `i32`), as a symbol (`bigint-typed-strict.ts`). Two rules changed: `~x`
+  of a dynamic `x` is no longer an `i32` in a converting tree (`~1n` is a BigInt), and the verifier
+  gives a bitwise operator's result the kind `I32` only when an operand is known to be a number
+  (with a number on one side the other side's BigInt is the mixing TypeError, so a value that
+  comes out is an int32). A bitwise operator with one dynamic operand in a converting tree is still
+  an `i32` for that reason.
+- **The JIT** generates no BigInt code: a BigInt is a heap value, which compiled code keeps in the
+  frame with its count, and every operation on one is its handler's. What changed: a sum, a
+  difference, a product, a quotient and a negation of operands it does not know to be numbers are
+  the frame's (`Loaded`: they may be BigInts, as a sum may be a string), `typeof` tests the new tag
+  inline, a strict equality with a BigInt constant compares values (`strict_eq`), `Incr` compiles
+  as `SubI`. The inline paths that end in a VM function (truthiness, loose equality, `typeof` as a
+  string) and the ones that leave for the handler on anything but a number (the gates, the typed
+  stores, the `Math` intrinsics) needed nothing.
+- **The bytecode file**: a BigInt constant is kind 3 with the payload 4 + the index of its decimal
+  text (`-` first for a negative one), so the texts table dedupes it; the reader takes only digits
+  there and makes one cell per text, as for strings. The layout's `VERSION` stays 8 (unreleased);
+  the opcode table's fingerprint changes with `Incr` and `ToNumeric`, so an older file is refused.
+- **Embedding**: `Type::BigInt`, `Value::is_bigint`, `Value::as_bigint_f64`, a walk's
+  `Visit::BigInt` with the decimal text; the C API's `TSUN_T_BIGINT`, read through
+  `tsun_to_utf8`. No arithmetic API.
+- **What it cost the rest** (instructions, Linux x64, `perf stat` in user space, the programs of
+  `bench/run.ts` as it runs them, the engine before and after): fib, classes, nbody, mandelbrot,
+  array, regexp, strings and table within 0.1 %, the typed and the JIT columns within 0.02 % (a
+  constant 25,000 instructions at start: the realm's `BigInt`); intloop 0.43 % fewer, concat 0.30 %,
+  collections 0.36 %, parser 0.87 % (its collector's walk did 15 M fewer). Getting there took care
+  where a BigInt is met on a path numbers and strings share: the first build had parser and table
+  0.6 % up and concat 4 %. `Incr` must keep `SubI`'s exact shape (its slow path the same call with
+  the same arguments, or the handler boxes the int32 in two more instructions); a bitwise operator
+  on a double converts it out of line as before, without a second call; `strict_eq_slow`,
+  `compare_slow`, `to_string`, `array_index` and `same_value_zero_hash` keep the frames and the
+  inlining they had, the BigInt's work in a branch of its own or out of line (each had cost its
+  callers 2 to 10 instructions a call); `Number(x)` converts a string as before. Measured with
+  callgrind per function (exact instruction counts), not by sampling.
+- **Size**: `tsun-dev` 3,973,632 to 4,025,344 bytes (+52 KB, 1.3 %), the C API's DLL 3,835,392
+  to 3,895,808 (+60 KB, 1.6 %; Windows x64); Linux x64 `tsun-dev` 5,132,704 to 5,186,568 (+54 KB).
+  About 2,000 lines of Rust with their doc comments (the magnitudes and the cell 1,000 of them).
+- **Speed** (Windows x64, ns an operation, the best of five loops of a million in an untyped
+  function, the loop's own cost included: an empty one is 4.7 ns here, 11.7 in QuickJS, the one
+  of `bench/engines`; the operands 40-bit values unless the row says otherwise):
+
+  | | tsun | QuickJS | node --jitless | node |
+  |---|---|---|---|---|
+  | `1n << BigInt(k)` | 20.3 | 27.9 | 28.4 | 8.1 |
+  | `m \|= 1n << BigInt(k)` | 28.0 | 42.9 | 38.0 | 13.4 |
+  | `a \| b` | 10.3 | 12.4 | 8.6 | 0.2 |
+  | `a & ~b` | 15.0 | 19.9 | 20.9 | 14.9 |
+  | `a + b` | 10.6 | 12.5 | 8.4 | 1.9 |
+  | `a * b` | 10.1 | 15.4 | 21.8 | 0.2 |
+  | `a < b` (a test) | 6.7 | 25.3 | 8.4 | 1.5 |
+  | `x++` | 10.5 | 20.3 | 17.4 | 12.6 |
+  | `a.toString()` | 24.5 | 51.9 | 30.2 | 20.9 |
+  | `a.toString(16)` | 23.8 | 47.9 | 37.3 | 27.2 |
+  | `BigInt("123456789012")` | 71.2 | 134.3 | 43.2 | 35.5 |
+  | `(x * k + 11n) % m`, 64-bit | 51.6 | 70.1 | 53.5 | 42.8 |
+  | 1,134 digits times 1,134 | 2,290 | 2,115 | 1,582 | 1,552 |
+  | 2,267 digits by 1,134 | 4,066 | 3,580 | 4,802 | 4,569 |
+  | `toString()` of 10,141 digits | 869,540 | 957,415 | 239,675 | 236,685 |
+  | `BigInt(text)` of 10,141 digits | 105,790 | 112,340 | 79,245 | 79,015 |
+  | `7n ** 12000n` | 73,860 | 62,415 | 38,950 | 38,940 |
+
+  The small form is where an app is, and it is faster than QuickJS's: every operation is a cell of
+  16 bytes from a free list, no buffer. The large form is the schoolbook's: decimal text of a
+  large value is quadratic, a division of 128 bits by 64 per limb (`__udivti3`), 3.7x node's.
 
 ## Benchmarks
 
@@ -2098,18 +2235,50 @@ the C API takes a context, and a host function is given the context it was made 
 
 - **One context is current.** The realm's state stays a static the interpreter reads with no
   indirection, with three pointers of the runtime beside it. Naming another context exchanges
-  them with the VM's copy (some forty words), which only the host's calls do: at its own level
-  the context stays current, inside one of its functions the caller's is put back. A whole run
-  of a game switches about two thousand times, all while the launcher starts it.
-- **JS does not switch contexts.** A function of another context that JS calls runs with its own
-  literals (their shapes were fixed when its module was loaded) and the caller's builtins. In
-  JS a function carries its realm; here that would be a load and a compare on every call, for
-  a host that does not call across contexts but for a late callback of one it is tearing down.
+  them with the VM's copy (some forty words), which only entries do (below): at the host's own
+  level the context stays current, inside one of its functions the caller's is put back. A whole
+  run of a game switches about two thousand times, all while the launcher starts it.
+- **A function reads the globals of its own context, whoever calls it** (2026-12-04, for the
+  runtime's late callbacks: its queue calls a callback of a project it swapped out through the
+  active project's context, where a bare `setTimeout` reached the new project's bridges). A
+  frame's constants carry its module's context in a fourth word in front of them, beside the
+  module's slots; `GetGlobal` (a name the compiler found no binding for, and its `typeof`) reads
+  that context's global object, the module's slots hold its realm bindings and top-level names,
+  its literals' shapes were fixed when it was loaded. Calls pay nothing for it.
+- **A function runs in its own context where a run enters it from outside JS**: the host calls
+  or constructs it, or one of the host's operations runs it as a getter, a setter or a
+  conversion (`Vm::enter` marks the host's operations; the nested run a call or a `new` of
+  theirs starts switches, in `Vm::run_at`, out of line: a test in `call_at` or `Js::call`, which
+  the property paths inline, cost `get_named` its inlined `read_slot` and 0.3 to 0.5% of the
+  instructions of `strings`, `table`, `regexp`); a generator or an async function resumes; a job
+  runs, in the context of the code that queued it. The context before is put back after it,
+  returned or thrown. The two APIs take the context they are given as where the host is: a JS
+  function runs in its own whichever context the host names, a native one as it is.
+- **A call from JS keeps the caller's context**, directly or through a builtin (a callback of
+  `map`, a reaction a job calls): what the builtins make while the function runs is the
+  caller's. The difference from JS that is left, where a function always carries its realm. The
+  realm's way, measured as a prototype (a context word compared with the current one on every
+  call, a nested run with the switch on a mismatch; instruction counts, x64 Linux, the minimum of
+  three interleaved runs): 5 instructions more per interpreted call (`fib` +1.9%, a method call
+  in a loop +1.6%, `classes` +1.3%, `array` +0.7%) and 4 per call from compiled code (+0.95% on
+  calls from typed loops), with cycles within the noise. Not built: the host this is for calls
+  across contexts at its entries only, which the rule above covers at no cost to a call.
+- **An error is one in every context.** What makes an object an error (`[[ErrorData]]`: its
+  stack recorded when thrown, its `message` for the host, `Value::is_error`) was inheritance from
+  the current context's `Error.prototype`; an error a callee made in its own context was none
+  back in the caller's. Each context's `Error.prototype` carries a mark now (`hdr.c`), and a
+  realm's prototype is known by its own (`hdr.a`). What else the state answers stays the current
+  context's (the builtins' iterators and `hasInstance` the fast paths compare with): for a value
+  of another context those take the general path.
 - **Freeing a context** drops what the VM holds of it by count: the global bindings, the global
   object, the values of its modules' top-level declarations, and with them all that nothing
   else and no cycle holds. Its prototypes, its code and its shapes go at the next collection
-  that finds nothing of it left ("The cycle collector"). A closure of a freed context that is
-  still called reads its top-level names as undefined.
+  that finds nothing of it left ("The cycle collector"). A freed context is never made current
+  again. A function of it is a late callback: the host's call of it is refused, not run (the
+  Rust API's `Exception::context_freed`, the C API's pending Error; `Value::context_id` with
+  `Context::is_live`, `tsun_function_context` with `tsun_context_live`, tell it beforehand); its
+  jobs are dropped; called from JS it runs in the caller's context, its top-level names undefined
+  and no global object (a bare name is not defined).
 
 **An error's `stack`** (`trace.rs`). The compiler gives each function a table of positions, one
 per statement (and per statement a minifier joined into an expression: below), each an
@@ -2170,8 +2339,7 @@ which is emptied and then freed by the ordinary path.
   grows by 2.1 MB a round.
 
 Not done: the shapes of a program's own prototype that dies while its context lives are kept (a
-class made and dropped in a loop), and a function of a freed context that is still called looks
-its unbound names up in the current context's global object.
+class made and dropped in a loop).
 
 **The Rust API** (`tsundere-vm`, 2026-12-04). A Rust host embeds the engine through the library
 itself: an `Engine` (the VM; one per process, a second is an `Err`), its `Context`s, `Value`s,
@@ -2189,8 +2357,9 @@ What Rust adds is that misuse does not compile, or panics, instead of corrupting
   its thread. It has a `Drop` of its own so that the drop checker counts its drop as a use of the
   engine (with only the handle's, a value could be dropped after the engine: a release into a
   freed heap; the API's own test found that).
-- methods that can run JS live on `Value` and take the `&Context` they run in; those that cannot
-  (what a value is, a host object's data) take none. Context methods take `&self`: a native
+- methods that can run JS live on `Value` and take the `&Context` the host is in (a JS function
+  they run runs in its own: "Contexts"); those that cannot (what a value is, a host object's
+  data) take none. Context methods take `&self`: a native
   function is re-entered when it calls JS that calls it, so closures are `Fn` and keep changing
   state in a `Cell` / `RefCell`.
 - a host class's value is shared (`&T`, as through an `Rc`), behind a box of its own so that no
@@ -2252,7 +2421,7 @@ complex"). JS has no such error; V8 would run on.
 `language` and `built-ins` as a process of its own, on a build that ends when it has too much
 memory allocated (`mem-limit`), the whole suite in two minutes. The tests of what the engine
 does not mean to have for now are not run (`OUT_OF_SCOPE` in the runner: modules, `Temporal`,
-BigInt, shared memory, realms, proposals), about 10,000 of them. Of the 37,661 that are, 18,987
+shared memory, realms, proposals; BigInt was among them until "15. BigInt"), about 10,000 of them. Of the 37,661 that are, 18,987
 passed on the first run (2026-12-02), and 22,698 (60%) after what that run showed first: the
 global `Function`, the typed arrays' accessors on their shared prototype, wrapper objects
 (`new Number(1)`), a function's `length` and `name` deleted, a call from a native with any
@@ -2274,8 +2443,17 @@ builtins (`Reflect.set` with a receiver, Symbol wrappers, symbols as weak keys,
 but four whose species makes an array with a non-writable element (a fourth branch). Known
 to fail and left: `eval`, `Function()` from source and `with` (not planned); an array
 element that is an accessor or has attributes of its own (about 500); the rest of a proxy's
-traps; early errors the compiler does not report; BigInt literals in tests of other
-builtins.
+traps; early errors the compiler does not report.
+
+With BigInt in the scope (its typed arrays and DataView's accessors out: a test that names
+`BigInt64Array`, `BigUint64Array` or `getBigInt64` and its siblings, 793 of them): 33,468 of
+35,449 (94.4 %). Of the 35,141 tests of the scope before, none passes less, 55 more pass (BigInt
+literals in tests of other builtins), and 5 that failed (they name `BigUint64Array`) left it; of
+the 313 BigInt tests now in it, 309 pass (the BigInt folder 75 of 76) and 4 fail for causes of
+their own: `BigInt/prop-desc.js` reads the global object as `this`, as every global's
+`prop-desc.js` does; `Array.prototype.sort` called on primitives wants their wrappers (it fails at
+the string's, before the BigInt's); `Array.prototype.toString` of a proxy of an array; and
+`JSON.rawJSON`, which the engine lacks.
 
 Next: chisel (what it needs is built: "The bytecode verifier", "The bytecode file").
 
@@ -2650,7 +2828,8 @@ details.
   and `from` and cannot be called; no global binding names it (`Global::Hidden`). A `DataView`
   (`builtins/buffer.rs`) is an object with native data (its buffer, offset, length) whose
   accessors reach the bytes through `Cx::with_buffer`. Not yet: subclasses (`T.from` and `T.of`
-  of one), resizable buffers, detached buffers, the `BigInt` types. Not as JS has it: a typed
+  of one), resizable buffers, detached buffers, the `BigInt` types (deferred: no
+  `BigInt64Array`, `BigUint64Array`, `getBigInt64` and its siblings). Not as JS has it: a typed
   array given to the constructor of its own type is copied by its values, so a NaN's payload
   becomes the canonical NaN's, where JS copies the bytes.
 - **Regular expressions** (`builtins/regexp*.rs`, `string_regexp.rs`). The matcher is the

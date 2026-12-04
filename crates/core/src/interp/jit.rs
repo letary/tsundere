@@ -69,9 +69,10 @@ pub mod layout {
     pub const FREE_NEXT: i32 = 8;
     /// The bits of an object's value are this tag and the cell's address.
     pub const OBJECT_TAG: u64 = crate::value::TAG_OBJECT;
-    /// A string's and a symbol's tag: the top 16 bits of their values.
+    /// A string's, a symbol's and a BigInt's tag: the top 16 bits of their values.
     pub const STRING_TAG: u64 = crate::value::TAG_STRING >> 48;
     pub const SYMBOL_TAG: u64 = crate::value::TAG_SYMBOL >> 48;
+    pub const BIGINT_TAG: u64 = crate::value::TAG_BIGINT >> 48;
     const _: () = assert!(ARRAY_CAP == ARRAY_LEN + 4 && ARRAY_HOLES + 8 == ARRAY_HEAD && cfg!(target_endian = "little"));
     // A closure's `entry` is a function pointer or null (`None`).
     const _: () = assert!(size_of::<Option<crate::object::JitEntry>>() == 8);

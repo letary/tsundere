@@ -77,6 +77,15 @@ fn values_what_they_are_and_conversions() {
         assert_eq!(g.get(&ctx, "sym").unwrap().type_of(), Type::Symbol);
         let e = thrown(g.get(&ctx, "sym").unwrap().to_string(&ctx));
         assert!(e.value().is_error(), "{e:?}");
+        // A BigInt: its kind, its text, its nearest number; a key of it is its text.
+        ctx.eval("globalThis.big = -(2n ** 70n) - 1n; globalThis.byBig = { [5n]: 'five' };", "big.js").unwrap();
+        let big = g.get(&ctx, "big").unwrap();
+        assert_eq!((big.type_of(), big.is_bigint(), big.is_number()), (Type::BigInt, true, false));
+        assert_eq!(big.to_string(&ctx).unwrap(), "-1180591620717411303425");
+        assert_eq!(big.as_bigint_f64(), Some(-1180591620717411303425.0));
+        assert!(big.to_bool() && big.as_number().is_none());
+        assert!(big.to_number(&ctx).is_err(), "ToNumber of a BigInt is a TypeError");
+        assert_eq!(g.get(&ctx, "byBig").unwrap().get(&ctx, "5").unwrap().to_string(&ctx).unwrap(), "five");
     }
     drop(engine);
     balanced();
@@ -955,7 +964,7 @@ fn a_whole_value_is_walked_in_one_call() {
     {
         let ctx = engine.context();
         ctx.eval(
-            "globalThis.v = { n: 1.5, s: 'café', a: [true, null, , 2], b: new Uint8Array([1, 2]), f() {}, u: undefined, sym: Symbol('x'), o: { k: 'v' } };\
+            "globalThis.v = { n: 1.5, s: 'café', a: [true, null, , 2], b: new Uint8Array([1, 2]), f() {}, u: undefined, sym: Symbol('x'), o: { k: 'v' }, big: -(2n ** 64n) };\
              globalThis.bad = { get boom() { throw new Error('getter'); } };\
              globalThis.loop = {}; loop.self = loop;",
             "walk.js",
@@ -973,6 +982,7 @@ fn a_whole_value_is_walked_in_one_call() {
                     Visit::Number(n) => n.to_string(),
                     Visit::String(s) => format!("'{s}'"),
                     Visit::Symbol => "sym".to_string(),
+                    Visit::BigInt(t) => format!("{t}n"),
                     Visit::Function => "fn".to_string(),
                     Visit::Bytes(k, b) => format!("{k:?}{b:?}"),
                     Visit::Array(n) => format!("[{n}"),
@@ -985,15 +995,15 @@ fn a_whole_value_is_walked_in_one_call() {
             .unwrap();
         let text = events.join(" ");
         // The hole reads as undefined (the prototype has nothing there).
-        assert_eq!(text, "{ n: 1.5 s: 'café' a: [4 true null u 2 } b: Some(Uint8)[1, 2] f: fn u: u sym: sym o: { k: 'v' } }");
+        assert_eq!(text, "{ n: 1.5 s: 'café' a: [4 true null u 2 } b: Some(Uint8)[1, 2] f: fn u: u sym: sym o: { k: 'v' } big: -18446744073709551616n }");
         // What a getter throws ends the walk; so does the visitor's own refusal.
         let e = g.get(&ctx, "bad").unwrap().walk(&ctx, |_| Ok::<(), ()>(())).unwrap_err();
-        assert!(matches!(&e, WalkError::Thrown(x) if x.message() == "getter"), "{e:?}");
+        assert!(matches!(&e, WalkError::Thrown { exception: x, key: Some(k) } if x.message() == "getter" && k == "boom"), "{e:?}");
         let e = g.get(&ctx, "v").unwrap().walk(&ctx, |x| if x == Visit::Symbol { Err("no symbols") } else { Ok(()) }).unwrap_err();
         assert!(matches!(e, WalkError::Stopped("no symbols")));
         // A value that contains itself: the native stack's budget throws.
         let e = g.get(&ctx, "loop").unwrap().walk(&ctx, |_| Ok::<(), ()>(())).unwrap_err();
-        assert!(matches!(&e, WalkError::Thrown(x) if x.to_string().starts_with("RangeError")), "{e:?}");
+        assert!(matches!(&e, WalkError::Thrown { exception: x, key: None } if x.to_string().starts_with("RangeError")), "{e:?}");
         // The visitor may not enter the engine.
         let o = ctx.object();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.walk(&ctx, |_| -> Result<(), ()> {
@@ -1002,6 +1012,36 @@ fn a_whole_value_is_walked_in_one_call() {
         })));
         assert!(r.is_err());
         assert!(ctx.global().is_object(), "the engine runs on after the panic");
+    }
+    drop(engine);
+    balanced();
+}
+
+/// A member's key is visited before its value is read: when a getter throws, the visitor has seen
+/// whose value it was, and the error names it.
+#[test]
+fn a_walk_tells_the_key_before_a_getter_throws() {
+    use tsundere_vm::{Visit, WalkError};
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval("globalThis.v = { one: 1, get two() { throw new Error('boom'); }, three: 3 };", "walk-key.js").unwrap();
+        let v = ctx.global().get(&ctx, "v").unwrap();
+        let mut seen = Vec::new();
+        let e = v
+            .walk(&ctx, |x| -> Result<(), ()> {
+                seen.push(match x {
+                    Visit::Object => "{".to_string(),
+                    Visit::Key(k) => format!("{k}:"),
+                    Visit::Number(n) => n.to_string(),
+                    other => format!("{other:?}"),
+                });
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(seen, ["{", "one:", "1", "two:"]);
+        assert!(matches!(&e, WalkError::Thrown { exception, key: Some(k) } if exception.message() == "boom" && k == "two"), "{e:?}");
     }
     drop(engine);
     balanced();
@@ -1433,7 +1473,7 @@ fn events_out_of_place_and_depth_end_a_build() {
         assert!(deep(3, Some(3)).is_ok() && matches!(deep(4, Some(3)), Err(BuildError::TooDeep)));
         let v = deep(200_000, Some(usize::MAX)).unwrap();
         let e = v.walk(&ctx, |_| Ok::<(), ()>(())).unwrap_err();
-        assert!(matches!(&e, tsundere_vm::WalkError::Thrown(x) if x.to_string().starts_with("RangeError")), "{e:?}");
+        assert!(matches!(&e, tsundere_vm::WalkError::Thrown { exception: x, .. } if x.to_string().starts_with("RangeError")), "{e:?}");
         drop(v);
     }
     drop(engine);

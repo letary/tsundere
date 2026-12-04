@@ -1,5 +1,5 @@
 //! Wrapper objects: `new Number(1)`, `new String("a")`, `new Boolean(false)`, `Object("a")`,
-//! `Object(Symbol())`.
+//! `Object(Symbol())`, `Object(1n)`.
 //!
 //! A wrapper is an instance of its class that carries the primitive as native data (`Boxed`).
 //! It is an ordinary object in every other way: `typeof` says "object", it is truthy, and a
@@ -55,8 +55,8 @@ fn define_length(cx: &mut Cx, w: &Handle, len: usize) {
     }
 }
 
-/// ToObject of a primitive: a number, a string, a boolean or a symbol. `None` for anything
-/// else (an object is itself, undefined and null have none).
+/// ToObject of a primitive: a number, a string, a boolean, a symbol or a BigInt. `None` for
+/// anything else (an object is itself, undefined and null have none).
 pub(crate) fn wrap(cx: &mut Cx, v: &Handle) -> Option<Handle> {
     if v.is_number() {
         Some(cx.new_object_with(tsundere_core::native::Intrinsic::NumberPrototype, Boxed(v.clone())))
@@ -64,6 +64,8 @@ pub(crate) fn wrap(cx: &mut Cx, v: &Handle) -> Option<Handle> {
         Some(cx.new_object_with(tsundere_core::native::Intrinsic::BooleanPrototype, Boxed(v.clone())))
     } else if v.is_symbol() {
         Some(cx.new_object_with(tsundere_core::native::Intrinsic::SymbolPrototype, Boxed(v.clone())))
+    } else if v.is_bigint() {
+        Some(cx.new_object_with(tsundere_core::native::Intrinsic::BigIntPrototype, Boxed(v.clone())))
     } else if v.is_string() {
         let len = v.as_units().map_or(0, |u| u.len());
         let w = cx.new_object_with(tsundere_core::native::Intrinsic::StringPrototype, Boxed(v.clone()));

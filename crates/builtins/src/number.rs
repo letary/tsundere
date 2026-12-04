@@ -59,7 +59,18 @@ const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
 
 /// `Number(value)`: ToNumber of the argument, +0 without one.
 pub fn number(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
-    let n = if args.is_empty() { 0.0 } else { cx.to_number(args.get(0))? };
+    // ToNumeric: a BigInt (an object's primitive too) becomes the number nearest to it.
+    let v = args.get(0);
+    let n = if args.is_empty() {
+        0.0
+    } else if let Some(f) = v.bigint_to_f64() {
+        f
+    } else if v.is_object() {
+        let p = cx.to_numeric(v)?;
+        p.bigint_to_f64().or(p.as_f64()).unwrap_or(f64::NAN)
+    } else {
+        cx.to_number(v)?
+    };
     if cx.is_construct() {
         return Ok(cx.new_instance_with(&NUMBER, crate::wrapper::Boxed(Handle::number(n))));
     }

@@ -305,7 +305,7 @@ impl Compiler {
                 // `dst` is written last, after the store: it can be the object or the key
                 // (`i = a[i]++`, `o = o.x++`).
                 Some(d) => {
-                    self.emit(enc_abc(Op::ToNum, t as u32, t as u32, 0));
+                    self.emit(enc_abc(Op::ToNumeric, t as u32, t as u32, 0));
                     let n = self.alloc(1, u.span)?;
                     self.incr(op, n, t);
                     self.place_set(obj, &key, n)?;
@@ -349,14 +349,14 @@ impl Compiler {
                 // `x = x++` leaves `x` as it was, converted.
                 Some(d) if d == r => {
                     if ty == Ty::Dyn {
-                        self.emit(enc_abc(Op::ToNum, r as u32, r as u32, 0));
+                        self.emit(enc_abc(Op::ToNumeric, r as u32, r as u32, 0));
                     }
                 }
                 // `d` is written first: the step reads only `d` and `r` (a different register),
                 // so nothing sees it early.
                 Some(d) => {
                     if ty == Ty::Dyn {
-                        self.emit(enc_abc(Op::ToNum, d as u32, r as u32, 0));
+                        self.emit(enc_abc(Op::ToNumeric, d as u32, r as u32, 0));
                         self.incr(op, r, d);
                     } else {
                         self.mov(d, r);
@@ -376,7 +376,7 @@ impl Compiler {
                 match old {
                     Some(d) => {
                         if ty == Ty::Dyn {
-                            self.emit(enc_abc(Op::ToNum, t as u32, t as u32, 0));
+                            self.emit(enc_abc(Op::ToNumeric, t as u32, t as u32, 0));
                         }
                         let n = self.alloc(1, u.span)?;
                         self.incr_ty(op, n, t, ty, u.span)?;

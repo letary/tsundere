@@ -64,10 +64,10 @@ type Meta = { includes: string[]; flags: string[]; features: string[]; negative?
 
 /** Features the engine does not mean to have for now: their tests are not run, so that the
  *  table is about what it does mean to have. Modules and dynamic import (a bundler links the
- *  program), `Temporal` and BigInt (not in the SDK's contract), shared memory, realms, the
- *  proposals not in the language yet. */
+ *  program), `Temporal` (not in the SDK's contract), shared memory, realms, the proposals not in
+ *  the language yet. BigInt is in; its typed arrays are not (`BIGINT_VIEWS`). */
 const OUT_OF_SCOPE = new Set([
-  "Temporal", "BigInt", "dynamic-import", "import-defer", "import-attributes", "import-text", "import-bytes", "json-modules", "source-phase-imports",
+  "Temporal", "dynamic-import", "import-defer", "import-attributes", "import-text", "import-bytes", "json-modules", "source-phase-imports",
   "source-phase-imports-module-source", "top-level-await", "SharedArrayBuffer", "Atomics", "Atomics.waitAsync", "Atomics.pause", "ShadowRealm",
   "cross-realm", "tail-call-optimization", "decorators", "explicit-resource-management", "IsHTMLDDA", "caller", "host-gc-required",
   "FinalizationRegistry", "FinalizationRegistry.prototype.cleanupSome", "Intl-enumeration", "nonextensible-applies-to-private", "immutable-arraybuffer",
@@ -76,12 +76,20 @@ const OUT_OF_SCOPE = new Set([
   "__proto__", "__getter__", "__setter__",
 ]);
 
+/** The views of BigInts the engine does not have (deferred: `BigInt64Array`, `BigUint64Array`,
+ *  DataView's `getBigInt64` and its three siblings; Atomics is out by its feature): a test that
+ *  names one, or the harness's loop over them, is outside, whatever its features say (test262
+ *  marks them `BigInt` and `TypedArray`, which a test of a BigInt given to a `Float64Array` is
+ *  too). */
+const BIGINT_VIEWS = /\bBig(Int|Uint)64Array\b|\btestWithBigIntTypedArrayConstructors\b|\b[gs]etBig(Int|Uint)64\b/;
+
 /** Why a test is outside the engine's scope, or null for one it means to pass. The rules are of
  *  the test (its flags, its features, its text), never of what the engine did with it. */
 function outside(path: string, m: Meta, source: string): string | null {
   if (m.flags.includes("module")) return "a module";
   const feature = m.features.find((f) => OUT_OF_SCOPE.has(f));
   if (feature) return "out of scope: " + feature;
+  if (BIGINT_VIEWS.test(body(source))) return "out of scope: BigInt64Array, BigUint64Array, DataView's BigInt accessors";
   if (m.flags.includes("noStrict")) return "out of scope: sloppy mode";
   // Code from text: the folder of eval's own tests, a call of `eval` or of the host's
   // `evalScript`, a function made by `Function(...)` / `new Function(...)`.

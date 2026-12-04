@@ -344,6 +344,7 @@ impl Compiler {
             Expr::Lit(Lit::Num(n)) => self.load_num(dst, n.value)?,
             Expr::Lit(Lit::Str(st)) => self.string_lit(st, dst)?,
             Expr::Lit(Lit::Regex(re)) => self.regex_lit(re, dst)?,
+            Expr::Lit(Lit::BigInt(b)) => self.bigint_lit(b, dst)?,
             Expr::Tpl(t) => self.template(t, dst)?,
             Expr::Ident(id) => {
                 let name = id.sym.as_str();
@@ -447,9 +448,9 @@ impl Compiler {
                 UnaryOp::Tilde => {
                     let m = self.mark();
                     let mut r = self.expr_any(&u.arg)?;
-                    // An f64 is converted as `~` converts it (ToInt32): the result is an i32; so is a
-                    // dynamic operand in a converting tree (`typed::bin_type`).
-                    if self.ety(&u.arg) == ETy::F64 || (self.conv_view && self.ety(&u.arg) == ETy::Dyn) {
+                    // An f64 is converted as `~` converts it (ToInt32): the result is an i32. (A
+                    // dynamic operand is not: `~1n` is a BigInt.)
+                    if self.ety(&u.arg) == ETy::F64 {
                         let t = self.alloc(1, u.span)?;
                         self.emit(enc_abc(Op::ToI32, t as u32, r as u32, 0));
                         r = t;

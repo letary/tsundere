@@ -7,6 +7,14 @@
  * context (`ctx`), and what it makes is made with that context's builtins. It may run JS (a getter,
  * a conversion's method) unless its comment says it does not.
  *
+ * A JS function belongs to the context its program ran in, and reads that context's globals
+ * whoever calls it. What the host runs of it (`tsun_call`, `tsun_construct`, a getter, a setter or
+ * a `toString` an operation here runs) runs in that context, whichever `ctx` the host names; a
+ * call from JS to a function of another context keeps the caller's context current (the function
+ * still reads its own globals, and what it makes has the caller's builtins). A generator or an
+ * async function resumes in its own context, and a job runs in the context of the code that queued
+ * it. A native function is given the context it was made in.
+ *
  * Ownership, the rules QuickJS's API has:
  *  - a value a function RETURNS is OWNED by the caller: release it (`tsun_release`), hand it to
  *    something that CONSUMES it, or return it from a native function;
@@ -45,7 +53,7 @@ typedef struct tsun_context tsun_context;
  * Part of this header's contract (a host built with one header runs with that engine):
  *   top 16 bits < FFF8, or the word FFF8000000000000   a double, as its IEEE bits
  *   FFF8 (payload != 0)   an object       FFF9   a string
- *   FFFC                  undefined, null, false, true (the constants above)
+ *   FFFB                  a BigInt        FFFC   undefined, null, false, true (the constants above)
  *   FFFD                  a symbol        FFFF   an int32 in the low 32 bits
  * A number is either form: an int32 or a double. */
 
@@ -84,10 +92,21 @@ void tsun_free(tsun_context* ctx);
 tsun_context* tsun_context_new(tsun_context* ctx);
 /** The host is done with a context: its global object, its globals and the top-level
  *  declarations of what was evaluated in it are dropped, and with them what only they held.
- *  Not from inside a call that context's code made. Values of it the host still owns stay good;
- *  a function of it that is called later reads its top-level names as undefined. The handle
- *  stays valid (a native function made in the context is still given it). */
+ *  Not from inside a call that context's code made. Values of it the host still owns stay good.
+ *  A JS function of it is a late callback from then on: `tsun_call` and `tsun_construct` do not
+ *  run it (`TSUN_EXCEPTION`, an Error pending whose message says so), its jobs are dropped, and
+ *  called from JS it runs in the caller's context with no globals of its own (a bare global name
+ *  is not defined, its top-level names read as undefined). The handle stays valid (a native
+ *  function made in the context is still given it). */
 void tsun_context_free(tsun_context* ctx);
+/** 1 until `tsun_context_free` (or the Rust API's drop of the context, through `interop`), then 0.
+ *  Runs no JS. */
+int tsun_context_live(tsun_context* ctx);
+/** The context a JS function was made in (its program's; a bound function's target's), NULL for a
+ *  native function (the host's or a builtin) and any other value. With `tsun_context_live`, what a
+ *  host's queue of callbacks asks to drop a late one (its context swapped out) without calling it.
+ *  Runs no JS. */
+tsun_context* tsun_function_context(tsun_context* ctx, tsun_value f);
 /** The native stack JS may use below the host's call into the VM, in bytes. It is measured from each
  *  of the host's outermost calls, on the thread that makes it. */
 void tsun_set_stack_budget(tsun_context* ctx, size_t bytes);
@@ -126,12 +145,16 @@ const char* tsun_bytecode_preamble(const uint8_t* bytes, size_t len, size_t* out
 int tsun_compiled(const uint8_t* bytes);
 void tsun_bytes_free(uint8_t* bytes);
 /** Runs one waiting job (a promise's reaction): 1 when one ran, 0 when none waits, -1 when the
- *  one that ran threw (pending). Only when no JS runs (not from a native function). */
+ *  one that ran threw (pending). Only when no JS runs (not from a native function). A job runs in
+ *  the context of the code that queued it, whichever `ctx` is given; one of a context freed since
+ *  is dropped, nothing of it runs (1). */
 int tsun_run_job(tsun_context* ctx);
 /** The listener for promise rejections: called when a promise is rejected while nothing handles
  *  it (`handled` 0), and again with the same promise when a handler is added to it later
- *  (`handled` 1). `ctx` is the context that is current, `promise` and `reason` are borrowed. It may
- *  call back into the VM (to make the reason's text), not free a context. */
+ *  (`handled` 1). `ctx` is the context that is current: the one of the code that rejected or
+ *  handled the promise, when the host, a job or a resumption entered that code (a call from JS
+ *  keeps the caller's). `promise` and `reason` are borrowed. It may call back into the VM (to make
+ *  the reason's text), not free a context. */
 typedef void (*tsun_rejection)(tsun_context* ctx, void* data, tsun_value promise, tsun_value reason, int handled);
 /** Sets the VM's listener for rejections (NULL removes it). */
 void tsun_set_rejection_hook(tsun_context* ctx, tsun_rejection hook, void* data);
@@ -179,9 +202,11 @@ tsun_value tsun_throw_error(tsun_context* ctx, int kind, const char* message);
 
 enum {
   TSUN_T_UNDEFINED = 0, TSUN_T_NULL = 1, TSUN_T_BOOLEAN = 2, TSUN_T_NUMBER = 3, TSUN_T_STRING = 4,
-  TSUN_T_SYMBOL = 5, TSUN_T_OBJECT = 6, TSUN_T_FUNCTION = 7
+  TSUN_T_SYMBOL = 5, TSUN_T_OBJECT = 6, TSUN_T_FUNCTION = 7, TSUN_T_BIGINT = 8
 };
-/** The kind of `v`; a function is `TSUN_T_FUNCTION`, any other object `TSUN_T_OBJECT`. */
+/** The kind of `v`; a function is `TSUN_T_FUNCTION`, any other object `TSUN_T_OBJECT`. A BigInt
+ *  (`TSUN_T_BIGINT`) is read through `tsun_to_string` (its decimal text); the API does no
+ *  arithmetic on one. */
 int tsun_type(tsun_value v);
 int tsun_is_array(tsun_value v);
 int tsun_is_error(tsun_value v);
@@ -247,9 +272,12 @@ int tsun_define_getter(tsun_context* ctx, tsun_value obj, const char* name, size
 
 /* ---- calls -------------------------------------------------------------------------------- */
 
-/** `f.call(this_, ...argv)`: OWNED, or `TSUN_EXCEPTION`. */
+/** `f.call(this_, ...argv)`: OWNED, or `TSUN_EXCEPTION`. A JS function runs in the context it was
+ *  made in (`tsun_function_context`), whichever `ctx` is given; one of a freed context is not run:
+ *  `TSUN_EXCEPTION`, with an Error pending ("the function's context has been freed: the call was
+ *  not run"). */
 tsun_value tsun_call(tsun_context* ctx, tsun_value f, tsun_value this_, int argc, const tsun_value* argv);
-/** `new ctor(...argv)`. */
+/** `new ctor(...argv)`, in the constructor's context, as `tsun_call`. */
 tsun_value tsun_construct(tsun_context* ctx, tsun_value ctor, int argc, const tsun_value* argv);
 
 /* ---- native functions --------------------------------------------------------------------- */

@@ -38,10 +38,14 @@ pub(super) unsafe fn op_halt(s: &mut St, i: u32) -> Ctl {
 /// `GetGlobal A C` + atom: R[A] = the property of the global object under a name the compiler
 /// found no binding for (what the host put on `globalThis`, or a program did). A name it does
 /// not have is a ReferenceError; with C = 1 (`typeof name`) it is undefined.
+///
+/// The global object is the one of the running function's own context (`context_of_k`), whoever
+/// called it and whichever context is current: a late callback of a context the host swapped out
+/// reads its own globals, and none once that context is freed (every name is then not defined).
 #[inline(always)]
 pub(super) unsafe fn op_getglobal(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let v = check!(s, get_global(s.vm, s.base, *s.pc.add(1), c(i) != 0));
+        let v = check!(s, get_global(s.vm, s.base, s.k, *s.pc.add(1), c(i) != 0));
         set(reg(s, a(i)), v);
         s.pc = s.pc.add(2);
         Ctl::Next
@@ -49,9 +53,9 @@ pub(super) unsafe fn op_getglobal(s: &mut St, i: u32) -> Ctl {
 }
 
 #[inline(never)]
-unsafe fn get_global(vm: *mut crate::vm::Vm, base: *mut Value, atom: u32, quiet: bool) -> Value {
+unsafe fn get_global(vm: *mut crate::vm::Vm, base: *mut Value, k: *const Value, atom: u32, quiet: bool) -> Value {
     unsafe {
-        let g = crate::realm::global_this();
+        let g = (*vm).global_of(crate::vm::context_of_k(k));
         if g.is_object() && crate::object::lookup(g.ptr(), atom).is_some() {
             return super::get_atom(crate::js::Js::frame(vm, base), g, atom);
         }

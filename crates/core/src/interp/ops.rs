@@ -24,9 +24,9 @@ const _: () = assert!(
 );
 
 /// What `typeof` gives, by the operand B of `JTypeOf` / `JNTypeOf`: a comparison of `typeof x` with
-/// one of these strings is a test of `x`'s tag, no string made (the engine has no BigInt: a
-/// comparison with "bigint", or with any other string, is false, which the compiler folds).
-pub const TYPEOF_NAMES: [&str; 7] = ["undefined", "object", "boolean", "number", "string", "symbol", "function"];
+/// one of these strings is a test of `x`'s tag, no string made (a comparison with any other string
+/// is false, which the compiler folds).
+pub const TYPEOF_NAMES: [&str; 8] = ["undefined", "object", "boolean", "number", "string", "symbol", "function", "bigint"];
 pub const TYPEOF_UNDEFINED: u32 = 0;
 pub const TYPEOF_OBJECT: u32 = 1;
 pub const TYPEOF_BOOLEAN: u32 = 2;
@@ -34,6 +34,7 @@ pub const TYPEOF_NUMBER: u32 = 3;
 pub const TYPEOF_STRING: u32 = 4;
 pub const TYPEOF_SYMBOL: u32 = 5;
 pub const TYPEOF_FUNCTION: u32 = 6;
+pub const TYPEOF_BIGINT: u32 = 7;
 
 /// Whether `typeof v` is `TYPEOF_NAMES[t]`: what `convert::type_of` decides, without the string.
 /// `v` is a register's value (no cell: the verifier's `Val`).
@@ -47,6 +48,7 @@ pub(crate) fn type_is(v: Value, t: u32) -> bool {
         TYPEOF_STRING => v.is_string(),
         TYPEOF_SYMBOL => v.is_symbol(),
         TYPEOF_FUNCTION => v.is_object() && unsafe { is_callable(v.ptr()) },
+        TYPEOF_BIGINT => v.is_bigint(),
         _ => false,
     }
 }
@@ -63,8 +65,8 @@ pub(super) unsafe fn op_jntypeof(s: &mut St, i: u32) -> Ctl {
     unsafe { branch(s, !type_is(*reg(s, a(i)), b(i) as u32)) }
 }
 
-/// `Pow A B C`: R[A] = R[B] ** R[C] (ToNumber of both, which can run an object's `valueOf`,
-/// then Number::exponentiate).
+/// `Pow A B C`: R[A] = R[B] ** R[C] (ToNumeric of both, which can run an object's `valueOf`,
+/// then Number::exponentiate, or BigInt::exponentiate of two BigInts).
 #[inline(always)]
 pub(super) unsafe fn op_pow(s: &mut St, i: u32) -> Ctl {
     unsafe {
@@ -169,6 +171,38 @@ pub(super) fn loose_eq_primitive(x: Value, y: Value) -> bool {
     if x.is_object() || y.is_object() {
         return false;
     }
+    if x.is_bigint() || y.is_bigint() {
+        return loose_eq_bigint(x, y);
+    }
     // A number and a string: the string as a number.
     convert::plain_number(x) == convert::plain_number(y)
+}
+
+/// IsLooselyEqual of a BigInt and a number, a string or another BigInt (the earlier cases took
+/// the rest; a boolean became a number): another BigInt by value, a number by its mathematical
+/// value, a string through StringToBigInt (a text that is none equals nothing).
+#[cold]
+#[inline(never)]
+fn loose_eq_bigint(x: Value, y: Value) -> bool {
+    let (b, o) = if x.is_bigint() { (x, y) } else { (y, x) };
+    unsafe {
+        if o.is_bigint() {
+            return crate::bigint::equals(b, o);
+        }
+        let f = if o == Value::TRUE || o == Value::FALSE { Some((o == Value::TRUE) as i32 as f64) } else { o.to_f64() };
+        if let Some(f) = f {
+            return crate::bigint::compare_f64(b, f) == Some(core::cmp::Ordering::Equal);
+        }
+        if o.is_string() {
+            return match convert::string_to_bigint(o) {
+                Some(p) => {
+                    let r = crate::bigint::equals(b, p);
+                    crate::object::decref(p);
+                    r
+                }
+                None => false,
+            };
+        }
+        false
+    }
 }

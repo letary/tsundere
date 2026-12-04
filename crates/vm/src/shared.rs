@@ -150,6 +150,33 @@ pub fn engine_owns(vm: *mut Vm) -> bool {
     crate::engine::owns(vm)
 }
 
+/// Whether the host has not freed context `id` of `vm`, through either API: a context the Rust
+/// API dropped while JS ran counts as freed already (the engine frees it when that JS returns).
+///
+/// # Safety
+///
+/// `vm` is the live VM and `id` one of its contexts; called on the thread that runs it.
+pub unsafe fn context_live(vm: *mut Vm, id: u32) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { (*vm).context_live(id) && !crate::engine::dropped(vm, id) }
+}
+
+/// The message of the error a call of a function of a freed context fails with, not run (a late
+/// callback of a context the host swapped out): the Rust API's `Value::call` and `construct`, the
+/// C API's `tsun_call` and `tsun_construct`.
+pub const FREED_CONTEXT: &str = "the function's context has been freed: the call was not run";
+
+/// The context of `f` when it is a JS function of a context the host has freed (`context_live`):
+/// what the host's call of it refuses.
+///
+/// # Safety
+///
+/// As `context_live`.
+pub unsafe fn freed_context_of(vm: *mut Vm, f: &Handle) -> Option<u32> {
+    // SAFETY: the caller's promise.
+    host::function_context(f).filter(|&id| !unsafe { context_live(vm, id) })
+}
+
 /// Installs the JIT, once, unless `TSUN_DERE=0`.
 #[cfg(feature = "dere")]
 fn install_jit() {

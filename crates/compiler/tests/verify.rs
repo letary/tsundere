@@ -205,7 +205,7 @@ fn rejects_broken_structure() {
 #[test]
 fn rejects_constants_no_literal_makes() {
     // A NaN with a payload is a double, but `-x` flips it into a tagged pointer.
-    rejects("function f() { return -1.5; }", "is not a number, a primitive or a string", |m| {
+    rejects("function f() { return -1.5; }", "is not a number, a primitive, a string or a BigInt", |m| {
         let f = m.protos().iter().position(|p| p.name == "f").unwrap();
         let k = unsafe { &mut m.protos_mut()[f].k };
         if k.is_empty() {

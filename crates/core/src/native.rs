@@ -28,6 +28,7 @@
 //! `Cx` method (`cx.rs`).
 
 mod cx;
+mod cx_bigint;
 mod cx_buffer;
 mod cx_define;
 mod cx_iter;
@@ -216,6 +217,11 @@ impl Handle {
         self.raw().is_symbol()
     }
 
+    #[inline]
+    pub fn is_bigint(&self) -> bool {
+        self.raw().is_bigint()
+    }
+
     /// A well-known symbol.
     pub fn well_known(s: WellKnown) -> Handle {
         Handle::from_raw(Value::symbol(s.key()))
@@ -291,6 +297,23 @@ impl Handle {
         self.is_bool().then(|| self.raw() == Value::TRUE)
     }
 
+    /// The number nearest to a BigInt's value (`Number(x)`: ties to even, an infinity past the
+    /// largest double), when this is a BigInt.
+    #[inline]
+    pub fn bigint_to_f64(&self) -> Option<f64> {
+        self.is_bigint().then(|| unsafe { crate::bigint::to_f64(self.raw()) })
+    }
+
+    /// A BigInt's decimal text (`-` first for a negative one), when this is a BigInt.
+    pub fn bigint_decimal(&self) -> Option<String> {
+        self.is_bigint().then(|| String::from_utf8_lossy(&unsafe { crate::bigint::text(self.raw(), 10) }).into_owned())
+    }
+
+    /// A BigInt's value as an `i64`, when this is a BigInt that fits one.
+    pub fn bigint_to_i64(&self) -> Option<i64> {
+        self.is_bigint().then(|| unsafe { crate::bigint::to_i64(self.raw()) }).flatten()
+    }
+
     /// The code units of a string, borrowed: a string never changes, and this handle keeps it
     /// alive for as long as the borrow.
     pub fn as_units(&self) -> Option<Units<'_>> {
@@ -336,8 +359,9 @@ impl Handle {
     /// A 64-bit hash under SameValueZero: two values it calls equal hash alike, so a table keyed
     /// by it (`Map`, `Set`) finds a key by its hash first. A string hashes its UTF-16 units
     /// (whichever width its cell stores them in), a number its double with -0 taken as +0 and
-    /// every NaN as one, anything else (an object, a symbol, a boolean, undefined, null) its bits:
-    /// its identity. The hash has no seed, so a program can choose keys that collide.
+    /// every NaN as one, a BigInt its value, anything else (an object, a symbol, a boolean,
+    /// undefined, null) its bits: its identity. The hash has no seed, so a program can choose keys
+    /// that collide.
     #[inline]
     pub fn same_value_zero_hash(&self) -> u64 {
         let v = self.raw();
@@ -348,6 +372,7 @@ impl Handle {
             // `+ 0.0` turns -0 into +0 and keeps every other number.
             Some(f) if f.is_nan() => f64::NAN.to_bits(),
             Some(f) => (f + 0.0).to_bits(),
+            None if v.is_bigint() => return bigint_hash(v),
             None => v.0,
         };
         fold_mul(bits ^ HASH_K0, HASH_K1)
@@ -369,6 +394,12 @@ fn fold_mul(x: u64, y: u64) -> u64 {
 /// are widened to the lanes a wide cell's units already are, so equal strings hash alike
 /// whichever width they are stored in. The length is in the seed, so the short last word needs
 /// no padding rule.
+/// A BigInt's hash for `same_value_zero_hash` (out of line: it is the rare key).
+#[inline(never)]
+fn bigint_hash(v: Value) -> u64 {
+    unsafe { crate::bigint::hash(v) }
+}
+
 fn units_hash(u: Units) -> u64 {
     /// Four bytes spread into four 16-bit lanes.
     #[inline(always)]

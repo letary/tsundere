@@ -116,7 +116,8 @@ pub fn stringify(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Thro
 /// there: after `toJSON` (of an object) and the replacer function. `None` when it serializes to
 /// nothing (undefined, a function, a symbol). Symbol keys are never listed (`Cx::own_keys`).
 fn prepare(cx: &mut Cx, st: &State, holder: &Handle, key: Key, mut value: Handle) -> Result<Option<Handle>, Throw> {
-    if value.is_object() {
+    // A BigInt's `toJSON` is looked up too (on BigInt.prototype): what it returns is serialized.
+    if value.is_object() || value.is_bigint() {
         let f = cx.get(&value, st.to_json)?;
         if f.is_callable() {
             let k = key_string(cx, key)?;
@@ -134,7 +135,7 @@ fn prepare(cx: &mut Cx, st: &State, holder: &Handle, key: Key, mut value: Handle
             Handle::number(cx.to_number(&value)?)
         } else if p.is_string() {
             cx.to_string(&value)?
-        } else if p.is_bool() {
+        } else if p.is_bool() || p.is_bigint() {
             p
         } else {
             value
@@ -164,6 +165,8 @@ fn write(cx: &mut Cx, st: &mut State, value: &Handle, via: Via) -> Result<(), Th
         } else {
             st.out.push_latin1(b"null");
         }
+    } else if value.is_bigint() {
+        return Err(cx.type_error("Do not know how to serialize a BigInt"));
     } else {
         // An object, not callable (`prepare`).
         enter(cx, st, value, via)?;

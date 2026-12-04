@@ -37,7 +37,7 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 use std::collections::HashMap;
 use tsundere_core::Value;
 use tsundere_core::interp::jit::{self as vmj, Elem, kinds, layout};
-use tsundere_core::interp::{TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPEOF_NUMBER, TYPEOF_OBJECT, TYPEOF_STRING, TYPEOF_SYMBOL, TYPEOF_UNDEFINED};
+use tsundere_core::interp::{TYPEOF_BIGINT, TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPEOF_NUMBER, TYPEOF_OBJECT, TYPEOF_STRING, TYPEOF_SYMBOL, TYPEOF_UNDEFINED};
 use tsundere_core::object::{JIT_DONE, JIT_THROW};
 use tsundere_core::opcode::{self, Op};
 use tsundere_core::value::{DEFAULT_NAN, HEAP_FIRST, HEAP_SPAN, INT_BASE, PTR_MASK};
@@ -1150,9 +1150,13 @@ impl<'a> Gen<'a> {
                 let x = self.b.ins().bor_imm_s(v, 1);
                 self.b.ins().icmp_imm_u(IntCC::Equal, x, Value::TRUE.bits() as i64)
             }
-            TYPEOF_STRING | TYPEOF_SYMBOL => {
+            TYPEOF_STRING | TYPEOF_SYMBOL | TYPEOF_BIGINT => {
                 let tag = self.b.ins().ushr_imm_u(v, 48);
-                let want = if t == TYPEOF_STRING { layout::STRING_TAG } else { layout::SYMBOL_TAG };
+                let want = match t {
+                    TYPEOF_STRING => layout::STRING_TAG,
+                    TYPEOF_SYMBOL => layout::SYMBOL_TAG,
+                    _ => layout::BIGINT_TAG,
+                };
                 self.b.ins().icmp_imm_u(IntCC::Equal, tag, want as i64)
             }
             TYPEOF_OBJECT | TYPEOF_FUNCTION => {
@@ -1193,8 +1197,8 @@ impl<'a> Gen<'a> {
         let ka = self.reps[a];
         if k {
             let kv = self.p.k[b];
-            // A constant that is no number and no string is equal to the same bits only.
-            if kv.to_f64().is_none() && !kv.is_string() {
+            // A constant that is no number, no string and no BigInt is equal to the same bits only.
+            if kv.to_f64().is_none() && !kv.is_string() && !kv.is_bigint() {
                 if num(ka) {
                     return self.b.ins().iconst(I8, 0);
                 }
@@ -3264,20 +3268,29 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(okb);
         let m = self.b.ins().ineg(n);
         let v = self.box_int(m);
-        self.b.ins().jump(join, &[v.into()]);
+        // A result that may be a BigInt (`-x` of one) is the frame's: so is a number here.
+        let loaded = self.expect(i).0.rep[i.a()] == Rep::Loaded;
+        let fast = self.b.create_block();
+        let fres = self.b.append_block_param(fast, I64);
+        self.b.ins().jump(fast, &[v.into()]);
         self.b.switch_to_block(dbl);
         let f = self.number_or(x, slow);
         let f = self.b.ins().fneg(f);
         let v = self.b.ins().bitcast(I64, MemFlagsData::new(), f);
-        self.b.ins().jump(join, &[v.into()]);
+        self.b.ins().jump(fast, &[v.into()]);
         let before = self.reps.clone();
         self.b.switch_to_block(slow);
         self.step_vm(i);
         let r = self.load_slot(i.a());
         self.b.ins().jump(join, &[r.into()]);
         self.reps = before;
+        self.b.switch_to_block(fast);
+        if loaded {
+            self.set_frame(i.a(), fres);
+        }
+        self.b.ins().jump(join, &[fres.into()]);
         self.b.switch_to_block(join);
-        self.set(i.a(), Rep::Boxed, res);
+        self.set(i.a(), if loaded { Rep::Loaded } else { Rep::Boxed }, res);
     }
 
     /// `JLt` ... `JNGeK` on any values: two int32s or two numbers inline (`lt`, `le`), anything

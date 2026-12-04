@@ -9,26 +9,48 @@
 //! **One context is current.** The realm's state is a static (`realm::STATE`) the interpreter
 //! and the builtins read with no indirection, with three pointers of the runtime beside it
 //! (`Runtime::object_proto`, `function_shape`, `array_shape`). Making another context current
-//! exchanges those with the copy the VM keeps (`Vm::switch`): some forty words, paid when the
-//! host names another context than the last one, never by JS. So:
+//! exchanges those with the copy the VM keeps (`Vm::switch`): some forty words, paid where a run
+//! enters another context than the last one (below), never by a call from JS to JS. What the host
+//! asks for in a context (an object, a function, source evaluated) is made with that context's
+//! prototypes: `Vm::enter_in`, which every door of both APIs goes through.
 //!
-//! - what the host asks for in a context (an object, a function, source evaluated) is made with
-//!   that context's prototypes: `Vm::enter_in`, which every door of the C API goes through;
-//! - JS that calls a function of another context does **not** change the current context: the
-//!   function's own literals are its context's (their shapes were fixed when its module was
-//!   loaded), what the builtins make while it runs is the caller's. A known difference from
-//!   JS, where a function carries its realm; the host this is for does not call across contexts
-//!   but for a late callback of a context it is tearing down.
+//! **Calls.** A function belongs to the context its module was loaded in (the word in front of its
+//! constants, `vm::context_of_k`), and:
+//!
+//! - it reads that context's globals, whoever calls it and whichever context is current: its
+//!   module's slots (the realm's bindings, its top-level declarations) are its own, and so is the
+//!   global object a bare name the compiler found no binding for is looked up on (`GetGlobal`),
+//!   its `typeof` too; its literals' shapes were fixed when its module was loaded;
+//! - it **runs** in that context, current while it runs and the one before put back after it,
+//!   returned or thrown, where a run is entered from outside JS: the host calls or constructs it,
+//!   or one of the host's operations runs it as a getter, a setter or a conversion (`host_call`,
+//!   `Vm::run_from_host`); a generator or an async function resumes
+//!   (`interp::generator::resume`); a job runs, in the context of the code that queued it
+//!   (`Vm::run_job`);
+//! - a call from JS keeps the caller's context current, directly or through a builtin (a callback
+//!   of `map`, a reaction a job calls): what the builtins make while the function runs (an array,
+//!   a closure, an error the VM raises) is the caller's. The difference from JS that is left,
+//!   where a function always carries its realm: the test on every call costs about five
+//!   instructions of an interpreted call (2% of `fib`) and four of a compiled one (ARCHITECTURE.md,
+//!   "Contexts"), and the host this is for calls across contexts at its entries only.
+//!
+//! What a context's state answers is the current context's (the builtins' iterators and
+//! `hasInstance` the fast paths compare with, the prototypes `is_prototype` knows): for a value of
+//! another context a fast path takes the general one. What must hold in every context does not
+//! ask the state: an error is one in every context (`error::is_error_object`).
 //!
 //! **Freeing a context** (`Vm::free_context`) drops what the VM holds of it by count: its global
 //! bindings, its global object, the values of its modules' top-level declarations. With them
 //! goes everything of the program that is not held from elsewhere or by a cycle. What the VM
 //! references without a count stays until the VM is dropped: the context's prototypes (objects
-//! point at them through their shapes) and its modules' code (closures point into it). A
-//! closure of a freed context that is still called reads its top-level names as undefined. The
-//! prototypes and the code go at a collection that finds nothing of the context left: no object
-//! whose shape leads to one of its prototypes, no closure of its modules (`gc.rs`, "Contexts").
-//! Its shapes stay (shapes are never freed).
+//! point at them through their shapes) and its modules' code (closures point into it). A freed
+//! context is never made current again: a function of it called from JS runs in the caller's
+//! context, its top-level names undefined and no global object (a bare name is not defined); the
+//! host's call of it is refused by both APIs (a late call, `host::function_context` and
+//! `Vm::context_live` tell it); its jobs are dropped. The prototypes and the code go at a
+//! collection that finds nothing of the context left: no object whose shape leads to one of its
+//! prototypes, no closure of its modules (`gc.rs`, "Contexts"). Its shapes stay (shapes are never
+//! freed).
 
 use crate::native::Realm;
 use crate::object::Obj;
@@ -71,6 +93,16 @@ impl Vm {
     /// The current context (the first is 0).
     pub fn current_context(&self) -> u32 {
         self.current
+    }
+
+    /// Whether the host has not freed `context` (a context of this VM).
+    pub fn context_live(&self, context: u32) -> bool {
+        self.contexts[context as usize].live
+    }
+
+    /// The global object of `context` (borrowed): undefined once the host has freed it.
+    pub(crate) fn global_of(&self, context: u32) -> crate::value::Value {
+        if context == self.current { realm::global_this() } else { self.contexts[context as usize].state.global_this() }
     }
 
     /// Makes `context` the current one.

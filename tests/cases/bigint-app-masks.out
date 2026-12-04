@@ -1,0 +1,29 @@
+Art 771 false
+Walks 1664 false
+Active 2076 false
+Edge 13835058055282163712 false
+M 13835058055282167711 c000000000000f9f 0xc000000000000f9f
++ Art true
++ Walks true
++ Active true
++ Edge true
+M 0
+a off
+b off
+c off
+d off
+e off
+f off
+g off
+h off
+i off
+j off
+k off
+l off
+m off
+M 4681 true
+art and coffee 0x0000000000000081 129 ah true bigint
+the theater 0x0000000000000100 256 i true bigint
+nothing undefined 0  true bigint
+edge of cinema 0x8000000000001000 9223372036854779904 m true bigint
+18446744073709551615 1 0 0

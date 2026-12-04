@@ -13,6 +13,7 @@
 #![feature(negative_impls)]
 #![allow(incomplete_features)]
 
+mod bigint;
 pub mod build;
 pub mod bytecode;
 mod closing;

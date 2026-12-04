@@ -10,7 +10,8 @@
 //! ..= FFF8      double (FFF8 with a zero payload is the default NaN)
 //! FFF8          object pointer (payload != 0)   \
 //! FFF9          string pointer                   } refcounted: one range check
-//! FFFA, FFFB    reserved for heap kinds         /
+//! FFFA          closure cell                     |
+//! FFFB          BigInt pointer (`bigint.rs`)    /
 //! FFFC          undefined / null / false / true (and the reserved `EXCEPTION`)
 //! FFFD          symbol: the payload is its key (`rt.rs`, "Symbols"); not refcounted
 //! FFFF          int32
@@ -44,6 +45,7 @@ const OBJECT_SPAN: u64 = (1 << 48) - 1;
 pub(crate) const TAG_OBJECT: u64 = 0xFFF8 << 48;
 pub(crate) const TAG_STRING: u64 = 0xFFF9 << 48;
 const TAG_CELL: u64 = 0xFFFA << 48;
+pub(crate) const TAG_BIGINT: u64 = 0xFFFB << 48;
 const TAG_SPECIAL: u64 = 0xFFFC << 48;
 pub(crate) const TAG_SYMBOL: u64 = 0xFFFD << 48;
 pub const INT_BASE: u64 = 0xFFFF << 48;
@@ -147,6 +149,13 @@ impl Value {
         Value(TAG_STRING | p as u64)
     }
 
+    /// A BigInt cell (`bigint.rs`): refcounted and immutable, as a string is.
+    #[inline(always)]
+    pub(crate) fn bigint(p: *const Header) -> Value {
+        debug_assert!(!p.is_null() && (p as u64) <= PTR_MASK);
+        Value(TAG_BIGINT | p as u64)
+    }
+
     /// A closure cell (`object::Cell`): refcounted, but neither an object nor a string, so no
     /// property path or conversion reads it as one. Only the cell opcodes and closure creation
     /// handle a cell; anything else that meets one reports an internal error (`error::cell_leak`).
@@ -200,7 +209,7 @@ impl Value {
         }
     }
 
-    /// Refcounted (object, string, cell, the reserved heap kind).
+    /// Refcounted (object, string, cell, BigInt).
     #[inline(always)]
     pub fn is_heap(self) -> bool {
         self.0.wrapping_sub(HEAP_FIRST) < HEAP_SPAN
@@ -214,6 +223,11 @@ impl Value {
     #[inline(always)]
     pub fn is_string(self) -> bool {
         self.0 >> 48 == TAG_STRING >> 48
+    }
+
+    #[inline(always)]
+    pub fn is_bigint(self) -> bool {
+        self.0 >> 48 == TAG_BIGINT >> 48
     }
 
     /// The symbol whose property key is `key` (`rt::new_symbol`).
@@ -255,7 +269,13 @@ impl Value {
 ///
 /// A heap `v` points to a live cell.
 pub(crate) unsafe fn debug_text(v: Value) -> String {
-    if v.is_string() { format!("{:?}", unsafe { crate::string::to_utf8_lossy(v.ptr()) }) } else { format!("{v:?}") }
+    if v.is_string() {
+        format!("{:?}", unsafe { crate::string::to_utf8_lossy(v.ptr()) })
+    } else if v.is_bigint() {
+        format!("{}n", String::from_utf8_lossy(&unsafe { crate::bigint::text(v, 10) }))
+    } else {
+        format!("{v:?}")
+    }
 }
 
 /// Numbers and primitives by value, a heap value by its tag and address: it never reads the cell.
@@ -279,6 +299,8 @@ impl core::fmt::Debug for Value {
             write!(f, "<symbol {}>", self.0 as u32 & 0x7fff_ffff)
         } else if self.is_string() {
             write!(f, "<string {:#x}>", self.0 & PTR_MASK)
+        } else if self.is_bigint() {
+            write!(f, "<bigint {:#x}>", self.0 & PTR_MASK)
         } else {
             write!(f, "<heap {:#x}>", self.0)
         }

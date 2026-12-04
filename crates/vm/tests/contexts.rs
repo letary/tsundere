@@ -1,0 +1,341 @@
+//! Calls across contexts: a function reads the globals of the context it was made in, whoever
+//! calls it and whichever context is current (a host's late callback of a project it swapped
+//! out, a function one program hands another). Each test holds the one engine a process may
+//! have; with the core's `stats` feature each also checks that dropping the engine left no cell
+//! live.
+
+use std::sync::Mutex;
+use tsundere_vm::{Context, Engine, Value};
+
+/// One engine at a time in the process: the tests take turns.
+static ONE: Mutex<()> = Mutex::new(());
+
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// In a `stats` build: nothing the engine made is left once it is dropped.
+fn balanced() {
+    let (allocated, freed) = tsundere_core::rt::cell_counts();
+    assert_eq!(allocated, freed, "cells left live after the engine was dropped");
+}
+
+/// The global `name` of `ctx` as text.
+fn text<'e>(ctx: &Context<'e>, name: &str) -> String {
+    ctx.global().get(ctx, name).unwrap().to_string(ctx).unwrap()
+}
+
+/// The runtime's test (lecodes-next runtime/rust/tests/worlds.rs), as it is there.
+#[test]
+fn a_late_callback_reads_the_globals_of_its_own_world() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let (old, new) = (engine.context(), engine.context());
+        old.eval("globalThis.world = 'old'; globalThis.late = () => world; globalThis.lateThis = () => globalThis.world;", "old.js").unwrap();
+        new.eval("globalThis.world = 'new';", "new.js").unwrap();
+        for name in ["late", "lateThis"] {
+            let f = old.global().get(&old, name).unwrap();
+            assert_eq!(f.call(&old, &Value::undefined(), &[]).unwrap().to_string(&old).unwrap(), "old");
+            assert_eq!(f.call(&new, &Value::undefined(), &[]).unwrap().to_string(&new).unwrap(), "old", "{name}, called in the other world's context");
+        }
+    }
+    drop(engine);
+    balanced();
+}
+
+/// Every kind of function of one context, called from the host in another and from the other's
+/// JS: each reads its own globals (`world`, and `typeof` of a name only the caller's has).
+#[test]
+fn every_kind_of_function_reads_its_own_globals() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let (old, new) = (engine.context(), engine.context());
+        old.eval(
+            "globalThis.world = 'old';
+             const read = () => world + ' ' + typeof onlyNew;
+             globalThis.arrow = () => read();
+             globalThis.plain = function () { return read(); };
+             globalThis.obj = { method() { return read(); }, get getter() { return read(); } };
+             function outer() { const inner = () => read(); return inner; }
+             globalThis.inner = outer();
+             globalThis.bound = function (x) { return read() + x; }.bind(null, '');
+             globalThis.Made = class { constructor() { this.seen = read(); } };
+             globalThis.gen = (function* () { yield read(); yield read(); })();
+             globalThis.later = async () => { await null; return read(); };
+             globalThis.cb = (x) => x + read();
+             globalThis.handler = (v) => { globalThis.reacted = v + read(); };",
+            "old.js",
+        )
+        .unwrap();
+        new.eval("globalThis.world = 'new'; globalThis.onlyNew = 1;", "new.js").unwrap();
+        let og = old.global();
+        let ng = new.global();
+        let own = "old undefined";
+        // From the host, in the new context.
+        for name in ["arrow", "plain", "inner", "bound"] {
+            let f = og.get(&old, name).unwrap();
+            assert_eq!(f.call(&new, &Value::undefined(), &[]).unwrap().to_string(&new).unwrap(), own, "{name}");
+        }
+        let obj = og.get(&old, "obj").unwrap();
+        let method = obj.get(&new, "method").unwrap();
+        assert_eq!(method.call(&new, &obj, &[]).unwrap().to_string(&new).unwrap(), own, "a method");
+        assert_eq!(obj.get(&new, "getter").unwrap().to_string(&new).unwrap(), own, "a getter the host reads");
+        let made = og.get(&old, "Made").unwrap().construct(&new, &[]).unwrap();
+        assert_eq!(made.get(&new, "seen").unwrap().to_string(&new).unwrap(), own, "a class constructor");
+        let generator = og.get(&old, "gen").unwrap();
+        let next = generator.get(&new, "next").unwrap();
+        let step = next.call(&new, &generator, &[]).unwrap();
+        assert_eq!(step.get(&new, "value").unwrap().to_string(&new).unwrap(), own, "a generator resumed by the host");
+        // From the new context's JS: the values handed over.
+        for name in ["arrow", "plain", "inner", "bound", "obj", "Made", "gen", "later", "cb", "handler"] {
+            ng.set(&new, name, og.get(&old, name).unwrap()).unwrap();
+        }
+        new.eval(
+            "globalThis.r = [arrow(), plain(), inner(), bound(), obj.method(), obj.getter, new Made().seen, gen.next().value,
+                             [''].map(cb)[0], String([1].map(function () { return cb(''); }))].join('|');
+             later().then((v) => { globalThis.asyncSeen = v; });
+             Promise.resolve('').then(handler);",
+            "new.js",
+        )
+        .unwrap();
+        new.run_jobs().unwrap();
+        assert_eq!(text(&new, "r"), vec![own; 10].join("|"));
+        assert_eq!(text(&new, "asyncSeen"), own, "an async function resumed by a job");
+        assert_eq!(text(&old, "reacted"), own, "a promise reaction");
+        drop((og, ng, obj, method, made, generator, next, step));
+    }
+    drop(engine);
+    balanced();
+}
+
+/// The programs of these tests: in each context `Array.prototype.mark` names the context, so what
+/// `[].mark` reads says whose builtins an array was made with, which is the context that was
+/// current where it was made.
+const OLD: &str = "Array.prototype.mark = 'old';
+     globalThis.make = () => [].mark;
+     globalThis.fail = () => null.x;
+     globalThis.Made = class { constructor() { this.m = [].mark; } };
+     globalThis.obj = { get g() { return [].mark; }, set s(v) { globalThis.setIn = [].mark + v; }, toString() { return [].mark; } };
+     globalThis.bound = (() => [].mark).bind(null);
+     globalThis.gen = (function* () { yield [].mark; yield [].mark; })();
+     globalThis.pass = (f) => f();";
+
+/// What the host calls runs in the context of the function it calls: a call, a `new`, a getter or
+/// a setter one of its operations runs, a conversion's `toString`, a bound function; whichever
+/// context the host names. The context before it is current again after it, whether it returned
+/// or threw, at the host's level and inside a native function the JS below waits for.
+#[test]
+fn the_host_runs_a_function_in_its_own_context() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let (old, new) = (engine.context(), engine.context());
+        old.eval(OLD, "old.js").unwrap();
+        new.eval("Array.prototype.mark = 'new';", "new.js").unwrap();
+        let og = old.global();
+        let get = |name: &str| og.get(&old, name).unwrap();
+        let s = |v: Value| v.to_string(&new).unwrap();
+        assert_eq!(s(get("make").call(&new, &Value::undefined(), &[]).unwrap()), "old", "a call");
+        assert_eq!(s(get("bound").call(&new, &Value::undefined(), &[]).unwrap()), "old", "a bound function");
+        assert_eq!(s(get("Made").construct(&new, &[]).unwrap().get(&new, "m").unwrap()), "old", "a class");
+        let obj = get("obj");
+        assert_eq!(s(obj.get(&new, "g").unwrap()), "old", "a getter");
+        obj.set(&new, "s", 1).unwrap();
+        assert_eq!(text(&old, "setIn"), "old1", "a setter");
+        assert_eq!(obj.to_string(&new).unwrap(), "old", "a conversion");
+        // A native function of the new context, called from its JS: the host's calls in it run the
+        // old functions in their context, and the JS after them has its own again.
+        let made = og.get(&old, "make").unwrap();
+        let failing = og.get(&old, "fail").unwrap();
+        let (keep, keep_fail) = (new.persist(&made), new.persist(&failing));
+        let probe = new.function("probe", 0, move |ctx, _, _| {
+            let a = keep.with(ctx, |f| f.call(ctx, &Value::undefined(), &[]))?;
+            let e = keep_fail.with(ctx, |f| f.call(ctx, &Value::undefined(), &[])).unwrap_err();
+            Ok(ctx.string(&format!("{} {}", a.to_string(ctx)?, e.message())).unwrap())
+        });
+        new.global().set(&new, "probe", probe).unwrap();
+        new.eval("globalThis.r = probe() + ' | ' + [].mark;", "new.js").unwrap();
+        assert_eq!(text(&new, "r"), "old Cannot read properties of null (reading 'x') | new");
+        // The error a function threw is its context's: an instance of the old `TypeError`.
+        let e = failing.call(&new, &Value::undefined(), &[]).unwrap_err();
+        let ctor = e.value().get(&new, "constructor").unwrap();
+        assert!(ctor.strict_equals(&og.get(&old, "TypeError").unwrap()));
+        assert!(!ctor.strict_equals(&new.global().get(&new, "TypeError").unwrap()));
+        drop((og, obj, made, failing, e, ctor));
+    }
+    drop(engine);
+    balanced();
+}
+
+/// What remains of the difference from JS: a call from JS keeps the caller's context current, so
+/// a function of another context called from JS (directly or through a builtin) makes what it
+/// makes with the caller's builtins. It still reads its own globals (the tests above). A generator
+/// or an async function resumes in its own context, whoever resumes it.
+#[test]
+fn a_call_from_js_keeps_the_callers_context() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let (old, new) = (engine.context(), engine.context());
+        old.eval(OLD, "old.js").unwrap();
+        new.eval("Array.prototype.mark = 'new';", "new.js").unwrap();
+        for name in ["make", "bound", "gen", "pass"] {
+            new.global().set(&new, name, old.global().get(&old, name).unwrap()).unwrap();
+        }
+        new.eval("globalThis.r = [make(), bound(), [0].map(make)[0], pass(() => [].mark), gen.next().value, [].mark].join(' ');", "new.js").unwrap();
+        assert_eq!(text(&new, "r"), "new new new new old new");
+    }
+    drop(engine);
+    balanced();
+}
+
+/// A job (a promise's reaction) runs in the context of the code that queued it, whichever context
+/// runs the jobs; a job of a context the host has freed since is dropped, nothing of it runs.
+#[test]
+fn a_job_runs_in_the_context_that_queued_it() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let (old, new) = (engine.context(), engine.context());
+        old.eval("Array.prototype.mark = 'old'; globalThis.record = (v) => { globalThis.seen = (globalThis.seen || '') + v + [].mark + ' '; };", "old.js").unwrap();
+        new.eval("Array.prototype.mark = 'new';", "new.js").unwrap();
+        let record = old.global().get(&old, "record").unwrap();
+        new.global().set(&new, "record", &record).unwrap();
+        old.eval("Promise.resolve('a').then(record);", "old.js").unwrap();
+        new.eval("Promise.resolve('b').then(record);", "new.js").unwrap();
+        new.run_jobs().unwrap();
+        assert_eq!(text(&old, "seen"), "aold bnew ");
+        // Queued by the old context, which the host then frees: dropped.
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = hits.clone();
+        let hit = old.function("hit", 0, move |_, _, _| {
+            count.set(count.get() + 1);
+            Ok(Value::undefined())
+        });
+        old.global().set(&old, "hit", hit).unwrap();
+        old.eval("const h = hit; Promise.resolve().then(() => h()); (async () => { await null; h(); })();", "old.js").unwrap();
+        new.eval("Promise.resolve().then(record);", "new.js").unwrap();
+        drop(old);
+        new.run_jobs().unwrap();
+        assert_eq!(hits.get(), 0, "the freed context's jobs ran");
+        assert!(record.context_id().is_some());
+        drop(record);
+    }
+    drop(engine);
+    balanced();
+}
+
+/// A late call: which context a function was made in, whether the host has freed it, and the
+/// refusal of a call of a function of a freed context (no JS runs), which the host tells from what
+/// JS throws.
+#[test]
+fn a_late_call_is_told_and_not_run() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let active = engine.context();
+        let old = engine.context();
+        old.eval(OLD, "old.js").unwrap();
+        old.eval("globalThis.calls = 0; globalThis.counted = () => { globalThis.calls += 1; }; globalThis.max = Math.max;", "old.js").unwrap();
+        let og = old.global();
+        let counted = og.get(&old, "counted").unwrap();
+        let made = og.get(&old, "Made").unwrap();
+        let fail = og.get(&old, "fail").unwrap();
+        assert_eq!(counted.context_id(), Some(old.id()));
+        assert_eq!(og.get(&old, "bound").unwrap().context_id(), Some(old.id()), "a bound function: its target's");
+        assert_eq!(made.context_id(), Some(old.id()), "a class");
+        assert_eq!(og.get(&old, "max").unwrap().context_id(), None, "a builtin");
+        assert_eq!(active.function("f", 0, |_, _, _| Ok(Value::undefined())).context_id(), None, "a native function");
+        assert_eq!(Value::from(1).context_id(), None);
+        assert!(active.is_live(old.id()) && active.is_live(active.id()));
+        // What JS throws is no refusal.
+        assert!(!fail.call(&active, &Value::undefined(), &[]).unwrap_err().context_freed());
+        counted.call(&active, &Value::undefined(), &[]).unwrap();
+        let id = old.id();
+        drop(old);
+        assert!(!active.is_live(id));
+        let e = counted.call(&active, &Value::undefined(), &[]).unwrap_err();
+        assert!(e.context_freed());
+        assert_eq!(e.message(), "the function's context has been freed: the call was not run");
+        assert!(e.value().is_error());
+        assert!(made.construct(&active, &[]).unwrap_err().context_freed());
+        assert_eq!(og.get(&active, "calls").unwrap().as_number(), Some(1.0), "the late call ran");
+        drop((og, counted, made, fail, e));
+    }
+    drop(engine);
+    balanced();
+}
+
+/// Entries nest: a native function of one context, called from another's JS, calls JS of both;
+/// what it throws unwinds the JS below to a context that is its own again; a recursion through
+/// host calls across contexts ends at the native stack's budget with JS's RangeError.
+#[test]
+fn nested_entries_put_the_context_back() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let (a, b) = (engine.context(), engine.context());
+        a.eval("Array.prototype.mark = 'a'; globalThis.inA = () => [].mark; globalThis.throwA = () => { throw new Error('from a'); };", "a.js").unwrap();
+        b.eval("Array.prototype.mark = 'b'; globalThis.inB = () => [].mark;", "b.js").unwrap();
+        let (in_a, throw_a) = (a.persist(&a.global().get(&a, "inA").unwrap()), a.persist(&a.global().get(&a, "throwA").unwrap()));
+        let in_b = b.persist(&b.global().get(&b, "inB").unwrap());
+        let both = a.function("both", 0, move |ctx, _, _| {
+            let x = in_a.with(ctx, |f| f.call(ctx, &Value::undefined(), &[]))?.to_string(ctx)?;
+            let y = in_b.with(ctx, |f| f.call(ctx, &Value::undefined(), &[]))?.to_string(ctx)?;
+            ctx.string(&format!("{x}{y}")).map_err(Value::from)
+        });
+        let raise = a.function("raise", 0, move |ctx, _, _| throw_a.with(ctx, |f| f.call(ctx, &Value::undefined(), &[])).map_err(Value::from));
+        b.global().set(&b, "both", both).unwrap();
+        b.global().set(&b, "raise", raise).unwrap();
+        b.eval(
+            "globalThis.r = both() + [].mark;
+             try { raise(); } catch (e) { globalThis.r += ' ' + e.message + ' ' + [].mark; }",
+            "b.js",
+        )
+        .unwrap();
+        assert_eq!(text(&b, "r"), "abb from a b");
+        // B's function calls A's native, which calls B's function again through the host, ...
+        let again: std::rc::Rc<std::cell::RefCell<Option<tsundere_vm::Persistent>>> = Default::default();
+        let next = again.clone();
+        let deeper = a.function("deeper", 1, move |ctx, _, args| {
+            let n = args.first().and_then(Value::as_number).unwrap_or(0.0);
+            let f = next.borrow().as_ref().map(|p| p.get(ctx)).unwrap();
+            f.call(ctx, &Value::undefined(), &[(n + 1.0).into()]).map_err(Value::from)
+        });
+        b.global().set(&b, "deeper", deeper).unwrap();
+        b.eval("globalThis.down = (n) => deeper(n);", "b.js").unwrap();
+        *again.borrow_mut() = Some(b.persist(&b.global().get(&b, "down").unwrap()));
+        b.eval("try { down(0); } catch (e) { globalThis.deep = e.name + ' ' + [].mark; }", "b.js").unwrap();
+        assert_eq!(text(&b, "deep"), "RangeError b");
+        again.borrow_mut().take();
+    }
+    drop(engine);
+    balanced();
+}
+
+/// A function of a context the host has freed reads no globals: a bare name is not defined, and
+/// its `typeof` is "undefined". It never reaches the globals of the context that calls it.
+#[test]
+fn a_function_of_a_freed_context_reads_no_globals() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let new = engine.context();
+        let old = engine.context();
+        old.eval("globalThis.world = 'old'; globalThis.late = () => world; globalThis.kind = () => typeof world;", "old.js").unwrap();
+        new.eval("globalThis.world = 'new';", "new.js").unwrap();
+        let late = old.global().get(&old, "late").unwrap();
+        let kind = old.global().get(&old, "kind").unwrap();
+        drop(old);
+        new.global().set(&new, "late", &late).unwrap();
+        new.global().set(&new, "kind", &kind).unwrap();
+        new.eval("try { late(); globalThis.r = 'read'; } catch (e) { globalThis.r = e.name + ': ' + e.message; } globalThis.k = kind();", "new.js").unwrap();
+        assert_eq!(text(&new, "r"), "ReferenceError: world is not defined");
+        assert_eq!(text(&new, "k"), "undefined");
+        drop((late, kind));
+    }
+    drop(engine);
+    balanced();
+}

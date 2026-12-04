@@ -259,8 +259,9 @@ unsafe fn get_num(s: &mut St, i: u32, ix: Value, int: bool) -> Ctl {
     }
 }
 
-/// The generic element read, then ToNumber (and ToInt32 for `int`): a number value as the gate
-/// gives it, or `EXCEPTION`.
+/// The generic element read, then the gate's conversion: ToNumber (`+x`) for `f64`, `x | 0` for
+/// `int` (ToNumeric, where a BigInt is the TypeError of mixing it with the 0, then ToInt32): a
+/// number value as the gate gives it, or `EXCEPTION`.
 #[inline(never)]
 unsafe fn get_num_slow(vm: *mut crate::vm::Vm, base: *mut Value, x: Value, ix: Value, int: bool) -> Value {
     unsafe {
@@ -268,16 +269,17 @@ unsafe fn get_num_slow(vm: *mut crate::vm::Vm, base: *mut Value, x: Value, ix: V
         if v == Value::EXCEPTION {
             return v;
         }
-        let f = match v.to_f64() {
-            Some(f) => Ok(f),
-            None => crate::string::convert::to_number(crate::js::Js::frame(vm, base), v),
+        let r = match v.to_f64() {
+            Some(f) if int => Value::int(crate::number::to_int32(f)),
+            Some(f) => Value::number(f),
+            None if int => super::coerce::int32_slow(vm, base, v),
+            None => match crate::string::convert::to_number(crate::js::Js::frame(vm, base), v) {
+                Ok(f) => Value::number(f),
+                Err(_) => Value::EXCEPTION,
+            },
         };
         crate::object::decref_if_heap(v);
-        match f {
-            Ok(f) if int => Value::int(crate::number::to_int32(f)),
-            Ok(f) => Value::number(f),
-            Err(_) => Value::EXCEPTION,
-        }
+        r
     }
 }
 

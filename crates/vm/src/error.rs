@@ -121,12 +121,35 @@ pub struct Exception<'e> {
     value: Value<'e>,
     text: String,
     message: String,
-    stack: Option<String>,
+    stack: Stack,
+}
+
+/// An exception's stack, or that it is the refusal of a late call (`context_freed`): one field,
+/// the size of an `Option<String>` (the variants without a string live in its niche), so that
+/// the `Result`s every operation returns stay as large as they were.
+#[derive(Clone)]
+enum Stack {
+    Lines(String),
+    None,
+    Freed,
 }
 
 impl<'e> Exception<'e> {
     pub(crate) fn new(value: Value<'e>, text: String, message: String, stack: Option<String>) -> Exception<'e> {
-        Exception { value, text, message, stack }
+        Exception { value, text, message, stack: stack.map_or(Stack::None, Stack::Lines) }
+    }
+
+    /// The refusal of a call of a function of a freed context: `value` is the error made for it.
+    pub(crate) fn freed(value: Value<'e>, text: String, message: String) -> Exception<'e> {
+        Exception { value, text, message, stack: Stack::Freed }
+    }
+
+    /// Whether this is no exception of JS but the refusal of a late call: the host called or
+    /// constructed ([`Value::call`], [`Value::construct`]) a JS function of a context it had
+    /// freed ([`Context::is_live`]), and the function did not run. Its value is an `Error` whose
+    /// message says so. What a host's queue of callbacks drops quietly after a project swap.
+    pub fn context_freed(&self) -> bool {
+        matches!(self.stack, Stack::Freed)
     }
 
     /// The thrown value.
@@ -150,7 +173,10 @@ impl<'e> Exception<'e> {
     /// bytecode file without debug information shows its place, `#function+instruction`).
     /// `None` for a value that is not an error, or an error with no stack.
     pub fn stack(&self) -> Option<&str> {
-        self.stack.as_deref()
+        match &self.stack {
+            Stack::Lines(s) => Some(s),
+            Stack::None | Stack::Freed => None,
+        }
     }
 }
 
@@ -158,16 +184,18 @@ impl fmt::Display for Exception<'_> {
     /// The thrown value's ToString (`Error: no`, `7`); `{:#}` adds the stack on the lines after.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.text)?;
-        match &self.stack {
+        match self.stack() {
             Some(stack) if f.alternate() => write!(f, "\n{stack}"),
             _ => Ok(()),
         }
     }
 }
 
+const _: () = assert!(size_of::<Stack>() == size_of::<Option<String>>());
+
 impl fmt::Debug for Exception<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Exception").field("text", &self.text).field("message", &self.message).field("stack", &self.stack).finish()
+        f.debug_struct("Exception").field("text", &self.text).field("message", &self.message).field("stack", &self.stack()).finish()
     }
 }
 

@@ -41,6 +41,9 @@ pub(crate) const KIND_ACCESSOR: u8 = 8;
 /// A proxy (`proxy.rs`): an object whose property operations are its handler's traps.
 pub(crate) const KIND_PROXY: u8 = 9;
 
+/// A BigInt (`bigint.rs`); a value tags it as a BigInt, never as an object. Holds no reference.
+pub(crate) const KIND_BIGINT: u8 = 13;
+
 /// A function of any kind: what `typeof` calls "function", what a call accepts. A proxy of a
 /// function is not one of these: it is called through `calls::call_other` (`is_callable`).
 #[inline(always)]
@@ -825,6 +828,7 @@ unsafe fn free_one(h: *mut Header) {
                 rt::free(h as *mut u8, size_of::<Accessor>());
             }
             KIND_STRING => crate::string::free(h),
+            KIND_BIGINT => crate::bigint::free(h),
             _ => core::hint::unreachable_unchecked(),
         }
     }

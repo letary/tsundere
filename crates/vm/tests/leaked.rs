@@ -56,6 +56,11 @@ fn a_native_function_makes_runs_and_drops_contexts() {
                 let old = world.borrow_mut().replace(project);
                 drop(old);
                 assert!(!old_freed.get());
+                // (f) Dropped, it is no longer live, though its JS still runs below: the host's
+                // call of one of its functions is a late call, not run.
+                assert!(!ctx.is_live(ctx.id()));
+                let go = ctx.global().get(ctx, "go")?;
+                assert!(go.call(ctx, &Value::undefined(), &[]).unwrap_err().context_freed());
                 ctx.eval("globalThis.after = 'still here';", "after.js").map_err(|e| e.into_value(ctx))?;
                 Ok(Value::undefined())
             })

@@ -241,8 +241,8 @@ impl Compiler {
         match unparen(e) {
             Expr::Ident(id) => self.var_ty(id.sym.as_str()).into(),
             Expr::Bin(b) => self.bin_type(b, self.ety(&b.left), self.ety(&b.right)),
+            // `~x` of a dynamic `x` is no int32 even in a converting tree: `~1n` is -2n.
             Expr::Unary(u) => match (u.op, self.ety(&u.arg)) {
-                (UnaryOp::Tilde, ETy::Dyn) if self.conv_view => ETy::I32,
                 (_, ETy::Dyn) => ETy::Dyn,
                 (UnaryOp::Minus, ETy::Lit(n)) => ETy::Lit(-n),
                 (UnaryOp::Minus, _) => ETy::F64,
@@ -277,7 +277,8 @@ impl Compiler {
     pub(super) fn bin_type(&self, b: &BinExpr, lt: ETy, rt: ETy) -> ETy {
         use BinaryOp::*;
         // In a converting tree a bitwise operator converts a dynamic operand as it always does
-        // (ToInt32, which is `i32(x)`: no BigInt reaches it), when the other runs no code.
+        // (ToInt32, which is `i32(x)`), when the other runs no code: that one is a number, so a
+        // BigInt is the TypeError of mixing the two either way.
         if self.conv_view
             && matches!(b.op, BitAnd | BitOr | BitXor | LShift | RShift | ZeroFillRShift)
             && ((lt == ETy::Dyn) != (rt == ETy::Dyn))

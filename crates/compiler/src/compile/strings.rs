@@ -41,9 +41,21 @@ fn inert(e: &Expr) -> bool {
         // A regular expression literal is a constructor's call, which can throw.
         Expr::Lit(Lit::Regex(_)) => false,
         Expr::Lit(_) | Expr::Arrow(_) | Expr::Fn(_) => true,
-        Expr::Unary(u) => u.op != UnaryOp::Delete && inert(&u.arg),
-        Expr::Bin(b) => inert(&b.left) && inert(&b.right),
+        // `+1n` and an operator on a BigInt and a number throw (as can `1n / 0n`).
+        Expr::Unary(u) => u.op != UnaryOp::Delete && inert(&u.arg) && !(u.op == UnaryOp::Plus && has_bigint(&u.arg)),
+        Expr::Bin(b) => inert(&b.left) && inert(&b.right) && !has_bigint(&b.left) && !has_bigint(&b.right),
         Expr::Tpl(t) => t.exprs.iter().all(|e| inert(e)),
+        _ => false,
+    }
+}
+
+/// Whether a BigInt literal is among the operands of `e` (an `inert` expression).
+fn has_bigint(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Lit(Lit::BigInt(_)) => true,
+        Expr::Unary(u) => has_bigint(&u.arg),
+        Expr::Bin(b) => has_bigint(&b.left) || has_bigint(&b.right),
+        Expr::Tpl(t) => t.exprs.iter().any(|e| has_bigint(e)),
         _ => false,
     }
 }

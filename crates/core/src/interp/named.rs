@@ -71,8 +71,8 @@ pub(super) unsafe fn get_primitive(js: Js, x: Value, atom: u32) -> Value {
             None => Value::UNDEFINED,
         };
     }
-    // A number, a boolean or a symbol: as for a string, uncached (a primitive has no shape to
-    // guard on).
+    // A number, a boolean, a symbol or a BigInt: as for a string, uncached (a primitive has no
+    // shape to guard on).
     let p = realm::number_or_boolean_prototype(x);
     if p.is_null() { Value::UNDEFINED } else { unsafe { get_named(js, p, atom, x) } }
 }
@@ -221,6 +221,8 @@ pub(super) unsafe fn set_other(js: Js, x: Value, atom: u32, v: Value) -> Value {
                 "string"
             } else if x.is_symbol() {
                 "symbol"
+            } else if x.is_bigint() {
+                "bigint"
             } else if x == Value::TRUE || x == Value::FALSE {
                 "boolean"
             } else {

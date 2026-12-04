@@ -27,17 +27,18 @@ impl Walker<'_> {
                 out.raise = Self::raise(st, handler);
                 st.regs[a] = if st.regs[b] == Kind::F64 { Kind::F64 } else { Kind::Val };
             }
-            AddK | SubK | MulK | DivK | ModK | AddI | SubI | ToNum => {
+            AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric => {
                 self.val(st, b)?;
                 out.raise = Self::raise(st, handler);
                 st.regs[a] = Kind::Val;
             }
-            // ToInt32 of the operands: always an int32.
+            // An int32 when either operand is a number (with the other a number too, else a
+            // TypeError: a BigInt and a number do not mix); two other values may be two BigInts.
             BitAnd | BitOr | BitXor | Shl | Shr => {
                 self.val(st, b)?;
                 self.val(st, c)?;
                 out.raise = Self::raise(st, handler);
-                st.regs[a] = Kind::I32;
+                st.regs[a] = if st.regs[b].is_number() || st.regs[c].is_number() { Kind::I32 } else { Kind::Val };
             }
             UShr | InstanceOf | In | GetElem | DelElem => {
                 self.val(st, b)?;
@@ -60,10 +61,11 @@ impl Walker<'_> {
                 st.regs[a] = Kind::Val;
                 st.regs[a + 1] = Kind::Val;
             }
+            // `~x` of a number is an int32; of anything else perhaps a BigInt.
             BitNot => {
                 self.val(st, b)?;
                 out.raise = Self::raise(st, handler);
-                st.regs[a] = Kind::I32;
+                st.regs[a] = if st.regs[b].is_number() { Kind::I32 } else { Kind::Val };
             }
             JLt | JLe | JNLt | JNLe => {
                 // C = 1: the operands are the source's swapped.

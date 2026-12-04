@@ -43,6 +43,13 @@ pub fn string(u: &[u16]) -> Value {
     string::from_units(u)
 }
 
+/// A BigInt constant whose decimal text this is (owned, as a string constant), `None` past the
+/// engine's size limit (`bigint::MAX_BITS`).
+pub fn bigint(text: &str) -> Option<Value> {
+    let _rt = rt::lock();
+    crate::bigint::parse(string::Units::Narrow(text.as_bytes()))
+}
+
 /// The shape of an object literal with these keys, all stored inline, with room for `cap`
 /// properties inline (the size `NewObj` allocates; `cap` >= the number of keys: a literal that
 /// defines more properties after its first ones keeps them inline too).

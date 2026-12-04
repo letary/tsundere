@@ -41,11 +41,14 @@ unsafe fn key_atom(s: &St, key: u32) -> u32 {
             return key;
         }
         let k = *s.base.add((key & 0xff) as usize);
-        // A converted key is a string, a symbol or a number: no JS runs.
+        // A converted key is a string, a symbol or a number (a BigInt as an object pattern's key
+        // keeps it): no JS runs.
         if k.is_string() {
             string::atom_of(k.ptr())
         } else if k.is_symbol() {
             k.symbol_key()
+        } else if k.is_bigint() {
+            crate::bigint::with_text(k, 10, crate::rt::intern_wtf8)
         } else {
             convert::number_key(k.to_f64().unwrap_or(f64::NAN))
         }

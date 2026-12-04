@@ -300,6 +300,8 @@ pub unsafe extern "C" fn tsun_type(v: tsun_value) -> c_int {
         4
     } else if h.is_symbol() {
         5
+    } else if h.is_bigint() {
+        8
     } else if h.is_callable() {
         7
     } else {
@@ -501,9 +503,23 @@ pub unsafe extern "C" fn tsun_define_getter(ctx: *mut Context, obj: tsun_value, 
 // ---------------------------------------------------------------------------------------------
 // Calls
 
+/// `Err` (the error pending) when `f` is a JS function of a context the host has freed: a late
+/// call, not run (`shared::freed_context_of`).
+unsafe fn not_late(ctx: *mut Context, cx: &mut Cx, f: &Handle) -> Result<(), Throw> {
+    match unsafe { shared::freed_context_of((*ctx).vm, f) } {
+        Some(_) => Err(cx.error(ErrorKind::Error, shared::FREED_CONTEXT)),
+        None => Ok(()),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_call(ctx: *mut Context, f: tsun_value, this: tsun_value, argc: c_int, argv: *const tsun_value) -> tsun_value {
-    unsafe { enter(ctx, |cx| out(cx.call(borrow(&f), borrow(&this), args(argc, argv)))) }
+    unsafe {
+        enter(ctx, |cx| {
+            let f = borrow(&f);
+            out(not_late(ctx, cx, f).and_then(|()| cx.call(f, borrow(&this), args(argc, argv))))
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -511,9 +527,24 @@ pub unsafe extern "C" fn tsun_construct(ctx: *mut Context, ctor: tsun_value, arg
     unsafe {
         enter(ctx, |cx| {
             let f = borrow(&ctor);
-            out(cx.construct(f, args(argc, argv), f))
+            out(not_late(ctx, cx, f).and_then(|()| cx.construct(f, args(argc, argv), f)))
         })
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_function_context(ctx: *mut Context, f: tsun_value) -> *mut Context {
+    unsafe {
+        match host::function_context(borrow(&f)) {
+            Some(id) => handle((*ctx).vm, id),
+            None => core::ptr::null_mut(),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_context_live(ctx: *mut Context) -> c_int {
+    unsafe { shared::context_live((*ctx).vm, (*ctx).id) as c_int }
 }
 
 // ---------------------------------------------------------------------------------------------

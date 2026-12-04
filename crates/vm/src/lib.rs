@@ -110,6 +110,47 @@
 //! # }
 //! ```
 //!
+//! # Contexts
+//!
+//! An engine runs any number of [`Context`]s, each a global object and builtins of its own over
+//! one heap: a host that swaps projects gives each one a context, and values pass between them.
+//!
+//! A JS function belongs to the context its program ran in. It reads that context's globals
+//! whoever calls it, and what the host runs of it runs in that context, whichever context the
+//! host names: a call or a `new` ([`Value::call`], [`Value::construct`]), a getter, a setter or a
+//! `toString` one of the host's operations runs. What it makes then has its context's builtins. A
+//! generator or an async function resumes in its own context, and a job (a promise's reaction)
+//! runs in the context of the code that queued it. A native function is given the context it was
+//! made in.
+//!
+//! What is left of the difference from JS: a call from JS to a function of another context keeps
+//! the caller's context current. The function still reads its own globals, but what is made while
+//! it runs (an array literal, a closure, an error the engine throws) has the caller's builtins,
+//! where JS would make it with the function's realm.
+//!
+//! A context the host drops makes its functions late callbacks: the host's call of one does not
+//! run it (the error's [`context_freed`](Exception::context_freed) says so), its jobs are dropped,
+//! and called from JS one reads no globals. A host's queue of callbacks tells one before it calls
+//! ([`Value::context_id`], [`Context::is_live`]) and drops it quietly:
+//!
+//! ```
+//! use tsundere_vm::{Engine, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new()?;
+//! let shell = engine.context();
+//! let project = engine.context();
+//! project.eval("globalThis.title = 'one'; globalThis.onTick = () => title;", "project.js")?;
+//! let on_tick = project.global().get(&project, "onTick")?;
+//! // Called through any context, it reads its own globals.
+//! assert_eq!(on_tick.call(&shell, &Value::undefined(), &[])?.to_string(&shell)?, "one");
+//! // The project is swapped out: its callback is late.
+//! drop(project);
+//! assert!(on_tick.context_id().is_some_and(|id| !shell.is_live(id)));
+//! assert!(on_tick.call(&shell, &Value::undefined(), &[]).unwrap_err().context_freed());
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Lists, text and names
 //!
 //! What a host reads and makes most has calls of its own that cross into the engine once (or
@@ -356,8 +397,9 @@
 //! the engine and make contexts, run programs in them and drop contexts, its own included: a
 //! launcher that swaps projects from a call of JS. A context dropped while JS runs (the one the
 //! call came from, or any other) is freed when the host's outermost call returns, and until then
-//! it runs on; a function of a freed context still runs, its global object gone. What the leak
-//! gives up is the end: nothing the engine holds is freed at exit, no host value's `Drop` runs.
+//! its JS below runs on; its functions are late callbacks from the drop on ("Contexts"). What the
+//! leak gives up is the end: nothing the engine holds is freed at exit, no host value's `Drop`
+//! runs.
 //!
 //! ```
 //! use std::cell::RefCell;

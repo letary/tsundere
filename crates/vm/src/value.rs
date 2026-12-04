@@ -6,7 +6,7 @@ use tsundere_core::host;
 use tsundere_core::native::{Handle, Throw};
 
 use crate::engine::Inner;
-use crate::{Class, Context, Exception};
+use crate::{Class, Context, ContextId, Exception};
 
 /// A JS value the host owns: a number, a string, an object, a function, ... An owned reference
 /// in the engine's counts: `clone` is one more, dropping it one less, and the value lives while
@@ -116,6 +116,8 @@ pub enum Type {
     String,
     /// A symbol
     Symbol,
+    /// A BigInt (an integer of any size)
+    BigInt,
     /// An object that is not a function (an array, an error, a host object, ...).
     Object,
     /// A function: a JS one, a native one, a bound one, a class.
@@ -193,6 +195,8 @@ impl<'e> Value<'e> {
             Type::String
         } else if h.is_symbol() {
             Type::Symbol
+        } else if h.is_bigint() {
+            Type::BigInt
         } else if h.is_callable() {
             Type::Function
         } else {
@@ -218,6 +222,18 @@ impl<'e> Value<'e> {
     /// Whether the value is a string.
     pub fn is_string(&self) -> bool {
         self.h.is_string()
+    }
+
+    /// Whether the value is a BigInt. The embedding API does no arithmetic on one: its text
+    /// ([`to_string`](Value::to_string), [`Visit::BigInt`]) and its nearest number
+    /// ([`as_bigint_f64`](Value::as_bigint_f64)) are what a host reads.
+    pub fn is_bigint(&self) -> bool {
+        self.h.is_bigint()
+    }
+
+    /// The number nearest to a BigInt's value (what `Number(x)` gives), when the value is one.
+    pub fn as_bigint_f64(&self) -> Option<f64> {
+        self.h.bigint_to_f64()
     }
 
     /// An object of any kind: a plain one, an array, a function, an error, a host object.
@@ -352,11 +368,15 @@ impl<'e> Value<'e> {
     /// value, then `End`. Text and bytes are lent for the call of `visit`, which must not enter
     /// the engine (through a context it captured: that panics).
     ///
+    /// The order is a guarantee: a member's [`Visit::Key`] comes before its value is read, so
+    /// whatever reading the value does (a getter that runs, a getter that throws) happens after
+    /// the visitor was told whose value it is, and the value's events follow the key.
+    ///
     /// A getter (of a member, or a proxy's) runs JS, and what it throws ends the walk
-    /// ([`WalkError::Thrown`]), as does an `Err` of `visit` ([`WalkError::Stopped`]): the visitor
-    /// decides what it refuses (a symbol, a function, a depth). A value that contains itself is
-    /// walked until the native stack's budget throws a RangeError: a visitor that may meet one
-    /// bounds the depth itself.
+    /// ([`WalkError::Thrown`], which names the member whose read threw), as does an `Err` of
+    /// `visit` ([`WalkError::Stopped`]): the visitor decides what it refuses (a symbol, a
+    /// function, a depth). A value that contains itself is walked until the native stack's
+    /// budget throws a RangeError: a visitor that may meet one bounds the depth itself.
     ///
     /// ```
     /// # use tsundere_vm::{Engine, Visit};
@@ -384,17 +404,23 @@ impl<'e> Value<'e> {
     /// ```
     pub fn walk<E>(&self, ctx: &Context<'e>, mut visit: impl FnMut(Visit<'_>) -> Result<(), E>) -> Result<(), WalkError<'e, E>> {
         let mut stopped = None;
+        let mut key = None;
         let mut text = String::new();
         let r = ctx.attempt(true, |cx| match walk_in(cx, &self.h, &mut visit, &mut text) {
             Ok(()) => Ok(()),
             Err(Stop::Thrown(t)) => Err(t),
+            // `walk_in` left the member's name in `text`.
+            Err(Stop::Member(t)) => {
+                key = Some(core::mem::take(&mut text));
+                Err(t)
+            }
             Err(Stop::Visitor(e)) => {
                 stopped = Some(e);
                 Ok(())
             }
         });
         match (r, stopped) {
-            (Err(e), _) => Err(WalkError::Thrown(e)),
+            (Err(exception), _) => Err(WalkError::Thrown { exception, key }),
             (Ok(()), Some(e)) => Err(WalkError::Stopped(e)),
             (Ok(()), None) => Ok(()),
         }
@@ -606,13 +632,39 @@ impl<'e> Value<'e> {
 
     /// `self.call(this, ...args)`: runs the function (JS or native) to its end. A TypeError when
     /// `self` is not a function.
+    ///
+    /// A JS function runs in the context it was made in ([`context_id`](Value::context_id)),
+    /// whichever `ctx` the host calls it from: it reads that context's globals, and what it makes
+    /// has that context's builtins. A native function runs as it is (one of the host's gets its
+    /// own context, a builtin works in `ctx`). A JS function of a context the host has freed is
+    /// not run: the call fails at once with an error whose
+    /// [`context_freed`](Exception::context_freed) is true (a late callback to drop).
     pub fn call(&self, ctx: &Context<'e>, this: &Value<'e>, args: &[Value<'e>]) -> Result<Value<'e>, Exception<'e>> {
+        if ctx.is_late(&self.h) {
+            return ctx.late_call();
+        }
         ctx.attempt(true, |cx| cx.call(&self.h, &this.h, Value::handles(args))).map(Value::new)
     }
 
-    /// `new self(...args)`. A TypeError when `self` is not a constructor.
+    /// `new self(...args)`. A TypeError when `self` is not a constructor. A class of a program
+    /// runs in its own context, as [`call`](Value::call) has it, and is not run when the host has
+    /// freed that context.
     pub fn construct(&self, ctx: &Context<'e>, args: &[Value<'e>]) -> Result<Value<'e>, Exception<'e>> {
+        if ctx.is_late(&self.h) {
+            return ctx.late_call();
+        }
         ctx.attempt(true, |cx| cx.construct(&self.h, Value::handles(args), &self.h)).map(Value::new)
+    }
+
+    /// The context a JS function was made in: the one its program ran in, for a function, an
+    /// arrow, a method or a class; its target's, for a bound function. `None` for a native
+    /// function (the host's or a builtin) and for any other value. No JS runs.
+    ///
+    /// Such a function runs in that context when the host calls it ([`call`](Value::call)) and
+    /// reads that context's globals whoever calls it; [`Context::is_live`] tells whether the host
+    /// has freed it since (a late callback).
+    pub fn context_id(&self) -> Option<ContextId> {
+        host::function_context(&self.h).map(ContextId)
     }
 
     // --- host objects
@@ -724,6 +776,8 @@ pub enum Visit<'a> {
     String(&'a str),
     /// A symbol.
     Symbol,
+    /// A BigInt: its decimal text (`-` first for a negative one, no `n`), lent for the call.
+    BigInt(&'a str),
     /// A function (of any kind); not walked into.
     Function,
     /// A typed array's elements, with its kind, or an ArrayBuffer's bytes (`None`), lent for the
@@ -745,14 +799,24 @@ pub enum Visit<'a> {
 pub enum WalkError<'e, E> {
     /// What JS threw: a getter, a proxy's trap, the native stack's budget (a value too deep or
     /// that contains itself).
-    Thrown(Exception<'e>),
+    Thrown {
+        /// The exception.
+        exception: Exception<'e>,
+        /// The name of the object's member whose read threw (its getter, a proxy's `get`), which
+        /// is the last [`Visit::Key`] the visitor saw; `None` when the throw came from anything
+        /// else (an array's element, the stack's budget, a proxy's `ownKeys`).
+        key: Option<String>,
+    },
     /// What the visitor returned.
     Stopped(E),
 }
 
-/// Why `walk_in` stopped.
+/// Why `walk_in` stopped: what JS threw; what JS threw while a member was read, whose name is
+/// then in the text buffer (no larger result for every return of the walk to carry); what the
+/// visitor returned.
 enum Stop<E> {
     Thrown(Throw),
+    Member(Throw),
     Visitor(E),
 }
 
@@ -785,6 +849,10 @@ fn walk_in<E>(cx: &mut tsundere_core::native::Cx, v: &Handle, visit: &mut dyn Fn
             }
         };
         return leaf(visit, Visit::String(s));
+    }
+    if v.is_bigint() {
+        let t = v.bigint_decimal().unwrap_or_default();
+        return leaf(visit, Visit::BigInt(&t));
     }
     if !v.is_object() {
         let x = if v.is_undefined() {
@@ -822,7 +890,8 @@ fn walk_in<E>(cx: &mut tsundere_core::native::Cx, v: &Handle, visit: &mut dyn Fn
     }
     leaf(visit, Visit::Object)?;
     for key in cx.own_keys(v) {
-        let member = cx.get_key(v, &key).map_err(Stop::Thrown)?;
+        // The key before the value is read: what a getter throws comes after the visitor saw
+        // whose value it was.
         let units = key.as_units().expect("an own string key");
         match ascii(units) {
             Some(k) => leaf(visit, Visit::Key(k))?,
@@ -831,9 +900,21 @@ fn walk_in<E>(cx: &mut tsundere_core::native::Cx, v: &Handle, visit: &mut dyn Fn
                 leaf(visit, Visit::Key(text))?;
             }
         }
+        let member = match cx.get_key(v, &key) {
+            Ok(m) => m,
+            Err(t) => return Err(member_threw(t, &key, text)),
+        };
         walk_in(cx, &member, visit, text)?;
     }
     leaf(visit, Visit::End)
+}
+
+/// The read of the member `key` threw: its name into `text`, for `walk` to give the error.
+#[cold]
+#[inline(never)]
+fn member_threw<E>(t: Throw, key: &Handle, text: &mut String) -> Stop<E> {
+    utf8_into(key.as_units().expect("an own string key"), text);
+    Stop::Member(t)
 }
 
 /// The units of a string as text when they are ASCII (as they are, no copy).

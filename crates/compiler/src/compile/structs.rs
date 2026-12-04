@@ -1918,7 +1918,11 @@ fn inert_expr(e: &Expr) -> bool {
         Expr::Lit(_) | Expr::Fn(_) | Expr::Arrow(_) | Expr::Ident(_) => true,
         Expr::Tpl(t) => t.exprs.is_empty(),
         Expr::Class(c) => inert_class(&c.class),
-        Expr::Unary(u) => matches!(u.op, UnaryOp::Minus | UnaryOp::Plus | UnaryOp::Bang) && matches!(unparen(&u.arg), Expr::Lit(_)),
+        // `+1n` throws.
+        Expr::Unary(u) => {
+            matches!(u.op, UnaryOp::Minus | UnaryOp::Plus | UnaryOp::Bang)
+                && matches!(unparen(&u.arg), Expr::Lit(l) if u.op != UnaryOp::Plus || !matches!(l, Lit::BigInt(_)))
+        }
         Expr::Array(a) => a.elems.iter().all(|x| x.as_ref().is_none_or(|x| x.spread.is_none() && inert_expr(&x.expr))),
         Expr::Object(o) => o.props.iter().all(|p| match p {
             PropOrSpread::Spread(_) => false,

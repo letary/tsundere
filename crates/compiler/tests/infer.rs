@@ -132,7 +132,9 @@ fn a_typeof_test_is_one_instruction() {
     typed("function f(x: any) { return typeof x === \"number\" ? 1 : 2 }", "f", &["JNTypeOf"], &["TypeOf", "JEqK", "JNeK"]);
     typed("function f(x: any) { if (\"function\" == typeof x) return 1; return typeof x != \"string\" }", "f", &["JNTypeOf", "JTypeOf"], &["TypeOf", "JLooseEq", "JLooseNe"]);
     // A string `typeof` never gives folds: the operand is still read, nothing is tested.
-    typed("function f(x: any) { return typeof x === \"bigint\" }", "f", &["LoadPrim"], &["TypeOf", "JTypeOf", "JNTypeOf"]);
+    typed("function f(x: any) { return typeof x === \"integer\" }", "f", &["LoadPrim"], &["TypeOf", "JTypeOf", "JNTypeOf"]);
+    // "bigint" is a tag like the others.
+    typed("function f(x: any) { return typeof x === \"bigint\" ? 1 : 2 }", "f", &["JNTypeOf"], &["TypeOf", "JEqK"]);
     // Where inference narrows on the test, the consequent converts a number (no string either).
     typed("function f(v: any) { const s = typeof v === \"number\" ? v : 1; return s * 2 }", "f", &["JNTypeOf", "ToF64", "MulKF"], &["TypeOf"]);
     // `typeof` as a value stays the string.

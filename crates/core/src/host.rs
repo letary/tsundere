@@ -138,9 +138,16 @@ impl Vm {
     /// Runs `f` with a `Cx`, wherever the host is: at its own level (no JS runs: the operations
     /// of `f` work at the bottom of the register stack, and the native stack budget is measured
     /// from here), or inside one of its functions (the `Cx` is that call's).
+    ///
+    /// What `f` does is the host's: a JS function it calls or constructs, or that one of its
+    /// operations runs (a getter, a setter, a `toString`), is entered in the context it was made
+    /// in (`context.rs`, "Calls"), whichever context `f` was entered in.
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut Cx) -> R) -> R {
+        let host = core::mem::replace(&mut self.host_call, true);
         if self.running() {
-            return f(unsafe { Cx::of(self) });
+            let r = f(unsafe { Cx::of(self) });
+            self.host_call = host;
+            return r;
         }
         self.collect_if_grown();
         unsafe {
@@ -149,6 +156,7 @@ impl Vm {
             self.native.new_target = Value::UNDEFINED;
             let r = f(Cx::of(self));
             (*rt::rt()).stack_limit = 0;
+            self.host_call = host;
             r
         }
     }
@@ -461,6 +469,36 @@ pub fn global() -> Handle {
 /// As `from_bits`.
 pub unsafe fn release(bits: u64) {
     unsafe { decref_if_heap(Value(bits)) };
+}
+
+/// The context a JS function was made in (`context.rs`, "Calls"): a function, an arrow, a method
+/// or a class of a program is its program's; a bound function is its target's. `None` for a
+/// native function (a builtin, one of the host's) and every other value. Runs no JS, needs no
+/// context entered.
+pub fn function_context(f: &Handle) -> Option<u32> {
+    context_of(f.raw())
+}
+
+/// `function_context` of a value.
+pub(crate) fn context_of(mut f: Value) -> Option<u32> {
+    use crate::object::{Bound, Closure, KIND_BOUND, KIND_CLOSURE};
+    // A bound function of a bound function: a chain the program made, which ends.
+    loop {
+        if !f.is_object() {
+            return None;
+        }
+        unsafe {
+            match (*f.ptr::<Header>()).kind {
+                KIND_CLOSURE => {
+                    let c = f.ptr::<Closure>();
+                    // The host's pseudo-frame closure has no module.
+                    return (!(*c).proto.is_null()).then(|| crate::vm::context_of_k((*c).k));
+                }
+                KIND_BOUND => f = (*f.ptr::<Bound>()).target,
+                _ => return None,
+            }
+        }
+    }
 }
 
 /// The address of an object's cell (stable while it lives); null for a primitive.

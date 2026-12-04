@@ -45,8 +45,9 @@ pub(super) enum Kind {
     /// Nothing may read it: not written on some path, a call window's link (a raw pointer), a
     /// slot a call or a `yield` left behind, a pair taken apart.
     Uninit,
-    /// A value a program may see: a number, a primitive, a string, a symbol, an object. Never a
-    /// cell, a raw pointer or one of the VM's own patterns (`EXCEPTION`, `GENERATOR`, a hole).
+    /// A value a program may see: a number, a primitive, a string, a symbol, a BigInt, an object.
+    /// Never a cell, a raw pointer or one of the VM's own patterns (`EXCEPTION`, `GENERATOR`, a
+    /// hole).
     Val,
     /// A double: what the `..F` opcodes read as an `f64`.
     F64,
@@ -85,6 +86,11 @@ impl Kind {
     /// The register holds a value a program may see (a generic opcode may read it).
     pub(super) fn is_value(self) -> bool {
         matches!(self, Kind::Val | Kind::F64 | Kind::I32 | Kind::Arr | Kind::Obj | Kind::IterHead | Kind::ForInPos)
+    }
+
+    /// The register holds a number (no BigInt): a bitwise operator with it gives an int32.
+    pub(super) fn is_number(self) -> bool {
+        matches!(self, Kind::F64 | Kind::I32 | Kind::ForInPos)
     }
 
     /// What a cell that the value is stored in holds (`is_value` kinds only).

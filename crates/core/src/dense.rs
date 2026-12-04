@@ -68,7 +68,8 @@ fn element(kind: Ty, v: Value) -> Value {
     let n = match v.to_f64() {
         Some(n) => n,
         None if v == Value::HOLE => 0.0,
-        None if v.is_object() || v.is_symbol() => f64::NAN,
+        // ToNumber of these would throw: as an object's, which runs nothing here.
+        None if v.is_object() || v.is_symbol() || v.is_bigint() => f64::NAN,
         None => convert::plain_number(v),
     };
     of_kind(kind, n)

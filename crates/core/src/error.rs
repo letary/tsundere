@@ -54,18 +54,35 @@ pub const INVALID_STRING_LENGTH: &str = "Invalid string length";
 /// native stack budget of nested runs, a conversion nested too deep.
 pub const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 
-/// `Error.prototype` (null outside a VM's life): what makes an object an error for ToString.
-pub(crate) fn error_prototype() -> *mut Obj {
-    realm::error_prototype(Kind::Error)
-}
-
 /// Whether the object `o` is an error (JS's `[[ErrorData]]`): it inherits from `Error.prototype`
 /// and is not one of the realm's prototypes (`TypeError.prototype` inherits from it too, and is
 /// an ordinary object). That holds while only the error constructors and the VM make objects
 /// under `Error.prototype`; a class that extends `Error` needs a mark set at construction.
+///
+/// Any context's: an error stays one in every context (`context.rs`, "Calls"), so the
+/// `Error.prototype` of each carries a mark (`realm::ERROR_PROTOTYPE`), and a realm's prototype is
+/// known by its own (`hdr.a` = 1, the table objects').
 pub(crate) unsafe fn is_error_object(o: *mut Obj) -> bool {
-    let proto = error_prototype();
-    !proto.is_null() && unsafe { inherits(o, proto) } && !realm::is_prototype(o)
+    unsafe { inherits_error(o) && !((*o).hdr.kind == KIND_OBJECT && (*o).hdr.a == 1) }
+}
+
+/// Whether `p` is the `Error.prototype` of a context (its mark).
+pub(crate) unsafe fn is_error_prototype(p: *mut Obj) -> bool {
+    unsafe { (*p).hdr.kind == KIND_OBJECT && (*p).hdr.c == realm::ERROR_PROTOTYPE }
+}
+
+/// Whether the `Error.prototype` of a context is on the prototype chain of `o`.
+pub(crate) unsafe fn inherits_error(o: *mut Obj) -> bool {
+    unsafe {
+        let mut q = (*(*o).shape).proto;
+        while !q.is_null() {
+            if is_error_prototype(q) {
+                return true;
+            }
+            q = (*(*q).shape).proto;
+        }
+        false
+    }
 }
 
 /// A new error of `kind`. `message`, a string, is owned and becomes its own `message`, not
@@ -184,6 +201,9 @@ pub(crate) fn describe_typed(v: Value) -> String {
     }
     if v.is_symbol() {
         return "symbol".to_string();
+    }
+    if v.is_bigint() {
+        return format!("bigint {}", cut(convert::display(v)));
     }
     if v.is_string() {
         let text = convert::display(v);

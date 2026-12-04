@@ -631,7 +631,8 @@ impl Compiler {
 
     /// Whether `e` is integer arithmetic: `+`, `-`, `*` of int32 literals, `i32` values and
     /// candidates that are such, a bitwise operator's result, an `i32` call. Its value is an integer
-    /// (as read, no conversion), which the generic instructions compute as an int32 while it fits.
+    /// (as read, no conversion), which the generic instructions compute as an int32 while it fits
+    /// (a bitwise operator's of two BigInts is a BigInt, which they compute too).
     fn int_valued(&mut self, e: &Expr) -> bool {
         if let Some(n) = const_num(e) {
             return int_lit(n).is_some();

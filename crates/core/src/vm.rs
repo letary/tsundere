@@ -43,11 +43,12 @@ pub struct Proto {
     pub(crate) jit_entry: Option<JitEntry>,
     pub(crate) jit_tried: bool,
     /// The constants as a frame sees them: the module's slots and functions and the function's
-    /// array templates in the three words in front (raw pointers, which read as doubles), then
-    /// the bits of `k` (the counts stay `k`'s). `GetMod`, `SetMod`, `Closure` and `NewArrK`
+    /// array templates in the three words in front (raw pointers, which read as doubles), the
+    /// context the module was loaded in in the fourth (a small integer's bits: `context_of_k`),
+    /// then the bits of `k` (the counts stay `k`'s). `GetMod`, `SetMod`, `Closure` and `NewArrK`
     /// resolve through the running closure's constants, so a closure of a module loaded earlier
-    /// keeps reaching its own module's slots and functions. Made when the module is loaded
-    /// (`link`).
+    /// keeps reaching its own module's slots and functions; `GetGlobal` its own context's global
+    /// object. Made when the module is loaded (`link`).
     pub(crate) frame_k: Vec<Value>,
     /// What kind of function it is (`func::CTOR`, ...): whether `new` accepts it, what `new` does
     /// before it enters it. Set by the compiler; 0 is a function that is not a constructor.
@@ -256,13 +257,14 @@ impl Proto {
         self
     }
 
-    /// Puts the module's slots and functions and the array templates in front of the constants
-    /// (`frame_k`).
-    fn link(&mut self, slots: *mut Value, protos: *mut Proto) {
+    /// Puts the module's slots and functions, the array templates and the module's context in
+    /// front of the constants (`frame_k`).
+    fn link(&mut self, slots: *mut Value, protos: *mut Proto, context: u32) {
         let mut k = Vec::with_capacity(MODULE_WORDS + self.k.len());
         k.push(Value::raw_ptr(slots));
         k.push(Value::raw_ptr(protos));
         k.push(Value::raw_ptr(self.arrays.as_ptr()));
+        k.push(Value(context as u64));
         k.extend_from_slice(&self.k);
         self.frame_k = k;
     }
@@ -296,8 +298,19 @@ impl Proto {
 }
 
 /// The words in front of a frame's constants: the module's slots, the module's functions, the
-/// function's array templates.
-pub(crate) const MODULE_WORDS: usize = 3;
+/// function's array templates, the module's context.
+pub(crate) const MODULE_WORDS: usize = 4;
+
+/// The context of the module whose function has the constants `k` (a closure's `k`, a frame's):
+/// the word just in front of them (`Proto::frame_k`).
+///
+/// # Safety
+///
+/// `k` is the constants of a function of a loaded module.
+#[inline(always)]
+pub(crate) unsafe fn context_of_k(k: *const Value) -> u32 {
+    unsafe { (*k.sub(1)).0 as u32 }
+}
 
 impl Drop for Proto {
     fn drop(&mut self) {
@@ -450,9 +463,10 @@ pub struct Vm {
     /// `Resume` it stopped before (`interp/generator.rs`).
     pub(crate) gen_mode: crate::interp::ResumeMode,
     pub(crate) gen_value: Value,
-    /// The jobs waiting to run (a promise's reactions): each a native function and its
-    /// arguments (owned), run in order by `run_jobs` when the host's call into the VM is over.
-    pub(crate) jobs: std::collections::VecDeque<(crate::native::NativeFn, Vec<Value>)>,
+    /// The jobs waiting to run (a promise's reactions): each a native function, its arguments
+    /// (owned) and the context that was current when it was queued (`context.rs`, "Calls"), run
+    /// in order by `run_jobs` when the host's call into the VM is over.
+    pub(crate) jobs: std::collections::VecDeque<(crate::native::NativeFn, Vec<Value>, u32)>,
     /// Interpreter runs in progress (`call_at`): 0 when the host may call.
     pub(crate) nesting: u32,
     /// The native stack the VM may use below the host's entry (`DEFAULT_STACK_BUDGET`).
@@ -475,6 +489,10 @@ pub struct Vm {
     pub(crate) auto_collect: Option<usize>,
     /// The host's listener for promises rejected with no handler (`host.rs`), and its data.
     pub(crate) rejection: Option<(crate::host::RejectionHook, *mut core::ffi::c_void)>,
+    /// An operation of the host's runs (`Vm::enter`), not JS below a nested run of it: a JS
+    /// function it calls, constructs or runs as an accessor or a conversion is entered in its own
+    /// context (`run_from_host`; `context.rs`, "Calls").
+    pub(crate) host_call: bool,
     /// The closure in a pseudo-frame's callee slot (one count, the VM's; a pseudo-frame takes one
     /// more while it exists).
     host_closure: Value,
@@ -524,6 +542,7 @@ impl Vm {
             collect_at: crate::gc::FIRST_PAGES,
             auto_collect: Some(0),
             rejection: None,
+            host_call: false,
             // The pseudo-frame the host calls from: a closure with no constants and no `Proto`,
             // which is where the unwinder stops.
             host_closure: {
@@ -655,9 +674,10 @@ impl Vm {
         // stay valid until the VM is dropped.
         let slots = loaded.slots.as_mut_ptr();
         let protos = loaded.module.protos.as_mut_ptr();
+        let context = loaded.context;
         for (i, p) in loaded.module.protos.iter_mut().enumerate() {
             p.index = i as u32;
-            p.link(slots, protos);
+            p.link(slots, protos, context);
             p.literals_in_realm();
         }
         unsafe { protos.add(loaded.module.main) }
@@ -753,7 +773,8 @@ impl Vm {
     /// Calls a function value from the host. `Ok`: the result, `Err`: the exception no handler
     /// caught; either is owned by the caller. The arguments are borrowed. Only when nothing runs:
     /// it starts at the bottom of the register stack, and where it is called from is where the
-    /// native stack budget is measured from.
+    /// native stack budget is measured from. A JS function runs in its own context
+    /// (`run_from_host`).
     ///
     /// # Safety
     ///
@@ -763,7 +784,9 @@ impl Vm {
         assert!(self.nesting == 0, "Vm::call from the host while the VM runs");
         unsafe { (*rt::rt()).stack_limit = rt::stack_position().saturating_sub(self.stack_budget) };
         let bottom = self.stack.as_mut_ptr();
+        let host = core::mem::replace(&mut self.host_call, true);
         let r = unsafe { self.call_at(bottom, f, Value::UNDEFINED, args) };
+        self.host_call = host;
         unsafe { (*rt::rt()).stack_limit = 0 };
         match r {
             Value::EXCEPTION => Err(self.take_exception()),
@@ -791,9 +814,19 @@ impl Vm {
     }
 
     /// Runs the job that waits longest: `None` when none waits, `Err` with what it threw (owned).
+    /// It runs in the context that was current when it was queued, which stays the current one
+    /// after it (as `enter_in` leaves one at the host's level); a job of a context the host has
+    /// freed since is dropped: its values are released, nothing runs (`Ok`).
     pub(crate) fn run_job(&mut self) -> Option<Result<(), Value>> {
         assert!(self.nesting == 0, "a job run while the VM runs");
-        let (f, args) = self.jobs.pop_front()?;
+        let (f, args, context) = self.jobs.pop_front()?;
+        if !self.context_live(context) {
+            for v in args {
+                unsafe { decref_if_heap(v) };
+            }
+            return Some(Ok(()));
+        }
+        self.switch(context);
         Some({
             unsafe {
                 (*rt::rt()).stack_limit = rt::stack_position().saturating_sub(self.stack_budget);
@@ -874,6 +907,30 @@ impl Vm {
         }
     }
 
+    /// The run of a call or a `new` the host's own operation makes (`host_call`), from `run_at`:
+    /// the callee `f` (the window's register the pseudo-frame's instruction names, its A) runs with
+    /// the context it was made in current when that is another live one
+    /// (`host::function_context`), the context before it put back after it. What runs below is
+    /// JS's, not the host's: a call it makes keeps its context, until the host is entered again
+    /// (`Vm::enter`). Here, out of line in `run_at`, and not in `call_at` or `Js::call`, which the
+    /// property paths inline.
+    #[cold]
+    #[inline(never)]
+    unsafe fn run_from_host(&mut self, st: St, f: Value) -> Value {
+        let to = crate::host::context_of(f).filter(|&c| c != self.current && self.context_live(c));
+        let back = self.current;
+        self.host_call = false;
+        if let Some(c) = to {
+            self.switch(c);
+        }
+        let r = Value(interp::run(st));
+        if to.is_some() {
+            self.switch(back);
+        }
+        self.host_call = true;
+        r
+    }
+
     /// Runs a frame that is already built above a pseudo-frame at `top` until it returns to the
     /// pseudo-frame: the result (owned) or `EXCEPTION`. A resumed generator's frame
     /// (`interp/generator.rs`): the caller checked the room and wrote `top[3..]` (the frame's
@@ -920,7 +977,8 @@ impl Vm {
             }
             self.nesting += 1;
             let st = St { pc: code, base, k: core::ptr::null(), vm: self };
-            let r = Value(interp::run(st));
+            // The host's own call or `new`: the callee runs in its context.
+            let r = if self.host_call { self.run_from_host(st, window[crate::opcode::a(*code)]) } else { Value(interp::run(st)) };
             self.nesting -= 1;
             // A JS callee released its window (this and the arguments) when it returned or
             // unwound; a native one leaves them, and an exception leaves the callee in place.
@@ -956,7 +1014,7 @@ impl Drop for Vm {
         unsafe { decref_if_heap(nt) };
         let sent = core::mem::replace(&mut self.gen_value, Value::UNDEFINED);
         unsafe { decref_if_heap(sent) };
-        for (_, args) in core::mem::take(&mut self.jobs) {
+        for (_, args, _) in core::mem::take(&mut self.jobs) {
             for v in args {
                 unsafe { decref_if_heap(v) };
             }

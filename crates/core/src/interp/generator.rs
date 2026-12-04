@@ -410,7 +410,17 @@ pub(crate) unsafe fn resume(js: Js, gen_obj: Value, mode: ResumeMode, v: Value) 
         (*g).state = State::Running;
         // A native's record of its call is the VM's: a nested run may overwrite it (`Js::call`).
         let native = (*vm).native;
+        // A generator or an async function resumes in its own context, the one before put back
+        // after it, unless the host has freed it (`context.rs`, "Calls").
+        let (back, to) = ((*vm).current, crate::vm::context_of_k((*cl).k));
+        let other = to != back && (*vm).context_live(to);
+        if other {
+            (*vm).switch(to);
+        }
         let r = (*vm).run_frame(top, St { pc: (*g).pc, base, k: (*cl).k, vm });
+        if other {
+            (*vm).switch(back);
+        }
         (*vm).native = native;
         // A value sent to a generator that was at its start is not read by any `Resume`.
         let unread = core::mem::replace(&mut (*vm).gen_value, Value::UNDEFINED);

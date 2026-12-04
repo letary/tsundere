@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod array;
+mod bigint;
 mod array_build;
 mod array_search;
 mod array_sort;
@@ -90,6 +91,7 @@ const GLOBALS: &[Global] = &[
     Global::Function("isFinite", global::is_finite, 1),
     Global::Object("console", &console::CONSOLE),
     Global::Class(&symbol::SYMBOL),
+    Global::Class(&bigint::BIGINT),
     Global::Class(&promise::PROMISE),
     Global::Class(&proxy::PROXY),
     Global::Class(&weakref::WEAK_REF),

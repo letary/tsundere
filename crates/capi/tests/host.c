@@ -222,6 +222,11 @@ int main(void) {
 
   tsun_value results = get(global, "results");
   CHECK(tsun_type(results) == TSUN_T_OBJECT);
+  /* A BigInt: its kind, and its text through ToString. */
+  CHECK(eval("globalThis.big = 2n ** 64n + 1n;") == TSUN_UNDEFINED);
+  tsun_value big = get(global, "big");
+  CHECK(tsun_type(big) == TSUN_T_BIGINT && !tsun_is_number(big) && !tsun_is_object(big));
+  CHECK(strcmp(text_owned(big), "18446744073709551617") == 0);
   CHECK(num(get(results, "add")) == 113);
   CHECK(num(get(results, "twice")) == 18);
   CHECK(strcmp(text_owned(get(results, "who")), "the host") == 0);
@@ -496,9 +501,13 @@ int main(void) {
   CHECK(eval("whereB()") == TSUN_UNDEFINED && last_context == b);
   tsun_release(where_a);
   tsun_release(where_b);
-  /* A value of one context in another; what the host makes in a context is that context's. */
+  /* A value of one context in another; what the host makes in a context is that context's. A
+   * function the host calls runs in the context it was made in, whichever the host names. */
   tsun_value mark_a = get_in(a, ga, "mark");
   CHECK(strcmp(text_owned(tsun_call(a, mark_a, TSUN_UNDEFINED, 0, NULL)), "a") == 0);
+  CHECK(strcmp(text_owned(tsun_call(b, mark_a, TSUN_UNDEFINED, 0, NULL)), "a") == 0);
+  CHECK(tsun_function_context(b, mark_a) == a && tsun_function_context(b, tsun_number(1)) == NULL);
+  CHECK(tsun_context_live(a) == 1);
   tsun_value arr_a = tsun_array(a), arr_b = tsun_array(b);
   CHECK(strcmp(text_owned(get_in(a, arr_a, "mark")), "a") == 0);
   CHECK(strcmp(text_owned(get_in(b, arr_b, "mark")), "b") == 0);
@@ -520,10 +529,19 @@ int main(void) {
   tsun_context_free(a);
   vm = b;
   CHECK(strcmp(text_owned(eval_value("[].mark + [3, 1, 2].sort().join('')")), "b123") == 0);
-  tsun_value after = tsun_call(b, read_top, TSUN_UNDEFINED, 0, NULL);
-  if (after == TSUN_EXCEPTION) tsun_release(tsun_take_exception(b));
-  else CHECK(after == TSUN_UNDEFINED);
-  CHECK(strcmp(text_owned(tsun_call(b, mark_a, TSUN_UNDEFINED, 0, NULL)), "b") == 0);
+  /* A late call: a function of the freed context is not run; the host tells it beforehand. */
+  CHECK(tsun_context_live(a) == 0 && tsun_function_context(b, read_top) == a);
+  CHECK(tsun_call(b, read_top, TSUN_UNDEFINED, 0, NULL) == TSUN_EXCEPTION);
+  {
+    tsun_value e = tsun_take_exception(b);
+    CHECK(tsun_is_error(e) && strcmp(text_owned(get(e, "message")), "the function's context has been freed: the call was not run") == 0);
+    tsun_release(e);
+  }
+  CHECK(tsun_call(b, mark_a, TSUN_UNDEFINED, 0, NULL) == TSUN_EXCEPTION);
+  tsun_release(tsun_take_exception(b));
+  /* Called from JS it runs, in the caller's context, with no globals of its own: `[].mark` is B's. */
+  CHECK(tsun_set(b, gb, "markA", 5, mark_a) == 0);
+  CHECK(strcmp(text_owned(eval_value("markA()")), "b") == 0);
   tsun_release(read_top);
   tsun_release(mark_a);
   tsun_release(gb);
@@ -576,8 +594,16 @@ int main(void) {
       tsun_context_free(w);
       tsun_collect(b, NULL);
       if (i == 20) {
-        /* Still good after its context was freed and collected around it; then it goes too. */
-        CHECK(num(tsun_call(b, kept_fn, TSUN_UNDEFINED, 0, NULL)) == 3);
+        /* Still good after its context was freed and collected around it (JS calls it: the host's
+         * own call of it is refused, a late call); then it goes too. */
+        CHECK(tsun_call(b, kept_fn, TSUN_UNDEFINED, 0, NULL) == TSUN_EXCEPTION);
+        tsun_release(tsun_take_exception(b));
+        tsun_value gk = tsun_global(b);
+        CHECK(tsun_set(b, gk, "kept", 4, kept_fn) == 0);
+        vm = b;
+        CHECK(num(eval_value("kept()")) == 3);
+        CHECK(eval("delete globalThis.kept") == TSUN_UNDEFINED);
+        tsun_release(gk);
         tsun_release(kept_fn);
         tsun_collect(b, NULL);
       }

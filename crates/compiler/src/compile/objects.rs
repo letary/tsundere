@@ -47,8 +47,9 @@ pub(super) fn static_key(k: &PropName) -> Option<(u32, String)> {
     let atom = match k {
         PropName::Ident(id) => intern(id.sym.as_str()),
         PropName::Str(st) => str_atom(st),
-        // `{ 1: x }` is the property "1", as `o[1]` reads it.
+        // `{ 1: x }` is the property "1", as `o[1]` reads it; `{ 1n: x }` too.
         PropName::Num(n) => number_key(n.value),
+        PropName::BigInt(b) => intern(&b.value.to_string()),
         _ => return None,
     };
     Some((atom, atom_text(atom)))

@@ -151,6 +151,9 @@ pub enum Intrinsic {
     /// instance of when the program first asks for it (`typedarray::buffer_of`), the prototype of
     /// the class that names it as its `intrinsic` (`ArrayBuffer`). Optional.
     ArrayBufferPrototype,
+    /// `BigInt.prototype`: where a property read on a BigInt looks, the prototype of the class
+    /// that names it as its `intrinsic` (`BigInt`). Optional: without it a BigInt has no methods.
+    BigIntPrototype,
 }
 
 impl Intrinsic {

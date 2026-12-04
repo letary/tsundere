@@ -1,0 +1,16 @@
+5 one number one big zero undefined neg true undefined
+4 1,1,1180591620717411303424,-18446744073709551616 one,number one,big again,neg
+6 bigint:1,bigint:2,number:2,bigint:0,bigint:1180591620717411303424,bigint:-1180591620717411303424 true true false
+true true true false true
+true false true 1 5 4 -1 3
+1|2|1180591620717411303424|-5 a b c d true false true
+{"2":"b","10":"e","1180591620717411303424":"c","-5":"d"}
+4 y undefined undefined x,y,z,w w
+one two q
+6 undefined 9 TypeError: Cannot convert a BigInt value to a number
+TypeError: Do not know how to serialize a BigInt TypeError: Do not know how to serialize a BigInt TypeError: Do not know how to serialize a BigInt TypeError: Do not know how to serialize a BigInt
+{"a":"1"} TypeError: Do not know how to serialize a BigInt
+{"a":"1n","b":["1180591620717411303424n","-2n"],"c":"3n"} "5n"
+TypeError: Do not know how to serialize a BigInt {"b":1}
+42 -36893488147419103232 function
+TypeError

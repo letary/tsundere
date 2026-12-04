@@ -29,7 +29,8 @@
 //!            text index, u8 type (0 any value, 1 f64, 2 i32, 3 a typed function: + n its index)
 //! constants: n, then each: n (payload << 2 | kind): 0 an int32 (the payload z), 1 a string (the
 //!            payload its text index), 2 another number (payload 0, then f64), 3 undefined, null,
-//!            false, true (the payload 0..=3)
+//!            false, true (the payload 0..=3), or a BigInt (the payload 4 + the index of its
+//!            decimal text, `-` first for a negative one)
 //! arrays:    n templates (the functions', in their order), then each: n values, u8 form, then:
 //!            0: each value as n (payload << 2 | kind): 0 an int32 (z), 1 a decimal (z mantissa
 //!               m, then u8 e: the double m / 10^e), 2 another double (payload 0, then f64), 3 a
@@ -373,11 +374,12 @@ impl Out {
     }
 }
 
-/// A constant of the file: a number's bits, or a string's text.
+/// A constant of the file: a number's bits, a string's text, or a BigInt's decimal text.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Konst {
     Num(u64),
     Str(u32),
+    Big(u32),
 }
 
 /// The file's tables while it is written, each item once, and how many times each is named.
@@ -494,6 +496,7 @@ impl Tables {
         for (n, i) in by_uses(&self.const_uses).into_iter().enumerate() {
             let k = match self.consts[i] {
                 Konst::Str(text) => Konst::Str(text_of[text as usize]),
+                Konst::Big(text) => Konst::Big(text_of[text as usize]),
                 k => k,
             };
             t.consts.push(k);
@@ -702,8 +705,10 @@ fn functions<'m>(module: &'m Module, t: &mut Tables) -> Result<(Out, Code, Vec<&
         f.len(p.k.len());
         let mut before = -1;
         for v in &p.k {
-            let k = if v.is_heap() {
-                // The verifier saw that a heap constant is a string.
+            let k = if v.is_bigint() {
+                Konst::Big(t.text(unsafe { crate::bigint::text(*v, 10) }.iter().map(|&c| c as u16).collect()))
+            } else if v.is_heap() {
+                // The verifier saw that a heap constant is a string or a BigInt.
                 let u = unsafe { crate::string::units(v.ptr::<crate::string::Str>()) };
                 Konst::Str(t.text((0..u.len()).map(|i| u.at(i)).collect()))
             } else {
@@ -933,6 +938,7 @@ pub fn write(module: &Module, globals: usize, debug: bool) -> Result<Vec<u8>, St
     for k in &t.consts {
         match *k {
             Konst::Str(text) => w.n((text as u64) << 2 | 1),
+            Konst::Big(text) => w.n((4 + text as u64) << 2 | 3),
             Konst::Num(bits) => {
                 // SAFETY: the bits of a constant that is no heap value.
                 let v = unsafe { Value::from_bits(bits) };
@@ -1104,13 +1110,14 @@ impl<'a> Reader<'a> {
 }
 
 /// The file's texts while it is read: the bytes of each (one or two per unit), its atom once a
-/// name asked for it, and its string cell once a constant did.
+/// name asked for it, and its string cell once a constant did (or its BigInt's).
 struct Names<'a> {
     texts: Vec<(bool, &'a [u8])>,
     atoms: Vec<Option<u32>>,
     /// The cells made so far, one count each that this table holds (released when it is
     /// dropped: a function that takes one takes a count of its own).
     strings: Vec<Option<Value>>,
+    bigints: Vec<Option<Value>>,
 }
 
 impl Names<'_> {
@@ -1144,6 +1151,27 @@ impl Names<'_> {
         }
     }
 
+    /// The BigInt constant whose decimal text this is, with a count for the caller.
+    fn bigint(&mut self, ix: usize) -> R<Value> {
+        let v = match self.bigints.get(ix) {
+            Some(Some(v)) => *v,
+            _ => {
+                let u = self.units(ix)?;
+                let digits = u.strip_prefix(&[b'-' as u16]).unwrap_or(&u);
+                // Only digits (and a sign): what `bigint::parse` takes besides is no text the
+                // writer writes.
+                if digits.is_empty() || digits.iter().any(|c| !(b'0' as u16..=b'9' as u16).contains(c)) {
+                    return bad("a BigInt constant that is no decimal integer");
+                }
+                let Some(v) = crate::bigint::parse(crate::string::Units::Wide(&u)) else { return bad("a BigInt constant past the size limit") };
+                self.bigints[ix] = Some(v);
+                v
+            }
+        };
+        unsafe { crate::object::incref(v) };
+        Ok(v)
+    }
+
     /// The string constant with this text, with a count for the caller.
     fn string(&mut self, ix: usize) -> R<Value> {
         let v = match self.strings.get(ix) {
@@ -1162,7 +1190,7 @@ impl Names<'_> {
 impl Drop for Names<'_> {
     fn drop(&mut self) {
         let _rt = rt::lock();
-        for v in self.strings.drain(..).flatten() {
+        for v in self.strings.drain(..).chain(self.bigints.drain(..)).flatten() {
             unsafe { crate::object::decref_if_heap(v) };
         }
     }
@@ -1182,11 +1210,12 @@ impl Drop for Constants {
     }
 }
 
-/// A constant of the file: a number or a primitive, or a string's text.
+/// A constant of the file: a number or a primitive, a string's text, or a BigInt's.
 #[derive(Clone, Copy)]
 enum Pooled {
     Value(Value),
     Text(usize),
+    Big(usize),
 }
 
 /// A template's value in form 0.
@@ -1334,7 +1363,7 @@ fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Module> {
         }
         texts.push((wide, r.take((len as usize) << wide as usize)?));
     }
-    let mut names = Names { atoms: vec![None; texts.len()], strings: vec![None; texts.len()], texts };
+    let mut names = Names { atoms: vec![None; texts.len()], strings: vec![None; texts.len()], bigints: vec![None; texts.len()], texts };
 
     let n = r.count(2)?;
     let mut shapes = Vec::with_capacity(n);
@@ -1430,9 +1459,13 @@ fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Module> {
             }
             _ => {
                 if payload > 3 {
-                    return bad("an unknown primitive");
+                    if payload - 4 >= names.texts.len() as u64 {
+                        return bad("a text index past the texts");
+                    }
+                    Pooled::Big((payload - 4) as usize)
+                } else {
+                    Pooled::Value(Value::prim(payload as u32))
                 }
-                Pooled::Value(Value::prim(payload as u32))
             }
         });
     }
@@ -1522,6 +1555,7 @@ fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Module> {
             match pool[ix as usize] {
                 Pooled::Value(v) => k.0.push(v),
                 Pooled::Text(t) => k.0.push(names.string(t)?),
+                Pooled::Big(t) => k.0.push(names.bigint(t)?),
             }
         }
         let n = r.n()?;
@@ -1685,7 +1719,7 @@ fn read_debug(bytes: &[u8], protos: &mut [Proto], lines_before: u32) -> R<()> {
         }
         texts.push((wide, r.take((len as usize) << wide as usize)?));
     }
-    let names = Names { atoms: Vec::new(), strings: Vec::new(), texts };
+    let names = Names { atoms: Vec::new(), strings: Vec::new(), bigints: Vec::new(), texts };
     let n = r.count(2)?;
     let mut sources = Vec::with_capacity(n);
     for _ in 0..n {

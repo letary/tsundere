@@ -161,6 +161,8 @@ struct FnCtx {
     kmap: HashMap<u64, usize>,
     /// String constants by their units (`strings`).
     kstr: HashMap<Vec<u16>, usize>,
+    /// BigInt constants by their decimal text (`bigint_lit`).
+    kbig: HashMap<String, usize>,
     /// The array templates (`Proto::arrays`), and each one's index by its values' bits.
     arrays: Vec<Box<[Value]>>,
     karr: HashMap<Vec<u64>, usize>,
@@ -618,6 +620,7 @@ impl FnCtx {
             k: Vec::new(),
             kmap: HashMap::new(),
             kstr: HashMap::new(),
+            kbig: HashMap::new(),
             arrays: Vec::new(),
             karr: HashMap::new(),
             scopes: Vec::new(),
@@ -739,12 +742,31 @@ impl Compiler {
 
     // -----------------------------------------------------------------------------------------
 
-    /// `R[dst] = R[src] + 1` / `- 1` on a dynamic value (`op` is `AddI` / `SubI`). Both convert
-    /// with ToNumber, which `+` does not (`"5"++` is 6), so `++` is emitted as `- (-1)`: the same
-    /// result in int32 and in doubles, through the numeric `SubI`.
+    /// `R[dst] = R[src] + 1` / `- 1` on a dynamic value (`op` is `AddI` / `SubI`): `Incr`, which
+    /// converts with ToNumeric, as `+` does not (`"5"++` is 6), and steps a BigInt by 1n, which
+    /// `+ 1` meets with a TypeError. Its C is `SubI`'s: `x - (-1)` for `++`.
     fn incr(&mut self, op: Op, dst: usize, src: usize) {
         let step: i32 = if op == Op::AddI { -1 } else { 1 };
-        self.emit(enc_abc(Op::SubI, dst as u32, src as u32, step as u8 as u32));
+        self.emit(enc_abc(Op::Incr, dst as u32, src as u32, step as u8 as u32));
+    }
+
+    /// `R[dst] = ` the BigInt literal `b` (a constant, one per value in a function).
+    fn bigint_lit(&mut self, b: &BigInt, dst: usize) -> R<()> {
+        let text = b.value.to_string();
+        let f = self.f();
+        let k = match f.kbig.get(&text) {
+            Some(&k) => k,
+            None => {
+                let Some(v) = tsundere_core::build::bigint(&text) else {
+                    return Err(self.err(b.span, "BigInt literal past the engine's limit of 2^20 bits"));
+                };
+                let f = self.f();
+                f.k.push(v);
+                f.kbig.insert(text, f.k.len() - 1);
+                f.k.len() - 1
+            }
+        };
+        self.load_k(dst, k)
     }
 
     fn emit(&mut self, w: u32) -> usize {

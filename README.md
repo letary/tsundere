@@ -133,7 +133,7 @@ version reads the files of its minor version.
 
 ## Conformance
 
-[test262](https://github.com/tc39/test262): **33,104 of 35,141 tests pass, 94.2 %** of the scope
+[test262](https://github.com/tc39/test262): **33,468 of 35,449 tests pass, 94.4 %** of the scope
 the engine means to cover (December 2026).
 
 The scope is fixed in `tests/test262.ts`, so the number moves only with the engine. Outside it,
@@ -143,10 +143,12 @@ on purpose, and not run:
 - modules: a bundler links the program before the engine sees it;
 - code from text at run time (`eval`, `Function(text)`): the engine runs what a compiler made
   ahead;
-- the features listed as `OUT_OF_SCOPE` there: shared memory and `Atomics`, BigInt, Temporal,
-  decorators, several realms, the proposals not in the language yet.
+- the features listed as `OUT_OF_SCOPE` there: shared memory and `Atomics`, Temporal,
+  decorators, several realms, the proposals not in the language yet;
+- BigInt's typed arrays and DataView accessors (`BigInt64Array`, `BigUint64Array`,
+  `getBigInt64` and its siblings), which the engine does not have yet: BigInt itself is in.
 
-That is 12,587 of the suite's 47,728 tests.
+That is 12,279 of the suite's 47,728 tests.
 
 What still fails inside the scope: array elements that are accessors or not writable, some
 Proxy invariants, the global object as `this`, a part of the early errors.

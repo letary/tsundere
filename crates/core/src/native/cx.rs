@@ -304,10 +304,14 @@ impl Cx {
 
     /// Adds a job: `f` is called with `args` (and `this` undefined) after the host's current
     /// call into the VM is over and the jobs added before it have run (`Vm::run_jobs`): what a
-    /// promise's reaction is.
+    /// promise's reaction is. It runs in the context current now, the one of the code that
+    /// queues it (dropped if the host frees that context first: `Vm::run_job`).
     pub fn enqueue_job(&mut self, f: super::NativeFn, args: Vec<Handle>) {
         let args = args.into_iter().map(Handle::into_raw).collect();
-        unsafe { (*self.vm()).jobs.push_back((f, args)) };
+        unsafe {
+            let vm = self.vm();
+            (*vm).jobs.push_back((f, args, (*vm).current));
+        }
     }
 
     /// A new native function object (not a constructor) for `f`, named `name`.

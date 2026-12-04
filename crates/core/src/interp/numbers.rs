@@ -1,8 +1,9 @@
 //! The opcodes of numbers: arithmetic and compare-and-jump. An operand that is not a number takes
 //! the slow paths in `coerce.rs`, which convert through ToPrimitive and so can raise: each fast
-//! path returns `None` for them, and only that branch tests for an exception.
+//! path returns `None` for them, and only that branch tests for an exception. A BigInt is such an
+//! operand: its operators are the slow paths' (`bigint.rs`).
 
-use super::coerce::{Arith, Cmp, add_slow, arith_slow, compare_slow, int32_slow, number_slow, strict_eq_slow};
+use super::coerce::{Arith, Cmp, Unary, add_slow, arith_slow, compare_slow, double_int32, strict_eq_slow, unary_slow};
 use super::{Ctl, St, branch, next, reg, set};
 use crate::opcode::{Op as O, a, b, c, sc};
 use crate::value::Value;
@@ -148,6 +149,23 @@ add_op!(op_add, |s, i| *reg(s, c(i)));
 add_op!(op_addk, |s, i| *s.k.add(c(i)));
 add_op!(op_addi, |s, i| Value::int(sc(i)));
 
+/// `Incr A B C`: `++` / `--`, R[A] = ToNumeric(R[B]) - C, C signed as `SubI`'s (-1 for `++`, 1
+/// for `--`): a BigInt stepped by the BigInt of -C. On numbers it is `SubI` (`x - (-1)`, which
+/// converts a string as `++` does, where `+ 1` would concatenate); it differs from it on a BigInt,
+/// which `- (-1)` meets with a TypeError.
+#[inline(always)]
+pub(super) unsafe fn op_incr(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let (x, y) = (*reg(s, b(i)), Value::int(sc(i)));
+        let r = match sub(x, y) {
+            Some(r) => r,
+            None => check!(s, arith_slow(s.vm, s.base, Arith::Step, x, y)),
+        };
+        set(reg(s, a(i)), r);
+        next(s)
+    }
+}
+
 #[inline(always)]
 pub(super) unsafe fn op_subi(s: &mut St, i: u32) -> Ctl {
     unsafe {
@@ -161,34 +179,50 @@ pub(super) unsafe fn op_subi(s: &mut St, i: u32) -> Ctl {
     }
 }
 
-/// ToInt32 of an operand: inline for an int32, else `int32_slow` (a double, or ToNumber).
-macro_rules! int32 {
-    ($s:expr, $v:expr) => {{
-        let v = $v;
-        if v.is_int() { v.as_int() } else { check!($s, int32_slow($s.vm, $s.base, v)).as_int() }
-    }};
+/// ToInt32 of a number operand: inline for an int32, out of line for a double (`double_int32`);
+/// `None` for anything else.
+#[inline(always)]
+fn int32_of(v: Value) -> Option<i32> {
+    if v.is_int() {
+        Some(v.as_int())
+    } else if v.is_double() {
+        Some(double_int32(v))
+    } else {
+        None
+    }
 }
 
+/// A bitwise operator: two int32s inline; two numbers converted with ToInt32 (a double out of line,
+/// `double_int32`); anything else `arith_slow` (ToNumeric, which can run JS and raise; two BigInts'
+/// operator).
 macro_rules! bitop {
-    ($name:ident, |$x:ident, $y:ident| $e:expr) => {
+    ($name:ident, $op:expr, |$x:ident, $y:ident| $e:expr) => {
         #[inline(always)]
         pub(super) unsafe fn $name(s: &mut St, i: u32) -> Ctl {
             unsafe {
-                let $x = int32!(s, *reg(s, b(i)));
-                let $y = int32!(s, *reg(s, c(i)));
-                set(reg(s, a(i)), $e);
+                let (vx, vy) = (*reg(s, b(i)), *reg(s, c(i)));
+                let r = if Value::both_int(vx, vy) {
+                    let ($x, $y) = (vx.as_int(), vy.as_int());
+                    $e
+                } else {
+                    match (int32_of(vx), int32_of(vy)) {
+                        (Some($x), Some($y)) => $e,
+                        _ => check!(s, arith_slow(s.vm, s.base, $op, vx, vy)),
+                    }
+                };
+                set(reg(s, a(i)), r);
                 next(s)
             }
         }
     };
 }
 
-bitop!(op_bitand, |x, y| Value::int(x & y));
-bitop!(op_bitor, |x, y| Value::int(x | y));
-bitop!(op_bitxor, |x, y| Value::int(x ^ y));
-bitop!(op_shl, |x, y| Value::int(x.wrapping_shl(y as u32)));
-bitop!(op_shr, |x, y| Value::int(x.wrapping_shr(y as u32)));
-bitop!(op_ushr, |x, y| {
+bitop!(op_bitand, Arith::And, |x, y| Value::int(x & y));
+bitop!(op_bitor, Arith::Or, |x, y| Value::int(x | y));
+bitop!(op_bitxor, Arith::Xor, |x, y| Value::int(x ^ y));
+bitop!(op_shl, Arith::Shl, |x, y| Value::int(x.wrapping_shl(y as u32)));
+bitop!(op_shr, Arith::Shr, |x, y| Value::int(x.wrapping_shr(y as u32)));
+bitop!(op_ushr, Arith::UShr, |x, y| {
     let r = (x as u32).wrapping_shr(y as u32);
     if r <= i32::MAX as u32 { Value::int(r as i32) } else { Value::double(r as f64) }
 });
@@ -202,7 +236,7 @@ pub(super) unsafe fn op_neg(s: &mut St, i: u32) -> Ctl {
         } else {
             match x.to_f64() {
                 Some(f) => Value::double(-f),
-                None => Value::number(-check!(s, number_slow(s.vm, s.base, x)).to_f64().unwrap_or(f64::NAN)),
+                None => check!(s, unary_slow(s.vm, s.base, Unary::Neg, x)),
             }
         };
         set(reg(s, a(i)), r);
@@ -213,8 +247,12 @@ pub(super) unsafe fn op_neg(s: &mut St, i: u32) -> Ctl {
 #[inline(always)]
 pub(super) unsafe fn op_bitnot(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let x = int32!(s, *reg(s, b(i)));
-        set(reg(s, a(i)), Value::int(!x));
+        let x = *reg(s, b(i));
+        let r = match int32_of(x) {
+            Some(x) => Value::int(!x),
+            None => check!(s, unary_slow(s.vm, s.base, Unary::Not, x)),
+        };
+        set(reg(s, a(i)), r);
         next(s)
     }
 }

@@ -89,6 +89,17 @@ pub(crate) unsafe fn listens(vm: *mut Vm) -> bool {
     unsafe { live(vm) }.is_some_and(|inner| inner.rejection.borrow().is_some())
 }
 
+/// Whether the engine that runs `vm` has dropped context `id` while JS ran, to free it when that
+/// JS returns (`Inner::deferred`).
+///
+/// # Safety
+///
+/// As `live`.
+pub(crate) unsafe fn dropped(vm: *mut Vm, id: u32) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { live(vm) }.is_some_and(|inner| inner.deferred.borrow().contains(&id))
+}
+
 /// The `Persistent`s dropped on a thread that does not run their engine (and the raw numbers
 /// released there, `Persistent::release_raw`): each one's place, generation and whether it is a
 /// raw number's, released when a call into the engine next returns at the host's level
@@ -265,8 +276,11 @@ impl Engine {
 
     /// Sets the listener for promise rejections: called with a promise rejected while nothing
     /// handles it and the reason (`handled` false), and again with the same promise when a
-    /// handler is added to it later (`handled` true). The context is the one JS runs in. It may
-    /// call back into the engine. A later call replaces the listener.
+    /// handler is added to it later (`handled` true). The context is the one JS runs in: the
+    /// context of the code that rejected or handled the promise when that code was entered by
+    /// the host, a job or a resumption (a call from JS to a function of another context keeps
+    /// the caller's; the crate's documentation, "Contexts"). It may call back into the engine. A
+    /// later call replaces the listener.
     pub fn on_rejection<F>(&self, f: F)
     where
         F: for<'a> Fn(&Context<'a>, &Value<'a>, &Value<'a>, bool) + 'static,
@@ -600,13 +614,59 @@ impl core::fmt::Debug for Context<'_> {
 /// native function told a late call from a context the host has swapped out). Never reused by
 /// another context of the engine.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ContextId(u32);
+pub struct ContextId(pub(crate) u32);
 
 impl<'e> Context<'e> {
     /// Which context this is: the same for the host's handle and for the view a native function
     /// of the context is given.
     pub fn id(&self) -> ContextId {
         ContextId(self.id)
+    }
+
+    /// Whether the context `id` of this engine is still the host's: false once its [`Context`] is
+    /// dropped (also while its freeing waits for the JS below to return). A host that keeps
+    /// callbacks of contexts it may swap out asks it of a callback's
+    /// [`context_id`](Value::context_id) to drop a late one without calling it:
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, Value};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let active = engine.context();
+    /// let old = engine.context();
+    /// old.eval("globalThis.tick = () => 1;", "old.js")?;
+    /// let tick = old.global().get(&old, "tick")?;
+    /// drop(old); // a project swap
+    /// let late = tick.context_id().is_some_and(|id| !active.is_live(id));
+    /// assert!(late);
+    /// // Called anyway, it does not run: the error says why.
+    /// assert!(tick.call(&active, &Value::undefined(), &[]).unwrap_err().context_freed());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn is_live(&self, id: ContextId) -> bool {
+        // SAFETY: the VM lives as long as the engine; this is its thread.
+        unsafe { shared::context_live(self.inner.vm(), id.0) }
+    }
+
+    /// Whether `f` is a JS function of a context the host has freed: a late call, which
+    /// `Value::call` and `Value::construct` refuse (`late_call`).
+    #[inline]
+    pub(crate) fn is_late(&self, f: &Handle) -> bool {
+        let Some(id) = host::function_context(f) else { return false };
+        // `is_live`, with the engine at hand. SAFETY: as `is_live`.
+        if !unsafe { (*self.inner.vm()).context_live(id) } {
+            return true;
+        }
+        let deferred = self.inner.deferred.borrow();
+        !deferred.is_empty() && deferred.contains(&id)
+    }
+
+    /// The error a late call fails with, not run (`is_late`).
+    #[cold]
+    pub(crate) fn late_call<T>(&self) -> Result<T, Exception<'e>> {
+        let e = self.error(ErrorKind::Error, shared::FREED_CONTEXT);
+        Err(Exception::freed(e, format!("Error: {}", shared::FREED_CONTEXT), shared::FREED_CONTEXT.to_string()))
     }
 
     /// A native function's view of the context it was made in.
@@ -699,13 +759,19 @@ impl<'e> Context<'e> {
     /// ran, false when none waits. What a job lets out is an engine fault (a reaction catches
     /// what its handler throws). The host decides when jobs run: JS's way is after each of its
     /// calls into the engine. Panics when called from inside a native function (JS runs then).
+    ///
+    /// A job runs in the context of the code that queued it (which settled the promise, or
+    /// added the reaction to one settled), whichever context runs the jobs. A job of a context
+    /// the host has dropped since is dropped with it: nothing of it runs (it counts as one that
+    /// ran).
     pub fn run_job(&self) -> Result<bool, Exception<'e>> {
         self.inner.check(true);
         // SAFETY: as `Inner::enter`.
         let vm = self.inner.vm();
         assert!(!unsafe { (*vm).is_running() }, "jobs run when no JS does, not from inside a native function");
-        // The jobs run with this context current. SAFETY: as `Inner::enter`; no JS runs (just
-        // asserted), which is when a job may run (`Vm::run_one_job`).
+        // An entry of the host's, for what it does at every one (a collection when the heap has
+        // grown); the job makes its own context current. SAFETY: as `Inner::enter`; no JS runs
+        // (just asserted), which is when a job may run (`Vm::run_one_job`).
         unsafe { (*vm).enter_in(self.id, |_| ()) };
         let r = match unsafe { (*vm).run_one_job() } {
             None => Ok(false),
