@@ -943,6 +943,20 @@ pub(crate) unsafe fn new_array(src: *const Value, n: usize) -> *mut Array {
     }
 }
 
+/// A new array of `n` values, `f(i)` each (owned; `n` below 2^32 - 1).
+#[inline]
+pub(crate) unsafe fn new_array_with(n: usize, mut f: impl FnMut(usize) -> Value) -> *mut Array {
+    unsafe {
+        let a = alloc_array(n);
+        let dst = (*a).elems;
+        for j in 0..n {
+            *dst.add(j) = f(j);
+        }
+        (*a).len = n as u32;
+        a
+    }
+}
+
 /// `new_array` of `n` values moved out of the registers at `src`, which are left undefined (an
 /// array literal, `NewArr`): one pass, no call of `memcpy` for a few values.
 #[inline(always)]

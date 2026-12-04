@@ -147,6 +147,10 @@ pub enum Intrinsic {
     /// inherit from `Iterator.prototype` in), inheriting from `IteratorPrototype`. Optional.
     IteratorHelperPrototype,
     WrapForValidIteratorPrototype,
+    /// `ArrayBuffer.prototype`: what the buffer of a typed array whose bytes are its own is made an
+    /// instance of when the program first asks for it (`typedarray::buffer_of`), the prototype of
+    /// the class that names it as its `intrinsic` (`ArrayBuffer`). Optional.
+    ArrayBufferPrototype,
 }
 
 impl Intrinsic {

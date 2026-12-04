@@ -48,7 +48,7 @@
 
 use tsundere_core::Value;
 use tsundere_core::interp::OP_NAMES;
-use tsundere_core::interp::jit::steppable;
+use tsundere_core::interp::jit::{Elem, steppable};
 use tsundere_core::opcode::{self, Aux, Op};
 use tsundere_core::vm::{Proto, Ty};
 use std::collections::HashMap;
@@ -224,6 +224,22 @@ pub struct Intrinsic {
     pub native: usize,
 }
 
+/// A call of a typed array's builtin compiled code makes in a form of its own (`Plan::natives`):
+/// only a hint, from the name the callee was read as or the value its module slot holds when the
+/// function is compiled; at run time the callee must have the builtin's `Native::f`, and the
+/// operands be what the VM's lean form takes, or the call is made.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NativeCall {
+    /// `X.from(x)` (`CallM`, one argument): `%TypedArray%.from` (its `Native::f` the first) or
+    /// `Array.from` (the second), whichever the callee is.
+    From(usize, usize),
+    /// `t.set(x)` (`CallM`, one argument): `%TypedArray%.prototype.set`.
+    Set(usize),
+    /// `new T(n)` (`NewSelf`, one argument) of a typed array's constructor (its `Native::f`), with
+    /// `n` when a `LoadI` of the block gives it.
+    NewTyped { f: usize, elem: Elem, len: Option<i32> },
+}
+
 /// The kind of value a guarded access reads or writes: a double, an int32, any value.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -300,8 +316,12 @@ pub enum Class {
     GetFieldNum { int: bool },
     /// `GetNumF` / `W` (`int`), with a small index in C (`imm`).
     GetNum { int: bool, imm: bool },
-    /// `GetNumsF`: a dense `f64[]` array's elements inline, one test for all, the slow path a step.
+    /// `GetNumsF`: a dense `f64[]` array's or a typed array's elements inline, one test for all,
+    /// the slow path a step.
     GetNums,
+    /// `GetElems`: an array's without holes or a typed array's elements inline, one test for all,
+    /// the slow path a step.
+    GetElems,
     /// `SetNumF` / `SetNumW` (`int`): a typed value into a dense or typed array (or an ordinary
     /// one) inline, the slow path a step.
     SetNum { int: bool },
@@ -485,6 +505,7 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::GetNumW => GetNum { int: true, imm: false },
         Op::GetNumWI => GetNum { int: true, imm: true },
         Op::GetNumsF => GetNums,
+        Op::GetElems => GetElems,
         Op::SetNumF => SetNum { int: false },
         Op::SetNumW => SetNum { int: true },
         Op::GetElem => GetElem { imm: false },
@@ -547,7 +568,7 @@ pub fn effects(w: u32) -> Effects {
     match opcode::op_of(w) {
         Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | UShr | InstanceOf | In | GetElem | DelElem
         | GetElemF | GetElemW | GetElemV | GetTypedF | GetTypedW | GetNumF | GetNumW => e(&[b, c], &[a]),
-        GetNumsF => e(&[b], &range(a, (c >> 4) + 1)),
+        GetNumsF | GetElems => e(&[b], &range(a, (c >> 4) + 1)),
         Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | ToNum | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
         | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW => e(&[b], &[a]),
         JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread
@@ -647,6 +668,8 @@ pub struct Plan {
     pub live: HashMap<usize, Regs>,
     /// The calls of a `Math` function compiled code computes itself, by pc.
     pub intrinsics: HashMap<usize, Intrinsic>,
+    /// The calls of typed arrays' builtins made in a form of their own (`natives`), by pc.
+    pub natives: HashMap<usize, NativeCall>,
     /// The registers whose typed array, if they hold one, compiled code tests once, at its entry
     /// (`invariant_receivers`).
     pub invariant: Vec<usize>,
@@ -781,8 +804,8 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     // A `NewStruct` counts too: compiled code makes the struct inline, where the interpreter
     // dispatches its handler (its miss's `new` as written is code no hit path runs).
     let news = ins.iter().filter(|i| i.class == Class::NewStruct).count();
-    // A `GetNumsF` is the reads it stands for.
-    let runs: usize = ins.iter().filter(|i| i.class == Class::GetNums).map(|i| i.c() >> 4).sum();
+    // A `GetNumsF` or a `GetElems` is the reads it stands for.
+    let runs: usize = ins.iter().filter(|i| matches!(i.class, Class::GetNums | Class::GetElems)).map(|i| i.c() >> 4).sum();
     let typed = ins.iter().filter(|i| i.class.typed()).count() + stores + news + runs;
     // A struct class's constructor is compiled whatever it does: its paths are short and every
     // `new` of the class that is no `NewStruct` runs one (`new Mat4(buf)`'s copy, `new Vec3(v)`).
@@ -829,8 +852,9 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     }
     let live = liveness(p)?;
     let own_ret = !p.rest && p.flags & (tsundere_core::func::GENERATOR | tsundere_core::func::ASYNC) == 0;
-    let mut plan = Plan { ins, starts, block_at, entry, block_in: Vec::new(), live, intrinsics: HashMap::new(), invariant: Vec::new(), own_ret, heap: Regs::default() };
+    let mut plan = Plan { ins, starts, block_at, entry, block_in: Vec::new(), live, intrinsics: HashMap::new(), natives: HashMap::new(), invariant: Vec::new(), own_ret, heap: Regs::default() };
     plan.intrinsics = intrinsics(&plan, p);
+    plan.natives = natives(&plan, p);
     plan.invariant = invariant_receivers(&plan, p);
 
     // Forward dataflow to a fixpoint, without checks: reads are verified on the final states.
@@ -879,9 +903,16 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     plan.block_in = block_in.into_iter().map(|s| s.unwrap_or_else(|| plan.entry.clone())).collect();
     for bi in 0..nb {
         let mut st = plan.block_in[bi].clone();
-        for n in plan.range(bi) {
+        let range = plan.range(bi);
+        for n in range.clone() {
             let i = &plan.ins[n];
             step(&mut st, i, p, true).map_err(|e| format!("pc {}: {e}", i.pc))?;
+            // The elements a literal takes right after they were read (`[s[0], ..., s[15]]`): every
+            // path of the `NewArr` moves them out, so none is left in those registers.
+            let next = (n + 1 < range.end).then(|| &plan.ins[n + 1]);
+            if i.class == Class::GetElems && next.is_some_and(|j| j.class == Class::NewArr && j.b() == i.a() && j.c() == (i.c() >> 4) + 1) {
+                continue;
+            }
             heap_regs(&mut plan.heap, i, &st, p);
         }
     }
@@ -1158,6 +1189,12 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
                 write(st, r, Rep::Float)?;
             }
         }
+        Class::GetElems => {
+            load(st, i.b())?;
+            for r in i.a()..i.a() + (i.c() >> 4) + 1 {
+                write(st, r, Rep::Loaded)?;
+            }
+        }
         Class::Arith(op, rhs) => {
             let x = load(st, i.b())?;
             let y = if rhs == Rhs::Reg { load(st, i.c())? } else { Rep::Int };
@@ -1327,7 +1364,7 @@ fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::SetDense(_) | Class::SetTyped(_) | Class::SetElem | Class::SetNum { .. } => both(&[a, b, c], &[]),
         Class::GetNum { imm, .. } | Class::GetElem { imm } => both(&if imm { vec![b] } else { vec![b, c] }, &[a]),
         Class::GetFieldNum { .. } => both(&[b], &[a]),
-        Class::GetNums => both(&[b], &(a..a + (c >> 4) + 1).collect::<Vec<_>>()),
+        Class::GetNums | Class::GetElems => both(&[b], &(a..a + (c >> 4) + 1).collect::<Vec<_>>()),
         Class::Arith(_, rhs) => both(&if rhs == Rhs::Reg { vec![b, c] } else { vec![b] }, &[a]),
         Class::Neg => both(&[b], &[a]),
         Class::NewArr | Class::NewObj => {
@@ -1460,6 +1497,58 @@ fn invariant_receivers(plan: &Plan, p: &Proto) -> Vec<usize> {
         written.union(&ud.def_jump);
     }
     (0..=p.nparams as usize).filter(|&r| r < nregs && recv.has(r) && !written.has(r)).collect()
+}
+
+/// The last instruction of the block's range `r` before `n` that writes R[`reg`] (or may write any
+/// register), if it is the one that does.
+fn def_before<'a>(plan: &'a Plan, p: &Proto, r: core::ops::Range<usize>, n: usize, reg: usize) -> Option<&'a Ins> {
+    plan.ins[r.start..n].iter().rev().find(|j| {
+        let ud = use_def(j.w, p, p.nregs as usize);
+        ud.def_fall.has(reg) || (ud.uses == Regs::all(p.nregs as usize))
+    })
+}
+
+/// The calls of typed arrays' builtins compiled code makes in a form of its own (`NativeCall`): a
+/// `CallM` of one argument whose callee was read in the same block as a property named `from` or
+/// `set`, a `NewSelf` of one argument whose callee was read from a module slot that holds one of
+/// the realm's typed arrays' constructors now.
+fn natives(plan: &Plan, p: &Proto) -> HashMap<usize, NativeCall> {
+    use tsundere_core::interp::jit::{Builtin, builtin_function, module_slot_value, native_function, typed_constructor_elem};
+    let mut out = HashMap::new();
+    for bi in 0..plan.starts.len() {
+        let r = plan.range(bi);
+        for n in r.clone() {
+            let i = &plan.ins[n];
+            if i.b() != 1 || !matches!(i.op(), Op::CallM | Op::NewSelf) {
+                continue;
+            }
+            let Some(def) = def_before(plan, p, r.clone(), n, i.a()) else { continue };
+            if def.a() != i.a() {
+                continue;
+            }
+            if i.op() == Op::CallM && def.class == Class::GetProp {
+                let call = match tsundere_core::interp::jit::atom_name(p.code[def.pc + 1]).as_str() {
+                    "from" => match (builtin_function(Builtin::TypedFrom), builtin_function(Builtin::ArrayFrom)) {
+                        (None, None) => continue,
+                        (t, a) => NativeCall::From(t.unwrap_or(0), a.unwrap_or(0)),
+                    },
+                    "set" => match builtin_function(Builtin::TypedSet) {
+                        Some(f) => NativeCall::Set(f),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                out.insert(i.pc, call);
+            } else if i.op() == Op::NewSelf && def.class == Class::GetMod {
+                // SAFETY: the slot's value is alive while the module is.
+                let Some(f) = (unsafe { native_function(module_slot_value(p, opcode::bx(def.w))) }) else { continue };
+                let Some(elem) = typed_constructor_elem(f) else { continue };
+                let len = def_before(plan, p, r.clone(), n, i.a() + 4).filter(|d| d.class == Class::LoadI && d.a() == i.a() + 4).map(|d| opcode::sbx(d.w));
+                out.insert(i.pc, NativeCall::NewTyped { f, elem, len });
+            }
+        }
+    }
+    out
 }
 
 /// The calls whose callee was read, in the same block, as a property named like a `Math` function

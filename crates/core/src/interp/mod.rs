@@ -476,6 +476,7 @@ macro_rules! for_each_op {
             SetNumW(1, abc(Reg, Reg, Reg)) => elements::op_setnumw,
             NewStruct(5, abc(Reg, Count, Reg).aux(Aux::Struct)) => calls::op_newstruct,
             GetNumsF(1, abc(Reg, Reg, Mode)) => elements::op_getnumsf,
+            GetElems(1, abc(Reg, Reg, Mode)) => elems::op_getelems,
         }
     };
 }

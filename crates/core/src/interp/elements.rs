@@ -31,9 +31,9 @@
 //!   GetNumFI / GetNumWI   A B C     the same, C a small integer index
 //!   GetNumsF              A B C     R[A + k] = f64(R[B][s + k]) for k < n, C = s | (n - 1) << 4:
 //!                                   consecutive elements into consecutive registers (`Mat4`'s
-//!                                   sixteen), the elements of a dense `f64[]` array that has them
-//!                                   all read at once, anything else one after the other as
-//!                                   `GetNumFI` reads each
+//!                                   sixteen), the elements of a dense `f64[]` array or a typed
+//!                                   array that has them all read at once, anything else one
+//!                                   after the other as `GetNumFI` reads each
 //!
 //! A typed value written to an element, `a[i] = x` where `x` is an `f64` / `i32` with nothing
 //! guarded in it (a typed local, a literal, arithmetic on them), is one instruction too, with no
@@ -294,10 +294,11 @@ pub(super) unsafe fn op_getnumfi(s: &mut St, i: u32) -> Ctl {
 }
 
 /// `GetNumsF A B C`: R[A + k] = `f64(R[B][s + k])` for each k below n, where C = s | (n - 1) << 4
-/// (the verifier keeps R[B] out of the registers it writes). A dense `f64[]` array with all n is
-/// read at once; anything else element after element as `GetNumFI` reads each: the number of an
-/// array without holes or a typed array, else the generic read and the conversion, which can run
-/// the program's code and raise (the registers before that element's are written then).
+/// (the verifier keeps R[B] out of the registers it writes). A dense `f64[]` array or a typed array
+/// with all n is read at once; anything else element after element as `GetNumFI` reads each: the
+/// number of an array without holes or a typed array, else the generic read and the conversion,
+/// which can run the program's code and raise (the registers before that element's are written
+/// then).
 #[inline(always)]
 pub(super) unsafe fn op_getnumsf(s: &mut St, i: u32) -> Ctl {
     unsafe {
@@ -319,13 +320,24 @@ pub(super) unsafe fn op_getnumsf(s: &mut St, i: u32) -> Ctl {
 }
 
 /// `GetNumsF`'s fast path: the elements `start..start + n` of `x` into `dst..` when `x` is a dense
-/// `f64[]` array that has them all (each a double: as `Value::number` gives it, the canonical NaN).
+/// `f64[]` array or a typed array that has them all (each a double: as `Value::number` gives it,
+/// the canonical NaN).
 #[inline(always)]
 unsafe fn dense_run(x: Value, start: usize, n: usize, dst: *mut Value) -> bool {
     unsafe {
         let want = u16::from_ne_bytes([KIND_ARRAY, DENSE_F64]);
-        if !x.is_object() || (&raw const (*x.ptr::<Header>()).kind as *const u16).read_unaligned() != want {
+        if !x.is_object() {
             return false;
+        }
+        if (&raw const (*x.ptr::<Header>()).kind as *const u16).read_unaligned() != want {
+            let Some(t) = typedarray::as_typed(x) else { return false };
+            if start + n > (*t).len as usize {
+                return false;
+            }
+            for k in 0..n {
+                set(dst.add(k), Value::number(typedarray::load_f64(t, start + k)));
+            }
+            return true;
         }
         let arr = x.ptr::<Array>();
         if start + n > (*arr).len as usize {

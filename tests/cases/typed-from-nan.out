@@ -1,0 +1,16 @@
+typed Float32Array same
+typed Float64Array same
+typed Uint8ClampedArray same
+typed Int32Array same
+its values Float32Array same
+its values Float64Array same
+its values Uint8ClampedArray same
+its values Int32Array same
+made Float32Array same
+made Float64Array same
+made Uint8ClampedArray same
+made Int32Array same
+f32 Float32Array same
+f32 Float64Array same
+f32 Uint8ClampedArray same
+f32 Int32Array same

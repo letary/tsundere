@@ -8,6 +8,10 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use tsundere_vm::{Engine, Error, ErrorKind, Exception, Persistent, Program, Type, TypedArrayKind, Value};
 
+/// The example of use the builder's tests decode with (a host's packed format).
+#[path = "../examples/packed/codec.rs"]
+mod codec;
+
 /// One engine at a time in the process: the tests take turns.
 static ONE: Mutex<()> = Mutex::new(());
 
@@ -455,6 +459,56 @@ fn bytes_are_lent_while_no_js_runs() {
         assert_eq!(ctx.object().raw_bytes(), None);
         let empty = ctx.array_buffer(&[]).unwrap();
         assert_eq!(empty.raw_bytes().map(|(p, n)| (p.is_null(), n)), Some((false, 0)));
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn own_bytes_stay_where_they_are() {
+    // A small typed array keeps its bytes in its own cell, its buffer made when JS first asks for
+    // it (core/src/typedarray.rs): the raw pointer the host took stays good through a collection,
+    // the buffer made later has the same bytes, and they stay where they are while the buffer lives
+    // after the array is gone.
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval("globalThis.t = new Float32Array(4); t[1] = 2.5;", "own.js").unwrap();
+        let t = ctx.global().get(&ctx, "t").unwrap();
+        let (p, n) = t.raw_bytes().unwrap();
+        assert_eq!(n, 16);
+        // Garbage in a cycle, then a collection: nothing moves.
+        ctx.eval("for (let i = 0; i < 1000; i++) { const o = { a: new Float32Array(4) }; o.self = o; }", "junk.js").unwrap();
+        engine.collect();
+        // SAFETY: `t` holds the array; no JS runs and no view is lent while the slice lives.
+        let read = |p: *mut u8| unsafe { f32::from_ne_bytes(core::slice::from_raw_parts(p.add(4), 4).try_into().unwrap()) };
+        assert_eq!(read(p), 2.5);
+        unsafe { core::slice::from_raw_parts_mut(p, n)[8..12].copy_from_slice(&7.0f32.to_ne_bytes()) };
+        ctx.eval("globalThis.b = t.buffer; globalThis.seen = t[2] + ':' + (b === t.buffer) + ':' + new Float32Array(b)[2];", "seen.js").unwrap();
+        assert_eq!(ctx.global().get(&ctx, "seen").unwrap().to_string(&ctx).unwrap(), "7:true:7");
+        let b = ctx.global().get(&ctx, "b").unwrap();
+        assert_eq!(b.raw_bytes(), Some((p, n)), "the buffer made later has the array's bytes");
+        // The two lent at once: one buffer.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.with_bytes(|_| b.with_bytes_mut(|_| ())))).is_err());
+        // The array dropped (by JS and by the host), its cell kept for the buffer's bytes.
+        ctx.eval("delete globalThis.t;", "drop.js").unwrap();
+        drop(t);
+        ctx.eval("for (let i = 0; i < 1000; i++) new Float32Array(4).fill(i);", "reuse.js").unwrap();
+        engine.collect();
+        assert_eq!(b.raw_bytes(), Some((p, n)));
+        assert_eq!(read(p), 2.5);
+        ctx.eval("globalThis.seen = new Float32Array(b).join();", "seen.js").unwrap();
+        assert_eq!(ctx.global().get(&ctx, "seen").unwrap().to_string(&ctx).unwrap(), "0,2.5,7,0");
+        // A view of it kept, the buffer dropped by the host: the view holds it.
+        ctx.eval("globalThis.v = new Uint8Array(b, 4, 4); delete globalThis.b;", "view.js").unwrap();
+        drop(b);
+        engine.collect();
+        let v = ctx.global().get(&ctx, "v").unwrap();
+        assert_eq!(v.raw_bytes(), Some((unsafe { p.add(4) }, 4)));
+        // Typed arrays in a cycle with their buffers, all garbage: freed by the collector, once.
+        ctx.eval("for (let i = 0; i < 100; i++) { const a = new Int16Array(8); a.buffer.owner = a; a.sub = a.subarray(2); }", "cycle.js").unwrap();
+        engine.collect();
     }
     drop(engine);
     balanced();
@@ -948,6 +1002,686 @@ fn a_whole_value_is_walked_in_one_call() {
         })));
         assert!(r.is_err());
         assert!(ctx.global().is_object(), "the engine runs on after the panic");
+    }
+    drop(engine);
+    balanced();
+}
+
+// --- builds (`Context::build`)
+
+/// `globalThis.v = v`, then whether `expr` (of `v`) is true in `ctx`.
+fn holds<'e>(ctx: &tsundere_vm::Context<'e>, v: &Value<'e>, expr: &str) -> bool {
+    let g = ctx.global();
+    g.set(ctx, "v", v).unwrap();
+    ctx.eval(&format!("globalThis.ok = ({expr});"), "holds.js").unwrap();
+    g.get(ctx, "ok").unwrap().as_bool() == Some(true)
+}
+
+/// The cells alive now, in a `stats` build.
+fn live(engine: &Engine) -> Option<u64> {
+    engine.cell_counts().map(|(allocated, freed)| allocated - freed)
+}
+
+#[test]
+fn a_whole_value_is_built_in_one_entry() {
+    use tsundere_vm::BuildFailed;
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        let f = ctx.function("f", 0, |_, _, _| Ok(Value::from(5)));
+        let raw = ctx.persist(&f).into_raw(&ctx);
+        let (n, s, list) = (ctx.name("n"), ctx.name("s"), ctx.name("list"));
+        let v = ctx
+            .build(|b| -> Result<(), BuildFailed> {
+                b.object()?;
+                b.key(n)?;
+                b.number(1.5)?;
+                b.key_str("int")?;
+                b.int(-7)?;
+                b.key_str("negZero")?;
+                b.number(-0.0)?;
+                b.key_str("nan")?;
+                b.number(f64::NAN)?;
+                b.key(s)?;
+                b.string("café ⟶ 😀")?;
+                b.key_str("empty")?;
+                b.string("")?;
+                b.key_str("t")?;
+                b.bool(true)?;
+                b.key_str("f")?;
+                b.bool(false)?;
+                b.key_str("nul")?;
+                b.null()?;
+                b.key_str("undef")?;
+                b.undefined()?;
+                b.key(list)?;
+                b.array(3)?;
+                b.int(1)?;
+                b.array(0)?;
+                b.end()?;
+                b.object()?;
+                b.end()?;
+                b.end()?;
+                b.key_str("fn")?;
+                b.value(&f)?;
+                // A persistent value taken back during the build: no entry.
+                b.key_str("kept")?;
+                let kept = Persistent::from_raw(&ctx, raw).unwrap();
+                kept.with(&ctx, |k| b.value(k))?;
+                b.key_str("err")?;
+                b.error(ErrorKind::Range, "too far")?;
+                b.key_str("json")?;
+                b.json(r#"{"a": [1, "two", null], "b": {"c": true}}"#)?;
+                b.key_str("buf")?;
+                b.bytes(None, &[1, 2, 3])?;
+                b.key_str("u16")?;
+                b.bytes(Some(TypedArrayKind::Uint16), &[1, 0, 2, 1])?;
+                assert!(!b.is_done());
+                b.end()?;
+                assert!(b.is_done());
+                Ok(())
+            })
+            .unwrap();
+        assert!(holds(&ctx, &v, "Object.keys(v).join() === 'n,int,negZero,nan,s,empty,t,f,nul,undef,list,fn,kept,err,json,buf,u16'"));
+        assert!(holds(&ctx, &v, "v.n === 1.5 && v.int === -7 && Object.is(v.negZero, -0) && Number.isNaN(v.nan)"));
+        assert!(holds(&ctx, &v, "v.s === 'café ⟶ 😀' && v.empty === '' && v.t === true && v.f === false && v.nul === null && v.undef === undefined && 'undef' in v"));
+        assert!(holds(&ctx, &v, "Array.isArray(v.list) && v.list.length === 3 && v.list[0] === 1 && Array.isArray(v.list[1]) && v.list[1].length === 0"));
+        assert!(holds(&ctx, &v, "Object.keys(v.list[2]).length === 0 && Object.getPrototypeOf(v.list[2]) === Object.prototype"));
+        assert!(holds(&ctx, &v, "v.fn() === 5 && v.kept === v.fn"));
+        assert!(holds(&ctx, &v, "v.err instanceof RangeError && v.err.message === 'too far'"));
+        assert!(holds(&ctx, &v, r#"JSON.stringify(v.json) === '{"a":[1,"two",null],"b":{"c":true}}'"#));
+        assert!(holds(&ctx, &v, "v.buf instanceof ArrayBuffer && v.buf.byteLength === 3 && new Uint8Array(v.buf)[2] === 3"));
+        assert!(holds(&ctx, &v, "v.u16 instanceof Uint16Array && v.u16.length === 2 && v.u16[0] === 1 && v.u16[1] === 258"));
+        // Members are ordinary data properties, which JS changes as any.
+        assert!(holds(&ctx, &v, "(d => d.writable && d.enumerable && d.configurable && d.value === 1.5)(Object.getOwnPropertyDescriptor(v, 'n'))"));
+        assert!(holds(&ctx, &v, "(v.extra = 1, delete v.n, v.int = 8, Object.keys(v)[0] === 'int' && v.int === 8 && v.extra === 1)"));
+        // A value that is no container is one event.
+        let alone = ctx.build(|b| b.string("alone")).unwrap();
+        assert_eq!(alone.with_str(str::to_owned).as_deref(), Some("alone"));
+        let e = ctx.build(|b| b.error(ErrorKind::Type, "no")).unwrap();
+        assert!(e.is_error() && e.to_string(&ctx).unwrap() == "TypeError: no");
+    }
+    drop(engine);
+    balanced();
+}
+
+/// An object `{ x: i, y: -i }` of these names.
+fn point(b: &mut tsundere_vm::Builder<'_, '_>, x: tsundere_vm::Name, y: tsundere_vm::Name, i: i32) -> Result<(), tsundere_vm::BuildFailed> {
+    b.object()?;
+    b.key(x)?;
+    b.int(i)?;
+    b.key(y)?;
+    b.int(-i)?;
+    b.end()
+}
+
+#[test]
+fn objects_of_the_same_names_share_their_shape() {
+    use tsundere_vm::shared::shape_of;
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        let (x, y) = (ctx.name("x"), ctx.name("y"));
+        let list = ctx
+            .build(|b| {
+                b.array(100)?;
+                for i in 0..100 {
+                    point(b, x, y, i)?;
+                }
+                b.end()
+            })
+            .unwrap();
+        let shapes: Vec<_> = list.elements(&ctx).unwrap().iter().map(shape_of).collect();
+        let first = shapes[0];
+        assert!(first.is_some() && shapes.iter().all(|s| *s == first), "{shapes:?}");
+        // In a later build, through names given as text, and as `object_of` makes them.
+        assert_eq!(shape_of(&ctx.build(|b| point(b, x, y, 9)).unwrap()), first);
+        let by_text = ctx.build(|b| {
+            b.object()?;
+            b.key_str("x")?;
+            b.int(1)?;
+            b.key_str("y")?;
+            b.int(2)?;
+            b.end()
+        });
+        assert_eq!(shape_of(&by_text.unwrap()), first);
+        assert_eq!(shape_of(&ctx.object_of([(x, Value::from(1)), (y, Value::from(2))]).unwrap()), first);
+        // Another order, or a prefix: another shape.
+        assert_ne!(shape_of(&ctx.build(|b| point(b, y, x, 1)).unwrap()), first);
+        let only_x = ctx.build(|b| {
+            b.object()?;
+            b.key(x)?;
+            b.int(1)?;
+            b.end()
+        });
+        assert_ne!(shape_of(&only_x.unwrap()), first);
+        // More lists of names than the engine keeps: it starts over, and finds the shape again.
+        let many: Vec<_> = (0..1500).map(|i| ctx.name(&format!("k{i}"))).collect();
+        for k in &many {
+            ctx.build(|b| {
+                b.object()?;
+                b.key(*k)?;
+                b.null()?;
+                b.end()
+            })
+            .unwrap();
+        }
+        assert_eq!(shape_of(&ctx.build(|b| point(b, x, y, 3)).unwrap()), first);
+        // JS reads them as any objects of one shape (one inline cache for the whole list).
+        assert!(holds(&ctx, &list, "v.reduce((s, p) => s + p.x - p.y, 0) === 9900"));
+        // Another context: its own prototypes, its own shapes.
+        let other = engine.context();
+        let there = other.build(|b| point(b, x, y, 1)).unwrap();
+        assert_ne!(shape_of(&there), first);
+        assert!(holds(&other, &there, "Object.getPrototypeOf(v) === Object.prototype && v.x === 1"));
+        assert!(holds(&ctx, &there, "Object.getPrototypeOf(v) !== Object.prototype"));
+        assert_eq!(shape_of(&other.build(|b| point(b, x, y, 2)).unwrap()), shape_of(&there));
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn a_build_makes_what_a_literal_makes() {
+    use tsundere_vm::BuildFailed;
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval(
+            "globalThis.ran = [];\
+             Object.defineProperty(Object.prototype, 'x', { set(v) { ran.push(v); }, get() { return 'proto'; }, configurable: true });\
+             Object.defineProperty(Object.prototype, 'ro', { value: 'proto', writable: false, configurable: true });",
+            "proto.js",
+        )
+        .unwrap();
+        let (x, proto) = (ctx.name("x"), ctx.name("__proto__"));
+        let v = ctx
+            .build(|b| -> Result<(), BuildFailed> {
+                b.object()?;
+                b.key(x)?;
+                b.int(1)?;
+                b.key_str("ro")?;
+                b.int(2)?;
+                b.key(proto)?;
+                b.int(3)?;
+                b.key(x)?;
+                b.int(4)?;
+                b.key_str("y")?;
+                b.int(5)?;
+                b.end()
+            })
+            .unwrap();
+        // Defined, not set: no setter ran, a read-only property up the chain does not stop it,
+        // `__proto__` is a member; a name given twice keeps its first place and its last value.
+        assert!(holds(&ctx, &v, "ran.length === 0 && v.x === 4 && v.ro === 2 && Object.getPrototypeOf(v) === Object.prototype"));
+        assert!(holds(&ctx, &v, "Object.getOwnPropertyDescriptor(v, '__proto__').value === 3 && v.__proto__ === 3"));
+        assert!(holds(&ctx, &v, r#"JSON.stringify(v) === '{"x":4,"ro":2,"__proto__":3,"y":5}'"#));
+        // `__proto__` by its text, alone, and twice.
+        let p = ctx.build(|b| {
+            b.object()?;
+            b.key_str("__proto__")?;
+            b.null()?;
+            b.key_str("__proto__")?;
+            b.array(0)?;
+            b.end()?;
+            b.end()
+        });
+        assert!(holds(&ctx, &p.unwrap(), "Object.getPrototypeOf(v) === Object.prototype && Array.isArray(v.__proto__) && Object.keys(v).length === 1"));
+        // An object of more members than a literal has: defined one by one, the same rules.
+        let names: Vec<_> = (0..70).map(|i| ctx.name(&format!("k{i}"))).collect();
+        let big = ctx.build(|b| {
+            b.object()?;
+            for (i, k) in names.iter().enumerate() {
+                b.key(*k)?;
+                b.int(i as i32)?;
+            }
+            b.key(names[3])?;
+            b.string("again")?;
+            b.key(x)?;
+            b.int(-1)?;
+            b.end()
+        });
+        assert!(holds(&ctx, &big.unwrap(), "Object.keys(v).length === 71 && Object.keys(v)[3] === 'k3' && v.k3 === 'again' && v.k69 === 69 && v.x === -1 && ran.length === 0"));
+        // An array has its elements and no holes; an array of arrays of numbers stays ordinary.
+        let a = ctx.build(|b| {
+            b.array(1)?;
+            for i in 0..5 {
+                b.number(i as f64 / 2.0)?;
+            }
+            b.end()
+        });
+        assert!(holds(&ctx, &a.unwrap(), "v.length === 5 && v.every((x, i) => x === i / 2 && i in v) && (v.push(9), v[5] === 9)"));
+    }
+    drop(engine);
+    balanced();
+}
+
+/// The events of one value, for the builds that stop at each of them.
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    Object,
+    Array,
+    End,
+    Key(&'static str),
+    Number(f64),
+    Text(&'static str),
+    Json(&'static str),
+    Bytes,
+    Error,
+    Function,
+}
+
+fn give<'e>(b: &mut tsundere_vm::Builder<'_, 'e>, e: Event, f: &Value<'e>) -> Result<(), tsundere_vm::BuildFailed> {
+    match e {
+        Event::Object => b.object(),
+        Event::Array => b.array(4),
+        Event::End => b.end(),
+        Event::Key(k) => b.key_str(k),
+        Event::Number(x) => b.number(x),
+        Event::Text(s) => b.string(s),
+        Event::Json(t) => b.json(t),
+        Event::Bytes => b.bytes(Some(TypedArrayKind::Float32), &[0; 16]),
+        Event::Error => b.error(ErrorKind::Error, "made"),
+        Event::Function => b.value(f),
+    }
+}
+
+#[test]
+fn a_build_abandoned_anywhere_releases_what_it_made() {
+    use tsundere_vm::{BuildError, BuildFailed};
+    use Event::*;
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        let f = ctx.function("f", 0, |_, _, _| Ok(Value::undefined()));
+        let events = [
+            Object,
+            Key("a"),
+            Array,
+            Text("a string long enough to be on the heap"),
+            Object,
+            Key("b"),
+            Json(r#"[1, {"deep": ["x"]}]"#),
+            Key("c"),
+            Function,
+            End,
+            Bytes,
+            Error,
+            Number(2.5),
+            End,
+            Key("d"),
+            Object,
+            Key("e"),
+            Text("é"),
+            End,
+            End,
+        ];
+        let whole = |k: usize, bad: Option<Event>| {
+            ctx.build(|b| -> Result<(), &'static str> {
+                for (i, e) in events.iter().enumerate() {
+                    if i == k {
+                        match bad {
+                            None => return Err("stopped"),
+                            Some(e) => give(b, e, &f).map_err(|_: BuildFailed| "refused")?,
+                        }
+                    }
+                    give(b, *e, &f).map_err(|_| "refused")?;
+                }
+                Ok(())
+            })
+        };
+        // Once whole, so that what a build makes for good (names) is made.
+        let v = whole(usize::MAX, None).unwrap();
+        assert!(holds(&ctx, &v, r#"JSON.stringify(v) === '{"a":["a string long enough to be on the heap",{"b":[1,{"deep":["x"]}]},{"0":0,"1":0,"2":0,"3":0},{},2.5],"d":{"e":"é"}}' && typeof v.a[1].c === 'function'"#));
+        drop(v);
+        ctx.global().set(&ctx, "v", Value::undefined()).unwrap();
+        let before = live(&engine);
+        for k in 0..=events.len() {
+            // The driver's own error at each place.
+            let r = whole(k, None);
+            match k == events.len() {
+                false => assert!(matches!(r, Err(BuildError::Stopped("stopped"))), "{k}: {r:?}"),
+                true => assert!(r.is_ok()),
+            }
+            drop(r);
+            assert_eq!(live(&engine), before, "cells left by a build stopped at event {k}");
+            // An event of the builder's that fails there: JSON that is none, a misplaced end.
+            for bad in [Json("{nope"), End, Key("z")] {
+                let r = whole(k, Some(bad));
+                assert!(r.is_err() || (k == events.len()), "{k} {bad:?}: {r:?}");
+                drop(r);
+                assert_eq!(live(&engine), before, "cells left by a build failed at event {k} ({bad:?})");
+            }
+        }
+        // A failed event fails every later one; the build reports the first, not the driver's.
+        let r = ctx.build(|b| -> Result<(), &'static str> {
+            b.object().unwrap();
+            assert_eq!(b.end(), Ok(()));
+            assert!(b.end().is_err());
+            assert!(b.null().is_err() && b.object().is_err() && b.key_str("a").is_err() && b.end().is_err());
+            Err("the driver's own")
+        });
+        assert!(matches!(r, Err(BuildError::Misplaced(_))), "{r:?}");
+        assert_eq!(live(&engine), before);
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn events_out_of_place_and_depth_end_a_build() {
+    use tsundere_vm::{BuildError, BuildFailed, Builder};
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        type Driver = fn(&mut Builder<'_, '_>) -> Result<(), BuildFailed>;
+        let cases: [(Driver, &str); 9] = [
+            (|b| b.key_str("a"), "a name outside an object"),
+            (|b| b.array(1).and_then(|_| b.key_str("a")), "a name outside an object"),
+            (|b| b.object().and_then(|_| b.int(1)), "a value where an object's next name or its end is due"),
+            (|b| b.object().and_then(|_| b.key_str("a")).and_then(|_| b.key_str("b")), "a name where the value of the name before is due"),
+            (|b| b.object().and_then(|_| b.key_str("a")).and_then(|_| b.end()), "an object's end where the value of its last name is due"),
+            (|b| b.end(), "an end with no array or object begun"),
+            (|b| b.int(1).and_then(|_| b.int(2)), "a value after the whole one"),
+            (|b| b.array(2).and_then(|_| b.int(1)), "the events ended inside an array or an object"),
+            (|_| Ok(()), "no value was built"),
+        ];
+        for (driver, what) in cases {
+            let r = ctx.build(driver);
+            assert!(matches!(r, Err(BuildError::Misplaced(w)) if w == what), "{what}: {r:?}");
+        }
+        // The driver's own error, when no event failed.
+        let r = ctx.build(|b| -> Result<(), String> {
+            b.array(0).map_err(|e| e.to_string())?;
+            Err("mine".into())
+        });
+        assert!(matches!(r, Err(BuildError::Stopped(ref e)) if e == "mine"), "{r:?}");
+        // Depth: the default limit, a driver's own, and far past the native stack with none.
+        let deep = |levels: usize, limit: Option<usize>| {
+            ctx.build(|b| -> Result<(), BuildFailed> {
+                if let Some(l) = limit {
+                    b.limit_depth(l);
+                }
+                for _ in 0..levels {
+                    b.array(1)?;
+                }
+                b.int(0)?;
+                for _ in 0..levels {
+                    b.end()?;
+                }
+                Ok(())
+            })
+        };
+        let v = deep(Builder::DEPTH, None).unwrap();
+        assert!(matches!(deep(Builder::DEPTH + 1, None), Err(BuildError::TooDeep)));
+        // What the default limit lets through, a walk and `JSON.stringify` read back within the
+        // default stack budget.
+        let mut leaves = 0;
+        v.walk(&ctx, |x| -> Result<(), ()> {
+            leaves += matches!(x, tsundere_vm::Visit::Number(_)) as u32;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(leaves, 1);
+        assert_eq!(v.to_json(&ctx).unwrap().map(|t| t.len()), Some(2 * Builder::DEPTH + 1));
+        drop(v);
+        assert!(deep(3, Some(3)).is_ok() && matches!(deep(4, Some(3)), Err(BuildError::TooDeep)));
+        let v = deep(200_000, Some(usize::MAX)).unwrap();
+        let e = v.walk(&ctx, |_| Ok::<(), ()>(())).unwrap_err();
+        assert!(matches!(&e, tsundere_vm::WalkError::Thrown(x) if x.to_string().starts_with("RangeError")), "{e:?}");
+        drop(v);
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn values_json_and_bytes_in_a_build() {
+    use tsundere_vm::{BuildError, BuildFailed};
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        // One value in several places: one more owner each, the same object.
+        let one = ctx.object();
+        let f = ctx.function("f", 0, |_, _, _| Ok(Value::from(1)));
+        let v = ctx
+            .build(|b| -> Result<(), BuildFailed> {
+                b.array(4)?;
+                b.value(&one)?;
+                b.object()?;
+                b.key_str("again")?;
+                b.value(&one)?;
+                b.key_str("f")?;
+                b.value(&f)?;
+                b.end()?;
+                b.value(&one)?;
+                b.value(&f)?;
+                b.end()
+            })
+            .unwrap();
+        assert!(holds(&ctx, &v, "v[0] === v[1].again && v[0] === v[2] && v[3] === v[1].f && v[3]() === 1"));
+        assert!(v.get(&ctx, 0).unwrap().strict_equals(&one));
+        // JSON text: the engine's own parser, whatever the global `JSON` is now.
+        ctx.eval("globalThis.JSON = { parse() { return 'fake'; } };", "j.js").unwrap();
+        let v = ctx.build(|b| {
+            b.object()?;
+            b.key_str("cfg")?;
+            b.json(r#" {"a": [1, 2.5, "x", null, true], "b": {"c": {}}} "#)?;
+            b.key_str("n")?;
+            b.json("7")?;
+            b.end()
+        });
+        assert!(holds(&ctx, &v.unwrap(), "v.cfg.a[1] === 2.5 && v.cfg.b.c.constructor === Object && v.n === 7 && Object.keys(v).join() === 'cfg,n'"));
+        let r = ctx.build(|b| {
+            b.array(2)?;
+            b.json("[1, 2")?;
+            b.end()
+        });
+        assert!(matches!(&r, Err(BuildError::Thrown(e)) if e.to_string().starts_with("SyntaxError")), "{r:?}");
+        // Bytes: every kind of typed array, and an ArrayBuffer.
+        for kind in [
+            TypedArrayKind::Int8,
+            TypedArrayKind::Uint8,
+            TypedArrayKind::Uint8Clamped,
+            TypedArrayKind::Int16,
+            TypedArrayKind::Uint16,
+            TypedArrayKind::Int32,
+            TypedArrayKind::Uint32,
+            TypedArrayKind::Float32,
+            TypedArrayKind::Float64,
+        ] {
+            let bytes: Vec<u8> = (0..kind.size() * 3).map(|i| (i * 37 + 1) as u8).collect();
+            let v = ctx.build(|b| b.bytes(Some(kind), &bytes)).unwrap();
+            assert_eq!(v.typed_array_kind(), Some(kind));
+            assert_eq!(v.with_bytes(<[u8]>::to_vec), Some(bytes.clone()));
+            assert_eq!(v.get(&ctx, "length").unwrap().as_number(), Some(3.0));
+            // Its own copy.
+            v.with_bytes_mut(|b| b[0] = 0);
+            assert_eq!(bytes[0], 1);
+            if kind.size() > 1 {
+                let r = ctx.build(|b| b.bytes(Some(kind), &bytes[..kind.size() + 1]));
+                assert!(matches!(&r, Err(BuildError::Thrown(e)) if e.to_string().starts_with("RangeError")), "{kind:?}: {r:?}");
+            }
+        }
+        let buf = ctx.build(|b| b.bytes(None, &[5; 64])).unwrap();
+        assert!(holds(&ctx, &buf, "v instanceof ArrayBuffer && v.byteLength === 64 && new Uint8Array(v)[63] === 5"));
+        let empty = ctx.build(|b| b.bytes(Some(TypedArrayKind::Float64), &[])).unwrap();
+        assert!(holds(&ctx, &empty, "v instanceof Float64Array && v.length === 0"));
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn a_build_runs_where_the_host_may_enter_and_its_driver_may_not() {
+    use tsundere_vm::{BuildFailed, Context};
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        // In a native function, called from JS: the result goes back to JS.
+        let item = ctx.name("item");
+        let make = ctx.function("make", 1, move |ctx, _, args| {
+            let n = args.first().and_then(Value::as_number).unwrap_or(0.0) as i32;
+            ctx.build(|b| -> Result<(), BuildFailed> {
+                b.array(n as u32)?;
+                for i in 0..n {
+                    b.object()?;
+                    b.key(item)?;
+                    b.int(i)?;
+                    b.end()?;
+                }
+                b.end()
+            })
+            .map_err(|e| ctx.error(ErrorKind::Error, &format!("{e:?}")))
+        });
+        ctx.global().set(&ctx, "make", make).unwrap();
+        ctx.eval("globalThis.got = make(3).map(o => o.item).join() + ' ' + make(0).length;", "make.js").unwrap();
+        assert_eq!(ctx.global().get(&ctx, "got").unwrap().to_string(&ctx).unwrap(), "0,1,2 0");
+        // The driver may not enter the engine: that panics, and the engine runs on.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.build(|b| {
+                ctx.global();
+                b.null()
+            })
+        }));
+        assert!(r.is_err());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.build(|_| ctx.build(|b| b.null()).map(drop).map_err(drop))));
+        assert!(r.is_err());
+        assert!(ctx.build(|b| b.int(1)).unwrap().as_number() == Some(1.0) && ctx.global().is_object());
+        // What needs no entry it may: bytes lent, a build while they are, a string's text.
+        let src = ctx.typed_array(TypedArrayKind::Uint8, &[9, 8, 7]).unwrap();
+        let label = ctx.string("label").unwrap();
+        let v = src
+            .with_bytes(|bytes| {
+                ctx.build(|b| {
+                    b.array(2)?;
+                    b.bytes(Some(TypedArrayKind::Uint8), bytes)?;
+                    label.with_str(|s| b.string(&format!("{s}!"))).unwrap()?;
+                    b.end()
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert!(holds(&ctx, &v, "v[0].join() === '9,8,7' && v[1] === 'label!'"));
+        // A context the driver drops is freed when the build returns.
+        let other: Context<'_> = engine.context();
+        other.eval("globalThis.big = new Array(1000).fill(0).map((_, i) => ({ i }));", "other.js").unwrap();
+        let v = ctx.build(move |b| {
+            drop(other);
+            b.int(2)
+        });
+        assert_eq!(v.unwrap().as_number(), Some(2.0));
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn the_packed_example_decodes_what_a_walk_encodes() {
+    use tsundere_vm::BuildError;
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval(
+            r#"
+            globalThis.rng = (seed) => () => {
+                seed = seed + 0x6D2B79F5 | 0;
+                let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+                t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+                return ((t ^ t >>> 14) >>> 0) / 4294967296;
+            };
+            const KEYS = ['id', 'x', 'y', 'name', 'on', '__proto__', '0', '12', 'é', 'k😀', 'constructor', ''];
+            const TEXTS = ['', 'a', 'café', '😀 x', 'a\u0000b', 'node-label-0123456789', 'é'.repeat(40)];
+            const NUMBERS = [0, -0, 1, -1, 2147483647, -2147483648, 2147483648, 0.5, NaN, Infinity, -Infinity, 1e300, 5e-324];
+            const pick = (r, list) => list[Math.floor(r() * list.length)];
+            function leaf(r) {
+                const p = r();
+                if (p < 0.1) return null;
+                if (p < 0.2) return r() < 0.5;
+                if (p < 0.35) return Math.floor(r() * 4e9) - 2e9 | 0;
+                if (p < 0.5) return pick(r, NUMBERS);
+                if (p < 0.6) return (r() - 0.5) * 1e6;
+                if (p < 0.9) return pick(r, TEXTS);
+                return Uint8Array.from({ length: Math.floor(r() * 20) }, () => Math.floor(r() * 256));
+            }
+            globalThis.gen = (r, depth) => {
+                const p = r();
+                if (depth > 5 || p < 0.4) return leaf(r);
+                if (p < 0.6) return Array.from({ length: Math.floor(r() * 6) }, () => gen(r, depth + 1));
+                if (p < 0.7) {
+                    // A list of one shape.
+                    return Array.from({ length: Math.floor(r() * 30) }, (_, i) => ({ id: i, name: pick(r, TEXTS), on: r() < 0.5 }));
+                }
+                const o = {};
+                for (let i = Math.floor(r() * 7); i > 0; i--) {
+                    const k = r() < 0.8 ? pick(r, KEYS) : 'r' + Math.floor(r() * 1000);
+                    Object.defineProperty(o, k, { value: gen(r, depth + 1), enumerable: true, writable: true, configurable: true });
+                }
+                return o;
+            };
+            globalThis.same = (a, b) => {
+                if (typeof a === 'number') return typeof b === 'number' && Object.is(a, b);
+                if (a === null || typeof a !== 'object') return a === b;
+                if (a instanceof Uint8Array) return b instanceof Uint8Array && a.length === b.length && a.every((x, i) => x === b[i]);
+                if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((x, i) => same(x, b[i]));
+                if (Array.isArray(b) || Object.getPrototypeOf(b) !== Object.prototype) return false;
+                const ka = Object.keys(a), kb = Object.keys(b);
+                return ka.length === kb.length && ka.every((k, i) => k === kb[i] && same(a[k], b[k]));
+            };
+            "#,
+            "gen.js",
+        )
+        .unwrap();
+        let g = ctx.global();
+        let (generate, rng, same) = (g.get(&ctx, "gen").unwrap(), g.get(&ctx, "rng").unwrap(), g.get(&ctx, "same").unwrap());
+        let mut names = Vec::new();
+        let mut longest = Vec::new();
+        for seed in 0..400 {
+            let r = rng.call(&ctx, &Value::undefined(), &[seed.into()]).unwrap();
+            let original = generate.call(&ctx, &Value::undefined(), &[r, 0.into()]).unwrap();
+            let mut bytes = Vec::new();
+            codec::encode(&ctx, &original, &mut bytes).unwrap();
+            let built = codec::decode(&ctx, &bytes, &mut names).unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
+            assert_eq!(same.call(&ctx, &Value::undefined(), &[original.clone(), built.clone()]).unwrap().as_bool(), Some(true), "seed {seed}");
+            let mut again = Vec::new();
+            codec::encode(&ctx, &built, &mut again).unwrap();
+            assert_eq!(again, bytes, "seed {seed}");
+            let made = codec::decode_by_containers(&ctx, &bytes, &mut names).unwrap();
+            assert_eq!(same.call(&ctx, &Value::undefined(), &[original, made]).unwrap().as_bool(), Some(true), "seed {seed}");
+            if bytes.len() > longest.len() {
+                longest = bytes;
+            }
+        }
+        assert!(longest.len() > 200, "{}", longest.len());
+        // Bytes that are no value: every cut of one, a tag that does not exist, a key never
+        // defined, nesting past the format's limit. An error each, never a panic, nothing left.
+        let before = live(&engine);
+        for cut in 0..longest.len() {
+            let r = codec::decode(&ctx, &longest[..cut], &mut names);
+            assert!(matches!(r, Err(BuildError::Stopped(_))), "cut at {cut}: {r:?}");
+        }
+        let mut trailing = longest.clone();
+        trailing.push(codec::NULL);
+        assert!(matches!(codec::decode(&ctx, &trailing, &mut names), Err(BuildError::Stopped(codec::Bad::Trailing))));
+        assert!(matches!(codec::decode(&ctx, &[9], &mut names), Err(BuildError::Stopped(codec::Bad::Tag(9)))));
+        let undefined_key = [codec::OBJECT, 1, 0, 0, 0, 3, 0, 0, 0, codec::NULL];
+        assert!(matches!(codec::decode(&ctx, &undefined_key, &mut names), Err(BuildError::Stopped(codec::Bad::Key(3)))));
+        let mut deep = Vec::new();
+        for _ in 0..=codec::DEPTH {
+            deep.extend_from_slice(&[codec::ARRAY, 1, 0, 0, 0]);
+        }
+        deep.push(codec::NULL);
+        assert!(matches!(codec::decode(&ctx, &deep, &mut names), Err(BuildError::TooDeep)));
+        assert!(codec::decode(&ctx, &deep[5..], &mut names).is_ok());
+        assert_eq!(live(&engine), before);
     }
     drop(engine);
     balanced();

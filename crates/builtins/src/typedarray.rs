@@ -220,13 +220,13 @@ pub(crate) fn byte_count(cx: &mut Cx, v: &Handle, size: usize) -> Result<usize, 
     Ok(n as usize)
 }
 
-/// A new typed array of `len` zero elements over a buffer of its own.
+/// A new typed array of `len` zero elements whose bytes are its own (`Cx::new_typed_array`: in its
+/// cell when they fit, its buffer made when asked for).
 pub(crate) fn fresh(cx: &mut Cx, elem: Elem, len: usize) -> Result<Handle, Throw> {
     if len > MAX_BYTES / elem.size() {
         return Err(cx.range_error("Array buffer allocation failed"));
     }
-    let buffer = cx.array_buffer(&ARRAY_BUFFER, len * elem.size());
-    Ok(cx.typed_array(class_of(elem), elem, &buffer, 0, len).expect("a view of a buffer made for it"))
+    Ok(cx.new_typed_array(class_of(elem), elem, len))
 }
 
 /// A new typed array of `elem` holding `values`, converted one by one.
@@ -242,7 +242,8 @@ pub(crate) fn of_values(cx: &mut Cx, elem: Elem, values: &[Handle]) -> Result<Ha
 }
 
 /// `new T()`, `new T(length)`, `new T(buffer, byteOffset?, length?)`, `new T(typedArray |
-/// iterable | arrayLike)`.
+/// iterable | arrayLike)`. Not as JS has it: a typed array of the same type is copied by its values
+/// (a NaN is the canonical one), not by its bytes.
 fn construct(cx: &mut Cx, class: &'static Class, elem: Elem, args: Args) -> Result<Handle, Throw> {
     if !cx.is_construct() {
         return Err(cx.type_error(&format!("Constructor {} requires 'new'", class.name)));
@@ -272,6 +273,18 @@ fn construct(cx: &mut Cx, class: &'static Class, elem: Elem, args: Args) -> Resu
             Some(t) => Ok(t),
             None => Err(cx.range_error(&format!("Invalid typed array length: {len}"))),
         };
+    }
+    // A typed array's elements, read where they are, never through its iterator
+    // (InitializeTypedArrayFromTypedArray), each converted as its value is; an array's numbers
+    // at once when iterating it runs no code.
+    if let Some((_, n)) = cx.typed_array_info(first) {
+        if n > MAX_BYTES / elem.size() {
+            return Err(cx.range_error("Array buffer allocation failed"));
+        }
+        return Ok(cx.typed_array_from(class, elem, first, false).expect("a typed array's numbers"));
+    }
+    if let Some(t) = cx.typed_array_from(class, elem, first, true) {
+        return Ok(t);
     }
     // The values of an iterable (an array's, another typed array's, a generator's), or of an
     // array-like, converted one by one.
@@ -339,6 +352,13 @@ pub fn from(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     let elem = constructed_elem(cx, this, "from")?;
     let map = args.get(1);
     let map = if map.is_undefined() { None } else { Some(callback(cx, map)?) };
+    // An array's or a typed array's numbers, when iterating it runs no code: at once.
+    if map.is_none()
+        && let Some(e) = elem
+        && let Some(t) = cx.typed_array_from(class_of(e), e, args.get(0), true)
+    {
+        return Ok(t);
+    }
     let values = list(cx, args.get(0))?;
     let elem = abstract_class(cx, elem)?;
     let t = fresh(cx, elem, values.len())?;
@@ -404,8 +424,11 @@ pub fn set(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     if offset + n as f64 > len as f64 {
         return Err(cx.range_error("offset is out of bounds"));
     }
-    // The source's values are read first: it may be a view of the same buffer. An array of
-    // numbers (a dense one, a Mat4's) is read and written at once.
+    // An array's or a typed array's numbers at once (a view of the same bytes read first).
+    if cx.set_from(this, offset as usize, source) {
+        return Ok(Handle::undefined());
+    }
+    // The source's values are read first: it may be a view of the same buffer.
     let values = match cx.array_numbers(source) {
         Some(v) => v,
         None => {
@@ -458,22 +481,13 @@ pub fn slice(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
         return Ok(out);
     }
     if cx.typed_array_info(&out).is_some_and(|(e, _)| e == elem) {
-        // The same type: the bytes, so that a NaN keeps its bits.
+        // The same type: the bytes, so that a NaN keeps its bits, one by one upwards (the
+        // species may have made a view of the same bytes). Read where they are: no buffer is made
+        // for either array. The conversions ran no code since `out` was made, and an array's
+        // length never changes.
         let size = elem.size();
-        let src = cx.get(this, "buffer")?;
-        let src_at = cx.get(this, "byteOffset")?.as_f64().unwrap_or(0.0) as usize + from * size;
-        let dst = cx.get(&out, "buffer")?;
-        let dst_at = cx.get(&out, "byteOffset")?.as_f64().unwrap_or(0.0) as usize;
-        let n = count * size;
-        if src.strict_equals(&dst) {
-            cx.with_buffer(&src, |b| {
-                for k in 0..n {
-                    b[dst_at + k] = b[src_at + k];
-                }
-            });
-        } else if let Some(bytes) = cx.with_buffer(&src, |b| b[src_at..src_at + n].to_vec()) {
-            cx.with_buffer(&dst, |b| b[dst_at..dst_at + n].copy_from_slice(&bytes));
-        }
+        let copied = cx.copy_typed_bytes(this, from * size, &out, 0, count * size);
+        debug_assert!(copied, "the bytes are within both views");
         return Ok(out);
     }
     for i in from..to {

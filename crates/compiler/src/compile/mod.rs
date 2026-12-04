@@ -221,6 +221,8 @@ struct FnCtx {
     /// Where the last element read that may grow into a `GetNumsF` is, when it is the last
     /// instruction (`convert::get_num_imm`).
     last_num: usize,
+    /// The same for a `GetElemI` that may grow into a `GetElems` (`expr::get_elem_imm`).
+    last_elem: usize,
 }
 
 enum Body<'a> {
@@ -647,6 +649,7 @@ impl FnCtx {
             struct_fixups: Vec::new(),
             label: 0,
             last_num: usize::MAX,
+            last_elem: usize::MAX,
         }
     }
 

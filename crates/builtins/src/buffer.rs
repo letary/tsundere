@@ -6,7 +6,7 @@
 
 use crate::message_text;
 use crate::typedarray::{byte_count, relative};
-use tsundere_core::native::{Args, Class, Cx, Handle, Table, Throw};
+use tsundere_core::native::{Args, Class, Cx, Handle, Intrinsic, Table, Throw};
 use tsundere_core::number::to_int32;
 
 pub static ARRAY_BUFFER: Class = Class {
@@ -21,7 +21,7 @@ pub static ARRAY_BUFFER: Class = Class {
     },
     statics: &Table { methods: &[("isView", is_view, 1)], getters: &[("@@species", crate::species)], ..Table::EMPTY },
     extends: None,
-    intrinsic: None,
+    intrinsic: Some(Intrinsic::ArrayBufferPrototype),
 };
 
 /// `new ArrayBuffer(length)`.

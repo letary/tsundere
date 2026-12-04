@@ -303,19 +303,61 @@ pub const OBJECT_OF_MAX: usize = 64;
 /// repeats or there are more than `OBJECT_OF_MAX`: the caller then defines the properties one by
 /// one. No JS runs.
 pub fn object_of(names: &[crate::native::Name], values: impl Iterator<Item = Handle>) -> Option<Handle> {
+    let literal = literal(names)?;
+    // SAFETY: the shape of the current context, made just now.
+    Some(unsafe { object_in(literal, values) })
+}
+
+/// The shape `object_of` gives an object of some names in a context, kept by a host that makes
+/// many objects of those names (`object_in`): no walk of the shape tree for each. It is the same
+/// shape for the same names in the same context, every time.
+///
+/// It is good in the context that was current when `literal` made it, for as long as that
+/// context's shapes are: until a collection reclaims the context (`gc.rs`, "Contexts"), which
+/// happens only after the host freed it and nothing of it is left. A host that keeps literals
+/// across its calls keys them by the context (the VM never gives a context's number to another).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Literal(*mut crate::shape::Shape);
+
+impl Literal {
+    /// How many names it has: the values an object of it takes.
+    pub fn len(self) -> usize {
+        // SAFETY: a literal's shape lives while it is good (its type's promise to `object_in`);
+        // its key list never changes (a tree shape).
+        unsafe { (*self.0).keys.len() }
+    }
+
+    /// Whether it has no names (`{}`).
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The literal of these names in the current context (`Literal`): `None` when a name repeats or
+/// there are more than `OBJECT_OF_MAX`. Grows the shape tree the first time; no JS runs.
+pub fn literal(names: &[crate::native::Name]) -> Option<Literal> {
     let n = names.len();
     if n > OBJECT_OF_MAX || (1..n).any(|i| names[..i].contains(&names[i])) {
         return None;
     }
     // SAFETY: a `Name` is its atom (`repr(transparent)`).
     let keys = unsafe { core::slice::from_raw_parts(names.as_ptr() as *const u32, n) };
+    Some(Literal(unsafe { rt::object_shape((*rt::rt()).object_proto, keys) }))
+}
+
+/// A new plain object of `literal`'s shape, as `object_of` makes one: one cell, each value in its
+/// slot (`values` gives one per name, which moves in; a slot it leaves unfilled holds undefined,
+/// and what it gives past the names is not taken). No JS runs.
+///
+/// # Safety
+///
+/// `literal` is good in the current context (`Literal`).
+pub unsafe fn object_in(literal: Literal, values: impl Iterator<Item = Handle>) -> Handle {
+    let n = literal.len();
     unsafe {
         use crate::object::{KIND_OBJECT, OBJECT_HEAD, Obj, Object, inline_slots};
         let o = rt::alloc_cell(OBJECT_HEAD + 8 * n) as *mut Object;
-        o.write(Object {
-            obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: 0, c: 0 }, shape: rt::object_shape((*rt::rt()).object_proto, keys) },
-            extra: core::ptr::null_mut(),
-        });
+        o.write(Object { obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: 0, c: 0 }, shape: literal.0 }, extra: core::ptr::null_mut() });
         let mut filled = 0;
         for v in values.take(n) {
             *inline_slots(o).add(filled) = v.into_raw();
@@ -325,7 +367,33 @@ pub fn object_of(names: &[crate::native::Name], values: impl Iterator<Item = Han
         for i in filled..n {
             *inline_slots(o).add(i) = Value::UNDEFINED;
         }
-        Some(Handle::from_raw(Value::object(o as *const Header)))
+        Handle::from_raw(Value::object(o as *const Header))
+    }
+}
+
+/// The shape of a plain object as a number (its address), `None` for any other value: objects of
+/// one layout and one prototype have the same one. For tests and diagnostics: what shows that
+/// objects made apart share their shape.
+pub fn shape_of(v: &Handle) -> Option<usize> {
+    let plain = v.is_object() && unsafe { (*v.raw().ptr::<Header>()).kind } == crate::object::KIND_OBJECT;
+    plain.then(|| unsafe { (*v.raw().ptr::<crate::object::Obj>()).shape as usize })
+}
+
+/// A new array of the handles `items[from..]`, which move into it (the vector keeps `..from`), as
+/// an array literal is made: one allocation, the values copied once. `None`, with `items`
+/// untouched, when they are more than the longest array has (`MAX_LENGTH`). No JS runs. Panics
+/// when `from` is past the end.
+pub fn array_take(items: &mut Vec<Handle>, from: usize) -> Option<Handle> {
+    let n = items.len().checked_sub(from).expect("an array of the handles past the end");
+    if n >= crate::MAX_LENGTH as usize {
+        return None;
+    }
+    unsafe {
+        // A handle is its value (`repr(transparent)`): the array takes over their references, and
+        // the vector forgets them.
+        let a = crate::object::new_array(items.as_ptr().add(from) as *const Value, n);
+        items.set_len(from);
+        Some(Handle::from_raw(Value::object(a as *const Header)))
     }
 }
 

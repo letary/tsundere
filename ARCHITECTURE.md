@@ -110,7 +110,8 @@ bun bench/run.ts [filter]    # the table; engines whose binary is missing are sk
 - An array's elements ("Array storage", below) are in its own cell when it is made with its
   length known, else in a block of the size classes (a cell of kind `KIND_ELEMS`, which the heap
   walk passes over: its array names its elements), and only past 63 elements in a block of the
-  system allocator.
+  system allocator. A typed array's bytes are in its own cell up to 464 of them (`typedarray.rs`,
+  "Where the bytes are"; "13. JIT", "Typed arrays made and filled at once").
 - Cycle collector (not written): trial deletion, but over the chunks instead of a list of
   objects: the free mark tells cells apart, so an object carries no list links (QuickJS spends
   16 bytes and a list insert per object on them). It cannot be built on the allocator as it is:
@@ -238,8 +239,17 @@ allocator (with that allocator's header, 16 bytes on Windows); a `Mat4` (`m: f64
   by (shape, atom), 2048 entries, each one of the answers above with the same proof. A method of
   a base class that reads `this.x` on every subclass's instances pays a hash and three compares
   per access there, instead of a lookup and a rewrite of the instruction whenever the shape
-  changes. What no shape proves (an own accessor, a missing property, an array's length at such
-  a site) is looked up every time.
+  changes. What no shape proves (an own accessor, an array's length at such a site) is looked up
+  every time.
+- A property that nothing on the receiver's chain has is cached too (`props::ABSENT`): as the
+  cached form of a slot up the chain (`GetPropProto`, and its entry of the shared table) whose
+  address is a static that holds undefined, so the shape and the epoch prove it as they prove a
+  prototype's slot, and compiled code reads it as one. The names some kind of receiver answers
+  without its shape (`length`, `name`, `prototype`, `__proto__`, a typed array's `byteLength`,
+  `byteOffset`, `buffer` and a number's text) are never cached so: a typed array and an object
+  made with its prototype can share a shape. `src.m ?? src` of a typed array and `v.x ?? v[0]` of
+  an array were the whole chain's lookup each time (about 300 instructions); they are a shape
+  compare, an epoch compare and a load.
 - An object literal is one instruction: its final shape is computed at compile time and embedded,
   so `NewObj` allocates and moves the values in, with no transitions at run time.
 - Bytecode therefore embeds shape pointers and atom ids, which mean something only in the process
@@ -737,8 +747,8 @@ f64(a[0])`, the SDK's `Mat4`) it is the cheapest typed read there is, one dispat
 `R[A + k] = f64(R[B][s + k])` for k below n (at most 16), what n `GetNumFI` read. The compiler grows
 a `GetNumFI` into it where the next read is of the next element of the same array into the next
 register and nothing may jump between them (`convert::get_num_imm`, `FnCtx::label`): the sixteen
-reads of a `Mat4` method that the bundle declares in one statement. A dense `f64[]` array that has
-them all is read at once, each element as `Value::number` gives it; anything else element after
+reads of a `Mat4` method that the bundle declares in one statement. A dense `f64[]` array or a typed
+array that has them all is read at once, each element as `Value::number` gives it; anything else element after
 element as each `GetNumFI` reads it (the generic read and the conversion run code and raise as
 theirs: the registers before that element's are written). The verifier keeps R[B] out of the
 registers written (the slow path holds it borrowed throughout).
@@ -749,11 +759,16 @@ on numbers they run no code and give the same number, an int32 where it is one, 
 instructions would widen each int32 to a double first (an `i32 + i32` is an `f64`: three
 instructions for an index, where the generic one is one).
 
+Consecutive untyped reads `a[0]`, `a[1]`, ... into consecutive registers grow the same way into
+`GetElems A B C` (`expr::get_elem_imm`): `[s[0], ..., s[15]]`, the SDK's `new Mat4(float32Array)`.
+An array without holes or a typed array that has them all is read at once, each element as
+`GetElemI` gives it; anything else element after element as `GetElemI` reads each.
+
 **Typed arrays in untyped code**: `GetElem` and `SetElem` read and write a typed array's element at
 an int32 index below its length in their own body, after the array's tests (the generic path was
-an out-of-line call and a numeric key's parse); `TypedArray.prototype.set` from an array of numbers
-(a dense one, a `Mat4`'s `m`), `from` and `of` of numbers write them at once (`Cx::store_numbers`,
-`Cx::array_numbers`), any other value one by one, converted.
+an out-of-line call and a numeric key's parse); `from`, `new T(x)` and `set` of an array or a
+typed array of numbers convert them in one pass, `of` of numbers writes them at once, any other
+value one by one, converted ("13. JIT", "Typed arrays made and filled at once").
 
 *Measured* (x64, the plain interpreter, the best of runs; each program prints the same in every
 form). The untyped text is the bundle's text, as the text path compiles it; the bytecode is the
@@ -1230,6 +1245,9 @@ answered whether that pays (typed Mandelbrot 86 ms interpreted, 13.5 ms compiled
   empty class 15.2 to 9.9. *Calls* do not enter compiled code directly: measured with
   `direct_call` at every call, a loop of typed calls went from 7.4 to 6.5 ns a call, the apps did
   not move, a method's call lost 2.5 ns (11.7 to 14.4) and drift's machine code grew by 8 to 17 %.
+- **Typed arrays' builtins** (`plan::natives`): `new T(n)` of a typed array's constructor made
+  inline, `T.from(x)`, `t.set(x)`, `Array.from(t)` as the VM's lean forms, each recognised by the
+  builtin's native function as the `Math` ones are ("Typed arrays made and filled at once", below).
 - **`Math`'s functions** (`plan::intrinsics`): a call whose callee was read as `Math.sqrt`, `abs`,
   `floor`, `ceil`, `trunc`, `round`, `sign`, `min` / `max` (of two), `sin` or `cos` is computed
   inline when the callee is that builtin (its `Native::f`, taken from the realm's table, so what a
@@ -1658,7 +1676,8 @@ all; the loop's 25 and the scavenges the rest), each remaining item with what it
 - `new Mat4(float32Array)`: `src.m ?? src` of a typed array misses the property cache each time
   (no cache proves a property absent: about 300 instructions in `get_prop_slow`), then 16 element
   reads and the literal made dense; a cache of an absent name under the prototype epoch would serve
-  it (and `v.x ?? v[0]` of an array).
+  it (and `v.x ?? v[0]` of an array). Built since, with the reads in one instruction: "Typed arrays
+  made and filled at once", below (2,542 to 1,371 instructions).
 
 The SDK's source needed no change. `translate` written as a literal (as `scale` is) measured, ns
 per call on the bundle: tsundere compiled 60.0 -> 57.8, interpreted 134 -> 122, node 15.4 -> 12.5,
@@ -1671,6 +1690,141 @@ The file's `VERSION` stays 8: the opcode table gained `NewStruct` and `GetNumsF`
 against `Reflect.construct`, fewer arguments, initialisers, no constructor, `new.target`, a throw),
 `dense-read-runs` (dense, ordinary, short, typed, getters in order, one that throws midway, an array
 made shorter), `arr-slice-holeless`), `cargo test`, the C API, test262 test for test as before.
+
+**Typed arrays made and filled at once** (the SDK's edges: `Node.matrix`'s setter copies a matrix
+into the node's `Float32Array(16)` with `set`, its getter makes a `Mat4` of it, `worldPosition`
+makes a `Float32Array(3)` per read, `toFloat32Array()` is `Float32Array.from(this.m)`).
+
+What a typed array cost: `new Float32Array(16)` was five allocations, three of them the system
+allocator's (the bytes, the `Buffer`, the box of the host data's fat pointer) and two cells (the
+`ArrayBuffer`'s host object, the typed array), two lookups of a root shape in the shapes'
+`HashMap` (SipHash) and two linear searches of the realm's classes: 130 ns, about 2,570
+instructions. `from` and `new T(x)` went through the iterator protocol into a `Vec` of handles and
+converted them one by one (280 ns); `Array.from(t)` and `[...t]` made an iterator object and called
+its `next` per element (650 to 800 ns for 16).
+
+- *The bytes in the array's cell* (`typedarray.rs`, "Where the bytes are"): an array made with
+  bytes of its own (`new T(n)`, `from`, `of`, `new T(x)`, `slice`, `map`, `filter`, ...) keeps them
+  after its struct when they fit the size classes (464 bytes: 116 floats, 58 doubles), `hdr.b`
+  `OWN_BYTES`, `buffer` undefined. One cell of the size classes makes the array, one free drops it.
+  Its `ArrayBuffer` is made the first time the program asks for it (`buffer`, `subarray`, the
+  `DataView` of it: `buffer_of`), over the same bytes, an instance of `ArrayBuffer.prototype` (a new
+  optional intrinsic), and the array holds it from then on, so `t.buffer === t.buffer`, properties
+  on it stay, a `WeakMap` keyed by it finds it. `slice` of the same type copies the bytes where they
+  are (`Cx::copy_typed_bytes`) instead of asking both arrays for their buffers; the host's views
+  (`buffer_extent`, `typed_array_data`) need no buffer either. A larger array, and a view of a
+  buffer the program made, has its buffer from the start, as before.
+- *Bytes never move*: the hosts' raw pointers (`tsun_typed_array_data`, `tsun_array_buffer_data`,
+  `Value::raw_bytes`) and compiled code's data pointer read once at a function's entry stay good
+  for the life of what they came from, and a cell never moves. What needed care is the cell's life
+  once a buffer was made over its bytes, since the buffer can outlive the array (`t.buffer` kept,
+  `t` dropped). The two share the cell, with no count from the buffer to the array (so no cycle
+  the counts could not free): `LENT` in `hdr.b` says a buffer was made; the array's free with
+  `LENT` set releases its properties and its buffer and leaves the cell as bytes (`KIND_BYTES`,
+  which the heap walk passes over); the buffer's drop frees a cell of that kind, or, when the array
+  still lives (the collector empties dead cells in any order), clears `LENT` so the array's free
+  frees it. `crates/vm/tests/embed.rs` (`own_bytes_stay_where_they_are`) holds a raw pointer through
+  collections, a buffer made later, the array dropped, a view kept, and cycles through the buffer.
+- *One pass from an array* (`typedarray::source_of`, `store_source`, `Cx::typed_array_from`,
+  `Cx::set_from`): `T.from(x)`, `new T(x)` and `t.set(x)` where `x` is an array without holes (a
+  dense `f64[]` read as doubles, an `i32[]` as int32s, an ordinary one whose every element is a
+  number) or a typed array convert its elements in one loop per element type (a float narrowed, the
+  integers' wrap, `Uint8ClampedArray`'s clamp and round to even; an int32 never through a double),
+  what writing them one by one as values gives, to the bit: an element of a typed source is read
+  as its value is (a NaN the canonical one), a double of an array as it is. Only where nothing could
+  tell: `from` and `new T(array)` iterate their source, so they take it at once only when its
+  `[Symbol.iterator]` (where the lookup finds it, not an accessor) is the realm's
+  (`Array.prototype.values`, `%TypedArray%.prototype.values`) and so is `%ArrayIteratorPrototype%.next`
+  (`realm::plain_iteration`); a map function, a hole, an element that is no number (ToNumber may run
+  the program's `valueOf`) or a subclass's `from` take the protocol as before. `set` never iterates:
+  it takes any such source, and one whose bytes overlap the array's is read first. `new T(typedArray)`
+  no longer iterates its source at all (InitializeTypedArrayFromTypedArray: a patched iterator is
+  not seen, as JS has it); it still copies by values, not bytes.
+- *The other way*: `Array.from(t)` and `[...t]` of a typed array whose iteration is the realm's
+  make the array at once (`typedarray::to_array`, `interp::spread`), each element as reading it
+  gives it. `GetNumsF` reads a typed array's run at once, and the untyped reads of consecutive
+  elements into consecutive registers are one instruction, `GetElems` ("11. Types").
+- *Absent names* ("5. Inline caches"): `src.m ?? src` of the `Mat4` constructor given a typed
+  array is a cached miss.
+- *Compiled code* (`plan::natives`, `codegen::native_call`): a `NewSelf` of one argument whose
+  callee was read from a module slot holding one of the realm's typed arrays' constructors when the
+  function is compiled, and a `CallM` of one argument whose callee was read as a property named
+  `from` or `set`, test at run time that the callee is the builtin (its `Native::f`, from the
+  realm's tables, as the `Math` intrinsics: a global reassigned, or a constructor of another type
+  under the name, takes the call). `new T(n)` with `n` a `LoadI` that fits a cell is made inline:
+  the cell off its size class's free list, the header, the shape the state keeps for the element
+  type (`realm::typed_shape`, null until the first array of the type was made the VM's way), the
+  data pointer, length and the zeroed bytes stored in machine code; with another `n`, the VM's
+  `typed_new`. `T.from(x)`, `Array.from(t)` and `t.set(x)` call the VM's lean forms
+  (`vmj::typed_from`, `array_from`, `typed_set`), which do what the builtins do for the operands
+  they take, or nothing (0), and the call follows. Each leaves the window as the call would (R[A]
+  the result, the callee released; a `new`'s new target and save register undefined). `GetElems`
+  and `GetNumsF` of a `Float32Array` or `Float64Array` (and an array without holes for `GetElems`)
+  read inline, one test of kind, element type and length for all; and the element registers of a
+  `GetElems` whose next instruction is the literal that takes them are left out of the return's
+  releases (`Plan::heap`). The fuel mode forces each of these tests' slow path as any guard's.
+
+*Measured* (the benchmark `tall` of this step: one operation per iteration, its result kept in a ring
+of 64 that the end reads, so nothing dissolves it; the SDK's `Mat4` built by the bundler's main
+against each engine. ns per operation on Windows (x64) as the difference of a loop over 2N and one
+over N, the median of 9 interleaved runs, each part its own best of 5 inside; instructions per
+operation from `perf stat` on Linux, the same difference, the best of 3; the loop itself is the
+first row, included in every other):
+
+| per operation | compiled: ns, instructions | interpreted: ns, instructions | node | node `--jitless` | QuickJS |
+|---|---|---|---|---|---|
+| the loop alone (a ring move) | 4.0 -> 3.9, 116 -> 116 | 13.9 -> 13.6, 308 -> 308 | 0, 26 | 14.3, 540 | 16.6 |
+| `new Float32Array(3)` | 130 -> 12.2, 2,569 -> 301 | 135 -> 23.0, 2,645 -> 711 | 13.9, 382 | 29.4, 896 | 116 |
+| `new Float32Array(16)` | 128 -> 12.4, 2,577 -> 307 | 134 -> 22.4, 2,653 -> 708 | 15.1, 382 | 31.2, 896 | 116 |
+| `Float32Array.from(f64[16])` | 272 -> 24.6, 5,884 -> 735 | 278 -> 30.7, 5,862 -> 974 | 53.3, 1,580 | 71.5, 2,273 | 1,135 |
+| `new Float32Array(f64[16])` | 278 -> 30.0, 5,918 -> 973 | 291 -> 32.8, 5,959 -> 1,057 | 50.3, 1,514 | 68.0, 2,210 | 960 |
+| `buf.set(f64[16])` | 52.9 -> 10.1, 1,393 -> 300 | 56.8 -> 17.9, 1,497 -> 601 | 17.5, 780 | 31.1, 1,232 | 139 |
+| `Float64Array.from(f64[16])` | 269 -> 25.2, 5,692 -> 719 | 274 -> 31.2, 5,868 -> 957 | 235, 4,448 | 299, 5,087 | 1,180 |
+| `Uint8Array.from(i32[64])` | 533 -> 32.0, 12,846 -> 851 | 536 -> 38.2, 12,674 -> 1,090 | 60.6, 1,795 | 78.2, 2,453 | 3,498 |
+| `Array.from(f32[16])` | 785 -> 34.5, 20,070 -> 1,067 | 874 -> 40.2, 20,002 -> 1,309 | 358, 8,402 | 419, 9,032 | 788 |
+| `[...f32[16]]` | 689 -> 35.7, 19,211 -> 1,142 | 695 -> 41.0, 19,391 -> 1,322 | 222, 6,890 | 231, 7,362 | 761 |
+| `[s[0], ..., s[15]]` of a `Float32Array`, made dense | 42.1 -> 26.7, 1,405 -> 750 | 55.7 -> 37.6, 1,738 -> 1,233 | 8.0, 272 | 135, 4,965 | 153 |
+| `new Mat4(float32Array)` | 88.7 -> 44.3, 2,546 -> 1,371 | 92.5 -> 64.1, 2,908 -> 2,144 | 9.8, 330 | 173, 6,009 | 277 |
+| `mat.toFloat32Array()` | 286 -> 27.0, 5,925 -> 787 | 296 -> 32.8, 5,929 -> 1,041 | 53.7, 1,589 | 71.9, 2,319 | 1,142 |
+| `worldPosition` without the bridge: a `Float32Array(3)` read into a `Vec3` | 171 -> 33.0, 3,416 -> 1,041 | 177 -> 58.7, 3,865 -> 1,880 | 14.4, 466 | 88.9, 2,990 | 363 |
+| `node.matrix = m` without the bridge: the node's buffer, `buf.set(matArr(m))` | 84.3 -> 46.1, 2,356 -> 1,460 | 74.0 -> 34.2, 1,976 -> 1,080 | 19.4, 810 | 43.6, 1,803 | 181 |
+| `node.matrix` without the bridge: `new Mat4(this._sync())` | 132 -> 78.6, 3,624 -> 2,445 | 118 -> 86.4, 3,430 -> 2,666 | 10.4, 343 | 184, 6,599 | 323 |
+
+The text (the bundle's `app.js` on the text path) moves as the interpreted column does (`new
+Float32Array(16)` 134 -> 23 ns, `from` 288 -> 41, `new Mat4(f32)` 93 -> 66). What is left: of
+`new Mat4(f32)` compiled (1,371 instructions), the constructor's entry and return through the VM
+and its interpreted-call protocol (`enter`, the window), the literal's `ToDense` (`dense::make` over
+the sixteen doubles, 7 %) and the free of the matrix and the array a ring slot replaces (7 %); the
+accessor paths of `node.matrix` are a nested call from compiled code, which is why its setter runs
+faster interpreted (the interpreter enters an accessor as a frame). The literal made dense at once
+from a typed array's run (the `GetElems`, `NewArr` and `ToDense` as one) would take the `ToDense`
+and the sixteen frame stores off; it spans three instructions the plan and the code generation keep
+apart: not built.
+
+The matrix app (`mapp`, ms for 100,000; text, interpreted, compiled): `fromF32` (`new Mat4(f32)`)
+8.6 -> 6.1, 8.8 -> 6.2, 7.4 -> 4.3; `setBack` (`buf.set(m)`) 5.9 -> 2.7, 5.7 -> 1.9, 5.4 -> 1.1;
+`f32From` (`Float32Array.from(m)`) 27.3 -> 3.6, 26.8 -> 2.7, 26.4 -> 2.3; `edge` (both, an element
+changed between) 16.9 -> 9.1, 17.1 -> 8.3, 17.0 -> 5.7; the `mul` chain compiled 77.5 -> 69.7 and the
+compose chain 79.7 -> 72.9 (`arr(b)`'s `b.m ?? b` of a literal array, now a cached miss); the rest,
+the vector apps (`vapp`, `qapp`, `nbvec`) and the image loops (`iapp`, `iclean`) within the noise of
+two runs (2 %, and 3 % on the interpreted blur, whose handlers did not change). `bench/run.ts`'s
+programs: the same instruction counts interpreted (`perf stat`, within 0.1 %), the JIT column within
+0.5 %.
+
+Memory (the peak private bytes of a program that keeps 100,000 of them, less one that keeps 200,000,
+per array, the array that holds them included): `Float32Array(3)` 289 -> 116 bytes,
+`Float32Array(16)` 336 -> 148, `Float64Array(16)` 400 -> 212, `Uint8Array(64)` 336 -> 148,
+`Float32Array(200)` (past the cell) 1,088 -> 1,088. The peaks of the benchmark apps did not move
+(within 0.1 MB but `qapp` compiled, 25.4 -> 26.9 MB private, its compiled code).
+
+The file's `VERSION` stays 8: the opcode table gained `GetElems` after the others (no number moved).
+Checked: the net with every executor (the new cases `typed-own-bytes`, `typed-from-arrays`,
+`typed-from-nan` (the engine's NaN bits, by hand), `typed-builtins-jit` (each lean form and what
+must take the call), `arr-elems-runs`, `prop-absent-cache`), the stats builds with
+`TSUN_GC_STRESS=1` on them, `cargo test` (with `own_bytes_stay_where_they_are`), the C API, test262
+the same 33,104 passes, test for test and message for message (the typed arrays' and buffers'
+1,592 that run among them, `DataView`'s included; `new T(typedArray)` not iterating its source
+changed no outcome).
 
 ### 14. Strings
 
@@ -2479,8 +2633,10 @@ details.
   that still holds it counts), not at the end of the job as in JS: the cases that show it carry
   `// @engine:` and are not blessed by node.
 - **Typed arrays** (`typedarray.rs`). An `ArrayBuffer` is a host object holding a fixed block
-  of bytes; a typed array is a cell of its own kind that counts its buffer and points into it,
-  so the element paths read and write the bytes directly, with the element type's conversion
+  of bytes; a typed array is a cell of its own kind that points into its bytes (in its own cell
+  when it made them and they fit the size classes, its buffer then made when first asked for;
+  else in its buffer, which it counts), so the element paths read and write the bytes directly,
+  with the element type's conversion
   (a loop that fills and sums a `Float32Array` runs at 3.7x QuickJS). A key that is a number,
   or a number's text (`-1`, `1.5`, `"-0"`: `typedarray::numeric_key`), is an element or
   nothing, never an ordinary property: read it is undefined, written it is ignored (the value
@@ -2493,8 +2649,10 @@ details.
   class whose prototype extends another's has its constructor inherit from that one), has `of`
   and `from` and cannot be called; no global binding names it (`Global::Hidden`). A `DataView`
   (`builtins/buffer.rs`) is an object with native data (its buffer, offset, length) whose
-  accessors reach the bytes through `Cx::with_buffer`. Not yet: subclasses, resizable buffers,
-  the `BigInt` types.
+  accessors reach the bytes through `Cx::with_buffer`. Not yet: subclasses (`T.from` and `T.of`
+  of one), resizable buffers, detached buffers, the `BigInt` types. Not as JS has it: a typed
+  array given to the constructor of its own type is copied by its values, so a NaN's payload
+  becomes the canonical NaN's, where JS copies the bytes.
 - **Regular expressions** (`builtins/regexp*.rs`, `string_regexp.rs`). The matcher is the
   engine's own (`crates/regexp`, "Regular expressions") behind `regexp_engine.rs` (compile,
   exec, the group names), a dependency of the builtins and of the compiler only: the VM knows no

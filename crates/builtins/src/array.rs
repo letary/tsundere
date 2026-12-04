@@ -368,6 +368,12 @@ fn from_items(cx: &mut Cx, args: Args) -> Result<Handle, Throw> {
             None => Ok(v),
         }
     };
+    // A typed array whose iteration runs no code: its elements at once.
+    if f.is_none()
+        && let Some(a) = cx.array_of_typed(items)
+    {
+        return Ok(a);
+    }
     let mut out = Vec::new();
     let method = cx.get_key(items, &Handle::well_known(WellKnown::Iterator))?;
     if !method.is_nullish() {

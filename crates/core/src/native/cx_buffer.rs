@@ -19,4 +19,26 @@ impl Cx {
     pub fn with_buffer<R>(&mut self, buffer: &Handle, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
         unsafe { crate::typedarray::with_bytes(buffer.raw(), f) }
     }
+
+    /// Copies `n` bytes of the typed array `src`'s elements from its byte `from` to the typed
+    /// array `dst`'s from its byte `to`, one by one upwards (what CopyDataBlockBytes does when the
+    /// two are views of the same bytes), where they are: no buffer is made for either. `false`,
+    /// with nothing copied, when either is no typed array or the bytes are not within its view.
+    pub fn copy_typed_bytes(&mut self, src: &Handle, from: usize, dst: &Handle, to: usize, n: usize) -> bool {
+        unsafe {
+            let (Some((se, sp, sn)), Some((de, dp, dn))) = (crate::typedarray::data(src.raw()), crate::typedarray::data(dst.raw())) else { return false };
+            if from.checked_add(n).is_none_or(|end| end > sn * se.size()) || to.checked_add(n).is_none_or(|end| end > dn * de.size()) {
+                return false;
+            }
+            let (s, d) = (sp.add(from), dp.add(to));
+            if s.add(n) <= d || d.add(n) <= s {
+                core::ptr::copy_nonoverlapping(s, d, n);
+            } else {
+                for k in 0..n {
+                    *d.add(k) = *s.add(k);
+                }
+            }
+            true
+        }
+    }
 }

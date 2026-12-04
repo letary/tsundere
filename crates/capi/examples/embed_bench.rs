@@ -3,14 +3,31 @@
 //! the best of five rounds. `cargo run --release -p tsundere-capi --example embed_bench`.
 //!
 //! The two run one after the other (one VM at a time): the Rust engine first, then a VM of the
-//! C API's own.
+//! C API's own. The section on whole values made from a host's data runs the C API on the Rust
+//! engine's VM (the `interop` door), in rounds interleaved with the Rust API's ways.
 
 use std::hint::black_box;
 use std::time::Instant;
 use tsundere_capi::*;
-use tsundere_vm::{Context, Engine, Persistent, Value, Visit};
+use tsundere_vm::{BuildFailed, Builder, Context, Engine, Name, Persistent, TypedArrayKind, Value, Visit};
 
 const ROUNDS: usize = 5;
+
+/// The best time per run of each of `fs`, in ns: rounds that run every one `n` times in turn, so
+/// that what else the machine does falls on all of them alike.
+fn race(n: usize, fs: &mut [&mut dyn FnMut()]) -> Vec<f64> {
+    let mut best = vec![f64::MAX; fs.len()];
+    for _ in 0..ROUNDS + 2 {
+        for (i, f) in fs.iter_mut().enumerate() {
+            let t = Instant::now();
+            for _ in 0..n {
+                f();
+            }
+            best[i] = best[i].min(t.elapsed().as_nanos() as f64 / n as f64);
+        }
+    }
+    best
+}
 
 /// The best time of `n` runs of `f`, per run, in ns.
 fn time(n: usize, mut f: impl FnMut()) -> f64 {
@@ -344,6 +361,243 @@ fn rust() {
             target.set(&ctx, *name, f).unwrap();
         }
     }));
+    making(&ctx);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole values made from a host's data: property by property, a container at a time, one build,
+// and the C API's way (the C++ runtime's `toJS`), on one VM so that the rounds interleave.
+
+/// A host's value to make into JS (the runtime's `LeValue`), its keys by number in a table.
+enum Host {
+    Null,
+    Bool(bool),
+    Int(i32),
+    Num(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    Arr(Vec<Host>),
+    Obj(Vec<(usize, Host)>),
+}
+
+/// The host's form of a JS value (read with a walk), its keys numbered into `keys`.
+fn host_of<'e>(ctx: &Context<'e>, v: &Value<'e>, keys: &mut Vec<String>) -> Host {
+    let mut stack: Vec<(Host, usize)> = vec![(Host::Arr(Vec::new()), 0)];
+    let mut key = 0;
+    fn put(stack: &mut [(Host, usize)], key: usize, h: Host) {
+        match &mut stack.last_mut().unwrap().0 {
+            Host::Arr(items) => items.push(h),
+            Host::Obj(members) => members.push((key, h)),
+            _ => unreachable!(),
+        }
+    }
+    v.walk(ctx, |x| -> Result<(), ()> {
+        match x {
+            Visit::Number(n) if n == n as i32 as f64 && !(n == 0.0 && n.is_sign_negative()) => put(&mut stack, key, Host::Int(n as i32)),
+            Visit::Number(n) => put(&mut stack, key, Host::Num(n)),
+            Visit::Bool(b) => put(&mut stack, key, Host::Bool(b)),
+            Visit::String(s) => put(&mut stack, key, Host::Str(s.to_owned())),
+            Visit::Bytes(_, b) => put(&mut stack, key, Host::Bytes(b.to_vec())),
+            Visit::Array(n) => stack.push((Host::Arr(Vec::with_capacity(n as usize)), key)),
+            Visit::Object => stack.push((Host::Obj(Vec::new()), key)),
+            Visit::Key(k) => {
+                key = keys.iter().position(|t| t == k).unwrap_or_else(|| {
+                    keys.push(k.to_owned());
+                    keys.len() - 1
+                })
+            }
+            Visit::End => {
+                let (h, k) = stack.pop().unwrap();
+                put(&mut stack, k, h);
+            }
+            _ => put(&mut stack, key, Host::Null),
+        }
+        Ok(())
+    })
+    .unwrap();
+    match stack.pop() {
+        Some((Host::Arr(mut v), _)) => v.pop().unwrap(),
+        _ => unreachable!(),
+    }
+}
+
+/// The values in a host's value (containers and leaves).
+fn count(h: &Host) -> usize {
+    match h {
+        Host::Arr(items) => 1 + items.iter().map(count).sum::<usize>(),
+        Host::Obj(members) => 1 + members.iter().map(|(_, m)| count(m)).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+/// A leaf as a value, through the Rust API's own calls.
+fn leaf<'e>(ctx: &Context<'e>, h: &Host) -> Value<'e> {
+    match h {
+        Host::Null => Value::null(),
+        Host::Bool(b) => (*b).into(),
+        Host::Int(i) => (*i).into(),
+        Host::Num(x) => (*x).into(),
+        Host::Str(s) => ctx.string(s).unwrap(),
+        Host::Bytes(b) => ctx.typed_array(TypedArrayKind::Uint8, b).unwrap(),
+        Host::Arr(_) | Host::Obj(_) => unreachable!(),
+    }
+}
+
+/// Made property by property: an empty object or array, then a `set` (by a `Name`, or an index)
+/// per member or element.
+fn make_set<'e>(ctx: &Context<'e>, h: &Host, names: &[Name]) -> Value<'e> {
+    match h {
+        Host::Arr(items) => {
+            let a = ctx.array();
+            for (i, item) in items.iter().enumerate() {
+                a.set(ctx, i, make_set(ctx, item, names)).unwrap();
+            }
+            a
+        }
+        Host::Obj(members) => {
+            let o = ctx.object();
+            for (k, m) in members {
+                o.set(ctx, names[*k], make_set(ctx, m, names)).unwrap();
+            }
+            o
+        }
+        _ => leaf(ctx, h),
+    }
+}
+
+/// Made a container at a time (`array_of`, `object_of` with `Name`s).
+fn make_of<'e>(ctx: &Context<'e>, h: &Host, names: &[Name]) -> Value<'e> {
+    match h {
+        Host::Arr(items) => ctx.array_of(items.iter().map(|item| make_of(ctx, item, names))),
+        Host::Obj(members) => ctx.object_of(members.iter().map(|(k, m)| (names[*k], make_of(ctx, m, names)))).unwrap(),
+        _ => leaf(ctx, h),
+    }
+}
+
+/// The events of a host's value, to a builder (a recursive driver).
+fn emit(b: &mut Builder<'_, '_>, h: &Host, names: &[Name]) -> Result<(), BuildFailed> {
+    match h {
+        Host::Null => b.null(),
+        Host::Bool(x) => b.bool(*x),
+        Host::Int(i) => b.int(*i),
+        Host::Num(x) => b.number(*x),
+        Host::Str(s) => b.string(s),
+        Host::Bytes(bytes) => b.bytes(Some(TypedArrayKind::Uint8), bytes),
+        Host::Arr(items) => {
+            b.array(items.len() as u32)?;
+            for item in items {
+                emit(b, item, names)?;
+            }
+            b.end()
+        }
+        Host::Obj(members) => {
+            b.object()?;
+            for (k, m) in members {
+                b.key(names[*k])?;
+                emit(b, m, names)?;
+            }
+            b.end()
+        }
+    }
+}
+
+/// Made through the C API as the C++ runtime's `toJS` makes it: `tsun_object` and a `tsun_set`
+/// by the key's text per member, `tsun_array` and `tsun_set_index` per element.
+unsafe fn make_c(c: *mut Context_, h: &Host, keys: &[String]) -> tsun_value {
+    unsafe {
+        match h {
+            Host::Null => TSUN_NULL_WORD,
+            Host::Bool(b) => tsun_boolean(*b as i32),
+            Host::Int(i) => tsun_number(*i as f64),
+            Host::Num(x) => tsun_number(*x),
+            Host::Str(s) => tsun_string(c, s.as_ptr() as *const _, s.len()),
+            Host::Bytes(b) => tsun_typed_array(c, 1, b.as_ptr() as *const _, b.len()),
+            Host::Arr(items) => {
+                let a = tsun_array(c);
+                for (i, item) in items.iter().enumerate() {
+                    let v = make_c(c, item, keys);
+                    tsun_set_index(c, a, i as u32, v);
+                    tsun_release(v);
+                }
+                a
+            }
+            Host::Obj(members) => {
+                let o = tsun_object(c);
+                for (k, m) in members {
+                    let v = make_c(c, m, keys);
+                    let key = &keys[*k];
+                    tsun_set(c, o, key.as_ptr() as *const _, key.len(), v);
+                    tsun_release(v);
+                }
+                o
+            }
+        }
+    }
+}
+
+const MAKE_SETUP: &str = "globalThis.flat4 = { x: 1, y: 2, pointerId: 3, pressed: true };\
+     globalThis.flat12 = { id: 7, x: 1.5, y: -2.25, w: 100, h: 50, visible: true, name: 'node-12', kind: 'sprite', z: 3, alpha: 0.5, rot: 0, tag: 'a' };\
+     globalThis.nums16 = Array.from({ length: 16 }, (_, i) => i * 1.5);\
+     globalThis.list1000 = Array.from({ length: 1000 }, (_, i) => ({ id: i, x: i * 0.25 + 0.1, name: 'item-' + i, on: i % 3 == 0 }));\
+     globalThis.texts = { title: 'A title of sixty characters, more or less, for the record.', author: 'Ana María López',\
+       body: 'Lorem ipsum dolor sit amet — consectetur adipiscing elit, sed do eiusmod tempor. '.repeat(5),\
+       tags: ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta'],\
+       meta: { a: 'Привет, мир, как дела?', b: 'twenty characters...', c: 'another short string', d: '東京都渋谷区', e: 'node-label-0123456789', f: 'x' } };\
+     globalThis.bytes64 = new Uint8Array(64).map((_, i) => i);\
+     globalThis.bytes4096 = new Uint8Array(4096).map((_, i) => i & 255);";
+
+fn making(ctx: &Context<'_>) {
+    ctx.eval(MAKE_SETUP, "make.js").unwrap();
+    let g = ctx.global();
+    let mut keys = Vec::new();
+    let cases: Vec<(&str, Host, usize)> = [
+        ("a flat object of 4 properties", "flat4", 20_000),
+        ("a flat object of 12 properties", "flat12", 10_000),
+        ("an array of 16 numbers", "nums16", 20_000),
+        ("1,000 objects of one shape (4 properties)", "list1000", 40),
+        ("a nested record (readData's)", "record", 2_000),
+        ("a record of strings", "texts", 5_000),
+        ("64 bytes (Uint8Array)", "bytes64", 50_000),
+        ("4,096 bytes (Uint8Array)", "bytes4096", 20_000),
+    ]
+    .into_iter()
+    .map(|(what, global, n)| (what, host_of(ctx, &g.get(ctx, global).unwrap(), &mut keys), n))
+    .collect();
+    let names: Vec<Name> = keys.iter().map(|k| ctx.name(k)).collect();
+    let c = tsundere_vm::interop::c_context(ctx);
+    println!("-- whole values made from a host's data: ns a value (whole), and per value in it");
+    println!("{:<44} {:>6}   {:>9} {:>9} {:>9} {:>9}", "", "values", "set", "_of", "build", "C API");
+    for (what, h, n) in &cases {
+        // The four make the same value.
+        let json = make_set(ctx, h, &names).to_json(ctx).unwrap();
+        assert_eq!(make_of(ctx, h, &names).to_json(ctx).unwrap(), json);
+        assert_eq!(ctx.build(|b| emit(b, h, &names)).unwrap().to_json(ctx).unwrap(), json);
+        let made = unsafe { tsundere_vm::interop::from_word(ctx, make_c(c, h, &keys)) };
+        assert_eq!(made.to_json(ctx).unwrap(), json);
+        let t = race(
+            *n,
+            &mut [
+                &mut || {
+                    black_box(make_set(ctx, h, &names));
+                },
+                &mut || {
+                    black_box(make_of(ctx, h, &names));
+                },
+                &mut || {
+                    black_box(ctx.build(|b| emit(b, h, &names)).unwrap());
+                },
+                &mut || unsafe {
+                    let v = make_c(c, h, &keys);
+                    black_box(v);
+                    tsun_release(v);
+                },
+            ],
+        );
+        let values = count(h);
+        println!("{what:<44} {values:>6}   {:>9.0} {:>9.0} {:>9.0} {:>9.0}", t[0], t[1], t[2], t[3]);
+        let per = |i: usize| t[i] / values as f64;
+        println!("{:<44} {:>6}   {:>9.1} {:>9.1} {:>9.1} {:>9.1}", "  per value", "", per(0), per(1), per(2), per(3));
+    }
 }
 
 fn c() {
@@ -449,9 +703,10 @@ fn c() {
     }
 }
 
-/// The header's constants (`TSUN_EXCEPTION`, `TSUN_UNDEFINED`), as words.
+/// The header's constants (`TSUN_EXCEPTION`, `TSUN_UNDEFINED`, `TSUN_NULL`), as words.
 const TSUN_EXCEPTION_WORD: tsun_value = 0xFFFC000000000100;
 const TSUN_UNDEFINED_WORD: tsun_value = 0xFFFC000000000000;
+const TSUN_NULL_WORD: tsun_value = 0xFFFC000000000001;
 
 fn main() {
     rust();

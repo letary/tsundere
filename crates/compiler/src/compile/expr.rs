@@ -644,17 +644,43 @@ impl Compiler {
         Ok(())
     }
 
-    /// `dst = R[obj][n]`: an index up to 127 in the instruction (`GetElemI`), any other number
-    /// from a register. The caller owns the mark.
+    /// `dst = R[obj][n]`: an index up to 127 in the instruction (`GetElemI`, `get_elem_imm`), any
+    /// other number from a register. The caller owns the mark.
     fn get_index(&mut self, dst: usize, obj: usize, n: f64, span: Span) -> R<()> {
         if (0.0..=127.0).contains(&n) && n.fract() == 0.0 {
-            self.emit(enc_abc(Op::GetElemI, dst as u32, obj as u32, n as u32));
+            self.get_elem_imm(dst, obj, n as usize);
         } else {
             let ix = self.alloc(1, span)?;
             self.load_num(ix, n)?;
             self.emit(enc_abc(Op::GetElem, dst as u32, obj as u32, ix as u32));
         }
         Ok(())
+    }
+
+    /// `GetElemI dst r n`; or, when the last instruction is such a read of the element before from
+    /// the same array into the register before (or a `GetElems` that ends there), that instruction
+    /// grown into a `GetElems` that reads this element too: the sixteen reads of `[s[0], ...,
+    /// s[15]]` in one instruction (`Mat4`'s constructor given a `Float32Array`). Only where nothing
+    /// may jump between the two (`FnCtx::label`), and while the registers written are not the
+    /// array's (`GetElems` reads it throughout); as `convert::get_num_imm` grows a `GetNumsF`.
+    fn get_elem_imm(&mut self, dst: usize, r: usize, n: usize) {
+        use tsundere_core::opcode::{a, b, c, op_of};
+        let f = self.f();
+        let len = f.code.len();
+        if dst != r && f.last_elem != usize::MAX && f.last_elem + 1 == len && f.label < len {
+            let w = f.code[len - 1];
+            let (start, count) = match op_of(w) {
+                Op::GetElemI => (c(w), 1),
+                Op::GetElems => (c(w) & 15, (c(w) >> 4) + 1),
+                _ => (usize::MAX, 0),
+            };
+            if b(w) == r && a(w) + count == dst && !(a(w)..dst).contains(&r) && start + count == n && n <= 15 {
+                f.code[len - 1] = enc_abc(Op::GetElems, a(w) as u32, r as u32, (start | count << 4) as u32);
+                return;
+            }
+        }
+        let pos = self.emit(enc_abc(Op::GetElemI, dst as u32, r as u32, n as u32));
+        self.f().last_elem = if dst != r { pos } else { usize::MAX };
     }
 
     /// The instruction and its inline-cache words.

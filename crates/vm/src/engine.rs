@@ -29,15 +29,17 @@ thread_local! {
     /// What bars entries into the engine on this thread, one word that every entry reads
     /// (`Inner::check`): finalizers running (host values and native functions dropped by the
     /// engine, `FINALIZER`, counted): the engine must not be entered from one; a walk's visitor
-    /// running (`WALK`): an entry at the host's level inside the walk's would end its bound on the
-    /// native stack; bytes lent (`LENT`, counted): JS must not run, which could write them. All
-    /// zero when the engine changes threads (`Engine::adopt_thread`).
+    /// running (`WALK`) or a build's driver (`BUILD`): an entry at the host's level inside theirs
+    /// would start the register stack and the bound on the native stack over under them; bytes
+    /// lent (`LENT`, counted): JS must not run, which could write them. All zero when the engine
+    /// changes threads (`Engine::adopt_thread`).
     static BARRED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The parts of `BARRED`: a count each.
 pub(crate) const FINALIZER: u64 = 1;
 pub(crate) const WALK: u64 = 1 << 16;
+pub(crate) const BUILD: u64 = 1 << 24;
 pub(crate) const LENT: u64 = 1 << 32;
 
 /// Adds (`bar`) or takes back (`unbar`) one of `BARRED`'s parts.
@@ -157,6 +159,9 @@ pub(crate) struct Inner {
     rejection: RefCell<Option<Rc<RejectionFn>>>,
     /// The values `Persistent`s keep, and the free places among them.
     kept: RefCell<Kept>,
+    /// What a build works with, kept for the next one (`Context::build`): its stacks, empty
+    /// between builds, and the literals of the names objects were built with.
+    pub(crate) building: RefCell<crate::build::Parts>,
 }
 
 impl Engine {
@@ -174,6 +179,7 @@ impl Engine {
             classes: RefCell::new(Vec::new()),
             rejection: RefCell::new(None),
             kept: RefCell::new(Kept::default()),
+            building: RefCell::new(crate::build::Parts::default()),
         });
         LIVE.store(&*inner as *const Inner as *mut Inner, Ordering::Release);
         LIVE_VM.store(inner.vm, Ordering::Release);
@@ -386,6 +392,7 @@ impl Drop for Engine {
         drop(kept);
         let classes = core::mem::take(&mut *inner.classes.borrow_mut());
         drop(classes);
+        drop(core::mem::take(&mut *inner.building.borrow_mut()));
         // SAFETY: the VM is alive until the next statement.
         unsafe { (*inner.vm).set_rejection_hook(None, core::ptr::null_mut()) };
         inner.rejection.borrow_mut().take();
@@ -401,8 +408,8 @@ impl Inner {
         self.vm
     }
 
-    /// What every entry checks: not from a finalizer nor a walk's visitor, and no JS while
-    /// bytes are lent.
+    /// What every entry checks: not from a finalizer, a walk's visitor nor a build's driver, and
+    /// no JS while bytes are lent.
     pub(crate) fn check(&self, js: bool) {
         let b = barred();
         if b != 0 {
@@ -503,9 +510,10 @@ impl Inner {
 
     fn free_context(&self, id: u32) {
         // SAFETY: as `enter`. Not while JS runs (its context could be this one), nor from a
-        // finalizer (the engine is freeing something): the outermost entry frees it then.
-        let finalizing = barred() & (WALK - 1) != 0;
-        if finalizing || unsafe { (*self.vm()).is_running() } {
+        // finalizer (the engine is freeing something), a walk's visitor or a build's driver (the
+        // engine is entered in a context under them): the outermost entry frees it then.
+        let inside = barred() & (LENT - 1) != 0;
+        if inside || unsafe { (*self.vm()).is_running() } {
             self.deferred.borrow_mut().push(id);
         } else {
             // SAFETY: as above.
@@ -521,8 +529,11 @@ fn refuse(barred: u64, js: bool) {
     if barred & (WALK - 1) != 0 {
         panic!("the engine was entered from a finalizer (a host value's drop while the engine freed it)");
     }
-    if barred & (LENT - WALK) != 0 {
+    if barred & (BUILD - WALK) != 0 {
         panic!("the engine was entered from the visitor of a walk (`Value::walk`)");
+    }
+    if barred & (LENT - BUILD) != 0 {
+        panic!("the engine was entered from the driver of a build (`Context::build`): during a build only its builder makes values");
     }
     if js {
         panic!("JS cannot run while the bytes of a buffer are lent out (`Value::with_bytes`)");
@@ -531,7 +542,7 @@ fn refuse(barred: u64, js: bool) {
 
 /// The text of a thrown value: its ToString as JS converts it (an object's own `toString`), or
 /// the engine's fixed text when that throws in turn; an error's message; its stack.
-fn caught(cx: &mut Cx, v: &Handle) -> (String, String, Option<String>) {
+pub(crate) fn caught(cx: &mut Cx, v: &Handle) -> (String, String, Option<String>) {
     fn text_of(cx: &mut Cx, v: &Handle) -> String {
         if !v.is_object() {
             return host::display(v);

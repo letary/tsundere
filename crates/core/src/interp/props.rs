@@ -340,6 +340,26 @@ pub(super) unsafe fn function_own(o: *mut Obj, kind: u8, atom: u32) -> Option<Va
     }
 }
 
+/// The slot a cache reads for a property that nothing on the receiver's chain has (`get_prop_slow`):
+/// it holds undefined for the life of the process. A miss proved this way is the cached form of a
+/// slot up the chain (`GetPropProto`, `poly::GET_CHAIN`) whose address is this one: proved by the
+/// receiver's shape (it has no such property, and its chain is the same objects) and the prototype
+/// epoch (none of them gained it since), so `x.m ?? x` of a typed array, or `v.x ?? v[0]` of an
+/// array, is a shape compare, an epoch compare and a load where it was the whole chain's lookup.
+static ABSENT: u64 = Value::UNDEFINED.bits();
+
+/// Whether a miss of `atom` may be cached (`ABSENT`): what no kind of receiver answers without a
+/// slot of its shape. Not a typed array's names (`length`, `byteLength`, `byteOffset`, `buffer`,
+/// a number's text), an array's or a function's `length`, a function's `name` and `prototype`
+/// (made on first read for a constructor closure), `__proto__` (`missing`): a site's shape may be
+/// one that objects of several kinds share (a typed array's and an object's made with its
+/// prototype), and the cache is proved by the shape alone.
+#[inline(always)]
+fn absent_cacheable(atom: u32) -> bool {
+    !matches!(atom, ATOM_LENGTH | ATOM_NAME | ATOM_PROTOTYPE | ATOM_PROTO | rt::ATOM_BYTE_LENGTH | rt::ATOM_BYTE_OFFSET | rt::ATOM_BUFFER)
+        && crate::typedarray::numeric_atom(atom).is_none()
+}
+
 /// What a property that nothing has reads as: undefined, except a constructor closure's
 /// `prototype`, which is made now (`func::make_prototype`).
 #[inline(always)]
@@ -427,6 +447,9 @@ pub(super) unsafe fn get_prop_slow(vm: *mut Vm, base: *mut Value, pc: *mut u32, 
                 return v;
             }
             holder = (*hs).proto;
+        }
+        if absent_cacheable(atom) {
+            site.chain(O::GetPropProto, poly::GET_CHAIN, &raw const ABSENT as usize, 0);
         }
         missing(o, kind, atom)
     }

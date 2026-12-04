@@ -22,7 +22,7 @@
 
 use crate::error::{KINDS, Kind};
 use crate::native::{Args, Class, Cx, Global, Handle, Intrinsic, Realm, Table, Throw};
-use crate::object::{Header, KIND_OBJECT, OBJECT_HEAD, Obj, Object, decref, decref_if_heap, inline_slots, new_accessor};
+use crate::object::{Header, KIND_OBJECT, OBJECT_HEAD, Obj, Object, decref, decref_if_heap, inline_slots, new_accessor, slot_value};
 use crate::property::{Def, define, slot_ptr};
 use crate::rt::{self, ACCESSOR, ATOM_CONSTRUCTOR, ATOM_MESSAGE, FIXED, HIDDEN, READONLY, Shape, intern, root_shape};
 use crate::string;
@@ -38,10 +38,10 @@ pub(crate) const INSTANCE_SLOTS: u32 = 4;
 const OPTIONAL: usize = 4 + KINDS;
 
 /// The prototypes of arrays, strings, numbers, booleans and of each error kind, then the
-/// nineteen optional ones (`ObjectPrototype`, `FunctionPrototype`, `SymbolPrototype`, the eight
+/// twenty optional ones (`ObjectPrototype`, `FunctionPrototype`, `SymbolPrototype`, the eight
 /// iterator prototypes, `GeneratorPrototype`, `TypedArrayPrototype`, the three of generator and
-/// async functions, the async iterators' three).
-const INTRINSICS: usize = OPTIONAL + 19;
+/// async functions, the async iterators' three, `ArrayBufferPrototype`).
+const INTRINSICS: usize = OPTIONAL + 20;
 
 pub(crate) struct State {
     realm: Option<&'static Realm>,
@@ -63,6 +63,13 @@ pub(crate) struct State {
     /// `Function.prototype[Symbol.hasInstance]` as the realm made it (a count; undefined in a
     /// realm without it): `builtin_has_instance`.
     has_instance: Value,
+    /// `%TypedArray%.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next` as the realm
+    /// made them (a count each; undefined in a realm without them): `plain_iteration`.
+    typed_iterator: Value,
+    array_next: Value,
+    /// The empty shape of the typed arrays of each element type (`Elem` order), whose prototype is
+    /// the realm's class of that type: found once (`typed_shape`), read by compiled code too.
+    typed_shapes: [*mut Shape; 9],
     /// The global object, made with the globals (a count; undefined until then).
     global_this: Value,
     /// The values of the global bindings (counts), made when first asked for (`globals`).
@@ -87,6 +94,9 @@ impl State {
         iterators: [Value::UNDEFINED; 2],
         generator_next: Value::UNDEFINED,
         has_instance: Value::UNDEFINED,
+        typed_iterator: Value::UNDEFINED,
+        array_next: Value::UNDEFINED,
+        typed_shapes: [core::ptr::null_mut(); 9],
         global_this: Value::UNDEFINED,
         globals: Vec::new(),
         iter_result: core::ptr::null_mut(),
@@ -108,6 +118,8 @@ impl State {
             }
             decref_if_heap(core::mem::replace(&mut self.generator_next, Value::UNDEFINED));
             decref_if_heap(core::mem::replace(&mut self.has_instance, Value::UNDEFINED));
+            decref_if_heap(core::mem::replace(&mut self.typed_iterator, Value::UNDEFINED));
+            decref_if_heap(core::mem::replace(&mut self.array_next, Value::UNDEFINED));
         }
     }
 
@@ -160,6 +172,7 @@ fn index(i: Intrinsic) -> usize {
         Intrinsic::AsyncIteratorPrototype => OPTIONAL + 16,
         Intrinsic::AsyncGeneratorPrototype => OPTIONAL + 17,
         Intrinsic::AsyncFromSyncIteratorPrototype => OPTIONAL + 18,
+        Intrinsic::ArrayBufferPrototype => OPTIONAL + 19,
     }
 }
 
@@ -281,6 +294,14 @@ pub(crate) fn init(realm: &'static Realm) {
         if !gp.is_null() {
             (*st).generator_next = own_value(gp, rt::ATOM_NEXT);
         }
+        let tp = intrinsic_obj(Intrinsic::TypedArrayPrototype);
+        if !tp.is_null() {
+            (*st).typed_iterator = own_value(tp, rt::SYM_ITERATOR);
+        }
+        let ip = intrinsic_obj(Intrinsic::ArrayIteratorPrototype);
+        if !ip.is_null() {
+            (*st).array_next = own_value(ip, rt::ATOM_NEXT);
+        }
         (*st).iter_result = rt::object_shape(op_ptr, &[rt::ATOM_VALUE, rt::ATOM_DONE]);
         // A generator function's prototype and the prototype of its generators name each other:
         // `prototype` one way, `constructor` the other, both read-only (as JS has them).
@@ -350,6 +371,9 @@ pub(crate) fn release() {
         }
         decref_if_heap(core::mem::replace(&mut (*st).generator_next, Value::UNDEFINED));
         decref_if_heap(core::mem::replace(&mut (*st).has_instance, Value::UNDEFINED));
+        decref_if_heap(core::mem::replace(&mut (*st).typed_iterator, Value::UNDEFINED));
+        decref_if_heap(core::mem::replace(&mut (*st).array_next, Value::UNDEFINED));
+        (*st).typed_shapes = [core::ptr::null_mut(); 9];
         decref_if_heap(core::mem::replace(&mut (*st).global_this, Value::UNDEFINED));
         for v in core::mem::take(&mut (*st).globals) {
             decref_if_heap(v);
@@ -407,6 +431,66 @@ pub(crate) fn function_shape_for(flags: u8) -> *mut Shape {
 /// walk over its elements or code points, with no iterator object (`interp::iter`).
 pub(crate) fn builtin_iterator(method: Value, string: bool) -> bool {
     unsafe { method == (*(&raw const STATE)).iterators[string as usize] }
+}
+
+/// Whether iterating `x`, an array or a typed array, is reading its elements from the first to
+/// its length with no code of the program run, as the realm's iterator does: the
+/// `[Symbol.iterator]` its lookup finds (no accessor) is the realm's (`Array.prototype.values`,
+/// `%TypedArray%.prototype.values`), and so is `%ArrayIteratorPrototype%.next`, which that
+/// iterator's steps call. The condition of every path that reads an iterable array at once
+/// (`TypedArray.from`, `Array.from` of a typed array, a spread of one). Nothing is called or
+/// counted: a lookup of each.
+pub(crate) unsafe fn plain_iteration(x: Value) -> bool {
+    unsafe {
+        if !x.is_object() {
+            return false;
+        }
+        let st = &raw const STATE;
+        let kind = (*x.ptr::<Header>()).kind;
+        let want = if kind == crate::object::KIND_ARRAY {
+            (*st).iterators[0]
+        } else if kind == crate::typedarray::KIND_TYPED {
+            (*st).typed_iterator
+        } else {
+            return false;
+        };
+        let found = |holder: *mut Obj, key: u32| match crate::object::lookup(holder, key) {
+            Some((h, slot)) if !(*(*h).shape).is_accessor(slot) => slot_value(h, slot),
+            _ => Value::UNDEFINED,
+        };
+        let next = (*st).array_next;
+        want.is_object()
+            && next.is_object()
+            && found(x.ptr(), rt::SYM_ITERATOR) == want
+            && found(intrinsic_obj(Intrinsic::ArrayIteratorPrototype), rt::ATOM_NEXT) == next
+    }
+}
+
+/// The empty shape of the typed arrays of `elem`, instances of `class` (the realm's class of that
+/// element type, whose prototype is theirs): found once per context, then read from the state.
+/// Only the class of the element type's name is kept there (what compiled code reads); another
+/// class is looked up each time.
+pub(crate) fn typed_shape(class: &Class, elem: crate::typedarray::Elem) -> *mut Shape {
+    unsafe {
+        let slot = &raw mut (*(&raw mut STATE)).typed_shapes[elem as usize];
+        let own = class.name == elem.name();
+        if !own || (*slot).is_null() {
+            let (proto, _) = class_entry(class).unwrap_or_else(|| panic!("class {} is not in the realm", class.name));
+            let shape = root_shape(proto.ptr(), 0);
+            if !own {
+                return shape;
+            }
+            *slot = shape;
+        }
+        *slot
+    }
+}
+
+/// Where the state keeps the typed arrays' shapes (`typed_shape`): compiled code reads an element
+/// type's there (null until a typed array of that type was made the VM's way).
+#[cfg(feature = "jit")]
+pub(crate) fn typed_shapes() -> *const *mut Shape {
+    unsafe { (&raw const (*(&raw const STATE)).typed_shapes) as *const *mut Shape }
 }
 
 /// Whether `method`, an iterator's `next`, is the generator prototype's as the realm made it:

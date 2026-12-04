@@ -28,7 +28,7 @@
 //! The VM's functions are called through their addresses, with the platform's C calling
 //! convention (`extern "C"` on both sides): the code is the same on every target Cranelift has.
 
-use crate::plan::{self, AOp, Cc, Class, Effects, FOp, Ins, Intrinsic, Jcc, Kind, MathFn, Plan, Rep, Rhs, State, WOp};
+use crate::plan::{self, AOp, Cc, Class, Effects, FOp, Ins, Intrinsic, Jcc, Kind, MathFn, NativeCall, Plan, Rep, Rhs, State, WOp};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind};
@@ -895,6 +895,7 @@ impl<'a> Gen<'a> {
             Class::LenW => self.len_w(i, edges),
             Class::GetNum { int, imm } => self.get_num(i, int, imm),
             Class::GetNums => self.get_nums(i),
+            Class::GetElems => self.get_elems(i),
             Class::GetFieldNum { int } => self.get_field_num(i, int),
             Class::GetElem { imm } => self.get_elem(i, imm),
             Class::SetElem => self.set_elem(i),
@@ -2120,15 +2121,17 @@ impl<'a> Gen<'a> {
         self.num_cache = (i.a() != i.b()).then_some((i.b(), len_out, elems_out));
     }
 
-    /// `GetNumsF A B C` (`elements.rs`): a dense `f64[]` array that has the n elements from s read
-    /// inline, one test of its kind and length for all, each element as `Value::number` gives it
-    /// (the canonical NaN); anything else through the handler (a step), whose registers are
-    /// reloaded. The fuel mode sends every third to the handler.
+    /// `GetNumsF A B C` (`elements.rs`): a dense `f64[]` array, a `Float32Array` or a
+    /// `Float64Array` that has the n elements from s read inline, one test of its kind (and element
+    /// type) and length for all, each element as `Value::number` gives it (the canonical NaN);
+    /// anything else through the handler (a step), whose registers are reloaded. The fuel mode
+    /// sends every third to the handler.
     fn get_nums(&mut self, i: &Ins) {
         let (a, b) = (i.a(), i.b());
         let (start, n) = (i.c() & 15, (i.c() >> 4) + 1);
         let x = self.bits(b);
         let (objb, lenb, then, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let typedb = self.b.create_block();
         self.b.set_cold_block(slow);
         let obj = self.is_object(x);
         let obj = self.guard(obj);
@@ -2137,7 +2140,7 @@ impl<'a> Gen<'a> {
         let xp = self.ptr(x);
         let word = self.b.ins().uload16(I32, mem(), xp, layout::KIND);
         let dense = self.b.ins().icmp_imm_u(IntCC::Equal, word, Self::kind_word(kinds::ARRAY, kinds::DENSE_F64) as i64);
-        self.b.ins().brif(dense, lenb, &[], slow, &[]);
+        self.b.ins().brif(dense, lenb, &[], typedb, &[]);
         self.b.switch_to_block(lenb);
         let len = self.b.ins().uload32(mem(), xp, layout::ARRAY_LEN);
         let all = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, len, (start + n) as i64);
@@ -2152,6 +2155,35 @@ impl<'a> Gen<'a> {
         }
         self.b.ins().jump(join, &[]);
         let after = self.reps.clone();
+        // A typed array of floats: its elements as doubles, each as `Value::number` gives it.
+        self.b.switch_to_block(typedb);
+        for (elem, size) in [(Elem::Float32, 4), (Elem::Float64, 8)] {
+            let (hit, inb, other) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+            let is = self.b.ins().icmp_imm_u(IntCC::Equal, word, Self::kind_word(kinds::TYPED, elem as u8) as i64);
+            self.b.ins().brif(is, hit, &[], other, &[]);
+            self.b.switch_to_block(hit);
+            let len = self.b.ins().uload32(mem(), xp, layout::TYPED_LEN);
+            let all = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, len, (start + n) as i64);
+            self.b.ins().brif(all, inb, &[], slow, &[]);
+            self.b.switch_to_block(inb);
+            self.reps = before.clone();
+            let data = self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA);
+            for k in 0..n {
+                let at = (size * (start + k)) as i32;
+                let d = if size == 4 {
+                    let f = self.b.ins().load(F32, mem(), data, at);
+                    self.b.ins().fpromote(F64, f)
+                } else {
+                    self.b.ins().load(F64, mem(), data, at)
+                };
+                let d = self.canonical(d);
+                self.set(a + k, Rep::Float, d);
+            }
+            self.b.ins().jump(join, &[]);
+            assert!(self.reps == after, "tsundere-jit: {}: GetNumsF's paths disagree at pc {}", self.p.name, i.pc);
+            self.b.switch_to_block(other);
+        }
+        self.b.ins().jump(slow, &[]);
         self.b.switch_to_block(slow);
         self.reps = before;
         self.step_vm(i);
@@ -2161,6 +2193,87 @@ impl<'a> Gen<'a> {
         }
         self.b.ins().jump(join, &[]);
         assert!(self.reps == after, "tsundere-jit: {}: GetNumsF's paths disagree at pc {}", self.p.name, i.pc);
+        self.b.switch_to_block(join);
+    }
+
+    /// `GetElems A B C` (`elems.rs`): the n elements from s of an array without holes, a
+    /// `Float32Array` or a `Float64Array` that has them all read inline, one test of its kind (and
+    /// element type) and length for all, each as `GetElemI` gives it (an array's element with its
+    /// count, a float as `Value::number` makes it), written to the frame at once; anything else
+    /// through the handler (a step). The fuel mode sends every third to the handler.
+    fn get_elems(&mut self, i: &Ins) {
+        let (a, b) = (i.a(), i.b());
+        let (start, n) = (i.c() & 15, (i.c() >> 4) + 1);
+        let x = self.bits(b);
+        let (objb, arrb, arrin, typedb, slow, join) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let obj = self.is_object(x);
+        let obj = self.guard(obj);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let word = self.b.ins().uload16(I32, mem(), xp, layout::KIND);
+        let masked = self.b.ins().band_imm_u(word, Self::kind_word(0xff, kinds::HOLEY) as i64);
+        let holeless = self.b.ins().icmp_imm_u(IntCC::Equal, masked, Self::kind_word(kinds::ARRAY, 0) as i64);
+        self.b.ins().brif(holeless, arrb, &[], typedb, &[]);
+        self.b.switch_to_block(arrb);
+        let len = self.b.ins().uload32(mem(), xp, layout::ARRAY_LEN);
+        let all = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, len, (start + n) as i64);
+        self.b.ins().brif(all, arrin, &[], slow, &[]);
+        self.b.switch_to_block(arrin);
+        let before = self.reps.clone();
+        let elems = self.b.ins().load(I64, mem(), xp, layout::ARRAY_ELEMS);
+        let vals: Vec<ir::Value> = (0..n).map(|k| self.b.ins().load(I64, mem(), elems, (8 * (start + k)) as i32)).collect();
+        // Each counted before any register's old value is released (the array holds them all).
+        for &v in &vals {
+            self.incref_if_heap(v);
+        }
+        for (k, &v) in vals.iter().enumerate() {
+            self.set_frame(a + k, v);
+            self.set(a + k, Rep::Loaded, v);
+        }
+        self.b.ins().jump(join, &[]);
+        let after = self.reps.clone();
+        self.b.switch_to_block(typedb);
+        for (elem, size) in [(Elem::Float32, 4), (Elem::Float64, 8)] {
+            let (hit, inb, other) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+            let is = self.b.ins().icmp_imm_u(IntCC::Equal, word, Self::kind_word(kinds::TYPED, elem as u8) as i64);
+            self.b.ins().brif(is, hit, &[], other, &[]);
+            self.b.switch_to_block(hit);
+            let len = self.b.ins().uload32(mem(), xp, layout::TYPED_LEN);
+            let all = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, len, (start + n) as i64);
+            self.b.ins().brif(all, inb, &[], slow, &[]);
+            self.b.switch_to_block(inb);
+            self.reps = before.clone();
+            let data = self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA);
+            for k in 0..n {
+                let at = (size * (start + k)) as i32;
+                let d = if size == 4 {
+                    let f = self.b.ins().load(F32, mem(), data, at);
+                    self.b.ins().fpromote(F64, f)
+                } else {
+                    self.b.ins().load(F64, mem(), data, at)
+                };
+                let d = self.canonical(d);
+                let v = self.b.ins().bitcast(I64, MemFlagsData::new(), d);
+                self.set_frame(a + k, v);
+                self.set(a + k, Rep::Loaded, v);
+            }
+            self.b.ins().jump(join, &[]);
+            assert!(self.reps == after, "tsundere-jit: {}: GetElems' paths disagree at pc {}", self.p.name, i.pc);
+            self.b.switch_to_block(other);
+        }
+        self.b.ins().jump(slow, &[]);
+        self.b.switch_to_block(slow);
+        self.reps = before;
+        self.step_vm(i);
+        for k in 0..n {
+            let v = self.load_slot(a + k);
+            self.set(a + k, Rep::Loaded, v);
+        }
+        self.b.ins().jump(join, &[]);
+        assert!(self.reps == after, "tsundere-jit: {}: GetElems' paths disagree at pc {}", self.p.name, i.pc);
         self.b.switch_to_block(join);
     }
 
@@ -2836,6 +2949,118 @@ impl<'a> Gen<'a> {
         self.call_fn(vmj::to_dense as *const () as usize, &[I64, I32], None, &[x, mode]);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
+    }
+
+    /// A call of a typed array's builtin in a form of its own (`plan::natives`), its window stored:
+    /// when the callee R[A] is the builtin (its `Native::f`) and the VM's lean form takes the
+    /// operands (`vmj::typed_from`, `typed_set`, `array_from`), or for `new T(n)` the array made
+    /// inline, what the call leaves (R[A] its result, the callee released; a `new`'s R[A+3] and
+    /// R[C] undefined, as `construct` leaves them) and `CALL_DONE`; anything else jumps to
+    /// `generic` before anything was done. The fuel mode sends every third to `generic`.
+    fn native_call(&mut self, i: &Ins, call: NativeCall, generic: Block) -> ir::Value {
+        let a = i.a();
+        let f = self.load_slot(a);
+        let next = |s: &mut Self, ok: ir::Value| {
+            let b = s.b.create_block();
+            s.b.ins().brif(ok, b, &[], generic, &[]);
+            s.b.switch_to_block(b);
+        };
+        let obj = self.is_object(f);
+        let obj = self.guard(obj);
+        next(self, obj);
+        let fp = self.ptr(f);
+        let kind = self.b.ins().uload8(I32, mem(), fp, layout::KIND);
+        let native = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::NATIVE as i64);
+        next(self, native);
+        let nf = self.b.ins().load(I64, mem(), fp, layout::NATIVE_F);
+        let done = self.k32(vmj::CALL_DONE as i64);
+        match call {
+            NativeCall::From(typed, array) => {
+                let (other, made) = (self.b.create_block(), self.b.create_block());
+                let result = self.b.append_block_param(made, I64);
+                let this = self.load_slot(a + 3);
+                let src = self.load_slot(a + 4);
+                for (k, (want, lean)) in [(typed, vmj::typed_from as *const () as usize), (array, vmj::array_from as *const () as usize)].into_iter().enumerate() {
+                    let miss = if k == 0 { other } else { generic };
+                    if want == 0 {
+                        self.b.ins().jump(miss, &[]);
+                    } else {
+                        let (yes, got) = (self.b.create_block(), self.b.create_block());
+                        let is = self.b.ins().icmp_imm_u(IntCC::Equal, nf, want as i64);
+                        self.b.ins().brif(is, yes, &[], miss, &[]);
+                        self.b.switch_to_block(yes);
+                        let r = self.call_fn(lean, &[I64, I64], Some(I64), &[this, src]).unwrap();
+                        let ok = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
+                        self.b.ins().brif(ok, got, &[], generic, &[]);
+                        self.b.switch_to_block(got);
+                        self.b.ins().jump(made, &[r.into()]);
+                    }
+                    if k == 0 {
+                        self.b.switch_to_block(other);
+                    }
+                }
+                self.b.switch_to_block(made);
+                self.set_frame(a, result);
+            }
+            NativeCall::Set(want) => {
+                let is = self.b.ins().icmp_imm_u(IntCC::Equal, nf, want as i64);
+                next(self, is);
+                let this = self.load_slot(a + 3);
+                let src = self.load_slot(a + 4);
+                let r = self.call_fn(vmj::typed_set as *const () as usize, &[I64, I64], Some(I32), &[this, src]).unwrap();
+                next(self, r);
+                let undef = self.k64(Value::UNDEFINED.bits());
+                self.set_frame(a, undef);
+            }
+            NativeCall::NewTyped { f: want, elem, len } => {
+                let is = self.b.ins().icmp_imm_u(IntCC::Equal, nf, want as i64);
+                next(self, is);
+                let bytes = len.filter(|n| *n >= 0 && *n as usize * elem.size() <= layout::TYPED_OWN_MAX).map(|n| n as usize * elem.size());
+                let t = match bytes {
+                    // Its length known: the cell off the free list of its size class, its
+                    // fields and its zeroed bytes stored here (`typedarray::new_own`).
+                    Some(bytes) => {
+                        let at = self.k64(vmj::typed_shape_at(elem) as u64);
+                        let shape = self.b.ins().load(I64, mem(), at, 0);
+                        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, shape, 0);
+                        next(self, some);
+                        let cell = self.pop_cell(layout::TYPED_HEAD + bytes, generic);
+                        let hdr = self.k64(vmj::header_word(kinds::TYPED, elem as u8, kinds::TYPED_OWN_BYTES, 0));
+                        self.b.ins().store(mem(), hdr, cell, 0);
+                        self.b.ins().store(mem(), shape, cell, layout::SHAPE);
+                        let zero = self.k64(0);
+                        self.b.ins().store(mem(), zero, cell, layout::EXTRA);
+                        let data = self.b.ins().iadd_imm_s(cell, layout::TYPED_HEAD as i64);
+                        self.b.ins().store(mem(), data, cell, layout::TYPED_DATA);
+                        // `len` and `offset` (0) as one word.
+                        let lw = self.k64(len.unwrap() as u32 as u64);
+                        self.b.ins().store(mem(), lw, cell, layout::TYPED_LEN);
+                        let undef = self.k64(Value::UNDEFINED.bits());
+                        self.b.ins().store(mem(), undef, cell, layout::TYPED_BUFFER);
+                        // The bytes, a word at a time: the cell has room for them rounded up.
+                        for w in 0..bytes.div_ceil(8) {
+                            self.b.ins().store(mem(), zero, cell, (layout::TYPED_HEAD + 8 * w) as i32);
+                        }
+                        self.object_value(cell)
+                    }
+                    None => {
+                        let e = self.k32(elem as i64);
+                        let n = self.load_slot(a + 4);
+                        let r = self.call_fn(vmj::typed_new as *const () as usize, &[I32, I64], Some(I64), &[e, n]).unwrap();
+                        let ok = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
+                        next(self, ok);
+                        r
+                    }
+                };
+                // As `construct` leaves a native constructor's window: the new target and the save
+                // register undefined, the result in R[A].
+                let undef = self.k64(Value::UNDEFINED.bits());
+                self.set_frame(a + 3, undef);
+                self.set_frame(i.c(), undef);
+                self.set_frame(a, t);
+            }
+        }
+        done
     }
 
     /// A `Math` call compiled code computes itself (`plan::intrinsics`): when the callee is the
@@ -3690,6 +3915,16 @@ impl<'a> Gen<'a> {
         self.count("call", i.pc);
         let f = if i.class == Class::New { vmj::construct as *const () as usize } else { vmj::call as *const () as usize };
         let pcp = self.code_at(i.pc);
+        // A typed array's builtin in a form of its own (`plan::natives`): what it gives, or on to
+        // the call.
+        let native = self.plan.natives.get(&i.pc).copied().map(|call| {
+            let (generic, after) = (self.b.create_block(), self.b.create_block());
+            let status = self.b.append_block_param(after, I32);
+            let done = self.native_call(i, call, generic);
+            self.b.ins().jump(after, &[done.into()]);
+            self.b.switch_to_block(generic);
+            (after, status)
+        });
         let (vm, base) = (self.vm, self.base);
         // `new` makes its instance inline (`new_inline`). A call does not enter its callee's
         // compiled code itself (`direct_call` does that for a constructor): measured, a function's
@@ -3707,6 +3942,14 @@ impl<'a> Gen<'a> {
             status
         } else {
             self.call_fn(f, &[I64, I64, I64], Some(I32), &[vm, base, pcp]).unwrap()
+        };
+        let r = match native {
+            Some((after, status)) => {
+                self.b.ins().jump(after, &[r.into()]);
+                self.b.switch_to_block(after);
+                status
+            }
+            None => r,
         };
         // An exception: the callee's window is gone (the unwinder released it), so what the
         // frame holds above R[A] is the VM's.

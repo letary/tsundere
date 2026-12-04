@@ -117,9 +117,9 @@
 //! [`Value::read_numbers`], [`Value::elements`]), a string's text lent with no copy
 //! ([`Value::with_str`]), arrays and objects made at once ([`Context::array_of`],
 //! [`Context::object_of`]), JSON both ways ([`Context::parse_json`], [`Value::to_json`]), a whole
-//! value read into the host's own form in one call ([`Value::walk`]). A property name used again
-//! and again is interned once ([`Context::name`]), a [`Name`] that finds the property with no
-//! text looked up.
+//! value read into the host's own form in one call ([`Value::walk`]) and made from it in one
+//! ([`Context::build`], the next section). A property name used again and again is interned once
+//! ([`Context::name`]), a [`Name`] that finds the property with no text looked up.
 //!
 //! ```
 //! use tsundere_vm::{Engine, Value};
@@ -144,6 +144,78 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # A whole value, both ways
+//!
+//! A host whose data has a form of its own (a tree of its values, a packed buffer) crosses with
+//! the whole of it in one entry into the engine each way. [`Value::walk`] reads a value out: its
+//! events ([`Visit`]) in order, to a visitor. [`Context::build`] makes one: the host's driver
+//! gives a [`Builder`] the same events (a value; an array, its elements, its end; an object, each
+//! member's name and value, its end), and each container is made at once when it ends. The
+//! driver is any code, a recursive walk of a tree or a flat loop over bytes; it may not enter
+//! the engine while it runs (that panics), and no JS runs under it, so it may hold borrows of
+//! the host's data throughout.
+//!
+//! ```
+//! use tsundere_vm::{BuildFailed, Engine, Visit};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! /// A host's own form of a value: a flat list of events.
+//! enum Event { Num(f64), Str(String), Arr(u32), Obj, Key(String), End, Other }
+//!
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! let v = ctx.parse_json(r#"{"id": 7, "tags": ["a", "b"], "pos": {"x": 1.5}}"#)?;
+//! // Out, in one walk.
+//! let mut events = Vec::new();
+//! v.walk(&ctx, |x| -> Result<(), ()> {
+//!     events.push(match x {
+//!         Visit::Number(n) => Event::Num(n),
+//!         Visit::String(s) => Event::Str(s.to_owned()),
+//!         Visit::Array(n) => Event::Arr(n),
+//!         Visit::Object => Event::Obj,
+//!         Visit::Key(k) => Event::Key(k.to_owned()),
+//!         Visit::End => Event::End,
+//!         _ => Event::Other,
+//!     });
+//!     Ok(())
+//! })
+//! .map_err(|_| "walk")?;
+//! // In, in one build: a loop over the list.
+//! let copy = ctx
+//!     .build(|b| -> Result<(), BuildFailed> {
+//!         for e in &events {
+//!             match e {
+//!                 Event::Num(n) => b.number(*n)?,
+//!                 Event::Str(s) => b.string(s)?,
+//!                 Event::Arr(n) => b.array(*n)?,
+//!                 Event::Obj => b.object()?,
+//!                 Event::Key(k) => b.key_str(k)?,
+//!                 Event::End => b.end()?,
+//!                 Event::Other => b.null()?,
+//!             }
+//!         }
+//!         Ok(())
+//!     })
+//!     .map_err(|e| format!("{e:?}"))?;
+//! assert_eq!(copy.to_json(&ctx)?, v.to_json(&ctx)?);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! What a build makes is what a literal would: an object's members are defined, not set (no
+//! setter of `Object.prototype` runs, `__proto__` is a member as any other), a name given twice
+//! keeps its first place and its last value, and an array has every element it was given. Besides
+//! data, a build takes a value that exists ([`Builder::value`]: a function, a value a
+//! [`Persistent`] keeps), a new error ([`Builder::error`]), bytes as a typed array or an
+//! ArrayBuffer ([`Builder::bytes`]), and JSON text, which the engine's own parser parses in place
+//! ([`Builder::json`]).
+//!
+//! Objects of the same names in the same order share one shape, as literals of one place do: a
+//! name as a [`Name`] ([`Builder::key`]) costs nothing to look up, and the shape a list of names
+//! leads to is found once and kept by the engine (for any number of lists, the most recent few
+//! hundred), so the thousandth object of a list costs its cell and its stores. Containers nest
+//! [`Builder::DEPTH`] levels deep at most, unless the driver says otherwise
+//! ([`Builder::limit_depth`]).
 //!
 //! # A host class
 //!
@@ -205,6 +277,10 @@
 //!   They are borrowed by buffer, as a `RefCell` is: a buffer read while another is written, not
 //!   while the same one is. [`Value::raw_bytes`] gives the pointer itself, for code that takes
 //!   one, under the same rules, kept by hand.
+//! - **Walks and builds** run the host's code inside one entry into the engine: a walk's visitor
+//!   ([`Value::walk`]) and a build's driver ([`Context::build`]) may not enter it again (anything
+//!   of a context or the engine that would panics), and a context either drops is freed when the
+//!   entry returns.
 //! - **Panics** in a native function never unwind through the interpreter: the closure's panic
 //!   is caught, thrown into JS as an `Error` (so the JS below it unwinds, its `finally` blocks
 //!   run), and resumed (`resume_unwind`) when control comes back to the host's outermost call
@@ -355,13 +431,13 @@
 //! Not here yet: integration with Rust's `async` (the host runs the jobs, with
 //! [`Context::run_jobs`]); weak references to JS objects; symbols made from Rust (a symbol JS
 //! made is a key as any value); a constructor for a host class that JS can `new` (instances are
-//! made by [`Class::wrap`], in a native function for JS); the reverse of [`Value::walk`], a
-//! host's value made into JS in one call (it is made container by container, with
-//! [`Context::array_of`] and [`Context::object_of`]).
+//! made by [`Class::wrap`], in a native function for JS); a build ([`Context::build`]) through the
+//! C API (a C host makes values container by container).
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
+mod build;
 mod class;
 mod engine;
 mod error;
@@ -373,6 +449,7 @@ mod program;
 pub mod shared;
 mod value;
 
+pub use build::{BuildError, BuildFailed, Builder};
 pub use class::Class;
 pub use engine::{Context, ContextId, Engine, Handover, Persistent};
 pub use error::{Error, ErrorKind, Exception};

@@ -342,6 +342,12 @@ pub fn json_stringify(cx: &mut Cx, value: &Handle) -> Result<Handle, Throw> {
     cx.call(&f, &Handle::undefined(), core::slice::from_ref(value))
 }
 
+/// The shape of a plain object as a number, `None` for any other value (`host::shape_of`): for
+/// the tests that show objects built apart sharing their shape.
+pub fn shape_of(v: &crate::Value<'_>) -> Option<usize> {
+    host::shape_of(v.handle())
+}
+
 /// `name in obj`.
 pub fn has(cx: &mut Cx, obj: &Handle, name: &str) -> Result<bool, Throw> {
     let key = cx.string(name)?;

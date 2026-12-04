@@ -153,16 +153,61 @@ impl Cx {
     }
 
     /// A typed array of `len` elements of `elem` over `buffer` from byte `offset`, with the
-    /// prototype of `class`. `None` when `buffer` is no ArrayBuffer, `offset` is not a multiple
-    /// of the element size, or the view does not fit the buffer.
+    /// prototype of `class` (the realm's class of `elem`). `None` when `buffer` is no ArrayBuffer,
+    /// `offset` is not a multiple of the element size, or the view does not fit the buffer.
     pub fn typed_array(&mut self, class: &'static Class, elem: super::Elem, buffer: &Handle, offset: usize, len: usize) -> Option<Handle> {
-        let proto = self.class_prototype(class);
-        unsafe { crate::typedarray::new(proto.raw().ptr(), elem, buffer.raw(), offset, len) }.map(Handle::from_raw)
+        let shape = crate::realm::typed_shape(class, elem);
+        unsafe { crate::typedarray::new(shape, elem, buffer.raw(), offset, len) }.map(Handle::from_raw)
+    }
+
+    /// A new typed array of `len` zero elements of `elem` (at most `MAX_BYTES` of them), an
+    /// instance of `class` (the realm's class of `elem`) whose bytes are its own: in its cell when
+    /// they fit, its buffer made when the program asks for it (`typedarray.rs`); else over a new
+    /// ArrayBuffer of the realm's.
+    pub fn new_typed_array(&mut self, class: &'static Class, elem: super::Elem, len: usize) -> Handle {
+        let shape = crate::realm::typed_shape(class, elem);
+        Handle::from_raw(unsafe { crate::typedarray::fresh(shape, elem, len) })
     }
 
     /// The element type and the length of `v`, when it is a typed array.
     pub fn typed_array_info(&mut self, v: &Handle) -> Option<(super::Elem, usize)> {
         unsafe { crate::typedarray::info(v.raw()) }
+    }
+
+    /// A new typed array of `elem` (an instance of `class`, the realm's class of `elem`) holding the
+    /// numbers of `source` converted, when they can be read at once: an array without holes or a
+    /// typed array, every element a number, at most `MAX_BYTES` of them, and, when the caller
+    /// would iterate it (`iterated`: `from`, the constructor given an array), one whose iteration
+    /// runs no code (`realm::plain_iteration`). One pass, one conversion loop per element type
+    /// (`typedarray::store_source`), what converting the values one by one gives to the bit.
+    /// `None` otherwise, with nothing made: the caller takes the iterator protocol.
+    pub fn typed_array_from(&mut self, class: &'static Class, elem: super::Elem, source: &Handle, iterated: bool) -> Option<Handle> {
+        let shape = crate::realm::typed_shape(class, elem);
+        unsafe { crate::typedarray::from_numbers(shape, elem, source.raw(), iterated) }.map(Handle::from_raw)
+    }
+
+    /// A new array of the elements of the typed array `source`, when iterating it runs no code
+    /// (`realm::plain_iteration`): what `Array.from` makes of it, at once, each element as reading
+    /// it gives it. `None` otherwise: the caller iterates it.
+    pub fn array_of_typed(&mut self, source: &Handle) -> Option<Handle> {
+        unsafe { crate::typedarray::to_array(source.raw()) }.map(Handle::from_raw)
+    }
+
+    /// `t.set(source)` from element `offset`, the source's length fitting there: the numbers of an
+    /// array without holes or of a typed array, converted at once (a source whose bytes overlap
+    /// `t`'s read before any is written), what writing the values one by one gives to the bit.
+    /// `false`, with nothing done, when `t` is no typed array, the source is neither, or one of its
+    /// elements is no number: the caller reads it as an array-like.
+    pub fn set_from(&mut self, t: &Handle, offset: usize, source: &Handle) -> bool {
+        unsafe {
+            let Some(ta) = crate::typedarray::as_typed(t.raw()) else { return false };
+            let Some(src) = crate::typedarray::source_of(source.raw()) else { return false };
+            let len = (*ta).len as usize;
+            if offset > len || src.len() > len - offset || !crate::typedarray::all_numbers(src) {
+                return false;
+            }
+            crate::typedarray::store_source(ta, offset, src)
+        }
     }
 
     /// Writes `values` to the typed array `t` from element `offset` on, each converted as its

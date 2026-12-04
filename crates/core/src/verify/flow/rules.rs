@@ -604,6 +604,27 @@ impl Walker<'_> {
                     st.regs[x] = Kind::F64;
                 }
             }
+            // Consecutive elements: R[B] is read throughout (the slow path holds it borrowed), so
+            // none of the registers written is it; a raise leaves the registers before the element
+            // that raised written.
+            GetElems => {
+                let n = (c >> 4) + 1;
+                self.range(a, n, "the registers")?;
+                if (a..a + n).contains(&b) {
+                    return Err(format!("writes r{b}, the array it reads"));
+                }
+                self.val(st, b)?;
+                if handler {
+                    let mut r = st.clone();
+                    for x in a..a + n {
+                        r.regs[x] = r.regs[x].join(Kind::Val);
+                    }
+                    out.raise = Some(r);
+                }
+                for x in a..a + n {
+                    st.regs[x] = Kind::Val;
+                }
+            }
             // A gate of an element: the generic read and the conversion can raise.
             GetNumF | GetNumW | GetNumFI | GetNumWI => {
                 self.val(st, b)?;

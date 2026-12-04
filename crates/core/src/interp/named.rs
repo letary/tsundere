@@ -199,10 +199,7 @@ pub(super) unsafe fn set_other(js: Js, x: Value, atom: u32, v: Value) -> Value {
                     };
                     return crate::typedarray::set_elem(js, x.ptr(), key, v).unwrap_or(Value::UNDEFINED);
                 }
-                if crate::typedarray::named(x.ptr(), atom).is_some_and(|n| {
-                    crate::object::decref_if_heap(n);
-                    true
-                }) {
+                if crate::typedarray::is_named(atom) {
                     let msg = format!("Cannot set property {} of [object Object] which has only a getter", describe_name(atom));
                     return js.type_error(&msg);
                 }

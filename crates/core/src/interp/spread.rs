@@ -230,6 +230,18 @@ pub(super) unsafe fn op_arrspread(s: &mut St, i: u32) -> Ctl {
 #[inline(never)]
 unsafe fn spread_into(vm: *mut Vm, top: *mut Value, arr: *mut Array, x: Value) -> Value {
     unsafe {
+        // A typed array whose iteration runs no code: its elements, read where they are.
+        if let Some(t) = crate::typedarray::as_typed(x)
+            && crate::realm::plain_iteration(x)
+            && (*arr).len as u64 + (*t).len as u64 <= MAX_ARRAY as u64
+        {
+            let n = (*t).len as usize;
+            crate::object::array_reserve(arr, (*arr).len as usize + n);
+            for k in 0..n {
+                array_push(arr, crate::typedarray::load_value(t, k));
+            }
+            return Value::UNDEFINED;
+        }
         // An iterator of its own, outside the registers (what it calls runs above the frame,
         // `top`); it holds a count on each of its two values until it is done.
         let js = Js { vm, top };

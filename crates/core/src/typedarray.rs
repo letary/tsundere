@@ -1,11 +1,29 @@
 //! Typed arrays and the buffers they view.
 //!
 //! An `ArrayBuffer` is a host object (`object::alloc_host`) whose data is a `Buffer`: a block of
-//! bytes of a fixed length, zeroed, or the host's memory (`buffer_external`). A typed array is a
-//! cell of its own kind (`Typed`) that holds a count on its buffer and a pointer into its bytes:
-//! the element paths (`get_elem`, `set_elem`, asked by the generic element paths before anything
-//! else) read and write there with no conversion but the element's own. A buffer never moves or
-//! shrinks while it lives, so the pointer stays good for as long as the count is held.
+//! bytes of a fixed length, zeroed, or the host's memory (`buffer_external`), or the bytes in a
+//! typed array's cell (below). A typed array is a cell of its own kind (`Typed`) that holds a
+//! pointer to its bytes: the element paths (`get_elem`, `set_elem`, asked by the generic element
+//! paths before anything else) read and write there with no conversion but the element's own.
+//!
+//! **Where the bytes are.** A typed array made with bytes of its own (`new Float32Array(16)`,
+//! `from`, `of`, `slice`, `map`: `new_own`) keeps them in its own cell, after the struct, when
+//! they fit the size classes (`OWN_MAX` bytes): one allocation of the size classes makes the
+//! array and one free drops it, with no buffer object at all (`hdr.b` has `OWN_BYTES`, `buffer`
+//! is undefined). Its `ArrayBuffer` is made the first time the program asks for it (`buffer`,
+//! `subarray`, a `DataView` of it: `buffer_of`), over the same bytes, and kept from then on (the
+//! array holds a count on it, so `buffer` is the same object every time). A larger one, and a
+//! view of a buffer the program made, has its buffer from the start, as before.
+//!
+//! **Bytes never move.** The engine promises that a buffer's bytes stay where they are for as
+//! long as the buffer lives (the C API's and the embedding API's raw pointers, compiled code's
+//! pointer read once at a function's entry). A cell never moves, so bytes in one stay put; what
+//! needs care is the cell's life once a buffer was made over them, since the buffer may outlive
+//! the array (`t.buffer` kept, `t` dropped). Then the two share the cell (`LENT`): the array's
+//! free leaves it to the buffer, its kind changed to `KIND_BYTES`, which the heap walk passes
+//! over, and the buffer's drop frees it; a buffer that goes first (the collector empties dead
+//! cells in any order) only clears `LENT`, and the array's free frees its cell. No count goes
+//! from the buffer to the array, so the two make no cycle.
 //!
 //! A typed array's `length`, `byteLength`, `byteOffset` and `buffer` are answered here
 //! (`named`), its methods are its prototype's (one prototype per element type; its shape grows
@@ -15,8 +33,8 @@
 //! byte order.
 
 use crate::js::Js;
-use crate::object::{Header, Obj, decref, host_data, incref};
-use crate::rt::{self, ATOM_LENGTH};
+use crate::object::{Header, Obj, decref, decref_if_heap, host_data, incref};
+use crate::rt::{self, ATOM_LENGTH, Shape};
 use crate::string::convert;
 use crate::value::Value;
 
@@ -38,6 +56,19 @@ pub enum Elem {
 }
 
 impl Elem {
+    /// Every element type, in the order of their numbers.
+    pub const ALL: [Elem; 9] = [
+        Elem::Int8,
+        Elem::Uint8,
+        Elem::Uint8Clamped,
+        Elem::Int16,
+        Elem::Uint16,
+        Elem::Int32,
+        Elem::Uint32,
+        Elem::Float32,
+        Elem::Float64,
+    ];
+
     /// The bytes of one element.
     pub const fn size(self) -> usize {
         match self {
@@ -70,18 +101,28 @@ impl Elem {
     }
 }
 
-/// An ArrayBuffer's data: `len` bytes at `data`, a box of the buffer's own, or the host's memory
-/// with what gives it back (`release`, called with its pointer when the buffer is freed).
+/// Whose bytes a `Buffer` has.
+enum Owner {
+    /// A box of the buffer's own.
+    Own,
+    /// The host's memory, given back with `release(opaque)` when the buffer is freed.
+    Host(crate::host::Finalizer, *mut core::ffi::c_void),
+    /// The cell of the typed array they are in (`buffer_of`), which the two share (the module
+    /// comment).
+    Cell(*mut Typed),
+}
+
+/// An ArrayBuffer's data: `len` bytes at `data`, and whose they are.
 pub(crate) struct Buffer {
     data: *mut u8,
     len: usize,
-    release: Option<(crate::host::Finalizer, *mut core::ffi::c_void)>,
+    owner: Owner,
 }
 
 impl Buffer {
     fn own(bytes: Box<[u8]>) -> Buffer {
         let len = bytes.len();
-        Buffer { data: Box::into_raw(bytes) as *mut u8, len, release: None }
+        Buffer { data: Box::into_raw(bytes) as *mut u8, len, owner: Owner::Own }
     }
 
     fn bytes(&mut self) -> &mut [u8] {
@@ -93,15 +134,26 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        match self.release {
+        match self.owner {
             // SAFETY: the bytes are the box `own` took apart.
-            None => drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(self.data, self.len)) }),
-            Some((release, opaque)) => unsafe { release(opaque) },
+            Owner::Own => drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(self.data, self.len)) }),
+            Owner::Host(release, opaque) => unsafe { release(opaque) },
+            // SAFETY: a cell with `LENT` is freed by the last of the array and its buffer, so it is
+            // still there: the array's (it lives: the collector empties this buffer before it frees
+            // the array) or the array's bytes alone (`KIND_BYTES`, the array freed).
+            Owner::Cell(t) => unsafe {
+                if (*t).obj.hdr.kind == KIND_BYTES {
+                    rt::free(t as *mut u8, TYPED_HEAD + self.len);
+                } else {
+                    (*t).obj.hdr.b &= !LENT;
+                }
+            },
         }
     }
 }
 
-/// A typed array: `len` elements of the type in `hdr.a`, at `data`.
+/// A typed array: `len` elements of the type in `hdr.a`, at `data`. `hdr.b` has `OWN_BYTES` when
+/// they are in its own cell (the module comment), and `LENT` once a buffer was made over them.
 #[repr(C)]
 pub(crate) struct Typed {
     pub obj: Obj,
@@ -111,18 +163,38 @@ pub(crate) struct Typed {
     pub len: u32,
     /// Where `data` starts in the buffer, in bytes.
     offset: u32,
-    /// Owned: the ArrayBuffer object `data` points into.
+    /// Owned: the ArrayBuffer object `data` points into; undefined for an array whose bytes are
+    /// its own until the program asks for its buffer (`buffer_of`).
     buffer: Value,
 }
 
 // Its named properties are where every kind's are (`object::Object::extra`).
 const _: () = assert!(core::mem::offset_of!(Typed, extra) == 16);
 
+/// Where a typed array's own bytes start in its cell: they follow the struct.
+pub(crate) const TYPED_HEAD: usize = size_of::<Typed>();
+const _: () = assert!(TYPED_HEAD % 16 == 0);
+
+/// The most bytes a typed array keeps in its own cell: the cell stays within the size classes.
+pub const OWN_MAX: usize = rt::MAX_SMALL - TYPED_HEAD;
+
+/// `hdr.b` of a typed array: its bytes are in its own cell, after the struct, and they are all
+/// its view (`offset` 0).
+pub(crate) const OWN_BYTES: u8 = 1;
+/// `hdr.b`: a buffer was made over the bytes in its cell, which it shares with the array.
+pub(crate) const LENT: u8 = 2;
+
+/// The kind of the cell of a typed array that is gone while the buffer made over its bytes lives
+/// (the module comment): it holds no value, the heap walk passes over it, the buffer frees it.
+pub(crate) const KIND_BYTES: u8 = 12;
+
 /// Where compiled code finds a typed array's data and its length (`interp/jit.rs`).
 #[cfg(feature = "jit")]
 pub(crate) const DATA_OFFSET: usize = core::mem::offset_of!(Typed, data);
 #[cfg(feature = "jit")]
 pub(crate) const LEN_OFFSET: usize = core::mem::offset_of!(Typed, len);
+#[cfg(feature = "jit")]
+pub(crate) const BUFFER_OFFSET: usize = core::mem::offset_of!(Typed, buffer);
 
 impl crate::native::Trace for Buffer {}
 
@@ -161,7 +233,7 @@ pub(crate) fn buffer_from(bytes: &[u8]) -> Buffer {
 /// when `len` is 0).
 pub(crate) unsafe fn buffer_external(data: *mut u8, len: usize, release: crate::host::Finalizer, opaque: *mut core::ffi::c_void) -> Buffer {
     let data = if len == 0 || data.is_null() { core::ptr::NonNull::<u8>::dangling().as_ptr() } else { data };
-    Buffer { data, len, release: Some((release, opaque)) }
+    Buffer { data, len, owner: Owner::Host(release, opaque) }
 }
 
 /// Where the bytes of the ArrayBuffer `v` are and how many, when it is one: no reference to them
@@ -171,10 +243,12 @@ pub(crate) unsafe fn buffer_bytes(v: Value) -> Option<(*mut u8, usize)> {
 }
 
 /// The bytes of the buffer `v` is or views: an ArrayBuffer's own, a typed array's buffer's (all of
-/// them, not only the view's), as `buffer_bytes`.
+/// them, not only the view's), as `buffer_bytes`. Those of an array whose bytes are its own are
+/// the ones its buffer has, made or not.
 pub(crate) unsafe fn extent(v: Value) -> Option<(*mut u8, usize)> {
     unsafe {
         match as_typed(v) {
+            Some(t) if (*t).buffer == Value::UNDEFINED => Some(((*t).data, own_bytes(t))),
             Some(t) => buffer_bytes((*t).buffer),
             None => buffer_bytes(v),
         }
@@ -188,9 +262,10 @@ pub(crate) unsafe fn with_bytes<R>(v: Value, f: impl FnOnce(&mut [u8]) -> R) -> 
 }
 
 /// A typed array of `len` elements of `elem` over the ArrayBuffer `buffer` (borrowed) from byte
-/// `offset`, whose prototype is `proto` (a realm prototype). `None` when `buffer` is no
-/// ArrayBuffer, the offset is not a multiple of the element size or the view does not fit.
-pub(crate) unsafe fn new(proto: *mut Obj, elem: Elem, buffer: Value, offset: usize, len: usize) -> Option<Value> {
+/// `offset`, of the empty shape `shape` (its prototype's: `realm::typed_shape`). `None` when
+/// `buffer` is no ArrayBuffer, the offset is not a multiple of the element size or the view does
+/// not fit.
+pub(crate) unsafe fn new(shape: *mut Shape, elem: Elem, buffer: Value, offset: usize, len: usize) -> Option<Value> {
     unsafe {
         let b = host_data(buffer)?.downcast_mut::<Buffer>()?;
         let end = len.checked_mul(elem.size())?.checked_add(offset)?;
@@ -198,9 +273,9 @@ pub(crate) unsafe fn new(proto: *mut Obj, elem: Elem, buffer: Value, offset: usi
             return None;
         }
         incref(buffer);
-        let t = rt::alloc(size_of::<Typed>()) as *mut Typed;
+        let t = rt::alloc(TYPED_HEAD) as *mut Typed;
         t.write(Typed {
-            obj: Obj { hdr: Header { rc: 1, kind: KIND_TYPED, a: elem as u8, b: 0, c: 0 }, shape: rt::root_shape(proto, 0) },
+            obj: Obj { hdr: Header { rc: 1, kind: KIND_TYPED, a: elem as u8, b: 0, c: 0 }, shape },
             extra: core::ptr::null_mut(),
             data: b.data.add(offset),
             len: len as u32,
@@ -211,13 +286,126 @@ pub(crate) unsafe fn new(proto: *mut Obj, elem: Elem, buffer: Value, offset: usi
     }
 }
 
+/// A new typed array of `len` zero elements of `elem` whose bytes are its own, in its cell (the
+/// module comment), of the empty shape `shape`. `None` when they do not fit (more than `OWN_MAX`
+/// bytes): the caller makes a buffer for them.
+#[inline]
+pub(crate) unsafe fn new_own(shape: *mut Shape, elem: Elem, len: usize) -> Option<Value> {
+    unsafe {
+        let bytes = len.checked_mul(elem.size())?;
+        if bytes > OWN_MAX {
+            return None;
+        }
+        let t = rt::alloc(TYPED_HEAD + bytes) as *mut Typed;
+        let data = (t as *mut u8).add(TYPED_HEAD);
+        t.write(Typed {
+            obj: Obj { hdr: Header { rc: 1, kind: KIND_TYPED, a: elem as u8, b: OWN_BYTES, c: 0 }, shape },
+            extra: core::ptr::null_mut(),
+            data,
+            len: len as u32,
+            offset: 0,
+            buffer: Value::UNDEFINED,
+        });
+        core::ptr::write_bytes(data, 0, bytes);
+        Some(Value::object(t as *const Header))
+    }
+}
+
+/// A new typed array of `len` zero elements of `elem` (at most `MAX_BYTES` of them) whose bytes
+/// are its own, of the empty shape `shape`: in its cell when they fit (`new_own`), else over a new
+/// ArrayBuffer of the realm's.
+pub(crate) unsafe fn fresh(shape: *mut Shape, elem: Elem, len: usize) -> Value {
+    unsafe {
+        if let Some(t) = new_own(shape, elem, len) {
+            return t;
+        }
+        let proto = crate::realm::intrinsic_prototype(crate::native::Intrinsic::ArrayBufferPrototype).expect("the realm has no ArrayBuffer");
+        let data: crate::object::HostData = Box::new(buffer(len * elem.size()));
+        let b = crate::object::alloc_host(rt::root_shape(proto.ptr(), crate::realm::INSTANCE_SLOTS), data);
+        let t = new(shape, elem, b, 0, len).expect("a view of a buffer made for it");
+        decref(b);
+        t
+    }
+}
+
+/// A new typed array of `elem` (of the empty shape `shape`) holding the numbers of `src` converted
+/// (`store_source`), when they can be read at once: every element a number, at most `MAX_BYTES`
+/// of them, and (`iterated`) iterating the source `x` runs no code (`realm::plain_iteration`).
+/// `None` otherwise, with nothing made.
+pub(crate) unsafe fn from_numbers(shape: *mut Shape, elem: Elem, x: Value, iterated: bool) -> Option<Value> {
+    unsafe {
+        let src = source_of(x)?;
+        if src.len() > MAX_BYTES / elem.size() || (iterated && !crate::realm::plain_iteration(x)) || !all_numbers(src) {
+            return None;
+        }
+        let t = fresh(shape, elem, src.len());
+        // Nothing between: the source is as it was read.
+        store_source(t.ptr::<Typed>(), 0, src);
+        Some(t)
+    }
+}
+
+/// A new array of the elements of the typed array `x`, each as reading it gives it (`load`), when
+/// iterating `x` runs no code (`realm::plain_iteration`): what `Array.from(x)` makes of it, at
+/// once. `None` otherwise.
+pub(crate) unsafe fn to_array(x: Value) -> Option<Value> {
+    unsafe {
+        let t = as_typed(x)?;
+        if !crate::realm::plain_iteration(x) {
+            return None;
+        }
+        let a = crate::object::new_array_with((*t).len as usize, |i| load(t, i));
+        Some(Value::object(a as *const Header))
+    }
+}
+
+/// The bytes of a typed array whose bytes are its own: its cell's size is the struct and these.
+#[inline(always)]
+unsafe fn own_bytes(t: *const Typed) -> usize {
+    unsafe { (*t).len as usize * Elem::of((*t).obj.hdr.a).size() }
+}
+
+/// The ArrayBuffer `t` views (borrowed): for an array whose bytes are its own and whose buffer was
+/// never asked for, one made now over those bytes (an instance of the realm's `ArrayBuffer`),
+/// which the array keeps from then on (the module comment).
+pub(crate) unsafe fn buffer_of(t: *mut Typed) -> Value {
+    unsafe {
+        if (*t).buffer == Value::UNDEFINED {
+            let len = own_bytes(t);
+            let data: crate::object::HostData = Box::new(Buffer { data: (*t).data, len, owner: Owner::Cell(t) });
+            let proto = crate::realm::intrinsic_prototype(crate::native::Intrinsic::ArrayBufferPrototype);
+            let proto = proto.map_or(core::ptr::null_mut(), |p| p.ptr::<Obj>());
+            (*t).buffer = crate::object::alloc_host(rt::root_shape(proto, crate::realm::INSTANCE_SLOTS), data);
+            (*t).obj.hdr.b |= LENT;
+        }
+        (*t).buffer
+    }
+}
+
 /// Frees a typed array's cell (`object::free_one`): its named properties, the count on its
-/// prototype when its shape holds one (`Object.setPrototypeOf`), its buffer.
+/// prototype when its shape holds one (`Object.setPrototypeOf`), its buffer. A cell whose bytes a
+/// buffer still holds stays, as those bytes, for the buffer to free (the module comment).
 pub(crate) unsafe fn free(h: *mut Header) {
     unsafe {
         crate::object::release_function_props(h);
-        decref((*(h as *mut Typed)).buffer);
-        rt::free(h as *mut u8, size_of::<Typed>());
+        let t = h as *mut Typed;
+        let buffer = (*t).buffer;
+        match (*h).b & (OWN_BYTES | LENT) {
+            0 => {
+                rt::free(h as *mut u8, TYPED_HEAD);
+                decref(buffer);
+            }
+            OWN_BYTES => {
+                // No buffer was made, or the collector emptied it already (it is still an object).
+                rt::free(h as *mut u8, TYPED_HEAD + own_bytes(t));
+                decref_if_heap(buffer);
+            }
+            _ => {
+                (*h).kind = KIND_BYTES;
+                (*h).rc = 0;
+                decref(buffer);
+            }
+        }
     }
 }
 
@@ -338,6 +526,167 @@ unsafe fn store(t: *mut Typed, i: usize, f: f64) {
     }
 }
 
+/// The number of `Uint8ClampedArray` a number stores: NaN 0, clamped, rounded to even.
+#[inline(always)]
+fn clamped(f: f64) -> u8 {
+    if f.is_nan() { 0 } else { f.clamp(0.0, 255.0).round_ties_even() as u8 }
+}
+
+/// A number as a source holds it: an int32 (converted with no trip through a double, to the same
+/// bits) or a double.
+#[derive(Clone, Copy)]
+enum Num {
+    I(i32),
+    F(f64),
+}
+
+impl Num {
+    #[inline(always)]
+    fn of(v: Value) -> Option<Num> {
+        if v.is_int() {
+            Some(Num::I(v.as_int()))
+        } else if v.is_double() {
+            Some(Num::F(v.as_double()))
+        } else {
+            None
+        }
+    }
+
+    /// ToInt32: an int32 is itself.
+    #[inline(always)]
+    fn int(self) -> i32 {
+        match self {
+            Num::I(n) => n,
+            Num::F(f) => crate::number::to_int32(f),
+        }
+    }
+}
+
+/// Writes `n` numbers into `t` from element `at` (the elements are there), each as `get(i)` gives
+/// it, converted as the element type converts a number (`store`): one loop per element type. `get`
+/// gives `None` for a value that is no number, which stops the writing there: `false`, with the
+/// elements before it written.
+#[inline(always)]
+unsafe fn store_run(t: *mut Typed, at: usize, n: usize, get: impl Fn(usize) -> Option<Num>) -> bool {
+    unsafe {
+        let elem = Elem::of((*t).obj.hdr.a);
+        let p = (*t).data.add(at * elem.size());
+        macro_rules! run {
+            ($ty:ty, $conv:expr) => {{
+                let conv = $conv;
+                for i in 0..n {
+                    let Some(x) = get(i) else { return false };
+                    (p as *mut $ty).add(i).write_unaligned(conv(x));
+                }
+            }};
+        }
+        match elem {
+            Elem::Int8 | Elem::Uint8 => run!(u8, |x: Num| x.int() as u8),
+            Elem::Uint8Clamped => run!(u8, |x| match x {
+                Num::I(n) => n.clamp(0, 255) as u8,
+                Num::F(f) => clamped(f),
+            }),
+            Elem::Int16 | Elem::Uint16 => run!(u16, |x: Num| x.int() as u16),
+            Elem::Int32 | Elem::Uint32 => run!(u32, |x: Num| x.int() as u32),
+            // An int32 rounds to a float once, as through its double (which is exact).
+            Elem::Float32 => run!(f32, |x| match x {
+                Num::I(n) => n as f32,
+                Num::F(f) => f as f32,
+            }),
+            Elem::Float64 => run!(f64, |x| match x {
+                Num::I(n) => n as f64,
+                Num::F(f) => f,
+            }),
+        }
+        true
+    }
+}
+
+/// Where a source of numbers read at once has them (`source_of`).
+#[derive(Clone, Copy)]
+pub(crate) enum Source {
+    /// A dense `f64[]` array's elements: doubles.
+    Doubles(*const f64, usize),
+    /// A dense `i32[]` array's elements: int32s.
+    Ints(*const Value, usize),
+    /// An array without holes: values, which may be anything.
+    Values(*const Value, usize),
+    /// A typed array.
+    Typed(*const Typed),
+}
+
+impl Source {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Source::Doubles(_, n) | Source::Ints(_, n) | Source::Values(_, n) => n,
+            Source::Typed(t) => unsafe { (*t).len as usize },
+        }
+    }
+}
+
+/// `x` as a source of numbers read at once, when it is an array without holes (dense or
+/// ordinary, closed or not: each element its own data property) or a typed array. Borrowed: good
+/// while `x` lives and no code runs.
+pub(crate) unsafe fn source_of(x: Value) -> Option<Source> {
+    unsafe {
+        if !x.is_object() {
+            return None;
+        }
+        let h = x.ptr::<Header>();
+        if crate::object::is_holeless_array(h) {
+            let a = h as *const crate::object::Array;
+            let n = (*a).len as usize;
+            return Some(match (*h).a & crate::object::DENSE {
+                crate::object::DENSE_F64 => Source::Doubles((*a).elems as *const f64, n),
+                crate::object::DENSE_I32 => Source::Ints((*a).elems, n),
+                _ => Source::Values((*a).elems, n),
+            });
+        }
+        as_typed(x).map(|t| Source::Typed(t))
+    }
+}
+
+/// Whether every element of `src` is a number: what makes a source of `Values` convertible with no
+/// code run (ToNumber of anything else may run the program's, or is the slow path's to do).
+pub(crate) unsafe fn all_numbers(src: Source) -> bool {
+    unsafe {
+        match src {
+            Source::Values(p, n) => (0..n).all(|i| { let v = *p.add(i); v.is_int() || v.is_double() }),
+            _ => true,
+        }
+    }
+}
+
+/// Writes the numbers of `src` (`all_numbers`) into `t` from element `at` (they fit), converted as
+/// the element type converts each: what writing them one by one as values does, to the bit (an
+/// element of a typed source is read as its value is, a NaN the canonical one). A typed source
+/// whose bytes overlap `t`'s is read first, as `set` reads a source before it writes.
+pub(crate) unsafe fn store_source(t: *mut Typed, at: usize, src: Source) -> bool {
+    unsafe {
+        let n = src.len();
+        match src {
+            Source::Doubles(p, _) => store_run(t, at, n, |i| Some(Num::F(*p.add(i)))),
+            Source::Ints(p, _) => store_run(t, at, n, |i| Some(Num::I((*p.add(i)).as_int()))),
+            Source::Values(p, _) => store_run(t, at, n, |i| Num::of(*p.add(i))),
+            Source::Typed(s) => {
+                let read = |i: usize| {
+                    let f = load_f64(s, i);
+                    if f.is_nan() { f64::NAN } else { f }
+                };
+                let size = Elem::of((*t).obj.hdr.a).size();
+                let (dst, dst_end) = ((*t).data.add(at * size), (*t).data.add((at + n) * size));
+                let (from, from_end) = ((*s).data as *mut u8, (*s).data.add(n * Elem::of((*s).obj.hdr.a).size()));
+                if from < dst_end && dst < from_end {
+                    let copy: Vec<f64> = (0..n).map(read).collect();
+                    store_run(t, at, n, |i| Some(Num::F(copy[i])))
+                } else {
+                    store_run(t, at, n, |i| Some(Num::F(read(i))))
+                }
+            }
+        }
+    }
+}
+
 /// What a property key is to a typed array (CanonicalNumericIndexString): `None` for a name (a
 /// symbol, a string that is no number's text), `Some(Some(i))` for an array index (an element
 /// when below the length), `Some(None)` for any other number or number's text (`-1`, `1.5`,
@@ -419,7 +768,14 @@ pub(crate) unsafe fn set_elem(js: Js, t: *mut Typed, key: Value, v: Value) -> Op
     }
 }
 
-/// What a typed array has that is no element and no property of its prototype (owned).
+/// Whether a typed array answers `atom` itself (`named`): its `length`, `byteLength`,
+/// `byteOffset`, `buffer`, a number's text.
+pub(crate) fn is_named(atom: u32) -> bool {
+    matches!(atom, ATOM_LENGTH | rt::ATOM_BYTE_LENGTH | rt::ATOM_BYTE_OFFSET | rt::ATOM_BUFFER) || numeric_atom(atom).is_some()
+}
+
+/// What a typed array has that is no element and no property of its prototype (owned). Its
+/// `buffer` is made when it has none yet (`buffer_of`).
 pub(crate) unsafe fn named(t: *const Typed, atom: u32) -> Option<Value> {
     unsafe {
         let size = Elem::of((*t).obj.hdr.a).size();
@@ -428,8 +784,9 @@ pub(crate) unsafe fn named(t: *const Typed, atom: u32) -> Option<Value> {
             rt::ATOM_BYTE_LENGTH => Value::integer(((*t).len as usize * size) as i64),
             rt::ATOM_BYTE_OFFSET => Value::int((*t).offset as i32),
             rt::ATOM_BUFFER => {
-                incref((*t).buffer);
-                (*t).buffer
+                let b = buffer_of(t as *mut Typed);
+                incref(b);
+                b
             }
             // A name that is a number's text: the element, or nothing (`numeric_key`).
             _ => match numeric_atom(atom)? {

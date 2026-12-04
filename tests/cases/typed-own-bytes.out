@@ -1,0 +1,81 @@
+0 0 0 0 0 true true true
+1 1 4 0 4 true true true
+3 3 12 0 12 true true true
+sub 42 true 4 2
+u8 12 0 0 40 66
+after u8 10.5
+dv 10.5
+slice 8 10.5 3
+16 16 64 0 64 true true true
+sub 42 true 4 2
+u8 64 0 0 40 66
+after u8 10.5
+dv 10.5
+slice 8 10.5 3
+115 115 460 0 460 true true true
+sub 42 true 4 2
+u8 460 0 0 40 66
+after u8 10.5
+dv 10.5
+slice 8 10.5 3
+116 116 464 0 464 true true true
+sub 42 true 4 2
+u8 464 0 0 40 66
+after u8 10.5
+dv 10.5
+slice 8 10.5 3
+117 117 468 0 468 true true true
+sub 42 true 4 2
+u8 468 0 0 40 66
+after u8 10.5
+dv 10.5
+slice 8 10.5 3
+200 200 800 0 800 true true true
+sub 42 true 4 2
+u8 800 0 0 40 66
+after u8 10.5
+dv 10.5
+slice 8 10.5 3
+late 7 9 true
+late2 5
+kept -2 8
+subk 3 4 2 16 32
+props x true 1
+nan bits 1 0 192 127
+sub slice 2 0
+1,-2,3 {"0":1,"1":-2,"2":3} 0,1,2 [object Int8Array] [object ArrayBuffer]
+TypeError
+false false
+self set 1,2,1,2,3,4
+cross set 2,0,3,0
+2,4,6,8 2,3,4 16 12 4,3,2,1 9,2,3,4
+Int8Array 463 3 463 3
+Int8Array 464 3 464 3
+Int8Array 465 3 465 3
+Uint8Array 463 3 463 3
+Uint8Array 464 3 464 3
+Uint8Array 465 3 465 3
+Uint8ClampedArray 463 3 463 3
+Uint8ClampedArray 464 3 464 3
+Uint8ClampedArray 465 3 465 3
+Int16Array 231 3 462 3
+Int16Array 232 3 464 3
+Int16Array 233 3 466 3
+Uint16Array 231 3 462 3
+Uint16Array 232 3 464 3
+Uint16Array 233 3 466 3
+Int32Array 115 3 460 3
+Int32Array 116 3 464 3
+Int32Array 117 3 468 3
+Uint32Array 115 3 460 3
+Uint32Array 116 3 464 3
+Uint32Array 117 3 468 3
+Float32Array 115 3 460 3
+Float32Array 116 3 464 3
+Float32Array 117 3 468 3
+Float64Array 57 3 456 3
+Float64Array 58 3 464 3
+Float64Array 59 3 472 3
+1 null
+RangeError
+RangeError

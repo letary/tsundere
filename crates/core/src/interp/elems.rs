@@ -53,6 +53,84 @@ pub(super) unsafe fn op_getelemi(s: &mut St, i: u32) -> Ctl {
     unsafe { get_elem(s, i, Value::int(sc(i))) }
 }
 
+/// `GetElems A B C`: R[A + k] = R[B][s + k] for each k below n, where C = s | (n - 1) << 4: the
+/// `GetElemI`s of consecutive elements of one array into consecutive registers, which the compiler
+/// grows into one instruction (`[a[0], a[1], ..., a[15]]`: the SDK's `new Mat4(float32Array)`).
+/// An array without holes or a typed array that has all n is read at once, one test for all, each
+/// element as `GetElemI` gives it; anything else element after element as `GetElemI` reads each
+/// (a getter, a proxy, a hole, an index past the end: what they run and raise, the registers before
+/// that element's written then). The verifier keeps R[B] out of the registers written.
+#[inline(always)]
+pub(super) unsafe fn op_getelems(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let (start, n) = (c(i) & 15, (c(i) >> 4) + 1);
+        let dst = reg(s, a(i));
+        if !elems_run(x, start, n, dst) {
+            for k in 0..n {
+                let v = check!(s, elem_at(s.vm, s.base, x, Value::int((start + k) as i32)));
+                set(dst.add(k), v);
+            }
+        }
+        next(s)
+    }
+}
+
+/// `GetElems`' fast path: the elements `start..start + n` of `x` into `dst..` when `x` is an array
+/// without holes or a typed array that has them all.
+#[inline(always)]
+unsafe fn elems_run(x: Value, start: usize, n: usize, dst: *mut Value) -> bool {
+    unsafe {
+        if !x.is_object() {
+            return false;
+        }
+        if crate::object::is_holeless_array(x.ptr::<Header>()) {
+            let arr = x.ptr::<Array>();
+            if start + n > (*arr).len as usize {
+                return false;
+            }
+            for k in 0..n {
+                let v = *(*arr).elems.add(start + k);
+                incref_if_heap(v);
+                set(dst.add(k), v);
+            }
+            return true;
+        }
+        let Some(t) = typedarray::as_typed(x) else { return false };
+        if start + n > (*t).len as usize {
+            return false;
+        }
+        for k in 0..n {
+            set(dst.add(k), typedarray::load_value(t, start + k));
+        }
+        true
+    }
+}
+
+/// `x[ix]` (an int32 index) as `GetElem` reads it: owned, or `EXCEPTION`.
+#[inline(never)]
+unsafe fn elem_at(vm: *mut Vm, base: *mut Value, x: Value, ix: Value) -> Value {
+    unsafe {
+        if x.is_object() && crate::object::is_holeless_array(x.ptr::<Header>()) {
+            let arr = x.ptr::<Array>();
+            let n = ix.as_int() as u32;
+            if n < (*arr).len {
+                let v = *(*arr).elems.add(n as usize);
+                incref_if_heap(v);
+                return v;
+            }
+            if past_end_undefined(x) {
+                return Value::UNDEFINED;
+            }
+        } else if let Some(t) = typedarray::as_typed(x)
+            && (ix.as_int() as u32) < (*t).len
+        {
+            return typedarray::load_value(t, ix.as_int() as usize);
+        }
+        get_elem_op(vm, base, x, ix)
+    }
+}
+
 /// R[A] = R[B][ix], `GetElem`'s body.
 #[inline(always)]
 unsafe fn get_elem(s: &mut St, i: u32, ix: Value) -> Ctl {
