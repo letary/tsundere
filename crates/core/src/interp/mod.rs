@@ -221,6 +221,7 @@ mod typed;
 
 pub(crate) use base::truthy;
 pub use base::{CELL_DYN, CELL_F64, CELL_I32};
+pub use calls::{NEW_STRUCT_FIELDS, NEW_STRUCT_NONE};
 pub(crate) use elems::{get_elem_slow, set_elem_slow};
 pub use classes::SUPER_KEY_REG;
 pub use define::{DEF_GETTER, DEF_HIDDEN, DEF_NAME, DEF_PROTO, DEF_SETTER};
@@ -473,6 +474,8 @@ macro_rules! for_each_op {
             JNTypeOf(2, abc(Reg, Mode, No).aux(Aux::Jump)) => ops::op_jntypeof,
             SetNumF(1, abc(Reg, Reg, Reg)) => elements::op_setnumf,
             SetNumW(1, abc(Reg, Reg, Reg)) => elements::op_setnumw,
+            NewStruct(5, abc(Reg, Count, Reg).aux(Aux::Struct)) => calls::op_newstruct,
+            GetNumsF(1, abc(Reg, Reg, Mode)) => elements::op_getnumsf,
         }
     };
 }

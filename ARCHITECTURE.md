@@ -514,6 +514,25 @@ export class Vec3 implements Struct {
 - **Guarded writes** (`SetFieldF` / `SetFieldW`): `p.x = e` / `p.x op= e` where the value is such a
   tree: computed typed and written; the write's miss is the generic write of the same value, a
   guard's miss in the value the assignment as written.
+- **`new` without its call** (`NewStruct`, `compile/fresh.rs`, `interp/calls.rs`): a struct class
+  whose instances get nothing but their fields (no parent, no initialiser, no private member) and
+  whose constructor, on the path a call's constant arguments choose through its tests of its
+  parameters' truthiness, only stores parameters into fields up to its end or a `return;`
+  (`StorePath`: the SDK's `if (own) { this.m = src; return }`), is made at such a `new` of the
+  class known at the call (its name, never assigned; the class's own name inside it) with no frame:
+  `NewStruct A B C` + the constructor's function, which argument each field takes and which fields
+  make an array dense, and a miss. When R[A] is a closure of that function and each number field's
+  argument a number, the instance is made as `new` makes it (`func::new_this`) and each field takes
+  its argument (a reference's count moved out of the window, a number as its kind holds it, an array
+  for an `f64[]` / `i32[]` field made dense first, as the constructor's store makes it); else it
+  jumps to the `new` as written (`NewSelf`, `NewEnd`), placed after the statement as a converting
+  read's stub is, having done nothing. Why it is the same program: the constructor would run
+  nothing but those stores, and an instance no code has seen cannot tell when it was made. A
+  hoisted function compiled before the class names its constructor once it is (`fix_new_structs`;
+  one whose class failed its rules after all becomes a jump to its miss). The verifier proves the
+  words (a base class's constructor of a struct of at most eight fields, each argument inside the
+  window and taken by one field at most, only a reference field making an array dense) and the
+  window as `NewSelf`'s, spent after it; the callee is tested at run time.
 - **The rules**, errors at their place in a module as written (`check`; a bundler's tree drops a
   struct that does not keep them, which compiles as an ordinary class): every field `f64` or
   `i32`, under a plain name; no `extends`, nothing extending it; no `delete` of a field of a
@@ -713,6 +732,16 @@ anything else takes the generic read and the gate's conversion (a getter, a prox
 string run what they run). No prediction and no region: where it stands alone (`const a00: f64 =
 f64(a[0])`, the SDK's `Mat4`) it is the cheapest typed read there is, one dispatch as an untyped
 `a[0]` is. Inside a region it stays the region's guarded read, which runs no code.
+
+**Consecutive gates** of one array are one instruction, `GetNumsF A B C` (C = s | (n - 1) << 4):
+`R[A + k] = f64(R[B][s + k])` for k below n (at most 16), what n `GetNumFI` read. The compiler grows
+a `GetNumFI` into it where the next read is of the next element of the same array into the next
+register and nothing may jump between them (`convert::get_num_imm`, `FnCtx::label`): the sixteen
+reads of a `Mat4` method that the bundle declares in one statement. A dense `f64[]` array that has
+them all is read at once, each element as `Value::number` gives it; anything else element after
+element as each `GetNumFI` reads it (the generic read and the conversion run code and raise as
+theirs: the registers before that element's are written). The verifier keeps R[B] out of the
+registers written (the slow path holds it borrowed throughout).
 
 **Keys computed from typed values.** An element's key computed from typed variables and literals
 with `+`, `-`, `*` (`s[q - r - 4]`) is computed with the generic instructions (`structs::key_any`):
@@ -1150,8 +1179,9 @@ answered whether that pays (typed Mandelbrot 86 ms interpreted, 13.5 ms compiled
 - **Calls** (`vmj::call`, `vmj::construct`): the callee runs on the window the caller built, as the
   interpreter enters it, but its return address is `JIT_RET`, a `Halt` that belongs to no function
   and ends the nested run the call is; compiled code then finds the result in the callee slot. A
-  compiled callee is entered at once, and its return, when its code got there, is done in the call
-  (`op_ret`) with no run of the interpreter. A callee that raises with no handler of its own
+  compiled callee is entered at once and makes its return itself (`JIT_DONE`, below), or, a
+  function with a rest parameter, a generator, an async function, stops at it and the call does it
+  (`op_ret`), with no run of the interpreter. A callee that raises with no handler of its own
   unwinds up to `JIT_RET`, where the unwinder stops (`throw.rs`): the call reports the exception
   and compiled code leaves with `JIT_THROW` at its call. The interpreter's calls recurse on no
   native stack; compiled code's do, so when the native stack is within 64 KB of the VM's budget a
@@ -1160,6 +1190,19 @@ answered whether that pays (typed Mandelbrot 86 ms interpreted, 13.5 ms compiled
   running out of stack (`jit-calls`: 5,000 levels, about 450 of them compiled). A property read
   or write that would run an inherited accessor nested (where the interpreter enters it as a
   frame) leaves the same way.
+- **Returns** (`JIT_DONE`, `ret_done`): a compiled `Ret` / `RetUndef` puts the result in the callee
+  slot (a frame register's count moves out with it), gives back the count on the callee, and
+  releases the registers compiled code may have left a heap value in (`Plan::heap`: `this`, the
+  parameters, what an instruction it executes writes through, a call's result, a step's writes):
+  every return of a function jumps to one block that does it (laid out after the function's other
+  code: in the middle of it, it moved `intloop`'s loops to 14 % more cycles), eight such registers
+  inline there, more through `vmj::release_list`. `op_ret` looped over the whole frame instead (a typed
+  function's registers are mostly doubles compiled code never stores: `Mat4.invert`'s 58, 49 of
+  them). What else the frame's slots hold is the caller's to release (`calls::release_window`, in
+  the interpreter's call, the VM's and a direct call): arguments past the parameters, and the
+  caller's own dead registers the frame overlaps (every other slot holds what it held at the
+  entry, which above the caller's registers is nothing: every frame that returns or unwinds
+  releases its own); the caller goes on at its return address.
 - **Allocation** (`codegen.rs`, "Allocation"): an array literal (`NewArr`, the template of
   `NewArrK`) and an object literal (`NewObj`, its shape a word of the code, fixed when the module
   was loaded) take a cell off the heap's free list of their size class in machine code, as
@@ -1175,11 +1218,12 @@ answered whether that pays (typed Mandelbrot 86 ms interpreted, 13.5 ms compiled
   free list the proto names (`Proto::inst_free`), a struct's fields at their zeros
   (`Proto::inst_zeros`), the count on the prototype, `this` and the save register, the new target
   in the VM for a constructor that reads it; then the constructor's compiled code is entered from
-  machine code and its return made there (`direct_call`: the callee's registers released, the
-  result in the callee's slot), or the VM enters it. A struct class's constructor counts its stores
-  to `this` as typed instructions (they are the cached converting writes, inline): one that is
-  mostly stores (`Vec3`'s, `Quat`'s) is compiled, one that does other work stays interpreted
-  (`Mat4`'s copies its source: compiled, `new Mat4(buf)` took 13 ns more). Nothing
+  machine code and its return made there (`direct_call`, `JIT_DONE`), or the VM enters it.
+  `NewStruct` (§11, "Struct classes") is made the same way with no constructor at all: the callee
+  tested against the constructor's proto (a constant), each number field's argument tested a
+  number, the instance off the proto's free list, its fields stored. A struct class's constructor
+  is compiled whatever its instructions (`Mat4`'s copies its source: compiled, `new Mat4(buf)`
+  took 13 ns more while calls and returns went through the VM, and takes 7 ns less since). Nothing
   between a pop and the store of the new value can collect, so the frame rules hold. Measured (x64,
   2 million in a loop, compiled): `[i, 1, 2]` 22.3 to 4.4 ns, 16 numbers 26.1 to 7.5, an `f64[]` of
   16 39.3 to 8.3, `{x, y, z}` 8.7 to 4.3, `new` of a struct of three `f64` 21.7 to 17.5, `new` of an
@@ -1531,6 +1575,102 @@ Ermine the same 40 (326,016 to 329,592).
 The file's `VERSION` stays 8: the opcode table gained `JTypeOf`, `JNTypeOf`, `SetNumF` and
 `SetNumW`, after the others (no number moved); its fingerprint in the header changes, so a file of
 the branch point is refused as another version.
+
+**One call of a matrix method** (`const inv = node.worldMatrix.invert()`: a matrix really made
+and kept). The benchmark calls one method per iteration on a matrix of a ring of 64 and stores the
+result into another ring the end reads (`out[i & 63] = src[i & 63].invert()`; `mul(src[i + 7])`,
+`determinant()` summed, `translate(vec3)`, `new Mat4(float32Array)`, `Mat4.compose(vec3, quat,
+1.5)`), so neither the bundler nor any engine can dissolve it, and each call frees the matrix it
+replaces. Per call: ns as the difference of a run over 2N and one over N (x64, Windows, the minimum
+of 7 interleaved), instructions and cycles from `perf stat` (Linux) the same way; the caller is a
+compiled loop (`i` a proved counter).
+
+Where one compiled `invert` went, before (2,184 instructions; profile shares of the steady state
+scaled to the count, so each part is to within a few %):
+
+| part | before | after |
+|---|---|---|
+| `invert`'s own code: entry and exit, `this.m`, the 16 reads, 110 operations, the literal, `new` | 850 | 560 |
+| the constructor: entered through the VM, run interpreted (`NewTarget`, `ToDense` calling `dense::make`, `SetPropOwn`, `RetUndef`), its return over its 22 registers | 330 | 0 (`NewStruct`) |
+| `invert`'s call and its return through the VM (`op_ret` over 58 registers) | 520 | 110 |
+| the free of the matrix the result replaces (and its array, through the queue, its 16 elements tested) | 250 | 220 |
+| the caller's loop (two module slots, the element read and write, the method's lookup) | 140 | 140 |
+
+What each step removed, compiled (interpreted) instructions per call of `invert`: `NewStruct`
+2,184 -> 1,707 (6,496 -> 6,101); compiled returns 1,707 -> 1,406; `GetNumsF` 1,406 -> 1,234 (6,101
+-> 5,574); the free of a dense array with its object 1,234 -> 1,051 (5,574 -> 5,391); the
+interpreter's return testing four registers at a time and `ToDense` of numbers in one pass (5,391
+-> 5,186), the rest (an own property past the inline slots read inline, the one release block)
+1,051 -> 1,063 compiled. `translate` also
+lost its `slice()` through the builtins' generic copy (`Cx::slice_holeless`: 4,837 -> 1,892), and a
+struct class's constructor is compiled whatever it does (`new Mat4(buf)`).
+
+| ns / instructions / cycles per call | compiled, before | compiled, after | node | interpreted, before | interpreted, after |
+|---|---|---|---|---|---|
+| the loop alone | 3.9 / 138 / - | 3.9 / 138 / - | 0.6 / 25 / - | 9.5 / 322 / 44 | 9.5 / 322 / 46 |
+| `invert` | 67.6 / 2,184 / 379 | 34.9 / 1,063 / 175 | 20.2 / 521 / 104 | 214 / 6,496 / 1,199 | 182 / 5,186 / 887 |
+| `mul` | 79.6 / 2,520 / 475 | 43.2 / 1,248 / 206 | 18.7 / 528 / 133 | 305 / 6,840 / 1,590 | 239 / 4,980 / 1,216 |
+| `determinant` | 26.1 / 856 / 168 | 16.9 / 534 / 88 | 3.6 / 125 / 8 | 77 / 2,463 / 392 | 64 / 1,895 / 322 |
+| `translate` | 218 / 4,837 / 837 | 58.3 / 1,892 / 292 | 15.4 / 445 / 66 | 282 / 7,117 / 1,208 | 131 / 3,958 / 657 |
+| `new Mat4(float32Array)` | 89.9 / 2,938 / 462 | 79.3 / 2,542 / 449 | 9.9 / 330 / 44 | 98.6 / 3,235 / 516 | 89.6 / 2,908 / 475 |
+| `compose` | 71.9 / 2,338 / 408 | 42.0 / 1,445 / 213 | 13.6 / 423 / 111 | 122 / 3,969 / 618 | 104 / 3,307 / 496 |
+
+The other engines on the bundle's text, ns per call: `invert` QuickJS 630, node `--jitless` 556,
+JSC without its JIT (iOS's engine as an app runs it) 385; `mul` 585, 546, 338; `determinant` 235,
+196, 115; `translate` 781, 257, 219; `new Mat4(float32Array)` 258, 173, 268; `compose` 421, 238, 228.
+The interpreter runs `invert` in 182 ns on the bytecode file, 292 on the text.
+
+On the benchmark apps (against the branch point, compiled): `Mat4.mul` alone 7.8 -> 4.3 ms, the
+`mul` chain 102.5 -> 75.1, `invert` 52.2 -> 23.2, `qapp`'s `mulRead` 53.0 -> 27.2; interpreted the
+same 28.3 -> 23.1, 108.5 -> 83.8, 74.8 -> 51.9, 60.8 -> 38.9; the vector parts within noise but the
+N-body over `Vec3` methods (99.4 -> 93.0 compiled). `Float32Array.from(mat.m)` reads 10 % slower in
+every column (26.4 -> 29.1 ms, the text as well) with 1.3 % more instructions and no handler of its
+path changed: where the linker puts the handlers, as "Allocation in compiled code, measured" saw.
+drift has 10 `NewStruct`s and 7 `GetNumsF`s (188,591 -> 188,375 bytes, brotli 82,769 -> 82,656);
+Ermine none. Machine code (`verify --jit`): drift 1,017,152 -> 1,013,312 bytes, Ermine 329,592 ->
+359,928 (each compiled function's one release block: `ret_done`).
+
+What V8 does in its 521 instructions that we do in 1,063 (its optimized `invert`: a map check of
+`this` and of its `m`'s elements kind, the length loaded once, 16 loads each with a bounds compare,
+the arithmetic, then the three objects bump-allocated with the constructor inlined, about 250 in
+all; the loop's 25 and the scavenges the rest), each remaining item with what it would take:
+
+- the call and the return through the VM (`vmj::call`, `enter`, `release_window`) and the
+  caller's stores of the window: about 110. A direct entry of a callee's compiled code from the
+  caller (`direct_call` for `Call` / `CallM`, measured: `invert` -24, `determinant` -43, `compose`
+  +46, `translate` +17 instructions: left out) or inlining `invert` into its caller (the bundler
+  keeps a method of more than 120 nodes a call; the JIT does not inline).
+- counts and frees: the count on `this.m`, the frame's slots released at the return (`Plan::heap`),
+  the free of the matrix replaced and of its array (`free_one`: its shape's keys, the prototype's
+  count, the size class): about 260. A young generation that frees nothing per object would remove
+  them; not a change of this engine's design.
+- each element read made canonical (a NaN as `Value::number` gives it): about 50. A dense `f64[]`
+  array may hold the hardware's default NaN (a typed operation's result stored as it is), which
+  the interpreter's read turns into the canonical one; compiled code must do the same. Every store
+  into a dense array canonicalising instead (the typed stores, `SetElemF`, the literals made dense
+  at once, `push`) would let a read skip it.
+- the entry's and exit's saves of the callee-saved registers (on Windows xmm6-15 as well: 40
+  instructions where Linux has 14) and the spills of 110 operations on 16 registers: compiled code
+  is called with the platform's C convention; an internal one would take a trampoline.
+- `NewStruct`'s tests (the callee's proto, the proto's cached instance shape and free list, its
+  prototype still the one: about 12 loads and compares) where V8 checks a map: a test of the
+  closure against the constructor alone would need the instance shape fixed per closure.
+- `new Mat4(float32Array)`: `src.m ?? src` of a typed array misses the property cache each time
+  (no cache proves a property absent: about 300 instructions in `get_prop_slow`), then 16 element
+  reads and the literal made dense; a cache of an absent name under the prototype epoch would serve
+  it (and `v.x ?? v[0]` of an array).
+
+The SDK's source needed no change. `translate` written as a literal (as `scale` is) measured, ns
+per call on the bundle: tsundere compiled 60.0 -> 57.8, interpreted 134 -> 122, node 15.4 -> 12.5,
+QuickJS 781 -> 370, but node `--jitless` 257 -> 330 and JSC without its JIT 221 -> 238: with
+`slice()` of a dense array a copy now, kept as it was.
+
+The file's `VERSION` stays 8: the opcode table gained `NewStruct` and `GetNumsF` after the others
+(no number moved), and its fingerprint in the header changes. Checked: the net with every executor
+(the new cases `struct-new-direct` (every path of a constructor, a number field given no number
+against `Reflect.construct`, fewer arguments, initialisers, no constructor, `new.target`, a throw),
+`dense-read-runs` (dense, ordinary, short, typed, getters in order, one that throws midway, an array
+made shorter), `arr-slice-holeless`), `cargo test`, the C API, test262 test for test as before.
 
 ### 14. Strings
 

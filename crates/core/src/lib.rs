@@ -11,8 +11,6 @@
 #![feature(pattern_types)]
 // `Value` is neither `Send` nor `Sync` (value.rs).
 #![feature(negative_impls)]
-// The runtime lock (rt.rs): a VM holds it, and the compiler's entry points take it again.
-#![feature(reentrant_lock)]
 #![allow(incomplete_features)]
 
 pub mod build;

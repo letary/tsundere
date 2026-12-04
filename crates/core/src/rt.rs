@@ -9,18 +9,120 @@
 //! that touches the state from outside a VM takes it for its call (the compiler's `build`
 //! functions, the disassembler, dropping a module). Inside a VM nothing locks again: the VM's
 //! guard covers its thread and keeps every other thread out.
+//!
+//! The lock is the runtime's own, not `std`'s `ReentrantLock`, for one thing that one cannot do:
+//! be handed to another thread while it is held (`hand_over`), which is how a VM continues on
+//! another thread (`Vm::adopt_thread`). Its owner is a number per thread (`this_thread`), its
+//! count the owner's alone; a thread that does not own it waits on a condition variable until no
+//! thread does.
 
 use crate::object::{Header, KIND_FREE, decref, incref};
 use crate::value::Value;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::sync::{ReentrantLock, ReentrantLockGuard};
+use std::sync::{Condvar, Mutex};
 
-static RUNTIME: ReentrantLock<()> = ReentrantLock::new(());
+/// The thread that holds the runtime (`this_thread`), 0 while none does.
+static OWNER: AtomicU64 = AtomicU64::new(0);
+/// How many guards the owner holds. Only the owner reads or writes it.
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// What a thread that waits for the runtime sleeps on: taken to change `OWNER` from 0 or to 0.
+static GATE: Mutex<()> = Mutex::new(());
+static FREED: Condvar = Condvar::new();
+
+/// The number of the calling thread: given on its first call, never 0, never reused in the
+/// process. Readable at any time of the thread's life, its end included (a constant-initialized
+/// thread local without a destructor).
+pub fn this_thread() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static ME: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+    ME.with(|me| {
+        if me.get() == 0 {
+            me.set(NEXT.fetch_add(1, Ordering::Relaxed));
+        }
+        me.get()
+    })
+}
+
+/// Whether the calling thread holds the runtime: the thread a live VM runs on (or one compiling
+/// while no VM lives).
+pub fn owns_runtime() -> bool {
+    OWNER.load(Ordering::Acquire) == this_thread()
+}
+
+/// Exclusive use of the runtime state by this thread until the guard drops (`lock`). Not `Send`:
+/// it is dropped where it was taken, or, for the VM's, by the thread the VM was handed to.
+pub struct RuntimeGuard {
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        if COUNT.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+            OWNER.store(0, Ordering::Release);
+            FREED.notify_all();
+        }
+    }
+}
 
 /// Exclusive use of the runtime state by this thread until the guard drops; a thread that holds
-/// it already takes it again at once.
-pub(crate) fn lock() -> ReentrantLockGuard<'static, ()> {
-    RUNTIME.lock()
+/// it already takes it again at once, any other waits until no thread holds it.
+pub(crate) fn lock() -> RuntimeGuard {
+    let me = this_thread();
+    if OWNER.load(Ordering::Acquire) != me {
+        let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        while OWNER.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            gate = FREED.wait(gate).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    RuntimeGuard { _not_send: core::marker::PhantomData }
+}
+
+/// The runtime state for an embedder's entry point that touches it over many calls (a compile,
+/// whose every name is interned by a call of its own): `lock`, held until the guard drops.
+pub fn hold() -> RuntimeGuard {
+    lock()
+}
+
+/// Makes the calling thread the owner of the runtime, with the guards it has (the VM's): what
+/// `Vm::adopt_thread` does. The thread that owned it takes it again like any other thread, by
+/// waiting for it.
+///
+/// # Safety
+///
+/// The runtime is held (a VM lives), and the thread that holds it no longer uses it: it holds no
+/// guard of its own taken with `lock` but those it hands over, and what it did with the runtime
+/// happens before this call (the host's hand-over synchronizes the two threads: a channel, a
+/// join, a lock).
+pub(crate) unsafe fn hand_over() {
+    let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(OWNER.load(Ordering::Relaxed) != 0, "the runtime handed over while no VM holds it");
+    OWNER.store(this_thread(), Ordering::Release);
+}
+
+/// The owner while a hand-over is under way (`hand_off`): no thread's number.
+const IN_TRANSIT: u64 = u64::MAX;
+
+/// The calling thread gives the runtime up for a hand-over, when it holds it: until a thread
+/// adopts it (`hand_over`), no thread owns it (`owns_runtime` is false everywhere, `lock` waits
+/// everywhere). What a host's hand-over does on the thread it leaves, so that whatever that thread
+/// still drops from then on (a value kept for the host, `tsundere-vm`'s `Persistent`) is not
+/// taken for the VM's own thread's.
+///
+/// # Safety
+///
+/// The calling thread no longer uses the VM, and the thread that does next adopts it before it
+/// uses anything of it.
+pub unsafe fn hand_off() {
+    let me = this_thread();
+    let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    if OWNER.load(Ordering::Relaxed) == me {
+        OWNER.store(IN_TRANSIT, Ordering::Release);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -43,8 +145,8 @@ const CLASS_SHIFT: usize = 4;
 const CLASSES: usize = 32;
 pub const MAX_SMALL: usize = CLASSES << CLASS_SHIFT;
 const CHUNK: usize = 1 << 20;
-/// What a size class takes from a chunk at a time.
-const PAGE: usize = 1 << 16;
+/// What a size class takes from a chunk at a time: the heap's unit of growth (`pages`).
+pub(crate) const PAGE: usize = 1 << 16;
 
 #[repr(C)]
 struct FreeCell {
@@ -187,6 +289,9 @@ pub(crate) fn stack_exhausted() -> bool {
 /// Cells handed out and returned (the `stats` feature): the reference-count balance check.
 pub(crate) static mut ALLOCS: u64 = 0;
 pub(crate) static mut FREES: u64 = 0;
+
+/// Whether cells are counted (`cell_counts`): the `stats` build.
+pub const STATS: bool = cfg!(feature = "stats");
 
 /// The cells allocated and freed so far (counted in the `stats` build only; zeros otherwise).
 pub fn cell_counts() -> (u64, u64) {

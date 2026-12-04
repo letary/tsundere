@@ -67,6 +67,11 @@ pub fn into_bits(h: Handle) -> u64 {
     h.into_raw().0
 }
 
+/// The word of a handle, borrowed: no count moves (the word is good while the handle lives).
+pub fn bits(h: &Handle) -> u64 {
+    h.raw().0
+}
+
 /// The handle of a word.
 ///
 /// # Safety
@@ -109,6 +114,25 @@ impl Vm {
     /// below which the VM's frames wait.
     pub fn is_running(&self) -> bool {
         self.running()
+    }
+
+    /// The VM continues on the calling thread, which owns the runtime from now on (rt.rs): the
+    /// thread that made the VM (or last adopted it) is just another thread to it afterwards, which
+    /// waits to compile or load a file as any other does. What else of the VM is the thread's:
+    /// nothing. The native stack budget is measured from each of the host's outermost calls
+    /// (`enter`, `call`), on whatever thread makes them; the JIT keeps its compiler state per
+    /// thread, and code it compiled stays valid after that thread ends.
+    ///
+    /// # Safety
+    ///
+    /// The thread that used the VM until now no longer does: it is not inside a call into it, and
+    /// everything it did with the VM and the runtime happens before this call (the host's
+    /// hand-over synchronizes the two threads). Nothing of the VM (a `Handle`, a word) is used on
+    /// that thread afterwards.
+    pub unsafe fn adopt_thread(&mut self) {
+        assert!(!self.running(), "a VM handed to another thread while JS runs on it");
+        // SAFETY: the VM holds the runtime; the caller's promise is `hand_over`'s.
+        unsafe { rt::hand_over() };
     }
 
     /// Runs `f` with a `Cx`, wherever the host is: at its own level (no JS runs: the operations
@@ -240,6 +264,71 @@ pub fn opaque(v: &Handle, class: u32) -> *mut c_void {
         .map_or(core::ptr::null_mut(), |o| o.data)
 }
 
+/// The length of an array (its `length`, holes counted); `None` for any other value (a proxy of
+/// an array included). No JS runs.
+#[inline]
+pub fn array_length(v: &Handle) -> Option<u32> {
+    v.is_array().then(|| unsafe { (*v.raw().ptr::<crate::object::Array>()).len })
+}
+
+/// Element `i` of an array when it is there: below the length and no hole, what `a[i]` reads
+/// with no code run (an array's elements are data, never accessors). `None` otherwise (a hole,
+/// past the end, no array), where the generic read decides what `a[i]` is.
+#[inline]
+pub fn array_element(v: &Handle, i: u32) -> Option<Handle> {
+    if !v.is_array() {
+        return None;
+    }
+    unsafe {
+        let a = v.raw().ptr::<crate::object::Array>();
+        if i >= (*a).len {
+            return None;
+        }
+        let x = *(*a).elems.add(i as usize);
+        if x == Value::HOLE {
+            return None;
+        }
+        crate::object::incref_if_heap(x);
+        Some(Handle::from_raw(x))
+    }
+}
+
+/// The most properties `object_of` gives a cell of its own; more are defined one by one.
+pub const OBJECT_OF_MAX: usize = 64;
+
+/// A new plain object of the current context with these properties, made as an object literal of
+/// these names is: one cell, the literal's shape, each value in its slot (`values` gives one per
+/// name, which moves in). A name that is an array index ("0") is a key of the shape as any other,
+/// as in a literal (the order of keys puts it first). `None`, with `values` untouched, when a name
+/// repeats or there are more than `OBJECT_OF_MAX`: the caller then defines the properties one by
+/// one. No JS runs.
+pub fn object_of(names: &[crate::native::Name], values: impl Iterator<Item = Handle>) -> Option<Handle> {
+    let n = names.len();
+    if n > OBJECT_OF_MAX || (1..n).any(|i| names[..i].contains(&names[i])) {
+        return None;
+    }
+    // SAFETY: a `Name` is its atom (`repr(transparent)`).
+    let keys = unsafe { core::slice::from_raw_parts(names.as_ptr() as *const u32, n) };
+    unsafe {
+        use crate::object::{KIND_OBJECT, OBJECT_HEAD, Obj, Object, inline_slots};
+        let o = rt::alloc_cell(OBJECT_HEAD + 8 * n) as *mut Object;
+        o.write(Object {
+            obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: 0, c: 0 }, shape: rt::object_shape((*rt::rt()).object_proto, keys) },
+            extra: core::ptr::null_mut(),
+        });
+        let mut filled = 0;
+        for v in values.take(n) {
+            *inline_slots(o).add(filled) = v.into_raw();
+            filled += 1;
+        }
+        // A slot the values did not fill holds undefined.
+        for i in filled..n {
+            *inline_slots(o).add(i) = Value::UNDEFINED;
+        }
+        Some(Handle::from_raw(Value::object(o as *const Header)))
+    }
+}
+
 /// The bytes of a typed array: its element type, where they are, and how many elements. The
 /// pointer is good while the array lives (its buffer is never moved or resized).
 pub fn typed_array_data(v: &Handle) -> Option<(crate::native::Elem, *mut u8, usize)> {
@@ -249,6 +338,12 @@ pub fn typed_array_data(v: &Handle) -> Option<(crate::native::Elem, *mut u8, usi
 /// The bytes of an ArrayBuffer, good while it lives.
 pub fn array_buffer_data(v: &Handle) -> Option<(*mut u8, usize)> {
     unsafe { typedarray::buffer_bytes(v.raw()) }
+}
+
+/// All the bytes of the buffer an ArrayBuffer is or a typed array views (not only the view's):
+/// what two views of one buffer share, whichever parts of it they cover.
+pub fn buffer_extent(v: &Handle) -> Option<(*mut u8, usize)> {
+    unsafe { typedarray::extent(v.raw()) }
 }
 
 /// A new ArrayBuffer, an instance of `class` (the realm's `ArrayBuffer`), over `len` bytes of the

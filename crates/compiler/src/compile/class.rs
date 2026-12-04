@@ -253,6 +253,10 @@ impl Compiler {
         let proto = self.constructor(ctor, name, info, this_pred, init, c.span)?;
         if let Some(fields) = sid.and_then(|s| self.struct_fields(s)) {
             self.protos[proto].struct_fields = fields.into_boxed_slice();
+            // Its instances get nothing but their fields: a `new` of it may store them (`fresh`).
+            if !has_init && !derived {
+                self.struct_ctors.insert(c.span.lo, proto);
+            }
         }
         self.closure(f, proto)?;
         let members = c.body.iter().filter(|m| matches!(m, ClassMember::Method(cm) if !cm.is_static)).count() + 1;

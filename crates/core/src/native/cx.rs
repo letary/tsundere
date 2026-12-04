@@ -200,6 +200,25 @@ impl Cx {
         }
     }
 
+    /// The elements `from..to` of `a` as a new ordinary array, when `a` is an array without holes
+    /// that has them all: each is its own data property, so reading it asks no getter and no
+    /// prototype, and the copy is what reading them one by one makes (`slice`'s fast path; a dense
+    /// array's copy is an ordinary array of its numbers). `None` when it is no such array.
+    pub fn slice_holeless(&mut self, a: &Handle, from: u64, to: u64) -> Option<Handle> {
+        let arr = a.array()?;
+        unsafe {
+            if !crate::object::is_holeless_array(arr as *const crate::object::Header) || to > (*arr).len as u64 || from > to {
+                return None;
+            }
+            let src = (*arr).elems.add(from as usize);
+            let n = (to - from) as usize;
+            for j in 0..n {
+                crate::object::incref_if_heap(*src.add(j));
+            }
+            Some(Handle::from_raw(Value::object(new_array(src, n) as *const _)))
+        }
+    }
+
     /// Tells the host about a promise's rejection (HostPromiseRejectionTracker): `handled`
     /// false when `promise` was rejected with `reason` while nothing handles it, true when a
     /// handler is added to such a promise later. Nothing when the host does not listen.
@@ -507,6 +526,13 @@ impl Cx {
     /// each time (the VM's own names are `Name`'s constants).
     pub fn name(&mut self, text: &str) -> Name {
         Name(intern(text))
+    }
+
+    /// The name as a string value, the property key `has_property`, `create_data_property` and the
+    /// other keyed methods take: made once per name and kept (`rt::atom_string`), so asking again
+    /// looks nothing up.
+    pub fn name_key(&mut self, name: Name) -> Handle {
+        Handle::from_raw(rt::atom_string(name.0))
     }
 
     /// `o[name]`, the name as text or a `Name`. A name that is an array index is the element of

@@ -1,6 +1,6 @@
 //! Calls: of a JS function (a jump to its first instruction, no native recursion), of a native
-//! one (`natives.rs`), of a bound function (nested, `func.rs`), the return, `new` and
-//! `instanceof`.
+//! one (`natives.rs`), of a bound function (nested, `func.rs`), the return, `new` (and `NewStruct`,
+//! the `new` of a struct class whose constructor only stores its arguments) and `instanceof`.
 //!
 //! `new` of a JS function is a call too: `New` makes the object (unless the constructor is a
 //! derived class's, whose `this` comes from `super(...)`) and enters the constructor's frame as a
@@ -14,10 +14,10 @@ use super::throw::throw;
 use super::{Ctl, St, next, reg, set};
 use crate::error::{self, STACK_OVERFLOW, describe};
 use crate::func::{self, DERIVED, FORWARD, NEW_TARGET};
-use crate::object::{Closure, Header, JIT_THROW, KIND_BOUND, KIND_CLOSURE, KIND_NATIVE, Native, decref, decref_if_heap, incref_if_heap};
+use crate::object::{Closure, Header, JIT_DONE, JIT_THROW, KIND_BOUND, KIND_CLOSURE, KIND_NATIVE, Native, decref, decref_if_heap, incref_if_heap};
 use crate::opcode::{a, b, c};
 use crate::value::Value;
-use crate::vm::Vm;
+use crate::vm::{Ty, Vm};
 
 // ---------------------------------------------------------------------------------------------
 // Calls
@@ -83,13 +83,21 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
         }
         set(fp.add(1), Value::raw_ptr(ret));
         set(fp.add(2), Value::raw_ptr(s.base));
+        // Compiled code runs on the frame just built and says where to continue, which of its
+        // instructions raised, or that it returned (`JitEntry`).
+        let (caller, caller_k) = (s.base, s.k);
         s.k = (*cl).k;
         s.base = nb;
-        // Compiled code runs on the frame just built and says where to continue, or which of its
-        // instructions raised (`JitEntry`).
         s.pc = match (*cl).entry {
             Some(entry) => {
                 let r = entry(nb, s.vm);
+                if r & JIT_DONE != 0 {
+                    release_window(nb, nparams, nregs, nargs, caller);
+                    s.base = caller;
+                    s.k = caller_k;
+                    s.pc = ret;
+                    return Ctl::Next;
+                }
                 if r & JIT_THROW != 0 {
                     s.pc = (*cl).code.add((r & !JIT_THROW) as usize);
                     return throw(s);
@@ -99,6 +107,35 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
             None => (*cl).code,
         };
         Ctl::Next
+    }
+}
+
+/// After compiled code returned from the frame at `nb` itself (`JIT_DONE`; the callee's
+/// `nparams` and `nregs`, the call's `nargs`, the caller's frame at `caller`): the rest of what
+/// `op_ret` would release. Its slots past its parameters that are the caller's registers (dead
+/// after a call), and its arguments past its parameters wherever they are (an accessor's frame
+/// lies above the caller's registers); every other slot holds what it held at the entry, which is
+/// nothing to release (`JIT_DONE`). Out of line in the interpreter's call (inlined in every call
+/// opcode's body); `release_window_inline` is the same, for the VM's calls from compiled code.
+#[inline(never)]
+pub(crate) unsafe fn release_window(nb: *mut Value, nparams: usize, nregs: usize, nargs: usize, caller: *mut Value) {
+    unsafe { release_window_inline(nb, nparams, nregs, nargs, caller) }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn release_window_inline(nb: *mut Value, nparams: usize, nregs: usize, nargs: usize, caller: *mut Value) {
+    unsafe {
+        let caller_end = caller.add((*(*caller.sub(3)).ptr::<Closure>()).obj.hdr.b as usize);
+        let own = (caller_end as usize).saturating_sub(nb as usize) / size_of::<Value>();
+        let end = own.min(nregs).max(1 + nargs.min(nregs.saturating_sub(1)));
+        for j in 1 + nparams..end {
+            let p = nb.add(j);
+            let x = *p;
+            if x.is_heap() {
+                *p = Value::UNDEFINED;
+                decref(x);
+            }
+        }
     }
 }
 
@@ -178,14 +215,31 @@ unsafe fn ret(s: &mut St, v: Value, nregs: usize) -> Ctl {
     unsafe {
         let base = s.base;
         // Release the window. What stays behind needs no release, which is what lets the next
-        // call into these slots skip initialising them.
-        for j in 0..nregs {
+        // call into these slots skip initialising them. Four registers at a time are tested at
+        // once (most of a typed function's hold numbers).
+        let mut j = 0;
+        while j + 4 <= nregs {
+            let p = base.add(j);
+            let heap = |k: usize| (*p.add(k)).is_heap() as u8;
+            if heap(0) | heap(1) | heap(2) | heap(3) != 0 {
+                for k in 0..4 {
+                    let x = *p.add(k);
+                    if x.is_heap() {
+                        *p.add(k) = Value::UNDEFINED;
+                        decref(x);
+                    }
+                }
+            }
+            j += 4;
+        }
+        while j < nregs {
             let p = base.add(j);
             let x = *p;
             if x.is_heap() {
                 *p = Value::UNDEFINED;
                 decref(x);
             }
+            j += 1;
         }
         let fp = base.sub(3);
         let callee = *fp;
@@ -244,6 +298,95 @@ pub(super) unsafe fn op_newend(s: &mut St, i: u32) -> Ctl {
             set(reg(s, c(i)), v);
         }
         next(s)
+    }
+}
+
+/// The words of `NewStruct`: the instruction, the constructor, the fields' arguments, the dense
+/// fields, the miss.
+pub(crate) const NEW_STRUCT_LEN: usize = crate::opcode::len(crate::opcode::Op::NewStruct);
+/// A field `NewStruct` gives no argument (the four bits of its argument).
+pub const NEW_STRUCT_NONE: u32 = 0xF;
+/// The fields one `NewStruct` names: eight of four bits in its word.
+pub const NEW_STRUCT_FIELDS: usize = 8;
+
+/// `NewStruct A B C` + the constructor F (a function of the module), the fields' arguments, the
+/// dense fields, the miss: `new R[A](...)` with the B arguments of the window at R[A] (as
+/// `NewSelf`), where the compiler proved that F's constructor, given the arguments' constant
+/// tests, only stores its parameters into its struct's fields and returns: when R[A] is a
+/// closure of F, R[C] = the instance `new` makes (`func::new_this`), each field given the
+/// argument its four bits name (a reference's count moves out of the window; a number's field takes
+/// a number, converted to its kind; a field declared `f64[]` / `i32[]` makes the array dense first,
+/// as the constructor's store would), and nothing above R[A] is read again. Anything else (another
+/// callee, a number field given no number, an instance that is no struct's) jumps to the miss,
+/// having done nothing: the `new` as written (`NewSelf`, `NewEnd`). Neither path raises or runs
+/// code of the program: an instance made before its constructor runs is something no code sees.
+#[inline(always)]
+pub(super) unsafe fn op_newstruct(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        if new_struct(s.k, reg(s, a(i)), s.pc, reg(s, c(i))) {
+            s.pc = s.pc.add(NEW_STRUCT_LEN);
+        } else {
+            s.pc = s.pc.offset(NEW_STRUCT_LEN as isize + *s.pc.add(NEW_STRUCT_LEN - 1) as i32 as isize);
+        }
+        Ctl::Next
+    }
+}
+
+/// `NewStruct`'s work on the window at `fp` (`k`: the running function's constants, `pc` the
+/// instruction): whether it made the instance into `save`; when not, nothing changed.
+///
+/// # Safety
+///
+/// The instruction is a verified `NewStruct` of the running function (its constructor a struct
+/// class's of at most `NEW_STRUCT_FIELDS` fields, its arguments inside the window).
+#[inline(never)]
+pub(crate) unsafe fn new_struct(k: *const Value, fp: *mut Value, pc: *const u32, save: *mut Value) -> bool {
+    unsafe {
+        let f = *fp;
+        if !f.is_object() || (*f.ptr::<Header>()).kind != KIND_CLOSURE {
+            return false;
+        }
+        let protos = (*k.sub(crate::vm::MODULE_WORDS - 1)).0 as *const crate::vm::Proto;
+        let p = protos.add(*pc.add(1) as usize);
+        if (*f.ptr::<Closure>()).proto != p {
+            return false;
+        }
+        let (map, dense) = (*pc.add(2), *pc.add(3));
+        let fields = &(*p).struct_fields;
+        let arg = |j: usize| (map >> (4 * j)) & 0xF;
+        for (j, &(_, kind)) in fields.iter().enumerate() {
+            if arg(j) != NEW_STRUCT_NONE && kind != Ty::Dyn && crate::structs::value_of_kind(kind, *fp.add(4 + arg(j) as usize)).is_none() {
+                return false;
+            }
+        }
+        let this = func::new_this(f);
+        let o = this.ptr::<crate::object::Object>();
+        if (*(*o).obj.shape).kinds.as_deref().map(|k| k.len()) != Some(fields.len()) {
+            decref(this);
+            return false;
+        }
+        let slots = crate::object::inline_slots(o);
+        for (j, &(_, kind)) in fields.iter().enumerate() {
+            if arg(j) == NEW_STRUCT_NONE {
+                continue;
+            }
+            let at = fp.add(4 + arg(j) as usize);
+            let v = *at;
+            // The slot holds its zero (undefined for a reference, a number else): nothing to release.
+            if kind == Ty::Dyn {
+                match (dense >> (2 * j)) & 3 {
+                    1 => crate::dense::make(v, Ty::F64),
+                    2 => crate::dense::make(v, Ty::I32),
+                    _ => {}
+                }
+                *slots.add(j) = v;
+                *at = Value::UNDEFINED;
+            } else {
+                *slots.add(j) = crate::structs::value_of_kind(kind, v).unwrap_unchecked();
+            }
+        }
+        set(save, this);
+        true
     }
 }
 

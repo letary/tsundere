@@ -14,7 +14,6 @@ use crate::realm;
 use crate::rt::{self, intern, object_shape};
 use crate::value::Value;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::ReentrantLockGuard;
 
 /// A compiled function.
 pub struct Proto {
@@ -470,8 +469,10 @@ pub struct Vm {
     pub(crate) trace: String,
     pub(crate) trace_frames: u8,
     pub(crate) tracing: bool,
-    /// The heap size, in pages, at which the host's next call collects (`gc.rs`, "When").
+    /// The heap size, in pages, at which the host's next call collects (`gc.rs`, "When"), and
+    /// how far the heap grows before that (`set_auto_collect`: `None` never, 0 the VM's rule).
     pub(crate) collect_at: usize,
+    pub(crate) auto_collect: Option<usize>,
     /// The host's listener for promises rejected with no handler (`host.rs`), and its data.
     pub(crate) rejection: Option<(crate::host::RejectionHook, *mut core::ffi::c_void)>,
     /// The closure in a pseudo-frame's callee slot (one count, the VM's; a pseudo-frame takes one
@@ -485,9 +486,9 @@ pub struct Vm {
     /// step, `interp/jit.rs`): an exception that instruction raises is not unwound (`throw.rs`),
     /// and the unwinder says so by setting this to null. Null at any other time.
     pub(crate) jit_step_base: *mut Value,
-    /// The runtime, this thread's until the VM is dropped (rt.rs). Last: it is released after
-    /// everything else the drop does.
-    _runtime: ReentrantLockGuard<'static, ()>,
+    /// The runtime, this thread's until the VM is dropped or handed to another thread
+    /// (`adopt_thread`, rt.rs). Last: it is released after everything else the drop does.
+    _runtime: rt::RuntimeGuard,
 }
 
 impl Vm {
@@ -521,6 +522,7 @@ impl Vm {
             trace_frames: 0,
             tracing: false,
             collect_at: crate::gc::FIRST_PAGES,
+            auto_collect: Some(0),
             rejection: None,
             // The pseudo-frame the host calls from: a closure with no constants and no `Proto`,
             // which is where the unwinder stops.

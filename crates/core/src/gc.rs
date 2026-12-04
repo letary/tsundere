@@ -40,7 +40,8 @@
 //! **When.** `Vm::collect`: the host calls it (a context freed, a collection asked for), a
 //! program can (`gc()`), the VM's drop does, and the VM does by itself when the heap has grown
 //! by half since the last collection, at the host's next call into it (`collect_if_grown`). A
-//! program that runs as one long call (the command line's) is never collected by itself. A
+//! program that runs as one long call (the command line's) is never collected by itself. The
+//! host sets how far the heap grows before that, or turns it off (`Vm::set_auto_collect`). A
 //! collection is safe wherever counts are consistent, which is everywhere a native function
 //! runs: what the interpreter and the natives are using is held by a count outside the heap, or
 //! reached from something that is, so it is never garbage.
@@ -374,11 +375,34 @@ impl crate::vm::Vm {
     pub fn collect(&mut self) -> Collected {
         assert!(!crate::object::freeing(), "a collection while a cell is being freed");
         let c = unsafe { collect(self) };
-        // The next one of its own: when the heap has grown by half again, and by a megabyte at
-        // least.
-        let pages = rt::pages();
-        self.collect_at = pages + (pages / 2).max(16);
+        self.arm_collection();
         c
+    }
+
+    /// When the VM collects by itself (`collect_if_grown`): `None` never, `Some(0)` by its own
+    /// rule (the heap grown by half since the last collection, by a megabyte at least; the
+    /// first at `FIRST_PAGES`), `Some(bytes)` once the heap has grown by that many bytes past
+    /// what the last collection left. Set, it counts from the heap's size now. A host that collects
+    /// at its own moments (between frames) turns it off or gives it room, so that a collection
+    /// of the VM's own does not land in the middle of its work.
+    pub fn set_auto_collect(&mut self, headroom: Option<usize>) {
+        self.auto_collect = headroom.map(|b| b.div_ceil(rt::PAGE));
+        self.arm_collection();
+    }
+
+    /// The heap's size in bytes: the pages it has taken (64 KB each), which it keeps.
+    pub fn heap_bytes(&self) -> usize {
+        rt::pages() * rt::PAGE
+    }
+
+    /// Sets the heap size of the next collection of the VM's own (`set_auto_collect`).
+    fn arm_collection(&mut self) {
+        let pages = rt::pages();
+        self.collect_at = match self.auto_collect {
+            None => usize::MAX,
+            Some(0) => pages + (pages / 2).max(16),
+            Some(n) => pages + n,
+        };
     }
 
     /// Collects when the heap has outgrown the size the last collection left it room for. Asked

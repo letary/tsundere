@@ -6,10 +6,23 @@ use crate::rt;
 /// A property name interned once (an atom). The names the VM itself knows are constants
 /// (`Name::LENGTH`, ...); `Cx::name` interns any other. A name is never freed, so keeping one is
 /// fine (unlike a `Handle`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
 pub struct Name(pub(crate) u32);
 
 impl Name {
+    /// The name's number: what an embedder hands across a boundary (the C API's `tsun_atom`) and
+    /// gives back to `of_atom`.
+    pub fn atom(self) -> u32 {
+        self.0
+    }
+
+    /// The name of a number `atom` gave, `None` for a number that names none (no string was
+    /// interned as it, or a symbol's). Names are never freed, so a number stays good.
+    pub fn of_atom(atom: u32) -> Option<Name> {
+        (!rt::is_symbol_key(atom) && atom < rt::atom_count()).then_some(Name(atom))
+    }
+
     pub const LENGTH: Name = Name(rt::ATOM_LENGTH);
     pub const PROTOTYPE: Name = Name(rt::ATOM_PROTOTYPE);
     pub const NAME: Name = Name(rt::ATOM_NAME);

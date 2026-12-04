@@ -14,60 +14,37 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 use std::borrow::Cow;
 use tsundere_core::Vm;
 use tsundere_core::host::{self, EXCEPTION, Finalizer, HostCall, HostFn, borrow, borrow_all, into_bits};
-use tsundere_core::native::{Cx, ErrorKind, Handle, Throw};
+use tsundere_core::native::{Cx, ErrorKind, Handle, Name, Throw};
 use tsundere_vm::shared;
 
 #[allow(non_camel_case_types)]
 pub type tsun_value = u64;
 
-/// A context of the C API: one context of the VM. The VM owns nothing of it; the handles are
-/// never freed (a few words each), so one a host function still holds stays good.
-#[repr(C)]
-pub struct Context {
-    vm: *mut Vm,
-    id: u32,
-}
+/// A context of the C API: one context of the VM, a handle of the shared layer's
+/// (`shared::CContext`), so that a context the Rust API made has one too (`interop`). The VM owns
+/// nothing of it; the handles are never freed (a few words each), so one a host function still
+/// holds stays good.
+pub use shared::CContext as Context;
 
 /// Runs `f` with a `Cx` in the handle's context.
 unsafe fn enter<R>(w: *mut Context, f: impl FnOnce(&mut Cx) -> R) -> R {
     unsafe { (*(*w).vm).enter_in((*w).id, f) }
 }
 
-/// The handle of each context, by its number: what a listener of the whole VM is given for the
-/// context that is current when it is called. The VM is one thread's; so is this.
-static mut HANDLES: Vec<*mut Context> = Vec::new();
-
+/// The handle of a context (`shared::c_handle`): made once per context, by the C API or the Rust
+/// API, whichever asks first.
 fn handle(vm: *mut Vm, id: u32) -> *mut Context {
-    let w = Box::into_raw(Box::new(Context { vm, id }));
-    unsafe {
-        let handles = &mut *(&raw mut HANDLES);
-        handles.resize(handles.len().max(id as usize + 1), core::ptr::null_mut());
-        handles[id as usize] = w;
-    }
-    w
+    unsafe { shared::c_handle(vm, id) }
 }
 
 #[allow(non_camel_case_types)]
-pub type tsun_rejection = unsafe extern "C" fn(ctx: *mut Context, data: *mut c_void, promise: tsun_value, reason: tsun_value, handled: c_int);
+pub type tsun_rejection = shared::CRejection;
 
-/// The host's listener and its data (`tsun_set_rejection_hook`).
-static mut REJECTION: Option<(tsun_rejection, *mut c_void)> = None;
-
-unsafe extern "C" fn rejection(vm: *mut c_void, promise: u64, reason: u64, handled: bool) {
-    unsafe {
-        let Some((hook, data)) = *(&raw const REJECTION) else { return };
-        let current = (*(vm as *mut Vm)).current_context();
-        let context = (&*(&raw const HANDLES))[current as usize];
-        hook(context, data, promise, reason, handled as c_int);
-    }
-}
-
+/// The listener is the shared layer's: on a VM that the Rust API runs too, the engine's listener
+/// is called before this one.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_set_rejection_hook(ctx: *mut Context, hook: Option<tsun_rejection>, data: *mut c_void) {
-    unsafe {
-        *(&raw mut REJECTION) = hook.map(|h| (h, data));
-        (*(*ctx).vm).set_rejection_hook(hook.map(|_| rejection as host::RejectionHook), (*ctx).vm as *mut c_void);
-    }
+    unsafe { shared::set_c_rejection((*ctx).vm, hook.map(|h| (h, data))) };
 }
 
 fn out(r: Result<Handle, Throw>) -> tsun_value {
@@ -125,14 +102,23 @@ pub unsafe extern "C" fn tsun_context_free(ctx: *mut Context) {
     unsafe { (*(*ctx).vm).free_context((*ctx).id) };
 }
 
+/// A VM the Rust API made (`tsundere_vm::Engine`) is not the C API's to free: its engine frees it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_free(ctx: *mut Context) {
-    drop(unsafe { Box::from_raw((*ctx).vm) });
+    let vm = unsafe { (*ctx).vm };
+    if !shared::engine_owns(vm) {
+        drop(unsafe { Box::from_raw(vm) });
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_set_stack_budget(ctx: *mut Context, bytes: usize) {
     unsafe { (*(*ctx).vm).set_stack_budget(bytes) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_adopt_thread(ctx: *mut Context) {
+    unsafe { (*(*ctx).vm).adopt_thread() };
 }
 
 #[unsafe(no_mangle)]
@@ -236,6 +222,16 @@ pub unsafe extern "C" fn tsun_collect(ctx: *mut Context, cells: *mut usize) -> u
         }
         c.freed
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_set_auto_collect(ctx: *mut Context, headroom: i64) {
+    unsafe { (*(*ctx).vm).set_auto_collect(usize::try_from(headroom).ok()) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_heap_bytes(ctx: *mut Context) -> usize {
+    unsafe { (*(*ctx).vm).heap_bytes() }
 }
 
 #[unsafe(no_mangle)]
@@ -430,6 +426,39 @@ pub unsafe extern "C" fn tsun_set(ctx: *mut Context, obj: tsun_value, name: *con
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_has(ctx: *mut Context, obj: tsun_value, name: *const c_char, len: usize) -> c_int {
     unsafe { enter(ctx, |cx| shared::has(cx, borrow(&obj), &text(name, len)).map_or(-1, |b| b as c_int)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_intern(ctx: *mut Context, name: *const c_char, len: usize) -> u32 {
+    unsafe { enter(ctx, |cx| cx.name(&text(name, len)).atom()) }
+}
+
+/// The name of an atom, or the TypeError for a number that is none.
+fn atom(cx: &mut Cx, atom: u32) -> Result<Name, Throw> {
+    Name::of_atom(atom).ok_or_else(|| cx.type_error("not an atom of tsun_intern"))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_get_atom(ctx: *mut Context, obj: tsun_value, a: u32) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(atom(cx, a).and_then(|n| cx.get(borrow(&obj), n)))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_set_atom(ctx: *mut Context, obj: tsun_value, a: u32, v: tsun_value) -> c_int {
+    unsafe { enter(ctx, |cx| status(atom(cx, a).and_then(|n| cx.set(borrow(&obj), n, borrow(&v))))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_has_atom(ctx: *mut Context, obj: tsun_value, a: u32) -> c_int {
+    unsafe {
+        enter(ctx, |cx| {
+            let r = atom(cx, a).and_then(|n| {
+                let key = cx.name_key(n);
+                cx.has_property(borrow(&obj), &key)
+            });
+            r.map_or(-1, |b| b as c_int)
+        })
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -89,10 +89,27 @@ pub(crate) unsafe fn make(x: Value, kind: Ty) {
         if array_closed(a) != 0 || (*a).obj.hdr.a & DENSE != 0 {
             return;
         }
+        // Every element a number as the kind holds it already (a copy of a dense array, a literal of
+        // doubles): only the kind changes.
+        let same = |v: Value| match kind {
+            Ty::I32 => v.is_int(),
+            _ => v.is_double() && (!v.as_double().is_nan() || v == Value::number(f64::NAN)),
+        };
+        if (*a).holes == 0 && (0..(*a).len as usize).all(|j| same(*(*a).elems.add(j))) {
+            (*a).obj.hdr.a = ((*a).obj.hdr.a & !HOLEY) | bit(kind);
+            return;
+        }
         for j in 0..(*a).len as usize {
             let p = (*a).elems.add(j);
             let old = *p;
-            *p = element(kind, old);
+            // A number as the kind holds it already stays (a copy of a dense array, a literal of
+            // numbers), an int32 into an `f64[]` widens: what `element` gives them, at once.
+            *p = match kind {
+                Ty::I32 if old.is_int() => continue,
+                Ty::F64 if old.is_double() && (!old.as_double().is_nan() || old == Value::number(f64::NAN)) => continue,
+                Ty::F64 if old.is_int() => Value::double(old.as_int() as f64),
+                _ => element(kind, old),
+            };
             decref_if_heap(old);
         }
         (*a).holes = 0;

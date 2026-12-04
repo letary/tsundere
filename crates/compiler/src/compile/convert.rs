@@ -39,11 +39,11 @@ use super::{Compiler, Patch, R};
 
 /// The code a converting read runs on a miss (see the module comment): placed after its statement.
 pub(super) struct Stub {
-    code: Vec<u32>,
+    pub(super) code: Vec<u32>,
     /// The read's miss, patched to the stub's place.
-    miss: Patch,
+    pub(super) miss: Patch,
     /// Where the stub goes back to: after the read (and its widening).
-    back: usize,
+    pub(super) back: usize,
 }
 
 /// The `Math` functions whose result is a number, and those whose result is an int32.
@@ -229,7 +229,7 @@ impl Compiler {
                 self.f().stubs.push(Stub { code, miss: Patch::Aux(pos), back });
             }
             Some(i) => match const_num(i).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
-                Some(n) => _ = self.emit(enc_abc(Op::GetNumFI, dst as u32, r as u32, n as u32)),
+                Some(n) => self.get_num_imm(dst, r, n as usize),
                 None => {
                     let ix = self.key_any(i)?;
                     self.emit(enc_abc(Op::GetNumF, dst as u32, r as u32, ix as u32));
@@ -240,10 +240,35 @@ impl Compiler {
         Ok(())
     }
 
+    /// `GetNumFI dst r n`; or, when the last instruction is such a read of the element before from
+    /// the same array into the register before (or a `GetNumsF` that ends there), that instruction
+    /// grown into a `GetNumsF` that reads this element too: `Mat4`'s sixteen reads in one
+    /// instruction. Only where nothing may jump between the two (`FnCtx::label`), and while the
+    /// registers written are not the array's (`GetNumsF` reads it throughout).
+    fn get_num_imm(&mut self, dst: usize, r: usize, n: usize) {
+        use tsundere_core::opcode::{a, b, c, op_of};
+        let f = self.f();
+        let len = f.code.len();
+        if dst != r && f.last_num != usize::MAX && f.last_num + 1 == len && f.label < len {
+            let w = f.code[len - 1];
+            let (start, count) = match op_of(w) {
+                Op::GetNumFI => (c(w), 1),
+                Op::GetNumsF => (c(w) & 15, (c(w) >> 4) + 1),
+                _ => (usize::MAX, 0),
+            };
+            if b(w) == r && a(w) + count == dst && start + count == n && n <= 15 {
+                f.code[len - 1] = enc_abc(Op::GetNumsF, a(w) as u32, r as u32, (start | count << 4) as u32);
+                return;
+            }
+        }
+        let pos = self.emit(enc_abc(Op::GetNumFI, dst as u32, r as u32, n as u32));
+        self.f().last_num = if dst != r { pos } else { usize::MAX };
+    }
+
     /// Compiles `f` into a buffer of its own, where the code it emits would go (its names resolve
     /// here; its jumps are relative): a stub's code, untyped (no region, no converting read). The
     /// positions it would record are dropped: its statement's position covers it (`flush_stubs`).
-    fn side_code(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<Vec<u32>> {
+    pub(super) fn side_code(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<Vec<u32>> {
         let fc = self.f();
         let saved = core::mem::take(&mut fc.code);
         let positions = fc.positions.len();

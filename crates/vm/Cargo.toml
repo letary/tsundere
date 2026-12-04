@@ -21,6 +21,9 @@ bundler = ["compiler", "dep:swc_common", "dep:swc_ecma_ast"]
 # The Cranelift JIT for typed functions (crates/jit), installed by `Engine::new`; `TSUN_DERE=0`
 # leaves it off at run time.
 dere = ["dep:tsundere-jit"]
+# The `interop` module: the door between this API and the C API (crates/capi) on one VM, for a
+# host in transition from one to the other.
+interop = []
 
 [dependencies]
 tsundere-core.workspace = true
@@ -33,7 +36,7 @@ swc_common = { workspace = true, optional = true }
 swc_ecma_ast = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
-features = ["bundler", "dere"]
+features = ["bundler", "dere", "interop"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]

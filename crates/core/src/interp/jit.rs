@@ -20,15 +20,17 @@
 //! - **Calls** (`call`, `construct`): the callee runs on the window the caller built, as the
 //!   interpreter enters it, but returns to `JIT_RET`, a `Halt` that ends the nested run the call
 //!   is; compiled code then finds the result in the window's callee slot. A compiled callee is
-//!   called at once; one that returns at its `Ret` is finished here (`op_ret`), with no run of
-//!   the interpreter. A callee that raises with no handler of its own unwinds up to `JIT_RET`,
+//!   called at once; one that made its return itself (`JIT_DONE`) leaves only its arguments past
+//!   its parameters and the caller's dead registers its frame overlaps to release here
+//!   (`calls::release_window`); one that stopped at its `Ret` is finished here (`op_ret`), with no
+//!   run of the interpreter. A callee that raises with no handler of its own unwinds up to `JIT_RET`,
 //!   where the unwinder stops, and the call reports `CALL_THREW`. When the native stack is low,
 //!   a call does nothing and says `CALL_LEAVE`: compiled code leaves to the interpreter at the
 //!   call, which makes it without a native frame, so a deep recursion through compiled code
 //!   goes on interpreted instead of running out of native stack.
 
 use super::{Ctl, St, set};
-use crate::object::{Array, Closure, Header, JIT_THROW, KIND_ARRAY, KIND_CLOSURE, KIND_NATIVE, Native, Obj, Object, incref_if_heap, inline_slots};
+use crate::object::{Array, Closure, Header, JIT_DONE, JIT_THROW, KIND_ARRAY, KIND_CLOSURE, KIND_NATIVE, Native, Obj, Object, incref_if_heap, inline_slots};
 use crate::opcode::{Op, a, b, c};
 use crate::rt;
 use crate::value::Value;
@@ -487,7 +489,13 @@ unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> 
         set(fp.add(1), Value::raw_ptr(&raw const super::base::JIT_RET[0]));
         set(fp.add(2), Value::raw_ptr(base));
         if let Some(entry) = (*cl).entry {
-            return entered(vm, fp, entry(nb, vm));
+            let r = entry(nb, vm);
+            // It returned itself: the rest of the window is the caller's to release.
+            if r & JIT_DONE != 0 {
+                super::calls::release_window_inline(nb, nparams, nregs, nargs, base);
+                return CALL_DONE;
+            }
+            return entered(vm, fp, r);
         }
         run_nested(St { pc: (*cl).code, base: nb, k: (*cl).k, vm })
     }
@@ -529,6 +537,29 @@ unsafe fn entered(vm: *mut Vm, fp: *mut Value, r: u32) -> u32 {
         }
         run_nested(s)
     }
+}
+
+/// `NewStruct` at `pc` (`calls::new_struct`), the window at R[A] and R[C] stored by compiled code:
+/// 1 when it made the instance into R[C] (what the fields took moved out of the window), 0 when it
+/// missed (nothing changed). Runs no code of the program.
+pub unsafe extern "C" fn new_struct(base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
+        let cl = (*base.sub(3)).ptr::<Closure>();
+        let i = *pc;
+        super::calls::new_struct((*cl).k, base.add(a(i)), pc, base.add(c(i))) as u32
+    }
+}
+
+/// What a struct's field of `kind` starts as (`structs::zero`): the bits compiled code stores into
+/// a new instance's slot that `NewStruct` gives no argument.
+pub fn field_zero(kind: Ty) -> u64 {
+    crate::structs::zero(kind).0
+}
+
+/// The function `f` of the module of `p` (`NewStruct`'s constructor): compiled code compares a
+/// closure's proto with it.
+pub fn module_proto(p: &Proto, f: usize) -> *const Proto {
+    unsafe { (p.frame_k[1].0 as *const Proto).add(f) }
 }
 
 /// A call compiled code made itself (the window at R[A] of the instruction at `pc`, its callee
@@ -649,6 +680,26 @@ pub unsafe extern "C" fn store_regs(base: *mut Value, pairs: *const u64, n: usiz
         for j in 0..n {
             let r = *pairs.add(2 * j) as usize;
             set(base.add(r), Value(*pairs.add(2 * j + 1)));
+        }
+    }
+}
+
+/// Releases the heap values in the `n` registers of the frame at `base` that `regs` lists (each
+/// slot left undefined): a compiled return's release (`JIT_DONE`) of more registers than it does
+/// inline.
+///
+/// # Safety
+///
+/// `base` is a frame; `regs` points to `n` of its registers' indices.
+pub unsafe extern "C" fn release_list(base: *mut Value, regs: *const u8, n: usize) {
+    unsafe {
+        for j in 0..n {
+            let p = base.add(*regs.add(j) as usize);
+            let x = *p;
+            if x.is_heap() {
+                *p = Value::UNDEFINED;
+                crate::object::decref(x);
+            }
         }
     }
 }

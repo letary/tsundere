@@ -14,9 +14,12 @@
 //!
 //! # Exits
 //!
-//! An exit before instruction `pc` stores every compiled register and returns `pc`. The `Ret`
-//! exit stores only the result (`op_ret` reads nothing else and releases the window), and nothing
-//! when the frame already holds it; the `RetUndef` exit stores nothing. An exit for an exception
+//! An exit before instruction `pc` stores every compiled register and returns `pc`. A return is
+//! made here (`ret_done`, `JIT_DONE`): the result replaces the callee, and the registers compiled
+//! code may have left a heap value in are released, so no loop over the whole frame runs (a large
+//! typed function's registers are mostly doubles it never stores); a function with a rest
+//! parameter, a generator, an async function, stores only the result and leaves the return to
+//! `op_ret`. An exit for an exception
 //! (`JIT_THROW`) stores nothing when no handler of the function covers `pc`: the unwinder then
 //! only releases the frame, and a compiled register holds nothing to release.
 //!
@@ -35,7 +38,7 @@ use std::collections::HashMap;
 use tsundere_core::Value;
 use tsundere_core::interp::jit::{self as vmj, Elem, kinds, layout};
 use tsundere_core::interp::{TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPEOF_NUMBER, TYPEOF_OBJECT, TYPEOF_STRING, TYPEOF_SYMBOL, TYPEOF_UNDEFINED};
-use tsundere_core::object::JIT_THROW;
+use tsundere_core::object::{JIT_DONE, JIT_THROW};
 use tsundere_core::opcode::{self, Op};
 use tsundere_core::value::{DEFAULT_NAN, HEAP_FIRST, HEAP_SPAN, INT_BASE, PTR_MASK};
 use tsundere_core::vm::Proto;
@@ -119,6 +122,9 @@ pub struct Gen<'a> {
     at: usize,
     /// The typed arrays of the registers `Plan::invariant` names, found at the entry.
     facts: Vec<Option<TypedFact>>,
+    /// The one block every return made here goes to (`ret_done`), with the result and the index
+    /// its return gives as parameters: made at the first return, filled in at the end.
+    ret_block: Option<Block>,
 }
 
 /// Frame slots and heap cells: aligned, and never a trap.
@@ -147,7 +153,7 @@ impl<'a> Gen<'a> {
         let some = plan.entry.some.clone();
         let slots = vmj::module_slots(p);
         let facts = vec![None; n];
-        Gen { b, p, plan, fns, fuel, call_conv, vi, vf, vb, reps, init, some, base, vm, entry, blocks, cur: 0, sigs: HashMap::new(), slots, scratch: None, num_cache: None, at: 0, facts }
+        Gen { b, p, plan, fns, fuel, call_conv, vi, vf, vb, reps, init, some, base, vm, entry, blocks, cur: 0, sigs: HashMap::new(), slots, scratch: None, num_cache: None, at: 0, facts, ret_block: None }
     }
 
     pub fn run(mut self, config: TargetFrontendConfig) {
@@ -213,6 +219,7 @@ impl<'a> Gen<'a> {
                 self.goto(next);
             }
         }
+        self.fill_ret_block();
         self.b.seal_all_blocks();
         self.b.finalize(config);
     }
@@ -887,6 +894,7 @@ impl<'a> Gen<'a> {
             Class::SetTyped(kind) => self.set_typed(i, kind),
             Class::LenW => self.len_w(i, edges),
             Class::GetNum { int, imm } => self.get_num(i, int, imm),
+            Class::GetNums => self.get_nums(i),
             Class::GetFieldNum { int } => self.get_field_num(i, int),
             Class::GetElem { imm } => self.get_elem(i, imm),
             Class::SetElem => self.set_elem(i),
@@ -906,7 +914,9 @@ impl<'a> Gen<'a> {
             Class::ToDense => self.to_dense(i),
             Class::Cmp(j) => self.cmp(i, j),
             Class::Call | Class::New => self.call(i),
+            Class::NewStruct => self.new_struct(i, edges),
             Class::Step => self.step(i, edges),
+            Class::Ret | Class::RetUndef if self.plan.own_ret => self.ret_done(i),
             Class::Ret => {
                 let a = i.a();
                 if !self.reps[a].in_frame() {
@@ -1275,8 +1285,9 @@ impl<'a> Gen<'a> {
         self.b.ins().iadd_imm_s(at, base as i64)
     }
 
-    /// `GetProp*`: an own inline slot and a slot up the chain inline (the cached forms
-    /// `GetPropOwn`, `GetPropProto`), anything else through `vmj::get_prop`.
+    /// `GetProp*`: an own inline slot, an own slot of the overflow array and a slot up the chain
+    /// inline (the cached forms `GetPropOwn`, `GetPropExtra`, `GetPropProto`), anything else
+    /// through `vmj::get_prop`.
     fn get_prop(&mut self, i: &Ins) {
         let x = self.bits(i.b());
         let pcp = self.code_at(i.pc);
@@ -1303,7 +1314,21 @@ impl<'a> Gen<'a> {
         let now = self.b.ins().load(I32, mem(), now, 0);
         let fresh = self.b.ins().icmp(IntCC::Equal, epoch, now);
         let hit = self.b.ins().band(hit, fresh);
-        self.b.ins().brif(hit, chain, &[], slow, &[]);
+        let next2 = self.b.create_block();
+        self.b.ins().brif(hit, chain, &[], next2, &[]);
+        // An own property past the inline slots (a function's, a class's static method:
+        // `Mat4.compose`), after the commoner forms.
+        self.b.switch_to_block(next2);
+        let is_extra = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropExtra as i64);
+        let hit = self.b.ins().band(same, is_extra);
+        let extrab = self.b.create_block();
+        self.b.ins().brif(hit, extrab, &[], slow, &[]);
+        self.b.switch_to_block(extrab);
+        let extra = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
+        let at = self.slot_c(extra, w, 0);
+        let r = self.b.ins().load(I64, mem(), at, 0);
+        self.incref_if_heap(r);
+        self.b.ins().jump(join, &[r.into()]);
 
         self.b.switch_to_block(own);
         let at = self.slot_c(xp, w, layout::INLINE);
@@ -2093,6 +2118,50 @@ impl<'a> Gen<'a> {
         self.set(i.a(), if int { Rep::Int } else { Rep::Float }, res);
         // The read wrote R[A]: an array in it is no longer the one proved.
         self.num_cache = (i.a() != i.b()).then_some((i.b(), len_out, elems_out));
+    }
+
+    /// `GetNumsF A B C` (`elements.rs`): a dense `f64[]` array that has the n elements from s read
+    /// inline, one test of its kind and length for all, each element as `Value::number` gives it
+    /// (the canonical NaN); anything else through the handler (a step), whose registers are
+    /// reloaded. The fuel mode sends every third to the handler.
+    fn get_nums(&mut self, i: &Ins) {
+        let (a, b) = (i.a(), i.b());
+        let (start, n) = (i.c() & 15, (i.c() >> 4) + 1);
+        let x = self.bits(b);
+        let (objb, lenb, then, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let obj = self.is_object(x);
+        let obj = self.guard(obj);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let word = self.b.ins().uload16(I32, mem(), xp, layout::KIND);
+        let dense = self.b.ins().icmp_imm_u(IntCC::Equal, word, Self::kind_word(kinds::ARRAY, kinds::DENSE_F64) as i64);
+        self.b.ins().brif(dense, lenb, &[], slow, &[]);
+        self.b.switch_to_block(lenb);
+        let len = self.b.ins().uload32(mem(), xp, layout::ARRAY_LEN);
+        let all = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, len, (start + n) as i64);
+        self.b.ins().brif(all, then, &[], slow, &[]);
+        self.b.switch_to_block(then);
+        let before = self.reps.clone();
+        let elems = self.b.ins().load(I64, mem(), xp, layout::ARRAY_ELEMS);
+        for k in 0..n {
+            let d = self.b.ins().load(F64, mem(), elems, (8 * (start + k)) as i32);
+            let d = self.canonical(d);
+            self.set(a + k, Rep::Float, d);
+        }
+        self.b.ins().jump(join, &[]);
+        let after = self.reps.clone();
+        self.b.switch_to_block(slow);
+        self.reps = before;
+        self.step_vm(i);
+        for k in 0..n {
+            let d = self.reload(a + k, Kind::F);
+            self.set(a + k, Rep::Float, d);
+        }
+        self.b.ins().jump(join, &[]);
+        assert!(self.reps == after, "tsundere-jit: {}: GetNumsF's paths disagree at pc {}", self.p.name, i.pc);
+        self.b.switch_to_block(join);
     }
 
     /// `GetElem` / `GetElemI`: an element of an array without holes or of a typed array at an
@@ -3139,6 +3208,281 @@ impl<'a> Gen<'a> {
         status
     }
 
+    /// `Ret A` / `RetUndef` made here (`JIT_DONE`): the result (R[A], whose count moves out of the
+    /// frame when the frame holds it; undefined) replaces the callee in its slot, whose count goes,
+    /// and the registers compiled code may have left a heap value in (`Plan::heap`: `this` and the
+    /// parameters among them) are released, as `op_ret` releases them; the rest of the window is the
+    /// caller's (`calls::release_window`). Each return jumps to the one block that does it
+    /// (`fill_ret_block`), with its result and its index: up to 8 such registers inline there,
+    /// more through the VM's loop over their list (`vmj::release_list`).
+    fn ret_done(&mut self, i: &Ins) {
+        let v = if i.class == Class::Ret {
+            let a = i.a();
+            let v = self.bits(a);
+            if self.reps[a].in_frame() {
+                let undef = self.k64(Value::UNDEFINED.bits());
+                self.b.ins().store(mem(), undef, self.base, (8 * a) as i32);
+            }
+            v
+        } else {
+            self.k64(Value::UNDEFINED.bits())
+        };
+        let pc = self.k32((i.pc as u32 | tsundere_core::object::JIT_DONE) as i64);
+        let block = match self.ret_block {
+            Some(b) => b,
+            None => {
+                let b = self.b.create_block();
+                // Laid out after the function's other code: it runs once per call, and in
+                // the middle of the code it moves the loops (`intloop`'s, by 14 % of its cycles).
+                self.b.set_cold_block(b);
+                self.b.append_block_param(b, I64);
+                self.b.append_block_param(b, I32);
+                self.ret_block = Some(b);
+                b
+            }
+        };
+        self.b.ins().jump(block, &[v.into(), pc.into()]);
+    }
+
+    /// The returns' block (`ret_done`), once every return jumps to it: the registers released, the
+    /// result in the callee slot, the callee's count given back, then the return.
+    fn fill_ret_block(&mut self) {
+        let Some(block) = self.ret_block else { return };
+        self.b.switch_to_block(block);
+        let (v, pc) = (self.b.block_params(block)[0], self.b.block_params(block)[1]);
+        let regs: Vec<usize> = (0..self.reps.len()).filter(|&r| self.plan.heap.has(r)).collect();
+        if regs.len() <= 8 {
+            for r in regs {
+                let x = self.load_slot(r);
+                let heap = self.is_heap(x);
+                let (rel, cont) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(heap, rel, &[], cont, &[]);
+                self.b.switch_to_block(rel);
+                let undef = self.k64(Value::UNDEFINED.bits());
+                self.b.ins().store(mem(), undef, self.base, (8 * r) as i32);
+                self.decref_inline(x);
+                self.b.ins().jump(cont, &[]);
+                self.b.switch_to_block(cont);
+            }
+        } else {
+            // The list lives as long as the code (a compiled function is never freed).
+            let list: &'static [u8] = Box::leak(regs.iter().map(|&r| r as u8).collect::<Vec<u8>>().into_boxed_slice());
+            let (at, n) = (self.k64(list.as_ptr() as u64), self.k64(list.len() as u64));
+            let base = self.base;
+            self.call_fn(vmj::release_list as *const () as usize, &[I64, I64, I64], None, &[base, at, n]);
+        }
+        let callee = self.b.ins().load(I64, mem(), self.base, -24);
+        self.b.ins().store(mem(), v, self.base, -24);
+        self.decref_inline(callee);
+        self.b.ins().return_(&[pc]);
+    }
+
+    /// `NewStruct A B C` (`calls::new_struct`): the callee a closure of the constructor the
+    /// instruction names (a function of the module, whose fields are known here), each number
+    /// field's argument a number, then the arrays of the dense fields made dense (`to_dense`), the
+    /// instance made inline as `new_inline` makes it (the constructor's cached instance shape, its
+    /// prototype the one that shape was made for, a cell off its free list) and its fields stored:
+    /// R[C] holds it, a reference's count moved out of the window. Any other callee, a number
+    /// field given no number, miss before anything is done (the `new` as written); an empty cache
+    /// or free list goes to the VM's `new_struct`, which makes it or misses, and so does every
+    /// third pass in the fuel mode.
+    fn new_struct(&mut self, i: &Ins, edges: &Edges) {
+        use tsundere_core::vm::Ty;
+        let (a, n, c) = (i.a(), i.b(), i.c());
+        let (map, dense) = (self.p.code[i.pc + 2], self.p.code[i.pc + 3]);
+        let q = vmj::module_proto(self.p, self.p.code[i.pc + 1] as usize);
+        // SAFETY: the verifier proved the function a struct class's constructor of the module.
+        let field_kinds: Vec<Ty> = unsafe { (*q).struct_fields.iter().map(|f| f.1).collect() };
+        let arg = |j: usize| -> Option<usize> {
+            let x = (map >> (4 * j)) & 0xF;
+            (x != tsundere_core::interp::NEW_STRUCT_NONE).then_some(a + 4 + x as usize)
+        };
+        let f = self.bits(a);
+        // The plan reads every argument (`plan::step`).
+        let vals: Vec<ir::Value> = (a + 4..a + 4 + n).map(|r| self.bits(r)).collect();
+        let val = |r: usize| vals[r - a - 4];
+        let before = self.reps.clone();
+        let (missb, slow, hitb) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let next = |s: &mut Self, ok: ir::Value, other: Block| {
+            let b = s.b.create_block();
+            s.b.ins().brif(ok, b, &[], other, &[]);
+            s.b.switch_to_block(b);
+        };
+        // The callee: a closure of the constructor.
+        let obj = self.is_object(f);
+        next(self, obj, missb);
+        let fp = self.ptr(f);
+        let kind = self.b.ins().uload8(I32, mem(), fp, layout::KIND);
+        let closure = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::CLOSURE as i64);
+        next(self, closure, missb);
+        let p = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_PROTO);
+        let same = self.b.ins().icmp_imm_u(IntCC::Equal, p, q as i64);
+        next(self, same, missb);
+        // A number field's argument is a number (compiled ones are).
+        for (j, k) in field_kinds.iter().enumerate() {
+            if let Some(r) = arg(j)
+                && *k != Ty::Dyn
+                && !matches!(self.reps[r], Rep::Int | Rep::Float)
+            {
+                let v = val(r);
+                let (int, dbl) = (self.is_int(v), self.is_double(v));
+                let num = self.b.ins().bor(int, dbl);
+                next(self, num, missb);
+            }
+        }
+        // The arrays of the dense fields, made dense as the constructor's store makes them.
+        for (j, k) in field_kinds.iter().enumerate() {
+            let d = (dense >> (2 * j)) & 3;
+            if let (Some(r), true, Ty::Dyn) = (arg(j), d != 0, k) {
+                let v = val(r);
+                let (objb, call, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let obj = self.is_object(v);
+                self.b.ins().brif(obj, objb, &[], done, &[]);
+                self.b.switch_to_block(objb);
+                let xp = self.ptr(v);
+                let word = self.b.ins().uload16(I32, mem(), xp, layout::KIND);
+                let want = Self::kind_word(kinds::ARRAY, if d == 2 { kinds::DENSE_I32 } else { kinds::DENSE_F64 });
+                let already = self.b.ins().icmp_imm_u(IntCC::Equal, word, want as i64);
+                self.b.ins().brif(already, done, &[], call, &[]);
+                self.b.switch_to_block(call);
+                let mode = self.k32((d == 2) as i64);
+                self.call_fn(vmj::to_dense as *const () as usize, &[I64, I32], None, &[v, mode]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+            }
+        }
+        // The instance, as `func::new_this`'s fast path makes it (`new_inline`'s checks).
+        let qv = self.k64(q as u64);
+        let free = self.b.ins().load(I64, mem(), qv, layout::PROTO_INST_FREE);
+        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, free, 0);
+        next(self, some, slow);
+        let fs = self.b.ins().load(I64, mem(), qv, layout::PROTO_INST_FN_SHAPE);
+        let cs = self.b.ins().load(I64, mem(), fp, layout::SHAPE);
+        let same = self.b.ins().icmp(IntCC::Equal, fs, cs);
+        next(self, same, slow);
+        let slot = self.b.ins().uload32(mem(), qv, layout::PROTO_INST_PROTO_SLOT);
+        let extra = self.b.ins().load(I64, mem(), fp, layout::EXTRA);
+        let off = self.b.ins().ishl_imm_u(slot, 3);
+        let at = self.b.ins().iadd(extra, off);
+        let pv = self.b.ins().load(I64, mem(), at, 0);
+        let pobj = self.is_object(pv);
+        next(self, pobj, slow);
+        let pp = self.ptr(pv);
+        let shape = self.b.ins().load(I64, mem(), qv, layout::PROTO_INST_SHAPE);
+        let sp = self.b.ins().load(I64, mem(), shape, layout::SHAPE_PROTO);
+        let made_for = self.b.ins().icmp(IntCC::Equal, sp, pp);
+        next(self, made_for, slow);
+        let ps = self.b.ins().load(I64, mem(), pp, layout::SHAPE);
+        let marked = self.b.ins().uload8(I32, mem(), ps, layout::SHAPE_IS_PROTO);
+        let marked = self.b.ins().icmp_imm_u(IntCC::NotEqual, marked, 0);
+        next(self, marked, slow);
+        let cell = self.b.ins().load(I64, mem(), free, 0);
+        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, cell, 0);
+        let some = self.guard(some);
+        next(self, some, slow);
+        let link = self.b.ins().load(I64, mem(), cell, layout::FREE_NEXT);
+        self.b.ins().store(mem(), link, free, 0);
+        if let Some(cnt) = vmj::alloc_counter() {
+            let at = self.k64(cnt as u64);
+            let x = self.b.ins().load(I64, mem(), at, 0);
+            let x = self.b.ins().iadd_imm_s(x, 1);
+            self.b.ins().store(mem(), x, at, 0);
+        }
+        let hdr = self.k64(vmj::header_word(kinds::OBJECT, 0, 0, 0));
+        self.b.ins().store(mem(), hdr, cell, 0);
+        self.b.ins().store(mem(), shape, cell, layout::SHAPE);
+        let zero = self.k64(0);
+        self.b.ins().store(mem(), zero, cell, layout::EXTRA);
+        // Each field: its argument as the slot's kind holds it (`structs::value_of_kind`), or its zero.
+        for (j, k) in field_kinds.iter().enumerate() {
+            let v = match arg(j) {
+                None => self.k64(vmj::field_zero(*k)),
+                Some(r) => match (*k, self.reps[r]) {
+                    (Ty::Dyn, _) => val(r),
+                    (Ty::F64, Rep::Float) => val(r),
+                    (Ty::F64, Rep::Int) => {
+                        let x = self.b.use_var(self.vi[r]);
+                        let d = self.b.ins().fcvt_from_sint(F64, x);
+                        self.b.ins().bitcast(I64, MemFlagsData::new(), d)
+                    }
+                    (Ty::F64, _) => {
+                        let v = val(r);
+                        let is_int = self.is_int(v);
+                        let x = self.b.ins().ireduce(I32, v);
+                        let d = self.b.ins().fcvt_from_sint(F64, x);
+                        let d = self.b.ins().bitcast(I64, MemFlagsData::new(), d);
+                        self.b.ins().select(is_int, d, v)
+                    }
+                    (_, Rep::Int) => val(r),
+                    (_, Rep::Float) => {
+                        let x = self.b.use_var(self.vf[r]);
+                        let n = self.to_int32(x);
+                        self.box_int(n)
+                    }
+                    (_, _) => {
+                        let v = val(r);
+                        let (intb, dblb, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                        let res = self.b.append_block_param(join, I64);
+                        let is_int = self.is_int(v);
+                        self.b.ins().brif(is_int, intb, &[], dblb, &[]);
+                        self.b.switch_to_block(intb);
+                        self.b.ins().jump(join, &[v.into()]);
+                        self.b.switch_to_block(dblb);
+                        let d = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
+                        let x = self.to_int32(d);
+                        let x = self.box_int(x);
+                        self.b.ins().jump(join, &[x.into()]);
+                        self.b.switch_to_block(join);
+                        res
+                    }
+                },
+            };
+            self.b.ins().store(mem(), v, cell, layout::INLINE + 8 * j as i32);
+        }
+        // The prototype's count, which every instance of a counted shape holds.
+        let rc = self.b.ins().load(I32, mem(), pp, layout::RC);
+        let rc = self.b.ins().iadd_imm_s(rc, 1);
+        self.b.ins().store(mem(), rc, pp, layout::RC);
+        // A reference's count moved into its field: the window's slot holds undefined.
+        let undef = self.k64(Value::UNDEFINED.bits());
+        for (j, k) in field_kinds.iter().enumerate() {
+            if let (Some(r), Ty::Dyn) = (arg(j), k)
+                && self.reps[r].in_frame()
+            {
+                self.b.ins().store(mem(), undef, self.base, (8 * r) as i32);
+            }
+        }
+        let this = self.object_value(cell);
+        self.set_frame(c, this);
+        self.b.ins().jump(hitb, &[]);
+
+        // The VM: the window and R[C] as the frame holds them.
+        self.b.switch_to_block(slow);
+        self.count("new struct through the VM", i.pc);
+        let mut regs = vec![a];
+        regs.extend(a + 4..a + 4 + n);
+        regs.push(c);
+        self.spill_many(&regs);
+        let (base, pcp) = (self.base, self.code_at(i.pc));
+        let r = self.call_fn(vmj::new_struct as *const () as usize, &[I64, I64], Some(I32), &[base, pcp]).unwrap();
+        self.b.ins().brif(r, hitb, &[], missb, &[]);
+
+        self.b.switch_to_block(missb);
+        self.reps = before.clone();
+        let (fall, target) = self.succs();
+        self.goto_as(target, edges.1.as_ref().unwrap());
+
+        self.b.switch_to_block(hitb);
+        self.reps = before;
+        for r in a + 1..self.reps.len() {
+            self.reps[r] = Rep::Frame;
+        }
+        let v = self.load_slot(c);
+        self.set(c, Rep::Loaded, v);
+        self.goto_as(fall, &edges.0);
+    }
+
     /// `decref` of a heap value inline: its cell is freed by the VM when this was its last count.
     fn decref_inline(&mut self, v: ir::Value) {
         let p = self.ptr(v);
@@ -3211,6 +3555,47 @@ impl<'a> Gen<'a> {
         let finb = self.b.create_block();
         self.b.set_cold_block(finb);
         let status = self.b.append_block_param(done, I32);
+        // It made its return itself (`JIT_DONE`): its slots past its parameters that are this
+        // frame's registers (dead after the call) or arguments past its parameters are released here
+        // (`calls::release_window`).
+        let ownb = self.b.create_block();
+        let returned = self.b.ins().band_imm_u(r, JIT_DONE as i64);
+        let notdone = self.b.create_block();
+        self.b.ins().brif(returned, ownb, &[], notdone, &[]);
+        self.b.switch_to_block(ownb);
+        {
+            let nparams64 = self.b.ins().uextend(I64, nparams);
+            let from = self.b.ins().iadd_imm_s(nparams64, 1);
+            // The caller's registers the callee's frame overlaps: up to its own `nregs`.
+            let room = self.reps.len().saturating_sub(a + 3) as i64;
+            let k = self.k64(room as u64);
+            let own = self.b.ins().umin(nregs, k);
+            let extra = self.k64(1 + nargs as u64);
+            let extra = self.b.ins().umin(extra, nregs);
+            let end = self.b.ins().umax(own, extra);
+            let (head, body, rel, out) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+            let j = self.b.append_block_param(head, I64);
+            self.b.ins().jump(head, &[from.into()]);
+            self.b.switch_to_block(head);
+            let more = self.b.ins().icmp(IntCC::UnsignedLessThan, j, end);
+            self.b.ins().brif(more, body, &[], out, &[]);
+            self.b.switch_to_block(body);
+            let off = self.b.ins().ishl_imm_u(j, 3);
+            let at = self.b.ins().iadd(nb, off);
+            let x = self.b.ins().load(I64, mem(), at, 0);
+            let j1 = self.b.ins().iadd_imm_s(j, 1);
+            let heap = self.is_heap(x);
+            self.b.ins().brif(heap, rel, &[], head, &[j1.into()]);
+            self.b.switch_to_block(rel);
+            let u = self.k64(Value::UNDEFINED.bits());
+            self.b.ins().store(mem(), u, at, 0);
+            self.decref_inline(x);
+            self.b.ins().jump(head, &[j1.into()]);
+            self.b.switch_to_block(out);
+            let d = self.k32(vmj::CALL_DONE as i64);
+            self.b.ins().jump(done, &[d.into()]);
+        }
+        self.b.switch_to_block(notdone);
         let code = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_CODE);
         let thrown = self.b.ins().band_imm_u(r, JIT_THROW as i64);
         let ok = self.b.ins().icmp_imm_u(IntCC::Equal, thrown, 0);

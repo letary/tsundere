@@ -25,7 +25,7 @@
 
 use core::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 use tsundere_regexp::{Flags, Regex, Scratch, Subject};
 use tsundere_core::native::Units;
 
@@ -53,7 +53,7 @@ pub(crate) struct Program {
     names: Box<[Box<str>]>,
     /// Per name, its groups (several for groups of one name in different alternatives); none
     /// when the pattern has no names.
-    named: Option<Rc<[Box<[u32]>]>>,
+    named: Option<Arc<[Box<[u32]>]>>,
 }
 
 /// The slots of a match that fit in it without an allocation: the whole match and 7 groups.
@@ -69,7 +69,7 @@ enum Slots {
 /// no part), and each named group's.
 pub(crate) struct Match {
     slots: Slots,
-    named: Option<Rc<[Box<[u32]>]>>,
+    named: Option<Arc<[Box<[u32]>]>>,
 }
 
 impl Match {
@@ -111,11 +111,13 @@ impl Match {
 const CACHE_LIMIT: usize = 256;
 
 /// A program in the cache: its flags, its pattern, the program.
-type Entry = (u16, Box<[u16]>, Rc<Program>);
+type Entry = (u16, Box<[u16]>, Arc<Program>);
 
 thread_local! {
     /// The programs compiled last, by a hash of their flags and pattern. They hold no value of
-    /// the VM's.
+    /// the VM's. Counted atomically (`Arc`, though a program stays on the VM's thread): a VM
+    /// handed to another thread (`Vm::adopt_thread`) keeps using programs this cache of the
+    /// thread it left still holds, which drops them when that thread ends.
     static CACHE: RefCell<HashMap<u64, Vec<Entry>>> = RefCell::new(HashMap::new());
 }
 
@@ -130,7 +132,7 @@ fn key_hash(bits: u16, u: Units) -> u64 {
 
 /// Compiles `pattern` (a string's units) with these flags, or gives the program compiled for
 /// them before; `Err` is the engine's message.
-pub(crate) fn compile(pattern: Units, syntax: &Syntax) -> Result<Rc<Program>, String> {
+pub(crate) fn compile(pattern: Units, syntax: &Syntax) -> Result<Arc<Program>, String> {
     let bits = syntax.bits();
     let hash = key_hash(bits, pattern);
     let same = |e: &&Entry| e.0 == bits && e.1.len() == pattern.len() && e.1.iter().enumerate().all(|(i, c)| *c == pattern.at(i));
@@ -148,7 +150,7 @@ pub(crate) fn compile(pattern: Units, syntax: &Syntax) -> Result<Rc<Program>, St
     let re = Regex::new(&units, flags).map_err(|e| e.message().to_string())?;
     let names = re.names().iter().map(|n| n.name.clone()).collect();
     let named = (!re.names().is_empty()).then(|| re.names().iter().map(|n| n.groups.clone()).collect());
-    let p = Rc::new(Program { re, scratch: RefCell::new(Scratch::new()), names, named });
+    let p = Arc::new(Program { re, scratch: RefCell::new(Scratch::new()), names, named });
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= CACHE_LIMIT {
@@ -279,6 +281,6 @@ mod tests {
         let a = compile(Units::Wide(&p), &Syntax::default()).unwrap();
         let b = compile(Units::Narrow(b"a+b"), &Syntax::default()).unwrap();
         let c = compile(Units::Wide(&p), &Syntax { ignore_case: true, ..Syntax::default() }).unwrap();
-        assert!(Rc::ptr_eq(&a, &b) && !Rc::ptr_eq(&a, &c));
+        assert!(Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&a, &c));
     }
 }

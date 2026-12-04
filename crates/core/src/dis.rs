@@ -112,6 +112,7 @@ fn proto(out: &mut String, index: usize, p: &Proto, m: &Module) {
                 Aux::PrivCheck => write!(out, " {}", atom(w[4])),
                 Aux::Field => write!(out, " .{} miss -> {}", atom(w[1]), pc as isize + len as isize + w[4] as i32 as isize),
                 Aux::FieldNum => write!(out, " .{}", atom(w[1])),
+                Aux::Struct => write!(out, " fn#{} args {:#x} dense {:#x} miss -> {}", w[1], w[2], w[3], pc as isize + len as isize + w[4] as i32 as isize),
             };
         }
         out.push('\n');

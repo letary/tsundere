@@ -181,6 +181,20 @@ impl Walker<'_> {
                 self.vals(st, a + 4, b, "the arguments")?;
                 self.construct(st, a, c, handler, &mut out);
             }
+            // `NewSelf` without the call (`calls::new_struct`): on its fall-through R[C] holds the
+            // instance and the window is spent, as after the constructor's return (a field's
+            // argument moved out of it); its miss is the `new` as written, with nothing changed.
+            NewStruct => {
+                self.range(a, 4 + b, "the call window")?;
+                if c >= a {
+                    return Err(format!("keeps the object in r{c}, not below the window r{a}"));
+                }
+                self.val(st, a)?;
+                self.vals(st, a + 4, b, "the arguments")?;
+                out.jump = Jump::Own(st.clone());
+                st.regs[c] = Kind::Val;
+                Self::clobber(st, a, Kind::Val);
+            }
             NewSpread => {
                 self.range(a, 5, "the call window")?;
                 if c >= a {
@@ -568,6 +582,27 @@ impl Walker<'_> {
                 let miss = st.clone();
                 st.regs[a] = Kind::I32;
                 out.jump = Jump::Own(miss);
+            }
+            // The gates of consecutive elements: R[B] is read throughout (the slow path holds it
+            // borrowed), so none of the registers written is it; a raise leaves the registers
+            // before the element that raised written.
+            GetNumsF => {
+                let n = (c >> 4) + 1;
+                self.range(a, n, "the registers")?;
+                if (a..a + n).contains(&b) {
+                    return Err(format!("writes r{b}, the array it reads"));
+                }
+                self.val(st, b)?;
+                if handler {
+                    let mut r = st.clone();
+                    for x in a..a + n {
+                        r.regs[x] = r.regs[x].join(Kind::F64);
+                    }
+                    out.raise = Some(r);
+                }
+                for x in a..a + n {
+                    st.regs[x] = Kind::F64;
+                }
             }
             // A gate of an element: the generic read and the conversion can raise.
             GetNumF | GetNumW | GetNumFI | GetNumWI => {

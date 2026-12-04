@@ -647,6 +647,14 @@ fn instruction(c: &mut Code, t: &mut Tables, op: Op, w: &[u32], func: usize, nre
             empty(&w[2..4])?;
             o.n(t.atom(w[1]) as u64);
         }
+        // The constructor as a function index is (from this one, as `Closure`'s), the fields'
+        // arguments, the dense fields, the miss.
+        Aux::Struct => {
+            o.z(func as i64 - 1 - w[1] as i64);
+            o.n(w[2] as u64);
+            o.n(w[3] as u64);
+            o.z(w[4] as i32 as i64);
+        }
     }
     Ok(())
 }
@@ -1608,6 +1616,16 @@ fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Module> {
                 Aux::FieldNum => {
                     let t = nums.index(names.texts.len(), "a text index past the texts")?;
                     words[0] = names.atom(t)?;
+                }
+                Aux::Struct => {
+                    let f = protos.len() as i64 - 1 - nums.z(i32::MIN as i64, i32::MAX as i64)?;
+                    if !(0..=u32::MAX as i64).contains(&f) {
+                        return bad("a function index past its word");
+                    }
+                    words[0] = f as u32;
+                    words[1] = nums.n32()?;
+                    words[2] = nums.n32()?;
+                    words[3] = nums.z(i32::MIN as i64, i32::MAX as i64)? as i32 as u32;
                 }
             }
         }

@@ -101,6 +101,8 @@ enum Patch {
     Jmp(usize),
     /// A struct field's guard (`structs`): the miss offset is its last word.
     Field(usize),
+    /// `NewStruct` (`fresh`): the miss offset is its last word.
+    Struct(usize),
 }
 
 /// Where a `break` or a `continue` goes: the jumps to it, patched when it is known, and the
@@ -210,6 +212,15 @@ struct FnCtx {
     stubs: Vec<convert::Stub>,
     /// Its typed parameters are gates at its entry (`objects::gated`).
     gated: bool,
+    /// Its `NewStruct`s of a class whose constructor was not compiled yet: where each one is, and
+    /// the class (`fresh`).
+    struct_fixups: Vec<(usize, BytePos)>,
+    /// The code's length when a place in it was last asked for (`here`: a jump's target, a
+    /// statement's position, a stub's way back): an instruction there may be jumped to.
+    label: usize,
+    /// Where the last element read that may grow into a `GetNumsF` is, when it is the last
+    /// instruction (`convert::get_num_imm`).
+    last_num: usize,
 }
 
 enum Body<'a> {
@@ -272,6 +283,13 @@ pub struct Compiler {
     /// This compile infers the types of locals that declare none (`infer`), and the walk doing it.
     infer_on: bool,
     walk: Option<infer::Walk>,
+    /// The constructor of each struct class whose instances get nothing but their fields (no
+    /// initialiser, no private member, no parent), by where its node starts: what a `NewStruct`
+    /// names (`fresh`).
+    struct_ctors: HashMap<BytePos, usize>,
+    /// The `NewStruct`s of finished functions that name a constructor compiled after them: the
+    /// function, where the instruction is, the class (`fresh::fix_new_structs`).
+    struct_fixups: Vec<(usize, usize, BytePos)>,
 }
 
 /// The real names of a tree's functions (`compile_tree`): what a stack shows for the function
@@ -458,7 +476,7 @@ impl Locator {
 #[allow(clippy::too_many_arguments)]
 fn compile_with(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], names: Option<&RealNames>, script: bool, table: Table, imports: Option<&HashMap<String, Signature>>, infer: bool) -> (R<Option<Module>>, Table) {
     let locator = Locator { cm: cm.clone(), script, sources: Vec::new(), known: HashMap::new(), last: None };
-    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, walk: None };
+    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new() };
     let r = c.module(module, globals, names, imports);
     (r, c.table)
 }
@@ -537,6 +555,7 @@ impl Compiler {
             return Ok(None);
         }
         let main = c.finish_fn(module.span)?;
+        c.fix_new_structs()?;
         let slot_types = (0..c.slots.len()).map(|s| c.slot_types.get(&s).copied().unwrap_or(tsundere_core::SlotTy::Dyn)).collect();
         // The debug information, now that the sources are all known.
         let sources: std::sync::Arc<[Source]> = core::mem::take(&mut c.locator.sources).into();
@@ -625,6 +644,9 @@ impl FnCtx {
             inferred: HashMap::new(),
             stubs: Vec::new(),
             gated: false,
+            struct_fixups: Vec::new(),
+            label: 0,
+            last_num: usize::MAX,
         }
     }
 
@@ -729,7 +751,9 @@ impl Compiler {
     }
 
     fn here(&mut self) -> usize {
-        self.f().code.len()
+        let f = self.f();
+        f.label = f.code.len();
+        f.code.len()
     }
 
     fn mark(&mut self) -> usize {
@@ -843,6 +867,11 @@ impl Compiler {
             }
             Patch::Field(pos) => {
                 let len = tsundere_core::opcode::len(Op::GetFieldF);
+                let off = self.aux(target as isize - (pos + len) as isize)?;
+                self.f().code[pos + len - 1] = off;
+            }
+            Patch::Struct(pos) => {
+                let len = tsundere_core::opcode::len(Op::NewStruct);
                 let off = self.aux(target as isize - (pos + len) as isize)?;
                 self.f().code[pos + len - 1] = off;
             }

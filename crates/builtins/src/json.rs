@@ -7,7 +7,8 @@
 //! left out before its name is written. A cycle is V8's TypeError, with V8's description of the
 //! path; nesting deeper than the native stack allows is the stack-overflow RangeError.
 
-use crate::json_parse::parse;
+/// `JSON.parse`, which an embedder calls with no lookup of the global `JSON`.
+pub use crate::json_parse::parse;
 use tsundere_core::native::{Args, Cx, Handle, Name, StrBuf, Table, Throw, Units};
 
 pub const JSON: Table =

@@ -166,7 +166,7 @@ pub(crate) struct RegExpData {
     source: Handle,
     flags: Flags,
     /// The compiled pattern, shared with every RegExp of the same pattern and flags.
-    program: Rc<Program>,
+    program: std::sync::Arc<Program>,
     /// The names of the named groups, interned at the first match.
     names: Option<Rc<[Name]>>,
 }

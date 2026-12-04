@@ -16,8 +16,10 @@
 //! has what each class is; `tsundere_core::interp::jit` the VM's side: steps, the property and
 //! call paths), and leaves:
 //!
-//! - at a `Ret`: the result is stored to the frame, `op_ret` (or the call that entered the
-//!   function) does the rest; at a `RetUndef`, nothing is stored;
+//! - at a `Ret` / `RetUndef`, having made the return itself (`JIT_DONE`): the result in the
+//!   callee slot, the registers it may have left a heap value in released (`Plan::heap`), the
+//!   rest of the window its caller's (`calls::release_window`); a function with a rest parameter,
+//!   a generator or an async function stores the result and leaves the return to `op_ret`;
 //! - with an exception an instruction raised (`JIT_THROW`), in a step, a slow path or a callee;
 //! - before an instruction no step may run (a generator's, `Throw`, a spread call), at a proved loop
 //!   step that overflows (the interpreter reports it), and at a call or an accessor when the native
@@ -40,7 +42,9 @@
 //! `jit-all` executors of the test net); `TSUN_DERE_COUNT=1` counts, at each site, how often
 //! compiled code asks the VM to run an instruction (a step, a call, a property's slow path) or
 //! leaves, and prints the busiest sites when the process ends; `TSUN_DERE_SKIP=a,b` leaves the
-//! functions of those names interpreted (to price one function's code); `TSUN_DERE_FUEL=n` is a
+//! functions of those names interpreted (to price one function's code); `TSUN_DERE_PERFMAP=1` names
+//! each compiled function's code in `perf-<pid>.map` in the temporary directory (Linux `perf`
+//! names samples in compiled code from it); `TSUN_DERE_FUEL=n` is a
 //! test mode: compiled code counts the boundaries between the instructions it executes,
 //! process-wide, and every `n`th one leaves to the interpreter, and every third guard it passes
 //! takes its slow path (generated only when the variable is set).
@@ -187,6 +191,25 @@ extern "C" fn print_counts() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// `TSUN_DERE_PERFMAP=1`: each compiled function's code named in `/tmp/perf-<pid>.map`, the file
+// Linux `perf` reads to name the samples in code it has no symbols for (a profile of compiled
+// code by function). Elsewhere the file is written too, and nothing reads it.
+
+/// Whether compiled functions are named for `perf` (read once).
+fn perf_map() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env("TSUN_DERE_PERFMAP"))
+}
+
+fn write_perf_map(at: usize, size: usize, name: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("perf-{}.map", std::process::id()));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{at:x} {size:x} dere:{name}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The compiler state (one per process, like the VM)
 
 thread_local! {
@@ -299,7 +322,11 @@ impl Jit {
         if let Err(e) = self.module.finalize_definitions() {
             return self.refused(p, e, r);
         }
-        r.entry = Some(unsafe { core::mem::transmute::<*const u8, JitEntry>(self.module.get_finalized_function(id)) });
+        let code = self.module.get_finalized_function(id);
+        r.entry = Some(unsafe { core::mem::transmute::<*const u8, JitEntry>(code) });
+        if perf_map() {
+            write_perf_map(code as usize, size as usize, &p.name);
+        }
         let (typed, covered) = plan.counts();
         r.typed_compiled = typed;
         r.bytes = size as usize;

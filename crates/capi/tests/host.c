@@ -250,6 +250,16 @@ int main(void) {
   tsun_release(keys);
   CHECK(tsun_has(vm, results, "add", 3) == 1);
   CHECK(tsun_has(vm, results, "nope", 4) == 0);
+  /* The same by atoms: interned once, the same atom again, read and written with no text. */
+  tsun_atom add_atom = tsun_intern(vm, "add", 3), twice_atom = tsun_intern(vm, "twice", 5);
+  CHECK(tsun_intern(vm, "add", 3) == add_atom && add_atom != twice_atom);
+  CHECK(tsun_has_atom(vm, results, add_atom) == 1);
+  CHECK(tsun_has_atom(vm, results, tsun_intern(vm, "nope", 4)) == 0);
+  CHECK(tsun_set_atom(vm, results, twice_atom, tsun_number(22)) == 0);
+  CHECK(num(tsun_get_atom(vm, results, twice_atom)) == 22);
+  CHECK(num(get(results, "twice")) == 22);
+  CHECK(tsun_get_atom(vm, results, 0xFFFFFFF0u) == TSUN_EXCEPTION);
+  tsun_release(tsun_take_exception(vm));
   tsun_release(results);
 
   /* Jobs run when the host says so, one at a time. */
@@ -432,9 +442,19 @@ int main(void) {
     tsun_release(global);
     const int churned = finalized_objects;
     for (int i = 0; i < 200; i++) tsun_release(tsun_call(vm, churn, TSUN_UNDEFINED, 0, NULL));
-    tsun_release(churn);
     CHECK(finalized_objects > churned + 100);
     if (finalized_objects <= churned + 100) printf("finalized by itself: %d of 200\n", finalized_objects - churned);
+    /* Turned off, it collects when the host asks only. */
+    tsun_set_auto_collect(vm, -1);
+    tsun_collect(vm, NULL);
+    const int quiet = finalized_objects;
+    const size_t heap = tsun_heap_bytes(vm);
+    for (int i = 0; i < 200; i++) tsun_release(tsun_call(vm, churn, TSUN_UNDEFINED, 0, NULL));
+    CHECK(finalized_objects == quiet && tsun_heap_bytes(vm) > heap);
+    tsun_collect(vm, NULL);
+    CHECK(finalized_objects == quiet + 200);
+    tsun_set_auto_collect(vm, 0);
+    tsun_release(churn);
   }
 
   /* Rejections: one nothing handles is reported; a handler in place first means no report; a

@@ -144,6 +144,12 @@
 //!   object (`func::native_instance`). A register's being a copy of another is no kind:
 //!   `construct` tests it, one compare when it is the callee (the fuzzer found this one: see
 //!   ARCHITECTURE.md).
+//! - `NewStruct`'s callee is a closure of the constructor it names (`calls::new_struct` compares
+//!   the closure's proto, else it misses), and a number field's argument a number. Its words are
+//!   proved (`structure.rs`): the constructor a base class's of a struct of at most eight fields,
+//!   each field's argument inside the window and no argument taken twice (a reference's count
+//!   moves into its field), only a reference field making an array dense; its window like
+//!   `NewSelf`'s, and spent after it as after a call (`flow.rs`).
 //! - `DefProp`'s receiver is an object: a class's fields are defined on `this` in `%init`, which
 //!   gets it from its caller (`define::def_prop`).
 //! - `GetSuper`'s and `SuperBase`'s home object is an object, and so is the base `GetRecv` and

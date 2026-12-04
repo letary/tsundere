@@ -35,3 +35,8 @@ dere = ["tsundere-vm/dere"]
 tsundere-core.workspace = true
 # The layer the C API shares with the Rust API (`tsundere_vm::shared`), and the builtins behind it.
 tsundere-vm = { workspace = true, default-features = false }
+
+[dev-dependencies]
+# `tests/interop.rs` and `examples/embed_bench.rs`: the Rust API on the same VM, with its door to
+# this one.
+tsundere-vm = { path = "../vm", features = ["compiler", "interop"] }

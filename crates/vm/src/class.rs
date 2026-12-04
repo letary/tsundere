@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use tsundere_core::native::{Handle, Trace};
 
 use crate::engine::{Inner, finalize};
-use crate::{Context, ErrorKind, Value};
+use crate::{Context, ErrorKind, Key, Value};
 
 /// The classes' numbers: one sequence for the process, so that no two classes of any engine
 /// share one.
@@ -142,14 +142,16 @@ impl<T: 'static> Class<T> {
 
     /// A method on the prototype: `name(...args)` called on an instance runs `f` with that
     /// instance's `T`; called on anything else it throws a TypeError. Not enumerable, as a
-    /// class's methods in JS.
-    pub fn method<F>(&self, ctx: &Context<'_>, name: &str, length: u8, f: F)
+    /// class's methods in JS. The name is any key (text, a [`Name`](crate::Name), a symbol);
+    /// the function's own `name` is its text (`[description]` for a symbol).
+    pub fn method<F>(&self, ctx: &Context<'_>, name: impl Key, length: u8, f: F)
     where
         F: for<'a> Fn(&Context<'a>, &T, &[Value<'a>]) -> Result<Value<'a>, Value<'a>> + 'static,
     {
         let class = *self;
+        let Some((key, name)) = key_and_text(ctx, name) else { return };
         let what = format!("{name} called on an object that is not an instance of its class");
-        let m = ctx.function(name, length, move |ctx, this, args| {
+        let m = ctx.function(&name, length, move |ctx, this, args| {
             // The instance is held for the call, so that its `T` lives through whatever the
             // method runs.
             let this = this.clone();
@@ -157,48 +159,67 @@ impl<T: 'static> Class<T> {
             f(ctx, t, args)
         });
         let proto = self.prototype(ctx);
-        let key = ctx.string(name).map(Value::into_handle);
-        ctx.enter(false, |cx| key.ok().map(|k| crate::shared::define_value(cx, proto.handle(), &k, m.handle(), false).map_err(|t| drop(cx.catch(t)))));
+        // A fresh prototype accepts it; what could fail is dropped.
+        ctx.enter(false, |cx| {
+            let _ = crate::shared::define_value(cx, proto.handle(), &key, m.handle(), false).map_err(|t| drop(cx.catch(t)));
+        });
     }
 
     /// A getter on the prototype: reading `name` of an instance runs `f` with its `T`.
     /// Configurable, not enumerable; with no setter, a write to it is a TypeError in strict
-    /// code ([`setter`](Class::setter) adds one).
-    pub fn getter<F>(&self, ctx: &Context<'_>, name: &str, f: F)
+    /// code ([`setter`](Class::setter) adds one). The name is any key, as a method's.
+    pub fn getter<F>(&self, ctx: &Context<'_>, name: impl Key, f: F)
     where
         F: for<'a> Fn(&Context<'a>, &T) -> Result<Value<'a>, Value<'a>> + 'static,
     {
         let class = *self;
+        let Some((key, name)) = key_and_text(ctx, name) else { return };
         let what = format!("the getter of {name} called on an object that is not an instance of its class");
-        let g = ctx.function(name, 0, move |ctx, this, _| {
+        let g = ctx.function(&name, 0, move |ctx, this, _| {
             let this = this.clone();
             let Some(t) = this.downcast(class) else { return ctx.throw(ErrorKind::Type, &what) };
             f(ctx, t)
         });
-        self.accessor(ctx, name, Some(&g), None);
+        self.accessor(ctx, &key, Some(&g), None);
     }
 
     /// A setter on the prototype: writing `name` of an instance runs `f` with its `T` and the
     /// value written. Kept beside a getter of the same name.
-    pub fn setter<F>(&self, ctx: &Context<'_>, name: &str, f: F)
+    pub fn setter<F>(&self, ctx: &Context<'_>, name: impl Key, f: F)
     where
         F: for<'a> Fn(&Context<'a>, &T, &Value<'a>) -> Result<(), Value<'a>> + 'static,
     {
         let class = *self;
+        let Some((key, name)) = key_and_text(ctx, name) else { return };
         let what = format!("the setter of {name} called on an object that is not an instance of its class");
-        let s = ctx.function(name, 1, move |ctx, this, args| {
+        let s = ctx.function(&name, 1, move |ctx, this, args| {
             let this = this.clone();
             let Some(t) = this.downcast(class) else { return ctx.throw(ErrorKind::Type, &what) };
             f(ctx, t, args.first().unwrap_or(&Value::undefined())).map(|()| Value::undefined())
         });
-        self.accessor(ctx, name, None, Some(&s));
+        self.accessor(ctx, &key, None, Some(&s));
     }
 
-    fn accessor(&self, ctx: &Context<'_>, name: &str, get: Option<&Value<'_>>, set: Option<&Value<'_>>) {
+    fn accessor(&self, ctx: &Context<'_>, key: &Handle, get: Option<&Value<'_>>, set: Option<&Value<'_>>) {
         let proto = self.prototype(ctx);
-        let key = ctx.string(name).map(Value::into_handle);
+        // A fresh prototype accepts it; what could fail is dropped.
         ctx.enter(false, |cx| {
-            key.ok().map(|k| crate::shared::define_accessor(cx, proto.handle(), &k, get.map(Value::handle), set.map(Value::handle), false).map_err(|t| drop(cx.catch(t))))
+            let _ = crate::shared::define_accessor(cx, proto.handle(), key, get.map(Value::handle), set.map(Value::handle), false).map_err(|t| drop(cx.catch(t)));
         });
     }
+}
+
+/// A key as a property key value, and its text for a function's `name` (`[description]` of a
+/// symbol); `None` for a name too long to be a string.
+fn key_and_text(ctx: &Context<'_>, key: impl Key) -> Option<(Handle, String)> {
+    ctx.enter(false, |cx| {
+        let k = key.key().handle(cx).map_err(|t| drop(cx.catch(t))).ok()?;
+        let text = if k.is_symbol() {
+            let d = cx.symbol_description(&k);
+            format!("[{}]", if d.is_string() { cx.to_rust_string(&d).unwrap_or_default() } else { String::new() })
+        } else {
+            cx.to_rust_string(&k).map_err(|t| drop(cx.catch(t))).ok()?
+        };
+        Some((k, text))
+    })
 }

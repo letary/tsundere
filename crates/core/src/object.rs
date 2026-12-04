@@ -116,12 +116,22 @@ pub(crate) struct Closure {
 /// is pending, and the interpreter unwinds from there as if it had run the instruction itself.
 /// Before it returns it stores to the frame every register that instruction and the ones after it
 /// can read, with the frame's ownership rules (the value a store replaces is released). So
-/// compiled code only ever fast-forwards the interpreter; it never returns from the frame or
-/// unwinds it.
+/// compiled code fast-forwards the interpreter; it never unwinds the frame. It may return from
+/// it, with `JIT_DONE`.
 pub type JitEntry = unsafe extern "C" fn(base: *mut Value, vm: *mut Vm) -> u32;
 
 /// The bit of `JitEntry`'s result that says its instruction raised.
 pub const JIT_THROW: u32 = 1 << 31;
+
+/// The bit of `JitEntry`'s result that says compiled code made the return at that instruction
+/// (a `Ret` or a `RetUndef`) itself: the result is in the callee slot (the count on the callee
+/// given back), and the registers it may have written a heap value to are released, `this` and
+/// the parameters among them. What else the frame's slots hold is its caller's to release
+/// (`interp::release_window`): arguments past the parameters, and the caller's own dead registers
+/// the frame's slots overlap (every other slot holds what it held at the entry, which above the
+/// caller's registers is nothing to release: every frame that returns or unwinds releases its
+/// own). The caller goes on at its return address.
+pub const JIT_DONE: u32 = 1 << 30;
 
 pub(crate) const CLOSURE_HEAD: usize = size_of::<Closure>();
 
@@ -688,6 +698,36 @@ unsafe fn release_extra(o: *mut Object, shape: &Shape, n: usize, cap: usize) {
     }
 }
 
+/// An object's count on the value of one of its slots, given back while the object is freed: a
+/// dense array with no property that dies with it (a `Mat4`'s `m`) is freed here at once, since
+/// it releases nothing (its elements are numbers) and nothing can recur; anything else as `decref`
+/// frees it, through the queue.
+#[inline(always)]
+unsafe fn release_slot(v: Value) {
+    unsafe {
+        if !v.is_heap() {
+            return;
+        }
+        let h = v.ptr::<Header>();
+        let rc = (*h).rc - 1;
+        (*h).rc = rc;
+        if rc != 0 {
+            return;
+        }
+        if (*h).kind == KIND_ARRAY
+            && (*h).a & DENSE != 0
+            && (*(h as *mut Array)).obj.shape == (*rt::rt()).array_shape as *const Shape
+            && !crate::weak::watched(h)
+        {
+            let a = h as *mut Array;
+            free_elems(a);
+            rt::free(h as *mut u8, array_cell_size(a));
+        } else {
+            free_object(h);
+        }
+    }
+}
+
 unsafe fn free_one(h: *mut Header) {
     unsafe {
         // The weak references to it, if it has any, are emptied first (`weak.rs`).
@@ -702,7 +742,7 @@ unsafe fn free_one(h: *mut Header) {
                 let cap = shape.inline_cap as usize;
                 let slots = inline_slots(o);
                 for j in 0..n.min(cap) {
-                    decref_if_heap(*slots.add(j));
+                    release_slot(*slots.add(j));
                 }
                 if n > cap || shape.counted {
                     release_extra(o, shape, n, cap);
@@ -720,8 +760,11 @@ unsafe fn free_one(h: *mut Header) {
             }
             KIND_ARRAY => {
                 let a = h as *mut Array;
-                for j in 0..(*a).len as usize {
-                    decref_if_heap(*(*a).elems.add(j));
+                // A dense array's elements are numbers.
+                if (*h).a & DENSE == 0 {
+                    for j in 0..(*a).len as usize {
+                        decref_if_heap(*(*a).elems.add(j));
+                    }
                 }
                 free_elems(a);
                 // Named properties move it off the array shape (and only they do).

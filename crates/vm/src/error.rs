@@ -1,7 +1,7 @@
 //! Why something did not compile, load or run: [`Error`], and the JS exception one carries,
 //! [`Exception`].
 
-use crate::Value;
+use crate::{Context, Value};
 use core::fmt;
 
 /// Why a program did not compile, load or run, or why an engine could not be made.
@@ -36,6 +36,21 @@ impl fmt::Display for Error<'_> {
             Error::Thrown(e) if f.alternate() => write!(f, "Uncaught {e:#}"),
             Error::Thrown(e) => write!(f, "Uncaught {e}"),
             Error::EngineExists => f.write_str("an engine exists already: the engine's state is the process's, one engine at a time"),
+        }
+    }
+}
+
+impl<'e> Error<'e> {
+    /// The error as a value to throw, made in `ctx`: the thrown value of [`Error::Thrown`]; a
+    /// SyntaxError whose message is the text of [`Error::Compile`] or [`Error::Load`] (what the
+    /// C API's `tsun_eval` throws for source that does not compile or a file it refuses); an
+    /// `Error` of the text otherwise. What a native function throws on (`.map_err(|e|
+    /// e.into_value(ctx))?`), or a host that reports both kinds the same way reads.
+    pub fn into_value(self, ctx: &Context<'e>) -> Value<'e> {
+        match self {
+            Error::Thrown(e) => e.into_value(),
+            Error::Compile(m) | Error::Load(m) => ctx.error(ErrorKind::Syntax, &m),
+            e => ctx.error(ErrorKind::Error, &e.to_string()),
         }
     }
 }

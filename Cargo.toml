@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 # crates/jit (Cranelift) is built only through the `dere` feature of tsun-dev and tsundere-vm.
-default-members = ["crates/builtins", "crates/compiler", "crates/core", "crates/dev", "crates/regexp", "crates/vm"]
+default-members = ["crates/builtins", "crates/capi", "crates/compiler", "crates/core", "crates/dev", "crates/regexp", "crates/vm"]
 
 [workspace.package]
 edition = "2024"

@@ -834,7 +834,11 @@ impl Compiler {
             self.expr_to(&arg.expr, w + 4 + i)?;
             self.dense_arg(&dense, i, w + 4 + i)?;
         }
-        self.construct_self(w, args.len(), save);
+        // A struct class whose constructor only stores its arguments: no call (`fresh`).
+        match self.new_struct_site(&e.callee, args, &dense) {
+            Some(site) => self.new_struct(w, args.len(), save, site)?,
+            None => self.construct_self(w, args.len(), save),
+        }
         self.mov(dst, save);
         self.release(m);
         Ok(())

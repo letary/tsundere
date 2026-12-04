@@ -300,6 +300,8 @@ pub enum Class {
     GetFieldNum { int: bool },
     /// `GetNumF` / `W` (`int`), with a small index in C (`imm`).
     GetNum { int: bool, imm: bool },
+    /// `GetNumsF`: a dense `f64[]` array's elements inline, one test for all, the slow path a step.
+    GetNums,
     /// `SetNumF` / `SetNumW` (`int`): a typed value into a dense or typed array (or an ordinary
     /// one) inline, the slow path a step.
     SetNum { int: bool },
@@ -331,6 +333,9 @@ pub enum Class {
     Call,
     /// `New` / `NewSelf`.
     New,
+    /// `NewStruct`: the instance made and its fields stored inline (the VM when its cache is
+    /// empty); the miss a jump.
+    NewStruct,
     /// Any other instruction whose handler stays on its frame: run through it.
     Step,
     /// Anything else: compiled code leaves before it.
@@ -357,6 +362,7 @@ impl Class {
                 | Class::SetTyped(_)
                 | Class::LenW
                 | Class::GetNum { .. }
+                | Class::GetNums
                 | Class::GetFieldNum { .. }
                 | Class::SetNum { .. }
         )
@@ -478,6 +484,7 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::GetNumFI => GetNum { int: false, imm: true },
         Op::GetNumW => GetNum { int: true, imm: false },
         Op::GetNumWI => GetNum { int: true, imm: true },
+        Op::GetNumsF => GetNums,
         Op::SetNumF => SetNum { int: false },
         Op::SetNumW => SetNum { int: true },
         Op::GetElem => GetElem { imm: false },
@@ -516,6 +523,7 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::JNGeK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Le, true, true, true)),
         Op::Call | Op::CallM => Call,
         Op::New | Op::NewSelf => New,
+        Op::NewStruct => NewStruct,
         op if steppable(op) => Step,
         _ => Exit,
     }
@@ -539,6 +547,7 @@ pub fn effects(w: u32) -> Effects {
     match opcode::op_of(w) {
         Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | UShr | InstanceOf | In | GetElem | DelElem
         | GetElemF | GetElemW | GetElemV | GetTypedF | GetTypedW | GetNumF | GetNumW => e(&[b, c], &[a]),
+        GetNumsF => e(&[b], &range(a, (c >> 4) + 1)),
         Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | ToNum | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
         | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW => e(&[b], &[a]),
         JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread
@@ -619,7 +628,7 @@ fn jump_target(code: &[u32], pc: usize, op: Op) -> Result<Option<usize>, String>
     }
     match opcode::form(op).aux {
         Aux::Jump => to(word(pc + 1)? as i32 as isize),
-        Aux::Field => to(word(next - 1)? as i32 as isize),
+        Aux::Field | Aux::Struct => to(word(next - 1)? as i32 as isize),
         _ => Ok(None),
     }
 }
@@ -641,6 +650,12 @@ pub struct Plan {
     /// The registers whose typed array, if they hold one, compiled code tests once, at its entry
     /// (`invariant_receivers`).
     pub invariant: Vec<usize>,
+    /// Whether compiled code makes its returns itself (`JIT_DONE`: not a function with a rest
+    /// parameter, a generator or an async function), and the registers it releases there: `this`,
+    /// the parameters, and every register an instruction it executes may leave a heap value in
+    /// (`heap_regs`).
+    pub own_ret: bool,
+    pub heap: Regs,
 }
 
 impl Plan {
@@ -759,13 +774,19 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     // the VM, or inline paths that do what the handlers do), and costs compile time and memory
     // (`TSUN_DERE_ALL=1` compiles every function: what the `jit-all` executors test).
     // A struct class's constructor counts its stores (`this.x = ...`: the struct's converting
-    // writes, `SetPropNum`, inline in compiled code) as typed: one that is mostly stores is
-    // compiled, and compiled code that makes an instance enters it at once. One that does mostly
-    // other work stays interpreted (`Mat4`'s, which copies its source: compiled, `new Mat4(buf)`
-    // took 13 ns more).
+    // writes, `SetPropNum`, inline in compiled code) as typed; and it is compiled whatever the
+    // count (below): `Mat4`'s, which copies its source, took 13 ns more compiled when its calls
+    // and returns went through the VM, and 7 ns less since they are made in compiled code.
     let stores = if p.struct_fields.is_empty() { 0 } else { ins.iter().filter(|i| i.class == Class::SetProp).count() };
-    let typed = ins.iter().filter(|i| i.class.typed()).count() + stores;
-    if std::env::var_os("TSUN_DERE_ALL").is_none() {
+    // A `NewStruct` counts too: compiled code makes the struct inline, where the interpreter
+    // dispatches its handler (its miss's `new` as written is code no hit path runs).
+    let news = ins.iter().filter(|i| i.class == Class::NewStruct).count();
+    // A `GetNumsF` is the reads it stands for.
+    let runs: usize = ins.iter().filter(|i| i.class == Class::GetNums).map(|i| i.c() >> 4).sum();
+    let typed = ins.iter().filter(|i| i.class.typed()).count() + stores + news + runs;
+    // A struct class's constructor is compiled whatever it does: its paths are short and every
+    // `new` of the class that is no `NewStruct` runs one (`new Mat4(buf)`'s copy, `new Vec3(v)`).
+    if std::env::var_os("TSUN_DERE_ALL").is_none() && p.struct_fields.is_empty() {
         if typed == 0 {
             return Err("no typed opcode".to_string());
         }
@@ -807,7 +828,8 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         }
     }
     let live = liveness(p)?;
-    let mut plan = Plan { ins, starts, block_at, entry, block_in: Vec::new(), live, intrinsics: HashMap::new(), invariant: Vec::new() };
+    let own_ret = !p.rest && p.flags & (tsundere_core::func::GENERATOR | tsundere_core::func::ASYNC) == 0;
+    let mut plan = Plan { ins, starts, block_at, entry, block_in: Vec::new(), live, intrinsics: HashMap::new(), invariant: Vec::new(), own_ret, heap: Regs::default() };
     plan.intrinsics = intrinsics(&plan, p);
     plan.invariant = invariant_receivers(&plan, p);
 
@@ -858,10 +880,52 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     for bi in 0..nb {
         let mut st = plan.block_in[bi].clone();
         for n in plan.range(bi) {
-            step(&mut st, &plan.ins[n], p, true).map_err(|e| format!("pc {}: {e}", plan.ins[n].pc))?;
+            let i = &plan.ins[n];
+            step(&mut st, i, p, true).map_err(|e| format!("pc {}: {e}", i.pc))?;
+            heap_regs(&mut plan.heap, i, &st, p);
         }
     }
+    for r in 0..=(p.nparams as usize).min(nregs.saturating_sub(1)) {
+        plan.heap.add(r);
+    }
     Ok(plan)
+}
+
+/// Adds to `heap` the registers the instruction `i` may leave a heap value in, with `after` the
+/// state on its fall-through edge (`Plan::heap`): a register it writes that is the frame's after it
+/// (`Loaded`, `Frame`: anything compiled code or the VM wrote through, with its count); a call's
+/// result (the callee released the rest of its window), `new`'s object, `NewStruct`'s; what a
+/// step writes (everything, for one whose registers are not listed). A literal's values moved
+/// out are undefined; a number compiled code stores is none.
+fn heap_regs(heap: &mut Regs, i: &Ins, after: &State, p: &Proto) {
+    let nregs = after.rep.len();
+    match i.class {
+        Class::Call => heap.add(i.a()),
+        Class::New => {
+            heap.add(i.a());
+            heap.add(i.c());
+        }
+        Class::NewStruct => heap.add(i.c()),
+        Class::NewArr | Class::NewObj => heap.add(i.a()),
+        Class::Step => {
+            let e = effects(i.w);
+            if e.all {
+                *heap = Regs::all(nregs);
+            } else {
+                for &r in &e.writes {
+                    heap.add(r);
+                }
+            }
+        }
+        _ => {
+            let ud = use_def(i.w, p, nregs);
+            for r in 0..nregs {
+                if (ud.def_fall.has(r) || ud.def_jump.has(r)) && after.rep[r].in_frame() {
+                    heap.add(r);
+                }
+            }
+        }
+    }
 }
 
 /// What an operand read accepts.
@@ -1088,6 +1152,12 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             }
             write(st, i.a(), if int { Rep::Int } else { Rep::Float })?;
         }
+        Class::GetNums => {
+            load(st, i.b())?;
+            for r in i.a()..i.a() + (i.c() >> 4) + 1 {
+                write(st, r, Rep::Float)?;
+            }
+        }
         Class::Arith(op, rhs) => {
             let x = load(st, i.b())?;
             let y = if rhs == Rhs::Reg { load(st, i.c())? } else { Rep::Int };
@@ -1124,6 +1194,26 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             if !j.k {
                 load(st, i.b())?;
             }
+        }
+        Class::NewStruct => {
+            // The callee and the arguments are read; on the miss nothing changed. Made, R[C] holds
+            // the instance and the window is spent, as after a call: what a field took moved out
+            // of the frame, and nothing above R[A] is read before it is written again.
+            let a = reg(i.a())?;
+            reg(a + 3 + i.b().saturating_sub(1))?;
+            let c = reg(i.c())?;
+            load(st, a)?;
+            for r in a + 4..a + 4 + i.b() {
+                load(st, r)?;
+            }
+            let miss = st.clone();
+            for r in a + 1..nregs {
+                st.rep[r] = Rep::Frame;
+                st.init[r] = false;
+                st.some[r] = false;
+            }
+            write(st, c, Rep::Loaded)?;
+            return Ok(Some(miss));
         }
         Class::Call | Class::New => {
             // The window: the callee, the links, `this`, the arguments.
@@ -1237,6 +1327,7 @@ fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::SetDense(_) | Class::SetTyped(_) | Class::SetElem | Class::SetNum { .. } => both(&[a, b, c], &[]),
         Class::GetNum { imm, .. } | Class::GetElem { imm } => both(&if imm { vec![b] } else { vec![b, c] }, &[a]),
         Class::GetFieldNum { .. } => both(&[b], &[a]),
+        Class::GetNums => both(&[b], &(a..a + (c >> 4) + 1).collect::<Vec<_>>()),
         Class::Arith(_, rhs) => both(&if rhs == Rhs::Reg { vec![b, c] } else { vec![b] }, &[a]),
         Class::Neg => both(&[b], &[a]),
         Class::NewArr | Class::NewObj => {
@@ -1251,6 +1342,11 @@ fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::Cmp(j) => both(&if j.k { vec![a] } else { vec![a, b] }, &[]),
         Class::Call => both(&window(b), &[a]),
         Class::New => both(&window(b), &[a, c]),
+        Class::NewStruct => {
+            let mut uses = vec![a];
+            uses.extend(a + 4..a + 4 + b);
+            fall_only(&uses, &[c])
+        }
         Class::Ret => both(&[a], &[]),
         Class::Jmp | Class::RetUndef => both(&[], &[]),
         Class::Step => {
@@ -1271,7 +1367,7 @@ fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
 /// The opcode of `w` has a jump edge.
 fn jump_target_of(w: u32) -> bool {
     let op = opcode::op_of(w);
-    op == Op::Jmp || matches!(opcode::form(op).aux, Aux::Jump | Aux::Field)
+    op == Op::Jmp || matches!(opcode::form(op).aux, Aux::Jump | Aux::Field | Aux::Struct)
 }
 
 /// The registers live before each instruction of the function (every instruction, not only the
@@ -1353,7 +1449,7 @@ fn invariant_receivers(plan: &Plan, p: &Proto) -> Vec<usize> {
     for i in &plan.ins {
         match i.class {
             Class::Exit | Class::Ret | Class::RetUndef => continue,
-            Class::Call | Class::New => (i.a()..nregs).for_each(|r| written.add(r)),
+            Class::Call | Class::New | Class::NewStruct => (i.a()..nregs).for_each(|r| written.add(r)),
             Class::Step if effects(i.w).all => return Vec::new(),
             Class::GetTyped(_) | Class::GetNum { .. } | Class::GetElem { .. } => recv.add(i.b()),
             Class::SetTyped(_) | Class::SetNum { .. } | Class::SetElem => recv.add(i.a()),

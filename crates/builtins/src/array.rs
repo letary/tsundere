@@ -627,6 +627,10 @@ pub fn slice(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     let to = if args.get(1).is_undefined() { len } else { relative_index(cx, args.get(1), len)? };
     check_array_length(cx, to.saturating_sub(from))?;
     if plain_receiver(cx, o) {
+        // An array without holes: its elements copied at once.
+        if let Some(a) = cx.slice_holeless(o, from, to) {
+            return Ok(a);
+        }
         let mut out = Vec::new();
         for k in from..to {
             out.push(present(cx, o, k)?);

@@ -8,14 +8,16 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
+use std::sync::Mutex;
 use tsundere_core::Vm;
 use tsundere_core::host::{self, EXCEPTION, HostFn};
 use tsundere_core::native::{Cx, Handle, Throw};
 
-use crate::{Class, Error, ErrorKind, Exception, Program, TypedArrayKind, Value, shared};
+use crate::{Class, Error, ErrorKind, Exception, Key, Name, Program, TypedArrayKind, Value, shared};
 
 /// A native function as the engine keeps it.
 type NativeFn = dyn for<'a> Fn(&Context<'a>, &Value<'a>, &[Value<'a>]) -> Result<Value<'a>, Value<'a>>;
@@ -24,13 +26,79 @@ type NativeFn = dyn for<'a> Fn(&Context<'a>, &Value<'a>, &[Value<'a>]) -> Result
 type RejectionFn = dyn for<'a> Fn(&Context<'a>, &Value<'a>, &Value<'a>, bool);
 
 thread_local! {
-    /// The engine of this thread, while one lives (there is one in the process at most): what a
-    /// `Persistent` dropped later releases its value through.
-    static ENGINE: Cell<*const Inner> = const { Cell::new(core::ptr::null()) };
-    /// Finalizers running (host values and native functions dropped by the engine): the engine
-    /// must not be entered from one.
-    static FINALIZING: Cell<u32> = const { Cell::new(0) };
+    /// What bars entries into the engine on this thread, one word that every entry reads
+    /// (`Inner::check`): finalizers running (host values and native functions dropped by the
+    /// engine, `FINALIZER`, counted): the engine must not be entered from one; a walk's visitor
+    /// running (`WALK`): an entry at the host's level inside the walk's would end its bound on the
+    /// native stack; bytes lent (`LENT`, counted): JS must not run, which could write them. All
+    /// zero when the engine changes threads (`Engine::adopt_thread`).
+    static BARRED: Cell<u64> = const { Cell::new(0) };
 }
+
+/// The parts of `BARRED`: a count each.
+pub(crate) const FINALIZER: u64 = 1;
+pub(crate) const WALK: u64 = 1 << 16;
+pub(crate) const LENT: u64 = 1 << 32;
+
+/// Adds (`bar`) or takes back (`unbar`) one of `BARRED`'s parts.
+pub(crate) fn bar(by: u64) {
+    let _ = BARRED.try_with(|b| b.set(b.get() + by));
+}
+
+pub(crate) fn unbar(by: u64) {
+    let _ = BARRED.try_with(|b| b.set(b.get() - by));
+}
+
+fn barred() -> u64 {
+    BARRED.try_with(Cell::get).unwrap_or(0)
+}
+
+/// The live engine (one in the process at most): what a `Persistent` dropped later releases its
+/// value through, on the thread that runs the engine (the one that holds the runtime,
+/// `tsundere_core::rt::owns_runtime`), which is the only thread that drops the engine.
+static LIVE: AtomicPtr<Inner> = AtomicPtr::new(core::ptr::null_mut());
+/// The live engine's VM: what the C API asks to tell a VM of the Rust API from one of its own.
+static LIVE_VM: AtomicPtr<Vm> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Whether `vm` is the live engine's.
+pub(crate) fn owns(vm: *mut Vm) -> bool {
+    !vm.is_null() && LIVE_VM.load(Ordering::Acquire) == vm
+}
+
+/// The live engine, when it runs `vm`.
+///
+/// # Safety
+///
+/// Called on the thread that runs `vm` (where the engine cannot be dropped meanwhile).
+unsafe fn live(vm: *mut Vm) -> Option<&'static Inner> {
+    let p = LIVE.load(Ordering::Acquire);
+    // SAFETY: the engine is alive while `LIVE` points at it, and on its thread it is not dropped
+    // under the caller; `'static` stands for "during the caller's call".
+    (owns(vm) && !p.is_null()).then(|| unsafe { &*p })
+}
+
+/// Whether the engine that runs `vm` has a listener for rejections.
+///
+/// # Safety
+///
+/// As `live`.
+pub(crate) unsafe fn listens(vm: *mut Vm) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { live(vm) }.is_some_and(|inner| inner.rejection.borrow().is_some())
+}
+
+/// The `Persistent`s dropped on a thread that does not run their engine (and the raw numbers
+/// released there, `Persistent::release_raw`): each one's place, generation and whether it is a
+/// raw number's, released when a call into the engine next returns at the host's level
+/// (`Inner::after`). `QUEUED` says the list may have some, so that an entry does not lock to see
+/// it empty.
+static RELEASED: Mutex<Vec<(u32, u32, bool)>> = Mutex::new(Vec::new());
+
+/// The generations of the places `Persistent`s keep their values in: a number the process gives
+/// each `persist` once (never 0), so that a place's raw number (`Persistent::into_raw`) taken
+/// back after the place was freed, or reused, or of an engine that is gone, names nothing.
+static GENERATION: AtomicU32 = AtomicU32::new(1);
+static QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// The engines' numbers in the process, so that a class or a persistent value of an engine that
 /// is gone is told from the live one's.
@@ -40,9 +108,9 @@ static SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::ne
 /// function's captured state, an external buffer's release): it must not enter the engine, and a
 /// panic cannot unwind through the engine's frames, so it ends the process.
 pub(crate) fn finalize(f: impl FnOnce()) {
-    let _ = FINALIZING.try_with(|c| c.set(c.get() + 1));
+    bar(FINALIZER);
     let r = catch_unwind(AssertUnwindSafe(f));
-    let _ = FINALIZING.try_with(|c| c.set(c.get() - 1));
+    unbar(FINALIZER);
     if r.is_err() {
         eprintln!("tsundere: a host value's drop panicked while the engine freed it");
         std::process::abort();
@@ -69,7 +137,7 @@ pub(crate) fn finalize(f: impl FnOnce()) {
 /// # }
 /// ```
 pub struct Engine {
-    inner: Box<Inner>,
+    pub(crate) inner: Box<Inner>,
 }
 
 /// The engine's state. In a box, so that a native function's pointer to it holds when the
@@ -88,7 +156,7 @@ pub(crate) struct Inner {
     pub(crate) classes: RefCell<Vec<(u32, Handle)>>,
     rejection: RefCell<Option<Rc<RejectionFn>>>,
     /// The values `Persistent`s keep, and the free places among them.
-    kept: RefCell<(Vec<Option<Handle>>, Vec<u32>)>,
+    kept: RefCell<Kept>,
 }
 
 impl Engine {
@@ -105,9 +173,10 @@ impl Engine {
             deferred: RefCell::new(Vec::new()),
             classes: RefCell::new(Vec::new()),
             rejection: RefCell::new(None),
-            kept: RefCell::new((Vec::new(), Vec::new())),
+            kept: RefCell::new(Kept::default()),
         });
-        ENGINE.with(|e| e.set(&*inner));
+        LIVE.store(&*inner as *const Inner as *mut Inner, Ordering::Release);
+        LIVE_VM.store(inner.vm, Ordering::Release);
         Ok(Engine { inner })
     }
 
@@ -126,8 +195,9 @@ impl Engine {
 
     /// Frees the objects that only keep each other alive (cycles), which counting alone never
     /// frees: how many went. The engine also collects by itself when its heap has grown by half
-    /// since the last collection, when the host next enters it. Runs the drops of host values
-    /// that were in such cycles; never JS.
+    /// since the last collection, when the host next enters it ([`set_auto_collect`](Engine::set_auto_collect)
+    /// changes that). Runs the drops of host values that were in such cycles; never JS. The time
+    /// is that of a walk over the whole heap.
     pub fn collect(&self) -> usize {
         self.inner.check(false);
         // SAFETY: the VM lives as long as the engine; a collection is sound wherever the host can
@@ -135,9 +205,53 @@ impl Engine {
         unsafe { (*self.inner.vm).collect().freed }
     }
 
+    /// When the engine collects by itself, at the start of a call of the host's (never in the
+    /// middle of JS): `Some(0)`, the default, when the heap has grown by half since the last
+    /// collection (by 1 MB at least; the first at 4 MB); `Some(bytes)` when it has grown by that
+    /// many bytes; `None` never, for a host that collects at moments of its own (between
+    /// frames, [`collect`](Engine::collect)) and does not want a pass to land in its work. It
+    /// counts from the heap's size now, and again from what each collection leaves.
+    pub fn set_auto_collect(&self, headroom: Option<usize>) {
+        // SAFETY: the VM lives as long as the engine; a number it reads at the next entry.
+        unsafe { (*self.inner.vm).set_auto_collect(headroom) };
+    }
+
+    /// The heap's size in bytes: the pages it has taken (64 KB each), which it keeps for reuse.
+    /// What a host's report of a collection shows before and after it.
+    pub fn heap_size(&self) -> usize {
+        // SAFETY: the VM lives as long as the engine.
+        unsafe { (*self.inner.vm).heap_bytes() }
+    }
+
+    /// The cells allocated and freed since the process started, their difference what lives:
+    /// `None` unless the core counts them (its `stats` feature, `tsundere-core/stats`), as the C
+    /// API's `tsun_cell_counts` gives zeros then. A census for a report, not a measure of bytes.
+    pub fn cell_counts(&self) -> Option<(u64, u64)> {
+        self.inner.check(false);
+        tsundere_core::rt::STATS.then(tsundere_core::rt::cell_counts)
+    }
+
+    /// The engine for the rest of the process, as `&'static Engine`: its contexts are
+    /// `Context<'static>` and its values `Value<'static>`, which a host keeps anywhere (in a
+    /// static, in a native function's state) and a native function may make and drop contexts
+    /// and run programs with (the launcher of a host that swaps projects, "A host that lives as
+    /// long as the process" in the crate's documentation).
+    ///
+    /// What it gives up is the end: the engine is never dropped, so at exit nothing it holds is
+    /// freed, no host value's `Drop` runs (a host that must flush something at exit does it
+    /// itself), no external buffer's release is called, and the engine's hold on the runtime is
+    /// never let go (no second engine in the process; compiling on another thread waits for
+    /// good, while on the engine's thread it does not).
+    pub fn leak(self) -> &'static Engine {
+        Box::leak(Box::new(self))
+    }
+
     /// The native stack JS may use below the host's call into the engine, in bytes (256 KB by
     /// default: about 350 levels of a recursion through `Array.prototype.map`). Deeper JS throws
-    /// JS's RangeError. A host on a thread with a smaller or larger stack sets it.
+    /// JS's RangeError. A host on a thread with a smaller or larger stack sets it. It is measured
+    /// from each of the host's outermost calls, on the thread that makes it: an engine handed to
+    /// another thread ([`adopt_thread`](Engine::adopt_thread)) keeps its budget, which the host
+    /// sets again for a stack of another size.
     pub fn set_stack_budget(&self, bytes: usize) {
         // SAFETY: the VM lives as long as the engine; a number it reads at the next entry.
         unsafe { (*self.inner.vm).set_stack_budget(bytes) };
@@ -152,9 +266,104 @@ impl Engine {
         F: for<'a> Fn(&Context<'a>, &Value<'a>, &Value<'a>, bool) + 'static,
     {
         *self.inner.rejection.borrow_mut() = Some(Rc::new(f));
-        // SAFETY: the VM lives as long as the engine, and the hook's data (the engine's state,
-        // in its box) until `drop` unsets it before the VM goes.
-        unsafe { (*self.inner.vm).set_rejection_hook(Some(rejection), &*self.inner as *const Inner as *mut c_void) };
+        // SAFETY: the VM lives as long as the engine; this is its thread.
+        unsafe { shared::install_rejection(self.inner.vm) };
+    }
+}
+
+impl Engine {
+    /// The engine continues on the calling thread: a host that starts JS on one thread and goes
+    /// on with it on another (a VR host's XR thread) calls this once on the new thread before it
+    /// uses anything of the engine there. What was the old thread's goes with it: the runtime
+    /// state the engine holds (compiling or loading a file on the old thread now waits for the
+    /// engine, as on any other thread), the release of [`Persistent`]s (one dropped on the old
+    /// thread later is released through the engine's queue, on the new thread). Nothing else of
+    /// the engine is a thread's: its contexts, values, classes and native functions continue as
+    /// they were; the stack budget is measured from each outermost call, wherever it is made.
+    ///
+    /// The engine and what holds it are `!Send`: [`Handover`] carries them across, under the
+    /// same promise.
+    ///
+    /// # Safety
+    ///
+    /// The thread that used the engine until now no longer does: it is not inside a call into
+    /// it (no native function of it is running there, no bytes are lent), and everything it did
+    /// with the engine happens before this call (the host's hand-over synchronizes the two
+    /// threads: a channel, a join, a lock). From now on that thread uses nothing of the engine
+    /// (a value, a context, the engine) but dropping a [`Persistent`] it still holds; that it may
+    /// do from the moment of the hand-over when the hand-over went through [`Handover::new`]
+    /// (which ends that thread's hold on the engine at once), and from this call on otherwise.
+    ///
+    /// ```
+    /// use std::sync::mpsc;
+    /// use tsundere_vm::{Engine, Handover};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// ctx.eval("globalThis.n = 1;", "start.js")?;
+    /// let kept = ctx.persist(&ctx.global());
+    /// drop(ctx);
+    /// let (send, receive) = mpsc::channel();
+    /// // SAFETY: this thread does nothing more with the engine; the other adopts it first.
+    /// send.send(unsafe { Handover::new((engine, kept)) })?;
+    /// std::thread::spawn(move || {
+    ///     let (engine, kept) = receive.recv().unwrap().into_inner();
+    ///     // SAFETY: the thread that made the engine handed it over and stopped using it.
+    ///     unsafe { engine.adopt_thread() };
+    ///     let ctx = engine.context();
+    ///     let global = kept.get(&ctx);
+    ///     assert_eq!(global.get(&ctx, "n").unwrap().as_number(), Some(1.0));
+    /// })
+    /// .join()
+    /// .unwrap();
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub unsafe fn adopt_thread(&self) {
+        self.inner.check(false);
+        // SAFETY: the VM lives as long as the engine; the caller's promise is the VM's.
+        unsafe { (*self.inner.vm).adopt_thread() };
+    }
+}
+
+/// Something of the engine's on its way to another thread: the engine, a context, a value, a
+/// [`Persistent`], a closure or a structure that holds them, all `!Send`, carried across with
+/// the promise [`Engine::adopt_thread`] asks for. The thread that receives it calls
+/// `adopt_thread` before it uses anything of the engine, dropping included.
+pub struct Handover<T>(T);
+
+// SAFETY: what makes the contents `!Send` is the engine's thread, which `new`'s promise moves with
+// them (`Engine::adopt_thread`).
+unsafe impl<T> Send for Handover<T> {}
+
+impl<T> Handover<T> {
+    /// `value`, to send to the thread that continues with its engine.
+    ///
+    /// When the calling thread runs the engine, it gives the engine up here: from now on a
+    /// [`Persistent`] it drops is queued for the engine's next thread, and compiling a file on it
+    /// waits for the engine, as on any other thread.
+    ///
+    /// # Safety
+    ///
+    /// From now on the calling thread uses nothing of the engine `value` belongs to (but for
+    /// dropping a [`Persistent`]), and the thread that receives it calls
+    /// [`Engine::adopt_thread`] before it uses or drops anything of the engine. The sending and
+    /// the receiving are synchronized (a channel, a join, a lock).
+    pub unsafe fn new(value: T) -> Handover<T> {
+        // SAFETY: the caller's promise.
+        unsafe { tsundere_core::rt::hand_off() };
+        Handover(value)
+    }
+
+    /// What was sent.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> core::fmt::Debug for Handover<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Handover")
     }
 }
 
@@ -168,8 +377,10 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let inner = &*self.inner;
         // From here a `Persistent` dropped (by a host value the VM frees below) has nothing to
-        // release: its value goes with the list.
-        let _ = ENGINE.try_with(|e| e.set(core::ptr::null()));
+        // release: its value goes with the list, and so do those queued from other threads.
+        LIVE.store(core::ptr::null_mut(), Ordering::Release);
+        LIVE_VM.store(core::ptr::null_mut(), Ordering::Release);
+        RELEASED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // What the engine holds of the heap goes while the VM lives.
         let kept = core::mem::take(&mut *inner.kept.borrow_mut());
         drop(kept);
@@ -186,17 +397,16 @@ impl Drop for Engine {
 }
 
 impl Inner {
-    fn vm(&self) -> *mut Vm {
+    pub(crate) fn vm(&self) -> *mut Vm {
         self.vm
     }
 
-    /// What every entry checks: not from a finalizer, and no JS while bytes are lent.
+    /// What every entry checks: not from a finalizer nor a walk's visitor, and no JS while
+    /// bytes are lent.
     pub(crate) fn check(&self, js: bool) {
-        if FINALIZING.try_with(|c| c.get()).unwrap_or(0) != 0 {
-            panic!("the engine was entered from a finalizer (a host value's drop while the engine freed it)");
-        }
-        if js && crate::value::viewing() {
-            panic!("JS cannot run while the bytes of a buffer are lent out (`Value::with_bytes`)");
+        let b = barred();
+        if b != 0 {
+            refuse(b, js);
         }
     }
 
@@ -216,14 +426,73 @@ impl Inner {
         if unsafe { (*self.vm()).is_running() } {
             return;
         }
+        if !self.deferred.borrow().is_empty() {
+            self.free_deferred();
+        }
+        // A load first: a swap on every return to the host would cost each call a locked
+        // instruction.
+        if QUEUED.load(Ordering::Relaxed) {
+            self.release_queued();
+        }
+        if let Some(p) = self.panic.take() {
+            resume_unwind(p);
+        }
+    }
+
+    /// Frees the contexts dropped while JS ran.
+    #[cold]
+    fn free_deferred(&self) {
         let deferred = core::mem::take(&mut *self.deferred.borrow_mut());
         for id in deferred {
             // SAFETY: as `enter`; no JS runs, so no context is in use by JS.
             unsafe { (*self.vm()).free_context(id) };
         }
-        if let Some(p) = self.panic.take() {
-            resume_unwind(p);
+    }
+
+    /// Releases the values of the `Persistent`s dropped on other threads (`RELEASED`); the
+    /// places of an engine that is gone are forgotten.
+    #[cold]
+    fn release_queued(&self) {
+        if !QUEUED.swap(false, Ordering::Acquire) {
+            return;
         }
+        let queued = core::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
+        for (slot, generation, raw) in queued {
+            self.release(slot, generation, raw);
+        }
+    }
+
+    /// Keeps `h` in a place for a `Persistent`: the place and its generation.
+    fn keep(&self, h: Handle) -> (u32, u32) {
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed).max(1);
+        let mut kept = self.kept.borrow_mut();
+        let place = Place { value: Some(h), generation, raw: false };
+        let slot = match kept.free.pop() {
+            Some(i) => {
+                kept.places[i as usize] = place;
+                i
+            }
+            None => {
+                kept.places.push(place);
+                (kept.places.len() - 1) as u32
+            }
+        };
+        (slot, generation)
+    }
+
+    /// Releases the value kept in place `slot`, when the place is that generation's and held as
+    /// a raw number or not as `raw` says (else it names nothing: a stale or forged number).
+    fn release(&self, slot: u32, generation: u32, raw: bool) {
+        // Out of the list first: the release can drop another `Persistent` (a host value's).
+        let value = {
+            let mut kept = self.kept.borrow_mut();
+            let Some(place) = kept.places.get_mut(slot as usize).filter(|p| p.generation == generation && p.raw == raw && p.value.is_some()) else { return };
+            let v = place.value.take();
+            place.generation = 0;
+            kept.free.push(slot);
+            v
+        };
+        drop(value);
     }
 
     /// Keeps the first panic of a native function for the outermost entry.
@@ -235,13 +504,28 @@ impl Inner {
     fn free_context(&self, id: u32) {
         // SAFETY: as `enter`. Not while JS runs (its context could be this one), nor from a
         // finalizer (the engine is freeing something): the outermost entry frees it then.
-        let finalizing = FINALIZING.try_with(|c| c.get()).unwrap_or(0) != 0;
+        let finalizing = barred() & (WALK - 1) != 0;
         if finalizing || unsafe { (*self.vm()).is_running() } {
             self.deferred.borrow_mut().push(id);
         } else {
             // SAFETY: as above.
             unsafe { (*self.vm()).free_context(id) };
         }
+    }
+}
+
+/// Panics for the entry `BARRED` refuses (`Inner::check`).
+#[cold]
+#[inline(never)]
+fn refuse(barred: u64, js: bool) {
+    if barred & (WALK - 1) != 0 {
+        panic!("the engine was entered from a finalizer (a host value's drop while the engine freed it)");
+    }
+    if barred & (LENT - WALK) != 0 {
+        panic!("the engine was entered from the visitor of a walk (`Value::walk`)");
+    }
+    if js {
+        panic!("JS cannot run while the bytes of a buffer are lent out (`Value::with_bytes`)");
     }
 }
 
@@ -281,7 +565,7 @@ fn caught(cx: &mut Cx, v: &Handle) -> (String, String, Option<String>) {
 /// JS, can call back into the context that runs it.
 pub struct Context<'e> {
     pub(crate) inner: &'e Inner,
-    id: u32,
+    pub(crate) id: u32,
     /// The host's handle, which frees the context when dropped; a native function's view of its
     /// context does not.
     owned: bool,
@@ -315,7 +599,7 @@ impl<'e> Context<'e> {
     }
 
     /// A native function's view of the context it was made in.
-    fn view(inner: &'e Inner, id: u32) -> Context<'e> {
+    pub(crate) fn view(inner: &'e Inner, id: u32) -> Context<'e> {
         Context { inner, id, owned: false }
     }
 
@@ -337,7 +621,7 @@ impl<'e> Context<'e> {
     }
 
     /// An exception the VM handed over (owned), with its texts.
-    fn exception(&self, v: Handle) -> Exception<'e> {
+    pub(crate) fn exception(&self, v: Handle) -> Exception<'e> {
         let (text, message, stack) = self.enter(false, |cx| caught(cx, &v));
         Exception::new(Value::new(v), text, message, stack)
     }
@@ -359,6 +643,28 @@ impl<'e> Context<'e> {
     /// runs a program: what [`compile`](crate::compile) and `run` do, with no bytecode file
     /// between (nothing is verified: the compiler's output is trusted). `name` names the
     /// script in its errors' positions; one that ends in `.ts` is TypeScript.
+    ///
+    /// A script that does not compile is [`Error::Compile`], the compiler's
+    /// `<file>:<line>:<column>: <what>`, not an exception: no JS ran, and nothing was thrown.
+    /// The C API's `tsun_eval` throws a SyntaxError of that text instead; [`Error::into_value`]
+    /// makes the same value, for a host that reports both alike (an error's `stack`, as a
+    /// thrown one has) or a native function that throws it on:
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, Value};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let run = ctx.function("run", 1, |ctx, _, args| {
+    ///     let source = args.first().and_then(|s| s.with_str(str::to_owned)).unwrap_or_default();
+    ///     ctx.eval(&source, "inner.js").map_err(|e| e.into_value(ctx))
+    /// });
+    /// ctx.global().set(&ctx, "run", run)?;
+    /// ctx.eval("try { run('let = ;'); } catch (e) { globalThis.seen = e.name; }", "outer.js")?;
+    /// assert_eq!(ctx.global().get(&ctx, "seen")?.to_string(&ctx)?, "SyntaxError");
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "compiler")]
     #[cfg_attr(docsrs, doc(cfg(feature = "compiler")))]
     pub fn eval(&self, source: &str, name: &str) -> Result<Value<'e>, Error<'e>> {
@@ -421,6 +727,84 @@ impl<'e> Context<'e> {
     /// A new empty array.
     pub fn array(&self) -> Value<'e> {
         Value::new(self.enter(false, |cx| cx.array(Vec::new())))
+    }
+
+    /// A new array of these values, made at once as an array literal is (no JS runs): numbers
+    /// (`ctx.array_of([1.0, 2.5])`, `ctx.array_of(slice.iter().copied())`), values
+    /// (`ctx.array_of(&values)`), anything that converts into a value.
+    pub fn array_of<I>(&self, items: I) -> Value<'e>
+    where
+        I: IntoIterator,
+        I::Item: Into<Value<'e>>,
+    {
+        let items: Vec<Handle> = items.into_iter().map(|v| v.into().into_handle()).collect();
+        Value::new(self.enter(false, |cx| cx.array(items)))
+    }
+
+    /// A new plain object with these properties, defined as an object literal defines them
+    /// (enumerable, writable, configurable; no setter of `Object.prototype` runs), made at once:
+    /// an event or a result for JS. A later key that is the same as an earlier one replaces its
+    /// value. Fails only for a key too long to be a string (a RangeError).
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, Value};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let x = ctx.name("x");
+    /// let event = ctx.object_of([(x, Value::from(10)), (ctx.name("pressed"), true.into())])?;
+    /// assert_eq!(event.get(&ctx, x)?.as_number(), Some(10.0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn object_of<K, V, I>(&self, properties: I) -> Result<Value<'e>, Exception<'e>>
+    where
+        K: Key,
+        V: Into<Value<'e>>,
+        I: IntoIterator<Item = (K, V)>,
+    {
+        let properties: Vec<(K, Value<'e>)> = properties.into_iter().map(|(k, v)| (k, v.into())).collect();
+        // Every key a name (the usual event or result): one cell with the literal's shape.
+        const FEW: usize = 16;
+        if properties.len() <= FEW {
+            let mut names = [tsundere_core::native::Name::LENGTH; FEW];
+            let all = properties.iter().zip(names.iter_mut()).all(|((k, _), slot)| match k.key() {
+                crate::value::KeyRef::Atom(n) => {
+                    *slot = n;
+                    true
+                }
+                _ => false,
+            });
+            let values = || properties.iter().map(|(_, v)| v.handle().clone());
+            if all && let Some(o) = self.enter(false, |_| host::object_of(&names[..properties.len()], values())) {
+                return Ok(Value::new(o));
+            }
+        }
+        self.attempt(false, |cx| {
+            let o = cx.object();
+            for (k, v) in &properties {
+                let key = k.key().handle(cx)?;
+                cx.create_data_property(&o, &key, v.handle())?;
+            }
+            Ok(o)
+        })
+        .map(Value::new)
+    }
+
+    /// `JSON.parse(text)`: the value of JSON text, or the SyntaxError JS throws for text that is
+    /// none. The engine's own `JSON.parse`, whatever a program did to the global `JSON`.
+    pub fn parse_json(&self, text: &str) -> Result<Value<'e>, Exception<'e>> {
+        self.attempt(false, |cx| {
+            let text = cx.string(text)?;
+            shared::json_parse(cx, &text)
+        })
+        .map(Value::new)
+    }
+
+    /// The property name `text`, interned once ([`Name`]): a key that finds its property with
+    /// no text looked up.
+    pub fn name(&self, text: &str) -> Name {
+        Name(self.enter(false, |cx| cx.name(text)))
     }
 
     /// A string of this text. A RangeError past the engine's longest string.
@@ -520,20 +904,8 @@ impl<'e> Context<'e> {
 
     /// Keeps `value` for the host beyond this scope: a [`Persistent`].
     pub fn persist(&self, value: &Value<'e>) -> Persistent {
-        let mut kept = self.inner.kept.borrow_mut();
-        let (slots, free) = &mut *kept;
-        let h = value.handle().clone();
-        let slot = match free.pop() {
-            Some(i) => {
-                slots[i as usize] = Some(h);
-                i
-            }
-            None => {
-                slots.push(Some(h));
-                (slots.len() - 1) as u32
-            }
-        };
-        Persistent { engine: self.inner.serial, slot, _not_send: PhantomData }
+        let (slot, generation) = self.inner.keep(value.handle().clone());
+        Persistent { engine: self.inner.serial, slot, generation, _not_send: PhantomData }
     }
 }
 
@@ -581,10 +953,15 @@ unsafe extern "C" fn run_release(opaque: *mut c_void) {
     finalize(|| (unsafe { Box::from_raw(opaque as *mut Box<dyn FnOnce()>) })());
 }
 
-/// The VM's listener for rejections (`Vm::set_rejection_hook`), with the engine's state as data.
-unsafe extern "C" fn rejection(data: *mut c_void, promise: u64, reason: u64, handled: bool) {
-    // SAFETY: set by `on_rejection` with the engine's state, unset before it goes.
-    let inner = unsafe { &*(data as *const Inner) };
+/// The engine's part of the VM's listener for rejections (`shared::install_rejection`): its
+/// listener, when the engine runs `vm` and has one.
+///
+/// # Safety
+///
+/// The VM calls its hook, on its thread; `promise` and `reason` are borrowed for the call.
+pub(crate) unsafe fn rejection(vm: *mut Vm, promise: u64, reason: u64, handled: bool) {
+    // SAFETY: the caller's promise.
+    let Some(inner) = (unsafe { live(vm) }) else { return };
     let Some(f) = inner.rejection.borrow().clone() else { return };
     // SAFETY: the VM calls this hook while it lives.
     let ctx = Context::view(inner, unsafe { (*inner.vm()).current_context() });
@@ -601,7 +978,10 @@ unsafe extern "C" fn rejection(data: *mut c_void, promise: u64, reason: u64, han
 ///
 /// The engine's collector does not see through it: a value it keeps, and all that value
 /// reaches, is alive; a cycle through it is never freed. It stays on the engine's thread
-/// (`!Send`). Dropped after its engine, it does nothing.
+/// (`!Send`). Dropped after its engine, it does nothing. Dropped on a thread that no longer runs
+/// its engine (one that handed the engine to another, [`Engine::adopt_thread`]), its value is
+/// queued, and released when a call into the engine next returns at the host's level, on the
+/// engine's thread.
 ///
 /// ```
 /// # use std::{cell::RefCell, rc::Rc};
@@ -628,45 +1008,135 @@ unsafe extern "C" fn rejection(data: *mut c_void, promise: u64, reason: u64, han
 pub struct Persistent {
     engine: u64,
     slot: u32,
+    generation: u32,
     _not_send: PhantomData<*const ()>,
+}
+
+/// The values `Persistent`s keep, in places, and the free places among them.
+#[derive(Default)]
+pub(crate) struct Kept {
+    places: Vec<Place>,
+    free: Vec<u32>,
+}
+
+/// A place: the value, its generation (`GENERATION`; 0 while the place is free), and whether a
+/// raw number holds it (`Persistent::into_raw`) rather than a `Persistent`.
+struct Place {
+    value: Option<Handle>,
+    generation: u32,
+    raw: bool,
 }
 
 impl Persistent {
     /// The value, for this engine (panics for a context of another engine).
     pub fn get<'e>(&self, ctx: &Context<'e>) -> Value<'e> {
+        Value::new(self.with_handle(ctx, Handle::clone))
+    }
+
+    /// Lends the value to `f`, borrowed: no count is taken or given back, where
+    /// [`get`](Persistent::get) gives `f` a value of its own. For a callback called every frame:
+    /// `timer.with(&ctx, |f| f.call(&ctx, &Value::undefined(), &[dt.into()]))`. Panics for a
+    /// context of another engine.
+    pub fn with<'e, R>(&self, ctx: &Context<'e>, f: impl FnOnce(&Value<'e>) -> R) -> R {
+        let bits = self.with_handle(ctx, tsundere_core::host::bits);
+        // SAFETY: the place keeps its count on the value until this `Persistent` is dropped or
+        // the engine is, and neither can happen while `self` and `ctx` are borrowed (a raw
+        // number's release takes only a place a raw number holds). The word is copied out, so
+        // the list may grow meanwhile (`f` may persist more).
+        f(unsafe { Value::borrow_bits(&bits) })
+    }
+
+    /// `f` of the handle in this persistent value's place.
+    fn with_handle<R>(&self, ctx: &Context<'_>, f: impl FnOnce(&Handle) -> R) -> R {
         assert!(self.engine == ctx.inner.serial, "a persistent value used with another engine than its own");
         let kept = ctx.inner.kept.borrow();
-        Value::new(kept.0[self.slot as usize].clone().expect("a persistent value's place"))
+        let place = &kept.places[self.slot as usize];
+        debug_assert!(place.generation == self.generation && !place.raw);
+        f(place.value.as_ref().expect("a persistent value's place"))
+    }
+
+    /// The persistent value as a number, for a host that keeps it where only a number goes (a
+    /// Kotlin `long`, a C `int64_t`) or sends it to another thread and back. The value stays
+    /// kept until [`from_raw`](Persistent::from_raw) takes the number back (or
+    /// [`release_raw`](Persistent::release_raw) releases it, or the engine is dropped). The number
+    /// is never 0. Panics for a context of another engine.
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, Persistent, Value};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let callback = ctx.function("onTap", 0, |_, _, _| Ok(Value::from(1)));
+    /// let id: u64 = ctx.persist(&callback).into_raw(&ctx);
+    /// // ... the number goes to the platform and comes back, on the engine's thread:
+    /// let callback = Persistent::from_raw(&ctx, id).expect("a number into_raw gave");
+    /// assert_eq!(callback.with(&ctx, |f| f.call(&ctx, &Value::undefined(), &[]))?.as_number(), Some(1.0));
+    /// // Taken back once: the same number again names nothing.
+    /// assert!(Persistent::from_raw(&ctx, id).is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn into_raw(self, ctx: &Context<'_>) -> u64 {
+        assert!(self.engine == ctx.inner.serial, "a persistent value used with another engine than its own");
+        let this = core::mem::ManuallyDrop::new(self);
+        ctx.inner.kept.borrow_mut().places[this.slot as usize].raw = true;
+        (this.generation as u64) << 32 | this.slot as u64
+    }
+
+    /// The persistent value a number of [`into_raw`](Persistent::into_raw) is, taken back:
+    /// `None` for a number that names none (taken back or released already, of an engine that is
+    /// gone, never given): an error to report, never a value of something else.
+    pub fn from_raw(ctx: &Context<'_>, raw: u64) -> Option<Persistent> {
+        let (slot, generation) = (raw as u32, (raw >> 32) as u32);
+        let mut kept = ctx.inner.kept.borrow_mut();
+        let place = kept.places.get_mut(slot as usize).filter(|p| generation != 0 && p.generation == generation && p.raw)?;
+        place.raw = false;
+        Some(Persistent { engine: ctx.inner.serial, slot, generation, _not_send: PhantomData })
+    }
+
+    /// Releases the value a number of [`into_raw`](Persistent::into_raw) keeps, from any thread:
+    /// at once on the engine's, else when a call into the engine next returns (as a `Persistent`
+    /// dropped on another thread). A number that names nothing does nothing.
+    pub fn release_raw(raw: u64) {
+        let (slot, generation) = (raw as u32, (raw >> 32) as u32);
+        let engine = LIVE.load(Ordering::Acquire);
+        if engine.is_null() || generation == 0 {
+            return;
+        }
+        if tsundere_core::rt::owns_runtime() {
+            // SAFETY: as in `drop`.
+            unsafe { &*engine }.release(slot, generation, true);
+        } else {
+            RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push((slot, generation, true));
+            QUEUED.store(true, Ordering::Release);
+        }
     }
 }
 
 impl core::fmt::Debug for Persistent {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Persistent").field("slot", &self.slot).finish()
+        f.debug_struct("Persistent").field("slot", &self.slot).field("generation", &self.generation).finish()
     }
 }
 
 impl Drop for Persistent {
     fn drop(&mut self) {
-        let Ok(engine) = ENGINE.try_with(|e| e.get()) else { return };
+        let engine = LIVE.load(Ordering::Acquire);
         if engine.is_null() {
             return;
         }
-        // SAFETY: the engine of this thread, alive while `ENGINE` points at it.
-        let inner = unsafe { &*engine };
-        if inner.serial != self.engine {
-            return;
-        }
-        // Out of the list first: the release can drop another `Persistent` (a host value's).
-        let value = {
-            let mut kept = inner.kept.borrow_mut();
-            let (slots, free) = &mut *kept;
-            let v = slots.get_mut(self.slot as usize).and_then(Option::take);
-            if v.is_some() {
-                free.push(self.slot);
+        if tsundere_core::rt::owns_runtime() {
+            // SAFETY: the live engine, and this is its thread, the only one that drops it (which
+            // unsets `LIVE` first).
+            let inner = unsafe { &*engine };
+            if inner.serial == self.engine {
+                inner.release(self.slot, self.generation, false);
             }
-            v
-        };
-        drop(value);
+        } else {
+            // Not the engine's thread: its state is not this thread's to touch. The generation
+            // tells this engine's place from an earlier engine's.
+            RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push((self.slot, self.generation, false));
+            QUEUED.store(true, Ordering::Release);
+        }
     }
 }

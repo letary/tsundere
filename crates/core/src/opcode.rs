@@ -159,6 +159,10 @@ pub enum Aux {
     /// A struct's field read and converted (`GetFieldNF`, `GetFieldNW`): its name's atom, the cache
     /// (shape: 2); no miss: the slow path reads the property itself.
     FieldNum,
+    /// `NewStruct`: the constructor's function, the arguments its fields take (four bits a field,
+    /// 0xF none), the fields an array is made dense for (two bits a field: 0 none, 1 `F64`, 2
+    /// `I32`), then the offset of the miss (signed, from the next instruction).
+    Struct,
 }
 
 impl Aux {
@@ -169,7 +173,7 @@ impl Aux {
             Aux::Jump | Aux::Atom | Aux::Key | Aux::Mode | Aux::ClassInfo => 1,
             Aux::Shape => 2,
             Aux::FieldNum => 3,
-            Aux::PrivCache | Aux::PrivCheck | Aux::Field => 4,
+            Aux::PrivCache | Aux::PrivCheck | Aux::Field | Aux::Struct => 4,
             Aux::PropCache => 6,
         }
     }
@@ -262,6 +266,7 @@ pub fn quiet(op: Op) -> bool {
             | SetTypedF
             | SetTypedW
             | GetFieldV
+            | NewStruct
     )
 }
 

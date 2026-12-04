@@ -75,8 +75,8 @@ pub(super) fn jump_target(op: Op, code: &[u32], pc: usize) -> Option<i64> {
     if form.aux == Aux::Jump {
         return Some(pc as i64 + 2 + code[pc + 1] as i32 as i64);
     }
-    // A struct field's miss: the last word, from the next instruction.
-    if form.aux == Aux::Field {
+    // A struct field's miss, `NewStruct`'s: the last word, from the next instruction.
+    if form.aux == Aux::Field || form.aux == Aux::Struct {
         let len = opcode::len(op);
         return Some((pc + len) as i64 + code[pc + len - 1] as i32 as i64);
     }
@@ -327,5 +327,45 @@ fn aux(m: &ModuleInfo, p: &Proto, op: Op, w: &[u32]) -> Result<(), String> {
             atom(w[1], "the field's name")?;
             zero(&w[2..4], "the cache")
         }
+        Aux::Struct => new_struct(m, w),
     }
+}
+
+/// `NewStruct`'s words (`calls::new_struct`): its constructor is a base class's of a struct of at
+/// most `NEW_STRUCT_FIELDS` fields; each field takes an argument of the window (B of them) or none,
+/// no argument two fields (a reference's count moves into its field); only a reference field makes
+/// an array dense, of one of the two kinds. The miss is a jump (`jump_target`).
+fn new_struct(m: &ModuleInfo, w: &[u32]) -> Result<(), String> {
+    use crate::interp::{NEW_STRUCT_FIELDS, NEW_STRUCT_NONE};
+    let f = w[1] as usize;
+    let Some(q) = m.protos.get(f) else { return Err(format!("the constructor is function {f}, past the module's {}", m.protos.len())) };
+    let fields = &q.struct_fields;
+    if q.flags & (CLASS | CTOR) != CLASS | CTOR || q.flags & (DERIVED | FORWARD) != 0 || fields.is_empty() || fields.len() > NEW_STRUCT_FIELDS {
+        return Err(format!("fn#{f} is no base class of a struct of 1 to {NEW_STRUCT_FIELDS} fields"));
+    }
+    let nargs = opcode::b(w[0]) as u32;
+    let (map, dense) = (w[2], w[3]);
+    let mut taken = 0u32;
+    for j in 0..NEW_STRUCT_FIELDS {
+        let (arg, d) = ((map >> (4 * j)) & 0xF, (dense >> (2 * j)) & 3);
+        if j >= fields.len() {
+            if arg != NEW_STRUCT_NONE || d != 0 {
+                return Err(format!("field {j} of a struct of {}", fields.len()));
+            }
+            continue;
+        }
+        if arg != NEW_STRUCT_NONE {
+            if arg >= nargs || taken & (1 << arg) != 0 {
+                return Err(format!("field {j} takes argument {arg} of {nargs}, or one another field takes"));
+            }
+            taken |= 1 << arg;
+        }
+        if d != 0 && (d > 2 || arg == NEW_STRUCT_NONE || fields[j].1 != crate::vm::Ty::Dyn) {
+            return Err(format!("field {j} makes no dense array of kind {d}"));
+        }
+    }
+    if dense >> (2 * NEW_STRUCT_FIELDS) != 0 {
+        return Err(format!("the dense word {dense:#x} has bits that mean nothing"));
+    }
+    Ok(())
 }

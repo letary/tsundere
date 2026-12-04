@@ -1,6 +1,6 @@
 //! A JS value as the host holds it: [`Value`].
 
-use core::cell::Cell;
+use core::cell::RefCell;
 use core::marker::PhantomData;
 use tsundere_core::host;
 use tsundere_core::native::{Handle, Throw};
@@ -273,9 +273,137 @@ impl<'e> Value<'e> {
     // --- conversions (may run JS)
 
     /// ToString, as Rust text (a lone surrogate becomes U+FFFD). An object converts through
-    /// its `toString`, which runs JS and may throw; a symbol throws a TypeError.
+    /// its `toString`, which runs JS and may throw; a symbol throws a TypeError. A string is
+    /// copied with no context entered; [`with_str`](Value::with_str) lends its text without
+    /// the copy.
     pub fn to_string(&self, ctx: &Context<'e>) -> Result<String, Exception<'e>> {
+        if let Some(s) = self.with_str(str::to_owned) {
+            return Ok(s);
+        }
         ctx.attempt(self.is_object(), |cx| cx.to_rust_string(&self.h))
+    }
+
+    /// `JSON.stringify(self)` as Rust text: `None` for a value JSON has no text for (undefined,
+    /// a function, a symbol). The engine's own `JSON.stringify`, whatever a program did to the
+    /// global `JSON`; an object's `toJSON` and getters run (JS), and a cycle throws a TypeError
+    /// as in JS.
+    ///
+    /// ```
+    /// # use tsundere_vm::Engine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let v = ctx.parse_json(r#"{"id": 7, "tags": ["a", "b"]}"#)?;
+    /// assert_eq!(v.get(&ctx, "id")?.as_number(), Some(7.0));
+    /// assert_eq!(v.to_json(&ctx)?.as_deref(), Some(r#"{"id":7,"tags":["a","b"]}"#));
+    /// assert!(ctx.parse_json("{nope").is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn to_json(&self, ctx: &Context<'e>) -> Result<Option<String>, Exception<'e>> {
+        let text = ctx.attempt(true, |cx| crate::shared::json_stringify(cx, &self.h)).map(Value::new)?;
+        Ok(text.with_str(str::to_owned))
+    }
+
+    /// Lends the text of a string to `f` (a lone surrogate as U+FFFD); `None` when the value is
+    /// no string (no conversion: [`to_string`](Value::to_string) converts). No JS runs, and
+    /// nothing is allocated: text that is ASCII (most text a program makes) is lent where the
+    /// string keeps it, any other is converted into a buffer this thread keeps for the next call
+    /// (a call inside `f` converts into one of its own).
+    ///
+    /// ```
+    /// # use tsundere_vm::Engine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let s = ctx.string("node-12")?;
+    /// assert_eq!(s.with_str(|t| t.starts_with("node-")), Some(true));
+    /// let mut line = String::from("label: ");
+    /// s.with_str(|t| line.push_str(t));
+    /// assert_eq!((line.as_str(), s.string_len()), ("label: node-12", Some(7)));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> Option<R> {
+        let units = self.h.as_units()?;
+        if let Some(ascii) = ascii(units) {
+            return Some(f(ascii));
+        }
+        let mut f = Some(f);
+        let lent = TEXT.try_with(|t| {
+            let mut t = t.try_borrow_mut().ok()?;
+            utf8_into(units, &mut t);
+            f.take().map(|f| f(&t))
+        });
+        if let Ok(Some(r)) = lent {
+            return Some(r);
+        }
+        // The buffer is lent already (a call inside `f`), or gone (the thread is ending).
+        let mut own = String::new();
+        utf8_into(units, &mut own);
+        f.map(|f| f(&own))
+    }
+
+    /// Walks the whole value in one call into the engine, as a host reads a value into its own
+    /// form (a tree of its data, JSON-like): `visit` gets each value it meets, in order. A value
+    /// that is no container is one [`Visit`]; an array is [`Visit::Array`], its elements, then
+    /// [`Visit::End`]; any other object (but a function, a typed array, an ArrayBuffer) is
+    /// [`Visit::Object`], each own enumerable string-keyed member as a [`Visit::Key`] and its
+    /// value, then `End`. Text and bytes are lent for the call of `visit`, which must not enter
+    /// the engine (through a context it captured: that panics).
+    ///
+    /// A getter (of a member, or a proxy's) runs JS, and what it throws ends the walk
+    /// ([`WalkError::Thrown`]), as does an `Err` of `visit` ([`WalkError::Stopped`]): the visitor
+    /// decides what it refuses (a symbol, a function, a depth). A value that contains itself is
+    /// walked until the native stack's budget throws a RangeError: a visitor that may meet one
+    /// bounds the depth itself.
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, Visit};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let v = ctx.parse_json(r#"{"id": 7, "tags": ["a", "b"]}"#)?;
+    /// let mut seen = Vec::new();
+    /// v.walk(&ctx, |visit| -> Result<(), ()> {
+    ///     seen.push(match visit {
+    ///         Visit::Object => "{".to_string(),
+    ///         Visit::Array(n) => format!("[{n}"),
+    ///         Visit::End => "}".to_string(),
+    ///         Visit::Key(k) => format!("{k}:"),
+    ///         Visit::Number(x) => x.to_string(),
+    ///         Visit::String(s) => s.to_string(),
+    ///         _ => "?".to_string(),
+    ///     });
+    ///     Ok(())
+    /// })
+    /// .map_err(|_| "walk")?;
+    /// assert_eq!(seen.concat(), "{id:7tags:[2ab}}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn walk<E>(&self, ctx: &Context<'e>, mut visit: impl FnMut(Visit<'_>) -> Result<(), E>) -> Result<(), WalkError<'e, E>> {
+        let mut stopped = None;
+        let mut text = String::new();
+        let r = ctx.attempt(true, |cx| match walk_in(cx, &self.h, &mut visit, &mut text) {
+            Ok(()) => Ok(()),
+            Err(Stop::Thrown(t)) => Err(t),
+            Err(Stop::Visitor(e)) => {
+                stopped = Some(e);
+                Ok(())
+            }
+        });
+        match (r, stopped) {
+            (Err(e), _) => Err(WalkError::Thrown(e)),
+            (Ok(()), Some(e)) => Err(WalkError::Stopped(e)),
+            (Ok(()), None) => Ok(()),
+        }
+    }
+
+    /// The length of a string as JS counts it (`s.length`: UTF-16 code units), `None` for any
+    /// other value. No JS runs.
+    pub fn string_len(&self) -> Option<usize> {
+        self.h.as_units().map(|u| u.len())
     }
 
     /// ToNumber. A number is itself with no context entered; an object converts through its
@@ -290,10 +418,25 @@ impl<'e> Value<'e> {
     // --- properties
 
     /// `self[key]`: a property, an array's element, a string's unit. A getter runs; undefined
-    /// and null have no properties (a TypeError, as in JS).
+    /// and null have no properties (a TypeError, as in JS). An array's element that is there
+    /// (below the length, no hole) is read with no context entered.
+    #[inline]
     pub fn get(&self, ctx: &Context<'e>, key: impl Key) -> Result<Value<'e>, Exception<'e>> {
-        ctx.attempt(true, |cx| match key.key() {
+        let key = key.key();
+        if let KeyRef::Int(i) = key
+            && let Some(v) = u32::try_from(i).ok().and_then(|i| host::array_element(&self.h, i))
+        {
+            return Ok(Value::new(v));
+        }
+        self.get_entered(ctx, key)
+    }
+
+    /// `get` through an entry into the engine: one function for every kind of key, apart from
+    /// the element read before it (which inlined `get` alone stays small).
+    fn get_entered(&self, ctx: &Context<'e>, key: KeyRef<'_>) -> Result<Value<'e>, Exception<'e>> {
+        ctx.attempt(true, |cx| match key {
             KeyRef::Name(n) => cx.get(&self.h, n),
+            KeyRef::Atom(n) => cx.get(&self.h, n),
             KeyRef::Int(i) => match index(i) {
                 Some(i) => cx.get_index(&self.h, i),
                 None => cx.get_key(&self.h, &Handle::integer(i)),
@@ -309,6 +452,7 @@ impl<'e> Value<'e> {
         let v = value.into();
         ctx.attempt(true, |cx| match key.key() {
             KeyRef::Name(n) => cx.set(&self.h, n, &v.h),
+            KeyRef::Atom(n) => cx.set(&self.h, n, &v.h),
             KeyRef::Int(i) => match index(i) {
                 Some(i) => cx.set_index(&self.h, i, &v.h),
                 None => cx.set_key(&self.h, &Handle::integer(i), &v.h),
@@ -322,8 +466,10 @@ impl<'e> Value<'e> {
     pub fn has(&self, ctx: &Context<'e>, key: impl Key) -> Result<bool, Exception<'e>> {
         ctx.attempt(true, |cx| match key.key() {
             KeyRef::Name(n) => crate::shared::has(cx, &self.h, n),
-            KeyRef::Int(i) => cx.has_property(&self.h, &Handle::integer(i)),
-            KeyRef::Value(k) => cx.has_property(&self.h, k),
+            k => {
+                let key = k.handle(cx)?;
+                cx.has_property(&self.h, &key)
+            }
         })
     }
 
@@ -332,11 +478,7 @@ impl<'e> Value<'e> {
     /// deleted here (a TypeError): the engine has no holes in its arrays.
     pub fn delete(&self, ctx: &Context<'e>, key: impl Key) -> Result<bool, Exception<'e>> {
         ctx.attempt(true, |cx| {
-            let key = match key.key() {
-                KeyRef::Name(n) => cx.string(n)?,
-                KeyRef::Int(i) => Handle::integer(i),
-                KeyRef::Value(k) => k.clone(),
-            };
+            let key = key.key().handle(cx)?;
             if self.h.is_array() && array_place(cx, &key)? {
                 return Err(cx.type_error("Cannot delete an array's element or length: the engine's arrays have no holes"));
             }
@@ -347,15 +489,15 @@ impl<'e> Value<'e> {
         })
     }
 
-    /// Defines `self[name]` as an accessor property with these functions (`None`: no getter, or
+    /// Defines `self[key]` as an accessor property with these functions (`None`: no getter, or
     /// no setter), enumerable and configurable: a property a native function computes on each
     /// read (`device.platform`). A TypeError when `self` is no object or refuses it (frozen).
-    pub fn define_accessor(&self, ctx: &Context<'e>, name: &str, get: Option<&Value<'e>>, set: Option<&Value<'e>>) -> Result<(), Exception<'e>> {
+    pub fn define_accessor(&self, ctx: &Context<'e>, key: impl Key, get: Option<&Value<'e>>, set: Option<&Value<'e>>) -> Result<(), Exception<'e>> {
         ctx.attempt(false, |cx| {
             if !self.h.is_object() {
                 return Err(cx.type_error("Object.defineProperty called on non-object"));
             }
-            let key = cx.string(name)?;
+            let key = key.key().handle(cx)?;
             crate::shared::define_accessor(cx, &self.h, &key, get.map(|g| &g.h), set.map(|s| &s.h), true).map(drop)
         })
     }
@@ -364,6 +506,100 @@ impl<'e> Value<'e> {
     /// primitive but a string (its indices). No JS runs.
     pub fn keys(&self, ctx: &Context<'e>) -> Vec<Value<'e>> {
         ctx.enter(false, |cx| cx.own_keys(&self.h)).into_iter().map(Value::new).collect()
+    }
+
+    // --- lists
+
+    /// The length of an array (`a.length`, holes counted); `None` for any other value. No JS
+    /// runs and no context is entered.
+    pub fn array_len(&self) -> Option<u32> {
+        host::array_length(&self.h)
+    }
+
+    /// The elements of an array, of a typed array (as numbers), or of any array-like (its
+    /// `length`, then each index), in order: what `Array.from(self)` gives without an iterator.
+    /// An array's elements that are there are read with no context entered; a hole, a getter of
+    /// an array-like, its `length`'s conversion can run JS. A TypeError for undefined and null.
+    pub fn elements(&self, ctx: &Context<'e>) -> Result<Vec<Value<'e>>, Exception<'e>> {
+        if let Some(n) = self.array_len() {
+            let mut out = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                out.push(match host::array_element(&self.h, i) {
+                    Some(v) => Value::new(v),
+                    None => self.get(ctx, i)?,
+                });
+            }
+            return Ok(out);
+        }
+        if let Some((kind, p, bytes)) = crate::shared::typed_array_data(&self.h) {
+            let mut out = Vec::with_capacity(bytes / kind.size());
+            // SAFETY: the elements of a live typed array, read before anything can run JS.
+            unsafe { typed_numbers(kind, p, bytes, |x| out.push(Value::from(x))) };
+            return Ok(out);
+        }
+        let n = self.like_len(ctx)?;
+        (0..n).map(|i| self.get(ctx, i)).collect()
+    }
+
+    /// The numbers of an array, a typed array or an array-like, each converted as ToNumber does,
+    /// into `out` from its start: as many as fit, and the count the value has (so a caller sees
+    /// a short or a long list). An array of numbers (an `f64[]` or any other) and a typed array
+    /// are read with no context entered and no value made; an element that is no number
+    /// converts (which can run JS: an object's `valueOf`).
+    ///
+    /// ```
+    /// # use tsundere_vm::Engine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let m = ctx.array_of([1.0, 0.0, 0.0, 1.0]);
+    /// let mut matrix = [0.0; 4];
+    /// assert_eq!(m.read_numbers(&ctx, &mut matrix)?, 4);
+    /// // Any length, into a vector of its own.
+    /// let mut all = vec![0.0; m.array_len().unwrap_or(0) as usize];
+    /// m.read_numbers(&ctx, &mut all)?;
+    /// assert_eq!(all, matrix);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn read_numbers(&self, ctx: &Context<'e>, out: &mut [f64]) -> Result<usize, Exception<'e>> {
+        if let Some(n) = self.array_len() {
+            for (i, slot) in (0..n).zip(out.iter_mut()) {
+                *slot = match host::array_element(&self.h, i).and_then(|v| v.as_f64()) {
+                    Some(x) => x,
+                    None => self.get(ctx, i)?.to_number(ctx)?,
+                };
+            }
+            return Ok(n as usize);
+        }
+        if let Some((kind, p, bytes)) = crate::shared::typed_array_data(&self.h) {
+            let mut slots = out.iter_mut();
+            // SAFETY: the elements of a live typed array, read before anything can run JS.
+            unsafe {
+                typed_numbers(kind, p, bytes, |x| {
+                    if let Some(slot) = slots.next() {
+                        *slot = x;
+                    }
+                })
+            };
+            return Ok(bytes / kind.size());
+        }
+        let n = self.like_len(ctx)?;
+        for (i, slot) in (0..n).zip(out.iter_mut()) {
+            *slot = self.get(ctx, i)?.to_number(ctx)?;
+        }
+        Ok(n as usize)
+    }
+
+    /// LengthOfArrayLike, as far as an index here reaches.
+    fn like_len(&self, ctx: &Context<'e>) -> Result<u32, Exception<'e>> {
+        ctx.attempt(true, |cx| {
+            if self.h.is_nullish() {
+                return Err(cx.type_error("Cannot convert undefined or null to object"));
+            }
+            cx.length_of_array_like(&self.h)
+        })
+        .map(|n| n.min(u32::MAX as u64 - 1) as u32)
     }
 
     // --- functions
@@ -406,7 +642,26 @@ impl<'e> Value<'e> {
         crate::shared::typed_array_data(&self.h).map(|(k, _, _)| k)
     }
 
-    fn bytes_place(&self) -> Option<(*mut u8, usize)> {
+    /// Where the bytes of an ArrayBuffer, or of a typed array (its elements'), are and how many;
+    /// `None` for any other value. No JS runs. The pointer is never null (dangling when there
+    /// are none). For a host that hands the bytes to code that takes a pointer (a native
+    /// engine), or holds views of several buffers in ways the closures of
+    /// [`with_bytes`](Value::with_bytes) cannot say.
+    ///
+    /// The pointer is valid for reads and writes of that many bytes for as long as the buffer
+    /// lives, which is while this value or anything else holds it (a typed array over it, a
+    /// [`Persistent`](crate::Persistent), JS): the engine never moves, resizes or detaches a
+    /// buffer (it has no `transfer`, no resizable buffers), and frees one only when its last
+    /// owner is gone. A host that keeps the pointer past this value (across a frame) keeps the
+    /// value too.
+    ///
+    /// What else reads and writes the bytes is JS, while it runs, and the views this API lends.
+    /// So a reference made from the pointer (`slice::from_raw_parts_mut`) must not be alive
+    /// across anything that can run JS (a call, a getter, a conversion of an object, a job), nor
+    /// while a view of the same buffer is lent ([`with_bytes_mut`](Value::with_bytes_mut), or
+    /// [`with_bytes`](Value::with_bytes) for a mutable reference); two references made from it
+    /// follow Rust's rules between themselves (a typed array and its buffer share their bytes).
+    pub fn raw_bytes(&self) -> Option<(*mut u8, usize)> {
         if let Some((_, p, n)) = crate::shared::typed_array_data(&self.h) {
             return Some((p, n));
         }
@@ -417,63 +672,266 @@ impl<'e> Value<'e> {
     /// machine's byte order), to `f`; `None` for any other value.
     ///
     /// No JS may run while they are lent, since JS could write them: an operation of the engine
-    /// that can run JS panics when `f` asks for one (making values does not). Views nest; a
-    /// mutable one ([`with_bytes_mut`](Value::with_bytes_mut)) cannot be taken inside (that
-    /// panics, as a `RefCell` does).
+    /// that can run JS panics when `f` asks for one (making values does not). Views are
+    /// borrowed by buffer, as a `RefCell` is: shared views of one buffer nest, a mutable one
+    /// ([`with_bytes_mut`](Value::with_bytes_mut)) of the same buffer cannot be taken inside
+    /// (that panics), and views of other buffers are independent. A typed array's view borrows
+    /// its whole buffer: two typed arrays over one ArrayBuffer are one buffer.
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, TypedArrayKind};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let input = ctx.typed_array(TypedArrayKind::Uint8, &[1, 2, 3])?;
+    /// let output = ctx.typed_array(TypedArrayKind::Uint8, &[0; 3])?;
+    /// // One buffer read while another is written.
+    /// input.with_bytes(|src| output.with_bytes_mut(|dst| dst.copy_from_slice(src)));
+    /// assert_eq!(output.get(&ctx, 2)?.as_number(), Some(3.0));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        let (p, n) = self.bytes_place()?;
-        let _view = View::shared();
+        let (p, n) = self.raw_bytes()?;
+        let _view = View::lend(&self.h, false);
         // SAFETY: the buffer lives while `self` holds it and never moves or shrinks; while the
-        // view is out no JS runs (`View`) and no mutable view exists.
+        // view is out no JS runs (`View`) and no mutable view of the buffer exists.
         Some(f(unsafe { core::slice::from_raw_parts(p, n) }))
     }
 
-    /// [`with_bytes`](Value::with_bytes), mutably. No other view may be out (that panics), and
-    /// none can be taken inside `f`.
+    /// [`with_bytes`](Value::with_bytes), mutably. No other view of the same buffer may be out
+    /// (that panics), and none can be taken inside `f`.
     pub fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
-        let (p, n) = self.bytes_place()?;
-        let _view = View::exclusive();
-        // SAFETY: as `with_bytes`, and no other view of any buffer is out.
+        let (p, n) = self.raw_bytes()?;
+        let _view = View::lend(&self.h, true);
+        // SAFETY: as `with_bytes`, and no other view of the buffer is out.
         Some(f(unsafe { core::slice::from_raw_parts_mut(p, n) }))
     }
 }
 
+/// What [`Value::walk`] meets, in order.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Visit<'a> {
+    /// `undefined`
+    Undefined,
+    /// `null`
+    Null,
+    /// A boolean.
+    Bool(bool),
+    /// A number.
+    Number(f64),
+    /// A string's text (a lone surrogate as U+FFFD), lent for the call.
+    String(&'a str),
+    /// A symbol.
+    Symbol,
+    /// A function (of any kind); not walked into.
+    Function,
+    /// A typed array's elements, with its kind, or an ArrayBuffer's bytes (`None`), lent for the
+    /// call.
+    Bytes(Option<TypedArrayKind>, &'a [u8]),
+    /// An array of this many elements: each follows, then [`Visit::End`].
+    Array(u32),
+    /// Any other object: each own enumerable string-keyed member follows, as a [`Visit::Key`]
+    /// and its value, then [`Visit::End`].
+    Object,
+    /// The name of the member whose value comes next.
+    Key(&'a str),
+    /// The end of the array or the object last begun.
+    End,
+}
+
+/// Why [`Value::walk`] stopped.
+#[derive(Debug)]
+pub enum WalkError<'e, E> {
+    /// What JS threw: a getter, a proxy's trap, the native stack's budget (a value too deep or
+    /// that contains itself).
+    Thrown(Exception<'e>),
+    /// What the visitor returned.
+    Stopped(E),
+}
+
+/// Why `walk_in` stopped.
+enum Stop<E> {
+    Thrown(Throw),
+    Visitor(E),
+}
+
+/// Calls the visitor with `x`, the engine barred meanwhile (`engine::WALK`).
+fn call_visitor<E>(visit: &mut dyn FnMut(Visit<'_>) -> Result<(), E>, x: Visit<'_>) -> Result<(), Stop<E>> {
+    struct Bar;
+    impl Drop for Bar {
+        fn drop(&mut self) {
+            crate::engine::unbar(crate::engine::WALK);
+        }
+    }
+    crate::engine::bar(crate::engine::WALK);
+    let _bar = Bar;
+    visit(x).map_err(Stop::Visitor)
+}
+
+/// The walk of `v` (`Value::walk`), in the `Cx` of one entry. `text` is the buffer text that is
+/// not ASCII is converted into.
+fn walk_in<E>(cx: &mut tsundere_core::native::Cx, v: &Handle, visit: &mut dyn FnMut(Visit<'_>) -> Result<(), E>, text: &mut String) -> Result<(), Stop<E>> {
+    let leaf = call_visitor::<E>;
+    if let Some(x) = v.as_f64() {
+        return leaf(visit, Visit::Number(x));
+    }
+    if let Some(units) = v.as_units() {
+        let s = match ascii(units) {
+            Some(s) => s,
+            None => {
+                utf8_into(units, text);
+                text.as_str()
+            }
+        };
+        return leaf(visit, Visit::String(s));
+    }
+    if !v.is_object() {
+        let x = if v.is_undefined() {
+            Visit::Undefined
+        } else if v.is_null() {
+            Visit::Null
+        } else if let Some(b) = v.as_bool() {
+            Visit::Bool(b)
+        } else {
+            Visit::Symbol
+        };
+        return leaf(visit, x);
+    }
+    if v.is_callable() {
+        return leaf(visit, Visit::Function);
+    }
+    let bytes = crate::shared::typed_array_data(v).map(|(k, p, n)| (Some(k), p, n)).or_else(|| crate::shared::array_buffer_data(v).map(|(p, n)| (None, p, n)));
+    if let Some((kind, p, n)) = bytes {
+        let _view = View::lend(v, false);
+        let p = if n == 0 { core::ptr::NonNull::<u8>::dangling().as_ptr() } else { p };
+        // SAFETY: the buffer lives while `v` holds it; while the view is out no JS runs.
+        return leaf(visit, Visit::Bytes(kind, unsafe { core::slice::from_raw_parts(p, n) }));
+    }
+    cx.check_stack().map_err(Stop::Thrown)?;
+    if let Some(n) = host::array_length(v) {
+        leaf(visit, Visit::Array(n))?;
+        for i in 0..n {
+            let e = match host::array_element(v, i) {
+                Some(e) => e,
+                None => cx.get_index(v, i as u64).map_err(Stop::Thrown)?,
+            };
+            walk_in(cx, &e, visit, text)?;
+        }
+        return leaf(visit, Visit::End);
+    }
+    leaf(visit, Visit::Object)?;
+    for key in cx.own_keys(v) {
+        let member = cx.get_key(v, &key).map_err(Stop::Thrown)?;
+        let units = key.as_units().expect("an own string key");
+        match ascii(units) {
+            Some(k) => leaf(visit, Visit::Key(k))?,
+            None => {
+                utf8_into(units, text);
+                leaf(visit, Visit::Key(text))?;
+            }
+        }
+        walk_in(cx, &member, visit, text)?;
+    }
+    leaf(visit, Visit::End)
+}
+
+/// The units of a string as text when they are ASCII (as they are, no copy).
+fn ascii(units: tsundere_core::native::Units<'_>) -> Option<&str> {
+    match units {
+        // SAFETY: ASCII is UTF-8.
+        tsundere_core::native::Units::Narrow(b) if b.is_ascii() => Some(unsafe { core::str::from_utf8_unchecked(b) }),
+        _ => None,
+    }
+}
+
+/// The units of a string as UTF-8 into `out` (emptied first; a lone surrogate as U+FFFD).
+fn utf8_into(units: tsundere_core::native::Units<'_>, out: &mut String) {
+    use tsundere_core::native::Units;
+    out.clear();
+    match units {
+        Units::Narrow(b) => out.extend(b.iter().map(|&c| c as char)),
+        Units::Wide(w) => out.extend(char::decode_utf16(w.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))),
+    }
+}
+
+/// Calls `f` with each element of a typed array, as a number.
+///
+/// # Safety
+///
+/// `p` and `bytes` are a live typed array's elements of `kind` (`shared::typed_array_data`).
+unsafe fn typed_numbers(kind: TypedArrayKind, p: *mut u8, bytes: usize, mut f: impl FnMut(f64)) {
+    let n = bytes / kind.size();
+    macro_rules! each {
+        ($t:ty) => {
+            for i in 0..n {
+                // SAFETY: the caller's promise; elements are in the machine's byte order, maybe
+                // unaligned for the host's type.
+                f(unsafe { (p as *const $t).add(i).read_unaligned() } as f64)
+            }
+        };
+    }
+    match kind {
+        TypedArrayKind::Int8 => each!(i8),
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => each!(u8),
+        TypedArrayKind::Int16 => each!(i16),
+        TypedArrayKind::Uint16 => each!(u16),
+        TypedArrayKind::Int32 => each!(i32),
+        TypedArrayKind::Uint32 => each!(u32),
+        TypedArrayKind::Float32 => each!(f32),
+        TypedArrayKind::Float64 => each!(f64),
+    }
+}
+
 thread_local! {
-    /// The views of bytes lent out (`with_bytes`): how many, or -1 for one mutable view.
-    static VIEWS: Cell<isize> = const { Cell::new(0) };
+    /// The buffer `with_str` converts text that is not ASCII into, kept for the next call.
+    static TEXT: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// Whether bytes are lent out on this thread: JS must not run then.
-pub(crate) fn viewing() -> bool {
-    VIEWS.try_with(|v| v.get() != 0).unwrap_or(false)
+thread_local! {
+    /// The views of bytes lent out (`with_bytes`, `with_bytes_mut`): each its buffer's bytes (all
+    /// of them, whichever part was asked for) and whether it is mutable. Views of buffers whose
+    /// bytes overlap (one buffer seen through several typed arrays, external buffers over the same
+    /// memory) are told apart by the bytes, not by the objects.
+    /// (How many: `engine::LENT`, which every entry reads with no borrow.)
+    static VIEWS: RefCell<Vec<(usize, usize, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A view of bytes being lent: all buffers count as one, since views of different buffers'
-/// objects can share bytes.
-struct View(isize);
+/// A view of a buffer's bytes being lent (`VIEWS`), given back when dropped.
+struct View((usize, usize, bool));
 
 impl View {
-    fn shared() -> View {
-        VIEWS.with(|v| {
-            let n = v.get();
-            assert!(n >= 0, "the bytes of a buffer are borrowed mutably (`with_bytes_mut`)");
-            v.set(n + 1);
+    /// Lends the bytes of the buffer `v` is or views: panics when a view of them is out that
+    /// this one would alias (any for a mutable one, a mutable one for a shared one).
+    fn lend(v: &Handle, mutable: bool) -> View {
+        let (p, n) = tsundere_core::host::buffer_extent(v).unwrap_or((core::ptr::null_mut(), 0));
+        let this = (p as usize, p as usize + n, mutable);
+        VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            // An empty buffer shares no byte with any.
+            let overlaps = |&(start, end, _): &(usize, usize, bool)| this.0 < this.1 && start < end && start < this.1 && this.0 < end;
+            if let Some(&(_, _, other)) = views.iter().find(|w| overlaps(w) && (mutable || w.2)) {
+                if other {
+                    panic!("the bytes of this buffer are borrowed mutably (`with_bytes_mut`)");
+                }
+                panic!("the bytes of this buffer are borrowed already (`with_bytes`)");
+            }
+            views.push(this);
+            crate::engine::bar(crate::engine::LENT);
         });
-        View(1)
-    }
-
-    fn exclusive() -> View {
-        VIEWS.with(|v| {
-            assert!(v.get() == 0, "the bytes of a buffer are borrowed already (`with_bytes`)");
-            v.set(-1);
-        });
-        View(-1)
+        View(this)
     }
 }
 
 impl Drop for View {
     fn drop(&mut self) {
-        let _ = VIEWS.try_with(|v| v.set(if self.0 < 0 { 0 } else { v.get() - 1 }));
+        let _ = VIEWS.try_with(|views| {
+            let mut views = views.borrow_mut();
+            if let Some(at) = views.iter().rposition(|w| *w == self.0) {
+                views.remove(at);
+                crate::engine::unbar(crate::engine::LENT);
+            }
+        });
     }
 }
 
@@ -495,13 +953,26 @@ fn array_place(cx: &mut tsundere_core::native::Cx, key: &Handle) -> Result<bool,
 }
 
 mod sealed {
-    use tsundere_core::native::Handle;
+    use tsundere_core::native::{Cx, Handle, Name, Throw};
 
     /// The forms of a key.
     pub enum KeyRef<'a> {
         Name(&'a str),
+        Atom(Name),
         Int(i64),
         Value(&'a Handle),
+    }
+
+    impl KeyRef<'_> {
+        /// The key as a property key value (a string, a number, a symbol).
+        pub fn handle(&self, cx: &mut Cx) -> Result<Handle, Throw> {
+            match *self {
+                KeyRef::Name(n) => cx.string(n),
+                KeyRef::Atom(n) => Ok(cx.name_key(n)),
+                KeyRef::Int(i) => Ok(Handle::integer(i)),
+                KeyRef::Value(k) => Ok(k.clone()),
+            }
+        }
     }
 
     pub trait Sealed {
@@ -509,12 +980,41 @@ mod sealed {
     }
 }
 
-use sealed::KeyRef;
+pub(crate) use sealed::KeyRef;
 
-/// A property key: a name (`&str`, `&String`), an integer (`i32`, `u32`, `usize`: an array's
-/// index, or the property named by its digits), or a value (`&Value`: a string, a symbol, a
-/// number), as `obj.name`, `obj[i]` and `obj[key]` are in JS.
+/// A property key: a name (`&str`, `&String`, or a [`Name`] interned once), an integer (`i32`,
+/// `u32`, `usize`: an array's index, or the property named by its digits), or a value (`&Value`:
+/// a string, a symbol, a number), as `obj.name`, `obj[i]` and `obj[key]` are in JS.
 pub trait Key: sealed::Sealed {}
+
+/// A property name interned once ([`Context::name`]): as a [`Key`], an access by it finds the
+/// property with no text looked up, which a name given as `&str` is each time. `Copy` and
+/// `'static`: names are the process's and never freed, so a host makes its names once (at
+/// start, in a native function's setup) and keeps them for good, for any context and any later
+/// engine.
+///
+/// ```
+/// # use tsundere_vm::Engine;
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let engine = Engine::new()?;
+/// let ctx = engine.context();
+/// let x = ctx.name("x");
+/// let point = ctx.object();
+/// point.set(&ctx, x, 3)?;
+/// assert_eq!(point.get(&ctx, x)?.as_number(), Some(3.0));
+/// assert!(point.has(&ctx, x)? && point.get(&ctx, "x")?.as_number() == Some(3.0));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Name(pub(crate) tsundere_core::native::Name);
+
+impl sealed::Sealed for Name {
+    fn key(&self) -> KeyRef<'_> {
+        KeyRef::Atom(self.0)
+    }
+}
+impl Key for Name {}
 
 impl sealed::Sealed for &str {
     fn key(&self) -> KeyRef<'_> {

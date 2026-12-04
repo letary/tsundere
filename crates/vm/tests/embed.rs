@@ -429,9 +429,32 @@ fn bytes_are_lent_while_no_js_runs() {
         assert_eq!(ab.with_bytes(|b| b[0]), Some(9));
         // Inside a view nothing that can run JS may be asked, nor a mutable view.
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ab.with_bytes(|_| ab.get(&ctx, "byteLength").map(drop)))).is_err());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ab.with_bytes(|_| words.with_bytes_mut(|_| ())))).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ab.with_bytes(|_| ab.with_bytes_mut(|_| ())))).is_err());
         // The views are gone after the panics: JS runs again.
         assert_eq!(ab.get(&ctx, "byteLength").unwrap().as_number(), Some(4.0));
+        // Views are borrowed by buffer: one read while another is written.
+        let out = ctx.typed_array(TypedArrayKind::Uint8, &[0; 4]).unwrap();
+        ab.with_bytes(|src| out.with_bytes_mut(|dst| dst.copy_from_slice(src))).flatten().unwrap();
+        assert_eq!(out.get(&ctx, 0).unwrap().as_number(), Some(9.0));
+        out.with_bytes_mut(|dst| ab.with_bytes_mut(|a| dst[3] = a[3] * 2)).flatten().unwrap();
+        assert_eq!(out.get(&ctx, 3).unwrap().as_number(), Some(8.0));
+        // Two typed arrays over one ArrayBuffer are one buffer, whatever parts of it they view.
+        ctx.global().set(&ctx, "ab", &ab).unwrap();
+        ctx.eval("globalThis.low = new Uint8Array(ab, 0, 2); globalThis.high = new Uint8Array(ab, 2, 2);", "views.js").unwrap();
+        let (low, high) = (ctx.global().get(&ctx, "low").unwrap(), ctx.global().get(&ctx, "high").unwrap());
+        assert_eq!(low.with_bytes(|l| high.with_bytes(|h| (l.len(), h[0]))).flatten(), Some((2, 3)));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| low.with_bytes(|_| high.with_bytes_mut(|_| ())))).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| high.with_bytes_mut(|_| ab.with_bytes(|_| ())))).is_err());
+        // The raw bytes: the elements' place, good while the value lives.
+        let (p, n) = high.raw_bytes().unwrap();
+        assert_eq!((n, ab.raw_bytes().map(|(a, _)| a.wrapping_add(2))), (2, Some(p)));
+        // SAFETY: `high` holds the buffer; no JS runs and no view is lent while the slice lives.
+        unsafe { core::slice::from_raw_parts_mut(p, n)[1] = 77 };
+        ctx.eval("globalThis.seen = ab.byteLength + ':' + new Uint8Array(ab)[3];", "seen.js").unwrap();
+        assert_eq!(ctx.global().get(&ctx, "seen").unwrap().to_string(&ctx).unwrap(), "4:77");
+        assert_eq!(ctx.object().raw_bytes(), None);
+        let empty = ctx.array_buffer(&[]).unwrap();
+        assert_eq!(empty.raw_bytes().map(|(p, n)| (p.is_null(), n)), Some((false, 0)));
     }
     drop(engine);
     balanced();
@@ -615,6 +638,316 @@ fn values_made_without_a_context_and_the_global_object() {
         ctx.eval("globalThis.self_ = globalThis;", "g.js").unwrap();
         assert!(g.get(&ctx, "self_").unwrap().strict_equals(&g));
         g.delete(&ctx, "self_").unwrap();
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn lists_are_read_and_made_at_once() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval(
+            "const f: f64[] = [1.5, 2.5]; globalThis.dense = f;\
+             globalThis.plain = [1, 'x', { valueOf() { return 7; } }];\
+             globalThis.holey = [1, , 3];\
+             globalThis.like = { length: 2, 0: 'a', get 1() { return 'b'; } };\
+             globalThis.ints = new Int16Array([-2, 300]);\
+             globalThis.proxied = new Proxy([1, 2], {});",
+            "lists.ts",
+        )
+        .unwrap();
+        let g = ctx.global();
+        let get = |n: &str| g.get(&ctx, n).unwrap();
+        let (dense, plain, holey, like, ints) = (get("dense"), get("plain"), get("holey"), get("like"), get("ints"));
+        // Lengths with no JS: arrays only.
+        assert_eq!((dense.array_len(), holey.array_len(), like.array_len(), ints.array_len()), (Some(2), Some(3), None, None));
+        assert_eq!(get("proxied").array_len(), None);
+        // A hole reads what the prototype has there, as in JS.
+        ctx.eval("Array.prototype[1] = 'from the prototype';", "proto.js").unwrap();
+        assert_eq!(holey.get(&ctx, 1).unwrap().to_string(&ctx).unwrap(), "from the prototype");
+        assert_eq!(holey.get(&ctx, 2).unwrap().as_number(), Some(3.0));
+        assert!(holey.get(&ctx, 9).unwrap().is_undefined());
+        // All elements as values: an array, a typed array, an array-like (its getter runs).
+        let texts = |v: &Value| v.elements(&ctx).unwrap().iter().map(|e| e.to_string(&ctx).unwrap()).collect::<Vec<_>>();
+        assert_eq!(texts(&holey), ["1", "from the prototype", "3"]);
+        assert_eq!(texts(&like), ["a", "b"]);
+        assert_eq!(texts(&ints), ["-2", "300"]);
+        assert!(Value::null().elements(&ctx).is_err());
+        // Numbers straight into a slice: as many as fit, the count the value has.
+        let mut out = [0.0; 4];
+        assert_eq!(dense.read_numbers(&ctx, &mut out).unwrap(), 2);
+        assert_eq!(out, [1.5, 2.5, 0.0, 0.0]);
+        assert_eq!(ints.read_numbers(&ctx, &mut out[..1]).unwrap(), 2);
+        assert_eq!(out[0], -2.0);
+        let mut three = [0.0; 3];
+        assert_eq!(plain.read_numbers(&ctx, &mut three).unwrap(), 3);
+        assert!(three[0] == 1.0 && three[1].is_nan() && three[2] == 7.0);
+        ctx.eval("globalThis.bad = [1, { valueOf() { throw new RangeError('no number'); } }];", "bad.js").unwrap();
+        assert_eq!(thrown(get("bad").read_numbers(&ctx, &mut three)).message(), "no number");
+        // Arrays made at once, from numbers or from values.
+        let nums = ctx.array_of([0.5, 1.0, 2.0]);
+        assert_eq!((nums.array_len(), nums.get(&ctx, 1).unwrap().as_number()), (Some(3), Some(1.0)));
+        let parts = vec![ctx.string("a").unwrap(), Value::from(true), nums.clone()];
+        let mixed = ctx.array_of(&parts);
+        assert!(mixed.get(&ctx, 2).unwrap().strict_equals(&nums));
+        g.set(&ctx, "mixed", &mixed).unwrap();
+        ctx.eval("globalThis.joined = mixed.length + ':' + mixed[0] + Array.isArray(mixed);", "m.js").unwrap();
+        assert_eq!(get("joined").to_string(&ctx).unwrap(), "3:atrue");
+        assert_eq!(ctx.array_of(core::iter::empty::<f64>()).array_len(), Some(0));
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn strings_are_lent_and_names_interned_once() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval("globalThis.lone = 'a\\uD800b'; globalThis.emoji = 'x😀'; globalThis.latin = 'café';", "s.js").unwrap();
+        let g = ctx.global();
+        let s = |n: &str| g.get(&ctx, n).unwrap();
+        // Text lent, ASCII or not, with a lone surrogate as U+FFFD; nothing for a non-string.
+        assert_eq!(ctx.string("plain").unwrap().with_str(str::to_owned).as_deref(), Some("plain"));
+        assert_eq!(s("latin").with_str(str::to_owned).as_deref(), Some("café"));
+        assert_eq!(s("lone").with_str(str::to_owned).as_deref(), Some("a\u{FFFD}b"));
+        assert_eq!(Value::from(1).with_str(|_| ()), None);
+        // Nested: the inner one converts into a buffer of its own.
+        let both = s("latin").with_str(|a| s("emoji").with_str(|b| format!("{a}+{b}"))).flatten();
+        assert_eq!(both.as_deref(), Some("café+x😀"));
+        assert_eq!((s("emoji").string_len(), s("latin").string_len(), Value::null().string_len()), (Some(3), Some(4), None));
+        assert_eq!(s("emoji").to_string(&ctx).unwrap(), "x😀");
+        // Names: get, set, has, delete, an accessor, a class's members.
+        let (x, y) = (ctx.name("x"), ctx.name("y"));
+        assert_eq!(x, ctx.name("x"));
+        let o = ctx.object();
+        o.set(&ctx, x, 1).unwrap();
+        assert_eq!(o.get(&ctx, x).unwrap().as_number(), Some(1.0));
+        assert!(o.has(&ctx, x).unwrap() && !o.has(&ctx, y).unwrap());
+        let twice = ctx.function("twice", 0, |ctx, this, _| Ok((this.get(ctx, ctx.name("x"))?.to_number(ctx)? * 2.0).into()));
+        o.define_accessor(&ctx, y, Some(&twice), None).unwrap();
+        assert_eq!(o.get(&ctx, y).unwrap().as_number(), Some(2.0));
+        assert!(o.delete(&ctx, x).unwrap() && !o.has(&ctx, x).unwrap());
+        // Objects made at once: defined, so a setter of `Object.prototype` does not run.
+        ctx.eval("globalThis.setterRan = false; Object.defineProperty(Object.prototype, 'pressed', { set(v) { globalThis.setterRan = true; }, configurable: true });", "p.js").unwrap();
+        let event = ctx.object_of([(x, Value::from(10)), (ctx.name("pressed"), true.into()), (x, 11.into())]).unwrap();
+        assert_eq!((event.get(&ctx, x).unwrap().as_number(), event.get(&ctx, "pressed").unwrap().as_bool()), (Some(11.0), Some(true)));
+        assert_eq!(s("setterRan").as_bool(), Some(false));
+        let keyed = ctx.object_of([("a", 1), ("b", 2)]).unwrap();
+        assert_eq!(keyed.keys(&ctx).len(), 2);
+        // All names, distinct: one cell with a literal's shape, the same object to JS.
+        let (b, zero) = (ctx.name("b"), ctx.name("0"));
+        let made = ctx.object_of([(y, Value::from(1)), (b, ctx.string("two").unwrap()), (x, Value::null())]).unwrap();
+        assert_eq!(made.to_json(&ctx).unwrap().as_deref(), Some(r#"{"y":1,"b":"two","x":null}"#));
+        g.set(&ctx, "made", &made).unwrap();
+        ctx.eval("made.b += '!'; made.z = 3; delete made.y; globalThis.seen = JSON.stringify(made);", "made.js").unwrap();
+        assert_eq!(s("seen").to_string(&ctx).unwrap(), r#"{"b":"two!","x":null,"z":3}"#);
+        // An index among the names: first in JS's order of keys, an element to read.
+        let indexed = ctx.object_of([(x, Value::from(1)), (zero, Value::from(0))]).unwrap();
+        assert_eq!(indexed.to_json(&ctx).unwrap().as_deref(), Some(r#"{"0":0,"x":1}"#));
+        assert_eq!(indexed.get(&ctx, 0).unwrap().as_number(), Some(0.0));
+        // A class's members by a name and by a symbol.
+        struct Bag(Vec<f64>);
+        let bag = ctx.class::<Bag>("Bag");
+        let size = ctx.name("size");
+        bag.getter(&ctx, size, |_, b| Ok((b.0.len() as f64).into()));
+        let iterator = g.get(&ctx, "Symbol").unwrap().get(&ctx, "iterator").unwrap();
+        bag.method(&ctx, &iterator, 0, |ctx, b, _| {
+            let items = ctx.array_of(b.0.iter().copied());
+            items.get(ctx, ctx.name("values"))?.call(ctx, &items, &[]).map_err(Value::from)
+        });
+        g.set(&ctx, "bag", bag.wrap(&ctx, Bag(vec![1.0, 2.0, 3.0]))).unwrap();
+        ctx.eval("globalThis.spread = [...bag].join() + ' ' + bag.size + ' ' + bag[Symbol.iterator].name;", "bag.js").unwrap();
+        assert_eq!(s("spread").to_string(&ctx).unwrap(), "1,2,3 3 [Symbol.iterator]");
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn persistent_values_as_numbers_and_lent() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        let tick = ctx.function("tick", 1, move |_, _, args| {
+            seen.set(seen.get() + 1);
+            Ok(args.first().cloned().unwrap_or_default())
+        });
+        // Lent: no count taken, the call made through it.
+        let kept = ctx.persist(&tick);
+        let r = kept.with(&ctx, |f| f.call(&ctx, &Value::undefined(), &[16.5.into()])).unwrap();
+        assert_eq!((r.as_number(), calls.get()), (Some(16.5), 1));
+        // A number for the platform, and back; once.
+        let id = kept.into_raw(&ctx);
+        assert_ne!(id, 0);
+        let back = Persistent::from_raw(&ctx, id).unwrap();
+        assert!(back.get(&ctx).strict_equals(&tick));
+        assert!(Persistent::from_raw(&ctx, id).is_none(), "taken back twice");
+        // Stale and forged numbers name nothing.
+        let id = back.into_raw(&ctx);
+        Persistent::release_raw(id);
+        assert!(Persistent::from_raw(&ctx, id).is_none(), "released");
+        assert!(Persistent::from_raw(&ctx, 0).is_none() && Persistent::from_raw(&ctx, u64::MAX).is_none());
+        let other = ctx.persist(&ctx.object());
+        let reused = other.into_raw(&ctx);
+        assert_eq!(reused as u32, id as u32, "the freed place is reused");
+        assert!(Persistent::from_raw(&ctx, id).is_none(), "an earlier number of a reused place");
+        // Released from another thread: queued, released when a call next returns.
+        let gone = Rc::new(Cell::new(false));
+        struct Mark(Rc<Cell<bool>>);
+        impl Drop for Mark {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let mark = ctx.class::<Mark>("Mark");
+        let id = ctx.persist(&mark.wrap(&ctx, Mark(gone.clone()))).into_raw(&ctx);
+        std::thread::spawn(move || Persistent::release_raw(id)).join().unwrap();
+        assert!(!gone.get());
+        ctx.global();
+        assert!(gone.get(), "released by the engine's thread");
+        Persistent::release_raw(reused);
+        drop(tick);
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn json_in_and_out_and_compile_errors_as_values() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        // The engine's own JSON, whatever the program did to the global one.
+        ctx.eval("globalThis.JSON = { parse() { return 'fake'; }, stringify() { return 'fake'; } };", "j.js").unwrap();
+        let v = ctx.parse_json(r#"{"a": [1, 2.5, "x"], "b": null, "c": {"d": true}}"#).unwrap();
+        assert_eq!(v.get(&ctx, "a").unwrap().array_len(), Some(3));
+        assert_eq!(v.to_json(&ctx).unwrap().as_deref(), Some(r#"{"a":[1,2.5,"x"],"b":null,"c":{"d":true}}"#));
+        assert_eq!(ctx.function("f", 0, |_, _, _| Ok(Value::undefined())).to_json(&ctx).unwrap(), None);
+        let e = thrown(ctx.parse_json("{bad"));
+        assert!(e.to_string().starts_with("SyntaxError"), "{e}");
+        ctx.eval("globalThis.loop = {}; loop.self = loop;", "loop.js").unwrap();
+        assert!(thrown(ctx.global().get(&ctx, "loop").unwrap().to_json(&ctx)).to_string().starts_with("TypeError"));
+        // A compile error is no exception, but makes the value `tsun_eval` would throw.
+        let e = ctx.eval("let = ;", "bad.js").unwrap_err();
+        let v = e.into_value(&ctx);
+        assert!(v.is_error());
+        assert!(v.to_string(&ctx).unwrap().starts_with("SyntaxError: bad.js:1:"));
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn the_engine_collects_by_itself_as_the_host_says() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        let freed = Rc::new(Cell::new(0));
+        struct Count(Rc<Cell<u32>>);
+        impl Drop for Count {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let count = ctx.class::<Count>("Count");
+        let f = freed.clone();
+        let make = ctx.function("counted", 0, move |ctx, _, _| Ok(count.wrap(ctx, Count(f.clone()))));
+        ctx.global().set(&ctx, "counted", make).unwrap();
+        // Garbage in cycles, each with a host object, then megabytes more.
+        let churn = "for (let i = 0; i < 50; i++) { const o = { c: counted() }; o.self = o; }\
+                     for (let i = 0; i < 60000; i++) { const a = { i }; const b = { a }; a.b = b; }";
+        // Off: only the host's collection frees them.
+        engine.set_auto_collect(None);
+        let heap = engine.heap_size();
+        ctx.eval(churn, "churn.js").unwrap();
+        ctx.global();
+        assert!(engine.heap_size() > heap + (2 << 20), "{} -> {}", heap, engine.heap_size());
+        assert_eq!(freed.get(), 0);
+        assert!(engine.collect() > 100_000);
+        assert_eq!(freed.get(), 50);
+        // A megabyte of room: the next call of the host's after the garbage collects (the heap
+        // keeps its pages, and reuses the freed cells first: three times as much garbage).
+        engine.set_auto_collect(Some(1 << 20));
+        ctx.eval(&churn.replace("60000", "180000"), "churn.js").unwrap();
+        assert_eq!(freed.get(), 50, "never in the middle of JS");
+        ctx.global();
+        assert_eq!(freed.get(), 100);
+        engine.set_auto_collect(Some(0));
+        // The census of a `stats` build, none otherwise.
+        match engine.cell_counts() {
+            Some((allocated, freed)) => assert!(allocated > freed),
+            None => assert!(!tsundere_core::rt::STATS),
+        }
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn a_whole_value_is_walked_in_one_call() {
+    use tsundere_vm::{Visit, WalkError};
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval(
+            "globalThis.v = { n: 1.5, s: 'café', a: [true, null, , 2], b: new Uint8Array([1, 2]), f() {}, u: undefined, sym: Symbol('x'), o: { k: 'v' } };\
+             globalThis.bad = { get boom() { throw new Error('getter'); } };\
+             globalThis.loop = {}; loop.self = loop;",
+            "walk.js",
+        )
+        .unwrap();
+        let g = ctx.global();
+        let mut events = Vec::new();
+        g.get(&ctx, "v")
+            .unwrap()
+            .walk(&ctx, |x| -> Result<(), ()> {
+                events.push(match x {
+                    Visit::Undefined => "u".to_string(),
+                    Visit::Null => "null".to_string(),
+                    Visit::Bool(b) => b.to_string(),
+                    Visit::Number(n) => n.to_string(),
+                    Visit::String(s) => format!("'{s}'"),
+                    Visit::Symbol => "sym".to_string(),
+                    Visit::Function => "fn".to_string(),
+                    Visit::Bytes(k, b) => format!("{k:?}{b:?}"),
+                    Visit::Array(n) => format!("[{n}"),
+                    Visit::Object => "{".to_string(),
+                    Visit::Key(k) => format!("{k}:"),
+                    Visit::End => "}".to_string(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let text = events.join(" ");
+        // The hole reads as undefined (the prototype has nothing there).
+        assert_eq!(text, "{ n: 1.5 s: 'café' a: [4 true null u 2 } b: Some(Uint8)[1, 2] f: fn u: u sym: sym o: { k: 'v' } }");
+        // What a getter throws ends the walk; so does the visitor's own refusal.
+        let e = g.get(&ctx, "bad").unwrap().walk(&ctx, |_| Ok::<(), ()>(())).unwrap_err();
+        assert!(matches!(&e, WalkError::Thrown(x) if x.message() == "getter"), "{e:?}");
+        let e = g.get(&ctx, "v").unwrap().walk(&ctx, |x| if x == Visit::Symbol { Err("no symbols") } else { Ok(()) }).unwrap_err();
+        assert!(matches!(e, WalkError::Stopped("no symbols")));
+        // A value that contains itself: the native stack's budget throws.
+        let e = g.get(&ctx, "loop").unwrap().walk(&ctx, |_| Ok::<(), ()>(())).unwrap_err();
+        assert!(matches!(&e, WalkError::Thrown(x) if x.to_string().starts_with("RangeError")), "{e:?}");
+        // The visitor may not enter the engine.
+        let o = ctx.object();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.walk(&ctx, |_| -> Result<(), ()> {
+            ctx.global();
+            Ok(())
+        })));
+        assert!(r.is_err());
+        assert!(ctx.global().is_object(), "the engine runs on after the panic");
     }
     drop(engine);
     balanced();

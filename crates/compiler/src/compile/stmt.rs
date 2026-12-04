@@ -290,7 +290,9 @@ impl Compiler {
         self.protos.push(proto);
         let p = self.protos.last_mut().unwrap();
         (p.flags, p.inst_slots) = (f.flags, f.inst_slots);
-        Ok(self.protos.len() - 1)
+        let index = self.protos.len() - 1;
+        self.struct_fixups.extend(f.struct_fixups.into_iter().map(|(pc, class)| (index, pc, class)));
+        Ok(index)
     }
 
     /// The statements of a scope that is already open: declarations first (so that functions see

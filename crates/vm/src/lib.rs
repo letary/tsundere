@@ -110,6 +110,41 @@
 //! # }
 //! ```
 //!
+//! # Lists, text and names
+//!
+//! What a host reads and makes most has calls of its own that cross into the engine once (or
+//! not at all): an array's length and its numbers ([`Value::array_len`],
+//! [`Value::read_numbers`], [`Value::elements`]), a string's text lent with no copy
+//! ([`Value::with_str`]), arrays and objects made at once ([`Context::array_of`],
+//! [`Context::object_of`]), JSON both ways ([`Context::parse_json`], [`Value::to_json`]), a whole
+//! value read into the host's own form in one call ([`Value::walk`]). A property name used again
+//! and again is interned once ([`Context::name`]), a [`Name`] that finds the property with no
+//! text looked up.
+//!
+//! ```
+//! use tsundere_vm::{Engine, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! let (x, y, label) = (ctx.name("x"), ctx.name("y"), ctx.name("label"));
+//! ctx.eval("globalThis.path = [0, 0, 3, 4]; globalThis.point = { x: 1, y: 2, label: 'A' };", "app.js")?;
+//! let g = ctx.global();
+//! // Numbers straight into the host's memory.
+//! let path = g.get(&ctx, "path")?;
+//! let mut xy = vec![0.0; path.array_len().unwrap_or(0) as usize];
+//! path.read_numbers(&ctx, &mut xy)?;
+//! assert_eq!(xy, [0.0, 0.0, 3.0, 4.0]);
+//! // Names interned once, text lent.
+//! let point = g.get(&ctx, "point")?;
+//! let (px, py) = (point.get(&ctx, x)?.to_number(&ctx)?, point.get(&ctx, y)?.to_number(&ctx)?);
+//! assert_eq!(point.get(&ctx, label)?.with_str(|s| s == "A"), Some(true));
+//! // A result for JS, made at once.
+//! let moved = ctx.object_of([(x, Value::from(px + 1.0)), (y, (py + 1.0).into()), (label, ctx.string("B")?)])?;
+//! assert_eq!(moved.to_json(&ctx)?.as_deref(), Some(r#"{"x":2,"y":3,"label":"B"}"#));
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # A host class
 //!
 //! A JS object can own a Rust value: an instance of a [`Class`]. The value is dropped when JS
@@ -156,7 +191,9 @@
 //!   A value is an owned count, so the object it holds lives while the value does, whatever JS
 //!   does meanwhile.
 //! - **Native functions** are `'static` closures: they own their state and cannot capture a
-//!   `Value` (a [`Persistent`] keeps one past a scope). They are `Fn` and the context's methods
+//!   `Value` (a [`Persistent`] keeps one past a scope), but of an engine leaked for the process
+//!   ([`Engine::leak`]), whose values are `'static`; one held so is a root, as a `Persistent`'s
+//!   value is (the collector does not see through it). They are `Fn` and the context's methods
 //!   take `&self`, since a native function can be called again from inside itself (it calls JS
 //!   that calls it): state that changes is in a `Cell` or a `RefCell`, whose borrow rules hold
 //!   across the re-entry.
@@ -165,6 +202,9 @@
 //!   `Drop` cannot enter the engine (that aborts: the engine is in the middle of a free).
 //! - **Bytes** of a buffer are lent to a closure ([`Value::with_bytes`]); while they are, nothing
 //!   that can run JS (which could write them) may be asked of the engine, which panics instead.
+//!   They are borrowed by buffer, as a `RefCell` is: a buffer read while another is written, not
+//!   while the same one is. [`Value::raw_bytes`] gives the pointer itself, for code that takes
+//!   one, under the same rules, kept by hand.
 //! - **Panics** in a native function never unwind through the interpreter: the closure's panic
 //!   is caught, thrown into JS as an `Error` (so the JS below it unwinds, its `finally` blocks
 //!   run), and resumed (`resume_unwind`) when control comes back to the host's outermost call
@@ -233,6 +273,44 @@
 //! });
 //! ```
 //!
+//! # A host that lives as long as the process
+//!
+//! A runtime that keeps one engine for the life of the process leaks it ([`Engine::leak`]):
+//! `&'static Engine`, whose contexts and values are `'static`. A native function can then keep
+//! the engine and make contexts, run programs in them and drop contexts, its own included: a
+//! launcher that swaps projects from a call of JS. A context dropped while JS runs (the one the
+//! call came from, or any other) is freed when the host's outermost call returns, and until then
+//! it runs on; a function of a freed context still runs, its global object gone. What the leak
+//! gives up is the end: nothing the engine holds is freed at exit, no host value's `Drop` runs.
+//!
+//! ```
+//! use std::cell::RefCell;
+//! use tsundere_vm::{Context, Engine, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine: &'static Engine = Engine::new()?.leak();
+//! thread_local! {
+//!     static WORLD: RefCell<Option<Context<'static>>> = const { RefCell::new(None) };
+//! }
+//! let shell = engine.context();
+//! let launch = shell.function("launch", 1, move |ctx, _, args| {
+//!     let source = args.first().and_then(|s| s.with_str(str::to_owned)).unwrap_or_default();
+//!     let project = engine.context();
+//!     project.eval(&source, "project.js").map_err(|e| e.into_value(ctx))?;
+//!     // The project before it, if any, goes (freed when this call into the engine returns).
+//!     WORLD.with(|w| w.replace(Some(project)));
+//!     Ok(Value::undefined())
+//! });
+//! shell.global().set(&shell, "launch", launch)?;
+//! shell.eval("launch('globalThis.title = \"one\"'); launch('globalThis.title = \"two\"');", "shell.js")?;
+//! WORLD.with(|w| {
+//!     let w = w.borrow();
+//!     let project = w.as_ref().unwrap();
+//!     assert_eq!(project.global().get(project, "title").unwrap().to_string(project).unwrap(), "two");
+//! });
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Threads
 //!
 //! The engine's runtime state (its heap, its names) is the process's, guarded by a lock that an
@@ -240,6 +318,10 @@
 //! file ([`compile`], [`Program::from_bytes`]) on another thread while an engine lives waits for
 //! that engine to be dropped. On the engine's own thread they do not wait. A [`Program`] is plain
 //! bytes and goes anywhere.
+//!
+//! An engine runs on one thread at a time, not necessarily the one that made it: a host that
+//! continues on another thread hands the engine over ([`Engine::adopt_thread`], with
+//! [`Handover`] to carry what is `!Send`), and the lock goes with it.
 //!
 //! # Declared types
 //!
@@ -260,21 +342,22 @@
 //! - `dere`: the engine compiles the functions with typed code to machine code with Cranelift (the
 //!   engine's JIT, the half of it that warms to the code it likes); `TSUN_DERE=0` in the
 //!   environment leaves it off.
+//! - `interop`: the `interop` module, the door between this API and the C API on one VM, for a
+//!   host moving from the C API to this one module by module.
 //!
 //! # Left out
 //!
 //! What the C API has that a Rust host does not need here: values as raw words with counts by
 //! hand (a [`Value`] counts itself), a pending exception to take (an operation returns its
-//! [`Exception`]), a class's numbers (a [`Class`] is typed), the cell census of a `stats` build.
+//! [`Exception`]), a class's numbers (a [`Class`] is typed). A host moving from the C API to this
+//! one has both on one VM through the `interop` feature.
 //!
 //! Not here yet: integration with Rust's `async` (the host runs the jobs, with
-//! [`Context::run_jobs`]); weak references to JS objects; property names interned once (each
-//! access by a name looks the text up); symbols as keys made from Rust; a constructor for a host
-//! class that JS can `new` (instances are made by [`Class::wrap`], in a native function for JS).
-//! A native function cannot make or keep a context (the [`Engine`] is not `'static`): a host
-//! that swaps programs (a launcher starting a project) notes the request in the function and
-//! makes the context, runs the program and drops the old context between its calls into the
-//! engine.
+//! [`Context::run_jobs`]); weak references to JS objects; symbols made from Rust (a symbol JS
+//! made is a key as any value); a constructor for a host class that JS can `new` (instances are
+//! made by [`Class::wrap`], in a native function for JS); the reverse of [`Value::walk`], a
+//! host's value made into JS in one call (it is made container by container, with
+//! [`Context::array_of`] and [`Context::object_of`]).
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
@@ -282,16 +365,19 @@
 mod class;
 mod engine;
 mod error;
+#[cfg(feature = "interop")]
+#[cfg_attr(docsrs, doc(cfg(feature = "interop")))]
+pub mod interop;
 mod program;
 #[doc(hidden)]
 pub mod shared;
 mod value;
 
 pub use class::Class;
-pub use engine::{Context, ContextId, Engine, Persistent};
+pub use engine::{Context, ContextId, Engine, Handover, Persistent};
 pub use error::{Error, ErrorKind, Exception};
 pub use program::Program;
-pub use value::{Key, Type, TypedArrayKind, Value};
+pub use value::{Key, Name, Type, TypedArrayKind, Value, Visit, WalkError};
 
 /// Compiles a program to its bytecode file, verified: what a build writes
 /// ([`Program::to_bytes`]) and an engine of this version runs ([`Context::run`]).

@@ -170,6 +170,17 @@ pub(crate) unsafe fn buffer_bytes(v: Value) -> Option<(*mut u8, usize)> {
     unsafe { host_data(v)?.downcast_mut::<Buffer>().map(|b| (b.data, b.len)) }
 }
 
+/// The bytes of the buffer `v` is or views: an ArrayBuffer's own, a typed array's buffer's (all of
+/// them, not only the view's), as `buffer_bytes`.
+pub(crate) unsafe fn extent(v: Value) -> Option<(*mut u8, usize)> {
+    unsafe {
+        match as_typed(v) {
+            Some(t) => buffer_bytes((*t).buffer),
+            None => buffer_bytes(v),
+        }
+    }
+}
+
 /// The bytes of the ArrayBuffer `v`, when it is one, lent to `f`. The views of the buffer point
 /// into the same bytes; `f` reaches no VM, so none of them is read or written while it runs.
 pub(crate) unsafe fn with_bytes<R>(v: Value, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {

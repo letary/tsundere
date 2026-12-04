@@ -35,6 +35,22 @@
 //!   without a guard is sound there (a dense array is strict: an ordinary `number[]` made dense
 //!   would throw where JS makes a hole). A `slice()` or `new Array(n)` passed: not provably fresh
 //!   (`slice` may be any method), and the place's own `ToDense` converts it in place as before.
+//!
+//! The same walk gives `new` of a struct class without its call (`NewStruct`, `calls::new_struct`
+//! in the VM): a struct class whose instances get nothing but their fields (no parent, no field
+//! initialiser, no private member), whose constructor's path, chosen by the call's constant
+//! arguments through its tests of its parameters' truthiness, does nothing but store parameters
+//! into fields (`this.f = p`, in statements, blocks and comma expressions) up to its end or a
+//! `return;` (`StorePath`). At such a `new` of a class known at the call (as above), every
+//! argument still made, the instance is made with each field given its argument: `NewStruct`
+//! names the constructor's function and which argument each field takes, and misses (to the `new`
+//! as written, placed after the statement as a converting read's stub is) when the callee is no
+//! closure of that function or a number field's argument is no number. Why it is the same
+//! program: the constructor would run nothing but those stores (a number given to a number field
+//! stored as its kind, a reference as it is, an array given to an `f64[]` / `i32[]` field made dense
+//! first, as its store makes it), and an instance no code saw yet cannot tell when it was made. A
+//! hoisted function compiled before the class names its constructor once it is compiled
+//! (`fix_new_structs`).
 
 use std::collections::HashMap;
 
@@ -42,11 +58,14 @@ use swc_common::BytePos;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use tsundere_core::opcode::{Op, enc_abc};
+
+use super::convert::Stub;
 use super::expr::unparen;
 use super::scope::{Binding, Kind};
 use super::structs::Structs;
 use super::typed::Ty;
-use super::{Compiler, R};
+use super::{Compiler, Patch, R};
 
 /// A parameter of a module-level function or constructor that an array literal passed to it is
 /// made dense for (see the module comment).
@@ -61,12 +80,151 @@ pub(super) struct DenseParam {
 
 /// The module's functions and classes whose parameters take arrays made dense: by name, functions
 /// (`calls`) and classes (`news`); and every class whose constructor's do, by where its node
-/// starts (`classes`: what a class expression's own name, bound inside it, calls).
+/// starts (`classes`: what a class expression's own name, bound inside it, calls). And for
+/// `NewStruct`: the module's classes by name (`class_at`, under the same rules as `news`), and
+/// the paths of each struct class's constructor that only store its parameters (`stores`, by where
+/// the class's node starts).
 #[derive(Default)]
 pub(super) struct DenseCallees {
     pub(super) calls: HashMap<String, Vec<DenseParam>>,
     pub(super) news: HashMap<String, Vec<DenseParam>>,
     pub(super) classes: HashMap<BytePos, Vec<DenseParam>>,
+    pub(super) class_at: HashMap<String, BytePos>,
+    pub(super) stores: HashMap<BytePos, Vec<StorePath>>,
+}
+
+/// A path through a struct class's constructor, from its entry to its end, on which it does nothing
+/// but store its parameters into its struct's fields (`NewStruct`, `calls::new_struct` in the VM):
+/// the truthiness of the parameters its tests take on the way, and the stores, each a field (its
+/// slot) and the parameter it takes.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StorePath {
+    pub(super) conds: Vec<(usize, bool)>,
+    pub(super) stores: Vec<(usize, usize)>,
+}
+
+/// The stores of `e`, a statement's expression, when it is nothing else: `this.f = p` of a field and
+/// a parameter, or a sequence of them.
+fn field_stores(e: &Expr, params: &[Option<String>], fields: &[String], out: &mut Vec<(usize, usize)>) -> bool {
+    match unparen(e) {
+        Expr::Seq(s) => s.exprs.iter().all(|x| field_stores(x, params, fields, out)),
+        Expr::Assign(a) if a.op == AssignOp::Assign => {
+            let AssignTarget::Simple(SimpleAssignTarget::Member(m)) = &a.left else { return false };
+            let (Expr::This(_), MemberProp::Ident(f)) = (unparen(&m.obj), &m.prop) else { return false };
+            let Expr::Ident(p) = unparen(&a.right) else { return false };
+            let (Some(field), Some(param)) = (fields.iter().position(|n| f.sym == *n), params.iter().position(|q| q.as_deref() == Some(p.sym.as_str())))
+            else {
+                return false;
+            };
+            out.push((field, param));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The store paths (`StorePath`) of the statements `stmts`, then the lists `k` after them (the rest
+/// of the blocks they are in), from the path `cur` so far, into `out`. A path that meets anything but
+/// a store, a test of a parameter's truthiness (`if`), a block, an empty statement and `return;` is
+/// dropped; so is one that stores a field or a parameter twice, or meets a test it decided the
+/// other way already. `budget` bounds the walk (each statement visited costs one).
+fn store_paths(stmts: &[Stmt], k: &[&[Stmt]], params: &[Option<String>], fields: &[String], cur: StorePath, out: &mut Vec<StorePath>, budget: &mut usize) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let Some((s, tail)) = stmts.split_first() else {
+        match k.split_first() {
+            Some((next, rest)) => store_paths(next, rest, params, fields, cur, out, budget),
+            None => out.push(cur),
+        }
+        return;
+    };
+    let mut after: Vec<&[Stmt]> = Vec::with_capacity(k.len() + 1);
+    after.push(tail);
+    after.extend_from_slice(k);
+    match s {
+        Stmt::Return(r) if r.arg.is_none() => out.push(cur),
+        Stmt::Empty(_) => store_paths(tail, k, params, fields, cur, out, budget),
+        Stmt::Block(b) => store_paths(&b.stmts, &after, params, fields, cur, out, budget),
+        Stmt::Expr(e) => {
+            let mut stores = Vec::new();
+            if !field_stores(&e.expr, params, fields, &mut stores) {
+                return;
+            }
+            let mut cur = cur;
+            for (f, p) in stores {
+                if cur.stores.iter().any(|(g, q)| *g == f || *q == p) {
+                    return;
+                }
+                cur.stores.push((f, p));
+            }
+            store_paths(tail, k, params, fields, cur, out, budget);
+        }
+        Stmt::If(i) => {
+            let Some((j, t)) = param_test(&i.test, params) else { return };
+            for (truth, branch) in [(t, Some(&*i.cons)), (!t, i.alt.as_deref())] {
+                if cur.conds.iter().any(|(q, u)| *q == j && *u != truth) {
+                    continue;
+                }
+                let mut c = cur.clone();
+                if !c.conds.contains(&(j, truth)) {
+                    c.conds.push((j, truth));
+                }
+                match branch {
+                    Some(b) => store_paths(block(b), &after, params, fields, c, out, budget),
+                    None => store_paths(tail, k, params, fields, c, out, budget),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The store paths of the constructor of the struct class `c` (`fields`: its fields in slot order):
+/// none when the class extends one, defines anything for its instances besides its fields (a
+/// field's initialiser, a private member), or its constructor takes anything but plain parameters
+/// or names `arguments` or `eval`. A class without a constructor has the one path that stores
+/// nothing.
+fn class_store_paths(c: &Class, fields: &[String]) -> Vec<StorePath> {
+    if c.super_class.is_some() {
+        return Vec::new();
+    }
+    let instance_init = c.body.iter().any(|m| match m {
+        ClassMember::ClassProp(p) => !p.is_static && p.value.is_some(),
+        ClassMember::PrivateProp(p) => !p.is_static,
+        ClassMember::PrivateMethod(p) => !p.is_static,
+        ClassMember::AutoAccessor(_) => true,
+        _ => false,
+    });
+    if instance_init {
+        return Vec::new();
+    }
+    let ctor = c.body.iter().find_map(|m| match m {
+        ClassMember::Constructor(k) if k.body.is_some() => Some(k),
+        _ => None,
+    });
+    let Some(ctor) = ctor else {
+        return vec![StorePath { conds: Vec::new(), stores: Vec::new() }];
+    };
+    let mut params = Vec::new();
+    for p in &ctor.params {
+        match p {
+            ParamOrTsParamProp::Param(Param { pat: Pat::Ident(id), .. }) => params.push(Some(id.id.sym.to_string())),
+            _ => return Vec::new(),
+        }
+    }
+    let body = ctor.body.as_ref().unwrap();
+    if mentions(&body.stmts, "\0") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut budget = 256;
+    store_paths(&body.stmts, &[], &params, fields, StorePath { conds: Vec::new(), stores: Vec::new() }, &mut out, &mut budget);
+    if budget == 0 {
+        return Vec::new();
+    }
+    out
 }
 
 /// Whether `node` names `name`, `arguments` or `eval` (any identifier of those, at any depth).
@@ -341,6 +499,23 @@ fn class_candidate<'a>(name: &str, c: &'a Class, s: &Structs) -> Option<Candidat
 /// comment), from the module's statements and what `structs` knows of its classes.
 pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs) -> DenseCallees {
     let mut cands: Vec<Candidate> = Vec::new();
+    // The module's classes by name, for `NewStruct` (the same rules as `cands`, below).
+    let mut class_at: Vec<(String, BytePos)> = Vec::new();
+    for st in stmts {
+        match st {
+            Stmt::Decl(Decl::Class(c)) => class_at.push((c.ident.sym.to_string(), c.class.span.lo)),
+            Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => {
+                for d in &v.decls {
+                    if let (Pat::Ident(id), Some(init)) = (&d.name, &d.init)
+                        && let Expr::Class(c) = unparen(init)
+                    {
+                        class_at.push((id.id.sym.to_string(), c.class.span.lo));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     for st in stmts {
         match st {
             Stmt::Decl(Decl::Fn(f)) if !f.function.is_async && !f.function.is_generator => {
@@ -374,13 +549,20 @@ pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs) -> DenseCallees {
     }
     // Not a binding the module's code writes (where no scope between has one of that name).
     cands.retain(|c| !stmts.iter().any(|st| super::infer::writes_binding(st, &c.name)));
+    class_at.retain(|(n, _)| !stmts.iter().any(|st| super::infer::writes_binding(st, n)));
     // A name declared twice (a function and a class of one name cannot be told apart here).
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for c in &cands {
         *seen.entry(c.name.as_str()).or_default() += 1;
     }
+    let mut seen_classes: HashMap<&str, usize> = HashMap::new();
+    for (n, _) in &class_at {
+        *seen_classes.entry(n.as_str()).or_default() += 1;
+    }
     let twice: Vec<String> = seen.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k.to_string()).collect();
+    let twice_classes: Vec<String> = seen_classes.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k.to_string()).collect();
     cands.retain(|c| !twice.contains(&c.name));
+    class_at.retain(|(n, _)| !twice.contains(n) && !twice_classes.contains(n) && cands.iter().all(|c| c.name != *n || c.ctor.is_some()));
     // Each round finds the flows through the callees the rounds before found, until none is new.
     let mut known = DenseCallees::default();
     for _ in 0..8 {
@@ -400,18 +582,22 @@ pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs) -> DenseCallees {
     }
     // Every class of the module, at any depth, by its node: what its own name calls (a constant
     // bound inside it to the class itself), given the callees found.
-    let mut all = AllClasses { s, known: &known, out: HashMap::new() };
+    let mut all = AllClasses { s, known: &known, out: HashMap::new(), stores: HashMap::new() };
     stmts.visit_with(&mut all);
-    known.classes = all.out;
+    let (classes, stores) = (all.out, all.stores);
+    known.classes = classes;
+    known.stores = stores;
+    known.class_at = class_at.into_iter().collect();
     known
 }
 
 /// Every class of the module, at any depth: its constructor's parameters that take arrays made
-/// dense, by where its node starts.
+/// dense, by where its node starts; and a struct class's store paths.
 struct AllClasses<'a> {
     s: &'a Structs,
     known: &'a DenseCallees,
     out: HashMap<BytePos, Vec<DenseParam>>,
+    stores: HashMap<BytePos, Vec<StorePath>>,
 }
 
 impl Visit for AllClasses<'_> {
@@ -420,6 +606,13 @@ impl Visit for AllClasses<'_> {
             let found = cand.dense_params(self.known);
             if !found.is_empty() {
                 self.out.insert(c.span.lo, found);
+            }
+        }
+        if let Some(id) = self.s.at.get(&c.span.lo) {
+            let fields: Vec<String> = self.s.list[*id].fields.iter().map(|(n, _)| n.clone()).collect();
+            let paths = class_store_paths(c, &fields);
+            if !paths.is_empty() {
+                self.stores.insert(c.span.lo, paths);
             }
         }
         c.visit_children_with(self);
@@ -461,6 +654,105 @@ impl Compiler {
     pub(super) fn dense_arg(&mut self, dense: &[(usize, Ty)], i: usize, r: usize) -> R<()> {
         if let Some((_, k)) = dense.iter().find(|(j, _)| *j == i) {
             self.dense_store(r, Some(*k));
+        }
+        Ok(())
+    }
+
+    /// A `new` of `callee` with `args` that is a `NewStruct` (see `StorePath`): the constructor's
+    /// function, its fields' arguments and its dense fields, when the callee is a struct class
+    /// known at the call (as `dense_args` knows one) whose constructor's path, given the arguments'
+    /// constant tests, only stores arguments the call gives into fields. `dense`: the arguments
+    /// made dense where made already (their fields need not make them so again). Not in a
+    /// generator or an async function, where the miss's code placed after the statement could
+    /// hold a `yield` (`convert`), nor in a stub's own code.
+    pub(super) fn new_struct_site(&self, callee: &Expr, args: &[ExprOrSpread], dense: &[(usize, Ty)]) -> Option<(BytePos, u32, u32)> {
+        let f = self.fns.last()?;
+        if f.generator || f.asynk || self.no_spec || self.conv_view {
+            return None;
+        }
+        let Expr::Ident(id) = unparen(callee) else { return None };
+        let name = id.sym.as_str();
+        let d = &self.structs.dense_callees;
+        let pos = match self.find(name) {
+            // A class's own name inside it: that class, always.
+            Some((l, _)) if l.class_of.is_some() => l.class_of?,
+            // The module's own binding: no local of that name between.
+            Some((l, _)) if matches!(l.b, Binding::Slot(_)) && l.kind != Kind::Global => *d.class_at.get(name)?,
+            _ => return None,
+        };
+        let sid = *self.structs.at.get(&pos)?;
+        self.struct_fields(sid)?;
+        let truthy = |j: usize| match args.get(j) {
+            Some(a) => self.const_truthy(&a.expr),
+            None => Some(false),
+        };
+        let path = d.stores.get(&pos)?.iter().find(|p| p.conds.iter().all(|(j, t)| truthy(*j) == Some(*t)))?;
+        let nfields = self.structs.list[sid].fields.len();
+        if nfields > tsundere_core::interp::NEW_STRUCT_FIELDS || path.stores.iter().any(|(_, p)| *p >= args.len() || *p >= tsundere_core::interp::NEW_STRUCT_NONE as usize) {
+            return None;
+        }
+        let dense_fields = self.structs.dense_fields(pos);
+        let (mut map, mut bits) = (u32::MAX, 0u32);
+        for &(field, p) in &path.stores {
+            map = (map & !(0xF << (4 * field))) | (p as u32) << (4 * field);
+            let fname = &self.structs.list[sid].fields[field].0;
+            if dense.iter().any(|(j, _)| *j == p) {
+                continue;
+            }
+            match dense_fields.iter().find(|(n, _)| n == fname).map(|(_, k)| *k) {
+                Some(Ty::F64) => bits |= 1 << (2 * field),
+                Some(Ty::I32) => bits |= 2 << (2 * field),
+                _ => {}
+            }
+        }
+        Some((pos, map, bits))
+    }
+
+    /// `NewStruct` of the window `w` with `n` arguments, the object in `save` (`new_struct_site`'s
+    /// `site`); its miss is the `new` as written (`NewSelf`, `NewEnd`), placed after the statement
+    /// as a converting read's stub is (`convert::flush_stubs`).
+    pub(super) fn new_struct(&mut self, w: usize, n: usize, save: usize, site: (BytePos, u32, u32)) -> R<()> {
+        let (class, map, bits) = site;
+        let pos = self.emit(enc_abc(Op::NewStruct, w as u32, n as u32, save as u32));
+        // A constructor compiled after this function (a hoisted declaration's `new`) is named once
+        // it is (`fix_new_structs`).
+        match self.struct_ctors.get(&class) {
+            Some(ctor) => _ = self.emit(*ctor as u32),
+            None => {
+                self.f().struct_fixups.push((pos, class));
+                self.emit(0);
+            }
+        }
+        self.emit(map);
+        self.emit(bits);
+        self.emit(0);
+        let back = self.here();
+        let code = self.side_code(|c| {
+            c.construct_self(w, n, save);
+            Ok(())
+        })?;
+        self.f().stubs.push(Stub { code, miss: Patch::Struct(pos), back });
+        Ok(())
+    }
+
+    /// Once every function is compiled: the `NewStruct`s that name a constructor compiled after
+    /// them get its function; one whose class did not become such a struct after all (its rules
+    /// failed) becomes a jump to its miss (the `new` as written), its other words jumps to the next.
+    pub(super) fn fix_new_structs(&mut self) -> R<()> {
+        let len = tsundere_core::opcode::len(Op::NewStruct);
+        for (f, pc, class) in core::mem::take(&mut self.struct_fixups) {
+            let ctor = self.struct_ctors.get(&class).copied();
+            let code = &mut self.protos[f].code;
+            match ctor {
+                Some(ctor) => code[pc + 1] = ctor as u32,
+                None => {
+                    let miss = (pc + len) as isize + code[pc + len - 1] as i32 as isize;
+                    code[pc] = tsundere_core::opcode::enc_j(Op::Jmp, (miss - (pc as isize + 1)) as i32);
+                    for w in &mut code[pc + 1..pc + len] {
+                        *w = tsundere_core::opcode::enc_j(Op::Jmp, 0);
+                    }
+                }
+            }
         }
         Ok(())
     }

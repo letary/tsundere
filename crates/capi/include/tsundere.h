@@ -88,8 +88,16 @@ tsun_context* tsun_context_new(tsun_context* ctx);
  *  a function of it that is called later reads its top-level names as undefined. The handle
  *  stays valid (a native function made in the context is still given it). */
 void tsun_context_free(tsun_context* ctx);
-/** The native stack JS may use below the host's call into the VM, in bytes. */
+/** The native stack JS may use below the host's call into the VM, in bytes. It is measured from each
+ *  of the host's outermost calls, on the thread that makes it. */
 void tsun_set_stack_budget(tsun_context* ctx, size_t bytes);
+/** The VM continues on the calling thread: a host that made it on one thread and goes on with it on
+ *  another (a VR host's XR thread) calls this once on the new thread, before any other call there.
+ *  The thread that used the VM until now is not inside a call into it, and what it did happens
+ *  before this call (the host's hand-over synchronizes the two threads); it makes no call and
+ *  releases no value afterwards (compiling there waits for the VM to be freed, as on any thread
+ *  that does not run it). Nothing else of the VM is the thread's. */
+void tsun_adopt_thread(tsun_context* ctx);
 /** Compiles `len` bytes of source (UTF-8) and runs its top-level code: undefined, or
  *  `TSUN_EXCEPTION` (a SyntaxError for source that does not compile). `filename` is for messages.
  *  Bytes that are a bytecode file (`tsun_compile`'s, `tsun-dev compile`'s: they start with a 0 byte,
@@ -129,10 +137,19 @@ typedef void (*tsun_rejection)(tsun_context* ctx, void* data, tsun_value promise
 void tsun_set_rejection_hook(tsun_context* ctx, tsun_rejection hook, void* data);
 /** Frees the objects that only keep each other alive (cycles), which counting alone never
  *  frees: returns how many cells went, and in `*cells` (may be NULL) how many cells that can
- *  hold references there were. The engine does not collect on its own: the host says when (a
- *  context freed, a quiet moment). The time is that of a walk over the whole heap. May run
+ *  hold references there were. The host collects when it chooses (a context freed, a quiet
+ *  moment); the engine also does on its own, at the start of a call of the host's, as
+ *  `tsun_set_auto_collect` says. The time is that of a walk over the whole heap. May run
  *  finalizers, never JS. */
 size_t tsun_collect(tsun_context* ctx, size_t* cells);
+/** When the engine collects on its own, at the start of a call of the host's (never in the middle
+ *  of JS): `headroom` 0, the default, when the heap has grown by half since the last collection (by
+ *  1 MB at least; the first at 4 MB); a positive number when it has grown by that many bytes; a
+ *  negative one never (a host that collects between frames, so that no pass lands in one). It
+ *  counts from the heap's size now, and again from what each collection leaves. */
+void tsun_set_auto_collect(tsun_context* ctx, long long headroom);
+/** The heap's size in bytes (the pages it has taken, 64 KB each, kept for reuse). */
+size_t tsun_heap_bytes(tsun_context* ctx);
 /** Cells allocated and freed since the process started: their difference is what is live. */
 void tsun_cell_counts(uint64_t* allocated, uint64_t* freed);
 
@@ -207,6 +224,16 @@ tsun_value tsun_get(tsun_context* ctx, tsun_value obj, const char* name, size_t 
 int tsun_set(tsun_context* ctx, tsun_value obj, const char* name, size_t len, tsun_value v);
 /** `name in obj`: 1, 0, or -1. */
 int tsun_has(tsun_context* ctx, tsun_value obj, const char* name, size_t len);
+/** A property name interned once: what `tsun_get_atom`, `tsun_set_atom` and `tsun_has_atom` take in
+ *  place of the text, which they then do not look up. Atoms are the process's and never freed: a host
+ *  interns its names once and keeps them, for every context and any later VM. */
+typedef uint32_t tsun_atom;
+/** The atom of `len` bytes of UTF-8. Runs no JS. */
+tsun_atom tsun_intern(tsun_context* ctx, const char* name, size_t len);
+/** `tsun_get`, `tsun_set` and `tsun_has` by an atom (a number that is none: a TypeError). */
+tsun_value tsun_get_atom(tsun_context* ctx, tsun_value obj, tsun_atom atom);
+int tsun_set_atom(tsun_context* ctx, tsun_value obj, tsun_atom atom, tsun_value v);
+int tsun_has_atom(tsun_context* ctx, tsun_value obj, tsun_atom atom);
 tsun_value tsun_get_index(tsun_context* ctx, tsun_value obj, uint32_t index);
 int tsun_set_index(tsun_context* ctx, tsun_value obj, uint32_t index, tsun_value v);
 /** `obj[key]` and `obj[key] = v` for a key that is a value (a string, a symbol, a number). */
@@ -268,6 +295,31 @@ tsun_value tsun_array_buffer_external(tsun_context* ctx, void* data, size_t byte
 /** A new typed array of `elem` over all of such a buffer (`bytes` a multiple of the element,
  *  else `TSUN_EXCEPTION`); `release(opaque)` is called exactly once, as above. */
 tsun_value tsun_typed_array_external(tsun_context* ctx, int elem, void* data, size_t bytes, tsun_finalizer release, void* opaque);
+
+/* ---- a VM shared with the Rust API ---------------------------------------------------------- *
+ * For a host in transition to the Rust API (tsundere_vm's `interop` feature): its handlers not yet
+ * ported run on the VM of a Rust `Engine`, beside the Rust ones. No function of this header changes
+ * for it; what differs is where the VM and its contexts come from, and what each API does of the
+ * other's:
+ *  - The Rust side makes the VM (`tsundere_vm::Engine`) and gives C the handles of its contexts
+ *    (`interop::c_context`); `tsun_new` returns NULL while the engine lives, and `tsun_free` given
+ *    one of its contexts does nothing (the engine frees the VM when the Rust host drops it).
+ *  - A context made by either API is the other's too: `tsun_context_new` makes one the Rust side
+ *    runs through a view (`interop::context`); each is freed by the API that made it, and freeing
+ *    one through both is harmless.
+ *  - Values are the same words: a Rust value gives its word with its count or borrowed, and takes a
+ *    word over or dups it (`interop::into_word`, `as_word`, `from_word`, `from_word_borrowed`).
+ *    Functions and host objects made by either API are values the other calls and passes on.
+ *  - A throw crosses as a throw: a Rust native function's error is the pending exception when a
+ *    call here returns `TSUN_EXCEPTION`, and a native function of this API that throws is the Rust
+ *    caller's `Err`.
+ *  - Rejections: the Rust engine's listener and the one `tsun_set_rejection_hook` sets are both
+ *    called, the Rust one first; setting or removing one leaves the other.
+ *  - What the Rust API leaves for later (a context it dropped while JS ran, the panic of one of its
+ *    native functions) is done when a call through the Rust API returns, not by a call here.
+ *  - `tsun_adopt_thread` and the Rust `Engine::adopt_thread` are the same hand-over.
+ *  - Before the Rust host drops the engine, C releases every value it owns and stops using its
+ *    handles. */
 
 #ifdef __cplusplus
 }
