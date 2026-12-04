@@ -767,12 +767,17 @@ impl Compiler {
                 false
             }
         };
+        // An array literal the callee takes as a dense array is made dense where it is made (`fresh`).
+        let dense = self.dense_args(callee, &c.args, false);
         for (i, arg) in c.args.iter().enumerate() {
             if arg.spread.is_some() {
                 return Err(self.err(c.span, "spread arguments are not supported yet"));
             }
             match params.as_ref().map_or((Ty::Dyn, None), |(tys, keys)| (tys[i], keys[i])) {
-                (Ty::Dyn, _) => self.expr_to(&arg.expr, w + 4 + i)?,
+                (Ty::Dyn, _) => {
+                    self.expr_to(&arg.expr, w + 4 + i)?;
+                    self.dense_arg(&dense, i, w + 4 + i)?;
+                }
                 (t, key) => {
                     let blame: Vec<_> = key.into_iter().collect();
                     self.texpr_to(&arg.expr, w + 4 + i, t, &format!("argument {} of `{fname}`", i + 1), &blame)?
@@ -821,11 +826,13 @@ impl Compiler {
         let save = self.new_save(dst, e.span)?;
         let w = self.window(args.len(), None, e.span)?;
         self.expr_to(&e.callee, w)?;
+        let dense = self.dense_args(&e.callee, args, true);
         for (i, arg) in args.iter().enumerate() {
             if arg.spread.is_some() {
                 return Err(self.err(e.span, "spread arguments are not supported yet"));
             }
             self.expr_to(&arg.expr, w + 4 + i)?;
+            self.dense_arg(&dense, i, w + 4 + i)?;
         }
         self.construct_self(w, args.len(), save);
         self.mov(dst, save);

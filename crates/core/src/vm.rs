@@ -63,6 +63,15 @@ pub struct Proto {
     /// reads the prototype to compare, without a lookup.
     pub(crate) inst_fn_shape: *const crate::rt::Shape,
     pub(crate) inst_proto_slot: u32,
+    /// With `inst_shape`: the head of the free list of the size class its instance's cell takes
+    /// (null when the cell is past the size classes), and what each of its first inline slots
+    /// starts as (a struct's fields: a zero of each one's kind; nothing for another class). What
+    /// compiled code makes an instance with (`interp/jit.rs`, `new` inline).
+    pub(crate) inst_free: *mut *mut u8,
+    pub(crate) inst_zeros: Box<[u64]>,
+    /// `inst_zeros` as compiled code reads it: where it starts, how many.
+    pub(crate) inst_zeros_at: *const u64,
+    pub(crate) inst_nzeros: u32,
     /// Where its instructions came from (`trace.rs`): the module's sources, and the positions of
     /// its statements in the order of the instructions. None without debug information (a
     /// compiler that does not say, a file without the section).
@@ -187,6 +196,10 @@ impl Proto {
             inst_shape: core::ptr::null_mut(),
             inst_fn_shape: core::ptr::null(),
             inst_proto_slot: 0,
+            inst_free: core::ptr::null_mut(),
+            inst_zeros: Box::new([]),
+            inst_zeros_at: core::ptr::null(),
+            inst_nzeros: 0,
             sources: None,
             positions: Vec::new(),
             real_name: None,
@@ -413,12 +426,12 @@ pub(crate) struct NativeCall {
 struct Loaded {
     module: Module,
     slots: Vec<Value>,
-    /// The world it was loaded in (`world.rs`).
-    world: u32,
+    /// The context it was loaded in (`context.rs`).
+    context: u32,
 }
 
 /// Whether a VM exists: the runtime state is process-wide, so there is one at a time.
-static VM_LIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static VM_LIVE: AtomicBool = AtomicBool::new(false);
 
 /// Hot fields first: the interpreter reads them through a raw pointer.
 #[repr(C)]
@@ -448,9 +461,9 @@ pub struct Vm {
     stack: Vec<Value>,
     /// Every module run on this VM, in order.
     modules: Vec<Loaded>,
-    /// The worlds (`world.rs`): the current one's entry is a placeholder, its state is the
+    /// The contexts (`context.rs`): the current one's entry is a placeholder, its state is the
     /// statics'.
-    pub(crate) worlds: Vec<crate::world::World>,
+    pub(crate) contexts: Vec<crate::context::Context>,
     pub(crate) current: u32,
     /// The frames the pending exception has unwound, as the lines of its `stack` (`trace.rs`),
     /// while it is an error that has none.
@@ -502,7 +515,7 @@ impl Vm {
             stack_budget: DEFAULT_STACK_BUDGET,
             stack,
             modules: Vec::new(),
-            worlds: vec![crate::world::World::parked()],
+            contexts: vec![crate::context::Context::parked()],
             current: 0,
             trace: String::new(),
             trace_frames: 0,
@@ -513,8 +526,8 @@ impl Vm {
             // which is where the unwinder stops.
             host_closure: {
                 let c = new_closure_raw(core::ptr::null(), core::ptr::null(), 0, 0, 0, core::ptr::null());
-                // It is no world's: with the first world's `Function.prototype` behind its shape
-                // it would keep that world's builtins alive for good (`gc.rs`, "Worlds").
+                // It is no context's: with the first context's `Function.prototype` behind its shape
+                // it would keep that context's builtins alive for good (`gc.rs`, "Contexts").
                 unsafe { (*c.ptr::<Obj>()).shape = rt::function_root(core::ptr::null_mut(), false) };
                 c
             },
@@ -633,7 +646,7 @@ impl Vm {
                 }
             }
         }
-        self.modules.push(Loaded { module, slots, world: self.current });
+        self.modules.push(Loaded { module, slots, context: self.current });
         let loaded = self.modules.last_mut().unwrap();
         // The interpreter rewrites instructions in place (inline caches), so it gets the code
         // through a mutable pointer. The vectors are never resized from here on: the pointers
@@ -648,13 +661,13 @@ impl Vm {
         unsafe { protos.add(loaded.module.main) }
     }
 
-    /// The modules of worlds the host has freed: each one's index and the addresses its
+    /// The modules of contexts the host has freed: each one's index and the addresses its
     /// functions take (a closure's `proto` is one of them).
     pub(crate) fn freed_modules(&self) -> Vec<(usize, core::ops::Range<usize>)> {
         self.modules
             .iter()
             .enumerate()
-            .filter(|(_, m)| !self.worlds[m.world as usize].live)
+            .filter(|(_, m)| !self.contexts[m.context as usize].live)
             .map(|(i, m)| {
                 let r = m.module.protos.as_ptr_range();
                 (i, r.start as usize..r.end as usize)
@@ -684,7 +697,7 @@ impl Vm {
                         p.code[pc] = (p.code[pc] & !0xFF) | first as u32;
                     }
                     // A struct field's guard (`interp/fields.rs`): its cache emptied.
-                    if matches!(op, Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW) {
+                    if matches!(op, Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW | Op::GetFieldNF | Op::GetFieldNW) {
                         p.code[pc + 2] = 0;
                         p.code[pc + 3] = 0;
                     }
@@ -704,10 +717,10 @@ impl Vm {
         }
     }
 
-    /// Releases the values of the top-level declarations of a world's modules (`free_world`).
-    pub(crate) fn release_world_slots(&mut self, world: u32) {
-        for m in self.modules.iter_mut().filter(|m| m.world == world) {
-            // A typed slot goes back to its zero: a closure of the freed world that is still
+    /// Releases the values of the top-level declarations of a context's modules (`free_context`).
+    pub(crate) fn release_context_slots(&mut self, context: u32) {
+        for m in self.modules.iter_mut().filter(|m| m.context == context) {
+            // A typed slot goes back to its zero: a closure of the freed context that is still
             // called reads it as its type.
             for (v, t) in m.slots.iter_mut().zip(&m.module.slot_types) {
                 let old = core::mem::replace(v, t.initial());
@@ -950,7 +963,7 @@ impl Drop for Vm {
         crate::func::release();
         self.modules.clear();
         rt::release_atom_strings();
-        self.release_worlds();
+        self.release_contexts();
         // What the program left in cycles goes last: nothing holds it from outside any more.
         self.collect();
         let host = core::mem::replace(&mut self.host_closure, Value::UNDEFINED);

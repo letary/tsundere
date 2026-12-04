@@ -301,12 +301,14 @@ pub fn array(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
         if !(len >= 0.0 && len <= MAX_ARRAY_LENGTH as f64 && len.trunc() == len) {
             return Err(cx.range_error("Invalid array length"));
         }
-        // That many holes.
+        // That many holes, made at once (more than the VM makes in one go: as JS makes them,
+        // which the VM refuses).
+        if let Some(a) = cx.array_of_holes(len as u64) {
+            return crate::for_new_target(cx, &ARRAY, a);
+        }
         let a = cx.array(Vec::new());
         let a = crate::for_new_target(cx, &ARRAY, a)?;
-        if len != 0.0 {
-            cx.set(&a, Name::LENGTH, &Handle::number(len))?;
-        }
+        cx.set(&a, Name::LENGTH, &Handle::number(len))?;
         return Ok(a);
     }
     let a = cx.array(args.iter().cloned().collect());

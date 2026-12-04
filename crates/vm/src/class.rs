@@ -1,0 +1,204 @@
+//! Host classes: JS objects that own a Rust value, [`Class`].
+
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, Ordering};
+use tsundere_core::native::{Handle, Trace};
+
+use crate::engine::{Inner, finalize};
+use crate::{Context, ErrorKind, Value};
+
+/// The classes' numbers: one sequence for the process, so that no two classes of any engine
+/// share one.
+static NEXT: AtomicU32 = AtomicU32::new(1);
+
+/// A class of host objects: JS objects that own a Rust value of type `T` (an "owned handle" of a
+/// native resource), made with [`Context::class`].
+///
+/// - [`wrap`](Class::wrap) makes an instance: a JS object that owns its `T`, which is dropped
+///   when the object is freed (its last owner gone, or a collection that finds it in a cycle
+///   nothing else holds, or the engine dropped), exactly once.
+/// - [`Value::downcast`] gives the `T` of an instance back, shared (`&T`).
+/// - [`method`](Class::method), [`getter`](Class::getter) and [`setter`](Class::setter) put
+///   functions on the class's prototype, which every instance inherits from, each given the
+///   `&T` of the instance it was called on (a TypeError for any other `this`).
+///
+/// A `Class` is a number (`Copy`, `'static`): a native function can keep one to make instances
+/// or to downcast its arguments. Its prototype is the engine's, made in the context that made
+/// the class; using a class with another engine panics.
+///
+/// `T` gives no reference to JS values to the collector (a `Value` cannot be kept in it, being
+/// tied to its engine): what an instance refers to on the JS side goes in the object's own
+/// properties. Its `Drop` runs while the engine frees the object, so it must not enter the
+/// engine (that aborts the process) and must not panic (that aborts too).
+///
+/// ```
+/// # use std::cell::Cell;
+/// # use tsundere_vm::{Engine, Value};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// struct Counter {
+///     n: Cell<i32>,
+/// }
+///
+/// let engine = Engine::new()?;
+/// let ctx = engine.context();
+/// let counter = ctx.class::<Counter>("Counter");
+/// counter.method(&ctx, "add", 1, |ctx, c, args| {
+///     let by = args.first().map_or(Ok(1.0), |v| v.to_number(ctx))?;
+///     c.n.set(c.n.get() + by as i32);
+///     Ok(Value::undefined())
+/// });
+/// counter.getter(&ctx, "n", |_, c| Ok(c.n.get().into()));
+/// ctx.global().set(&ctx, "c", counter.wrap(&ctx, Counter { n: Cell::new(0) }))?;
+/// ctx.eval("c.add(); c.add(4); globalThis.n = c.n;", "app.js")?;
+/// assert_eq!(ctx.global().get(&ctx, "n")?.as_number(), Some(5.0));
+/// let c = ctx.global().get(&ctx, "c")?;
+/// assert_eq!(c.downcast(counter).map(|c| c.n.get()), Some(5));
+/// # Ok(())
+/// # }
+/// ```
+pub struct Class<T: 'static> {
+    id: u32,
+    engine: u64,
+    _t: PhantomData<fn(T) -> T>,
+}
+
+impl<T: 'static> Clone for Class<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: 'static> Copy for Class<T> {}
+
+impl<T: 'static> From<&Class<T>> for Class<T> {
+    /// The class (`value.downcast(&class)` as well as `value.downcast(class)`).
+    fn from(class: &Class<T>) -> Class<T> {
+        *class
+    }
+}
+
+impl<T: 'static> core::fmt::Debug for Class<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Class").field("id", &self.id).field("type", &core::any::type_name::<T>()).finish()
+    }
+}
+
+/// What an instance carries: its class and its Rust value, in a box of its own (so that the
+/// engine's references to this record never cover the value the host borrows).
+pub(crate) struct Host<T: 'static> {
+    pub(crate) class: u32,
+    pub(crate) value: *mut T,
+}
+
+impl<T: 'static> Trace for Host<T> {}
+
+impl<T: 'static> Drop for Host<T> {
+    fn drop(&mut self) {
+        let value = self.value;
+        // SAFETY: the box `wrap` made, dropped once, with the object.
+        finalize(|| drop(unsafe { Box::from_raw(value) }));
+    }
+}
+
+impl<T: 'static> Class<T> {
+    pub(crate) fn make(ctx: &Context<'_>, name: &str) -> Class<T> {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let prototype = ctx.enter(false, |cx| {
+            let p = cx.object();
+            // `[object Name]` for `Object.prototype.toString`, and a name for a debugger.
+            if let Ok(name) = cx.string(name) {
+                let tag = Handle::well_known(tsundere_core::native::WellKnown::ToStringTag);
+                let d = tsundere_core::native::Descriptor { value: Some(name), writable: Some(false), enumerable: Some(false), configurable: Some(true), ..Default::default() };
+                let _ = cx.define_property(&p, &tag, &d, false);
+            }
+            p
+        });
+        ctx.inner.classes.borrow_mut().push((id, prototype));
+        Class { id, engine: ctx.inner.serial, _t: PhantomData }
+    }
+
+    pub(crate) fn id(self) -> u32 {
+        self.id
+    }
+
+    /// The prototype, from the engine of `inner` (whose class this must be).
+    fn prototype_of(self, inner: &Inner) -> Handle {
+        assert!(self.engine == inner.serial, "a class used with another engine than the one that made it");
+        let classes = inner.classes.borrow();
+        classes.iter().find(|(id, _)| *id == self.id).map(|(_, p)| p.clone()).expect("a class of this engine")
+    }
+
+    /// A new instance: a JS object that inherits from the class's prototype and owns `value`.
+    pub fn wrap<'e>(&self, ctx: &Context<'e>, value: T) -> Value<'e> {
+        let prototype = self.prototype_of(ctx.inner);
+        let host = Host { class: self.id, value: Box::into_raw(Box::new(value)) };
+        Value::new(ctx.enter(false, |cx| cx.new_object_with_prototype(&prototype, host)))
+    }
+
+    /// The prototype every instance inherits from: a plain object, to put properties on.
+    pub fn prototype<'e>(&self, ctx: &Context<'e>) -> Value<'e> {
+        Value::new(self.prototype_of(ctx.inner))
+    }
+
+    /// A method on the prototype: `name(...args)` called on an instance runs `f` with that
+    /// instance's `T`; called on anything else it throws a TypeError. Not enumerable, as a
+    /// class's methods in JS.
+    pub fn method<F>(&self, ctx: &Context<'_>, name: &str, length: u8, f: F)
+    where
+        F: for<'a> Fn(&Context<'a>, &T, &[Value<'a>]) -> Result<Value<'a>, Value<'a>> + 'static,
+    {
+        let class = *self;
+        let what = format!("{name} called on an object that is not an instance of its class");
+        let m = ctx.function(name, length, move |ctx, this, args| {
+            // The instance is held for the call, so that its `T` lives through whatever the
+            // method runs.
+            let this = this.clone();
+            let Some(t) = this.downcast(class) else { return ctx.throw(ErrorKind::Type, &what) };
+            f(ctx, t, args)
+        });
+        let proto = self.prototype(ctx);
+        let key = ctx.string(name).map(Value::into_handle);
+        ctx.enter(false, |cx| key.ok().map(|k| crate::shared::define_value(cx, proto.handle(), &k, m.handle(), false).map_err(|t| drop(cx.catch(t)))));
+    }
+
+    /// A getter on the prototype: reading `name` of an instance runs `f` with its `T`.
+    /// Configurable, not enumerable; with no setter, a write to it is a TypeError in strict
+    /// code ([`setter`](Class::setter) adds one).
+    pub fn getter<F>(&self, ctx: &Context<'_>, name: &str, f: F)
+    where
+        F: for<'a> Fn(&Context<'a>, &T) -> Result<Value<'a>, Value<'a>> + 'static,
+    {
+        let class = *self;
+        let what = format!("the getter of {name} called on an object that is not an instance of its class");
+        let g = ctx.function(name, 0, move |ctx, this, _| {
+            let this = this.clone();
+            let Some(t) = this.downcast(class) else { return ctx.throw(ErrorKind::Type, &what) };
+            f(ctx, t)
+        });
+        self.accessor(ctx, name, Some(&g), None);
+    }
+
+    /// A setter on the prototype: writing `name` of an instance runs `f` with its `T` and the
+    /// value written. Kept beside a getter of the same name.
+    pub fn setter<F>(&self, ctx: &Context<'_>, name: &str, f: F)
+    where
+        F: for<'a> Fn(&Context<'a>, &T, &Value<'a>) -> Result<(), Value<'a>> + 'static,
+    {
+        let class = *self;
+        let what = format!("the setter of {name} called on an object that is not an instance of its class");
+        let s = ctx.function(name, 1, move |ctx, this, args| {
+            let this = this.clone();
+            let Some(t) = this.downcast(class) else { return ctx.throw(ErrorKind::Type, &what) };
+            f(ctx, t, args.first().unwrap_or(&Value::undefined())).map(|()| Value::undefined())
+        });
+        self.accessor(ctx, name, None, Some(&s));
+    }
+
+    fn accessor(&self, ctx: &Context<'_>, name: &str, get: Option<&Value<'_>>, set: Option<&Value<'_>>) {
+        let proto = self.prototype(ctx);
+        let key = ctx.string(name).map(Value::into_handle);
+        ctx.enter(false, |cx| {
+            key.ok().map(|k| crate::shared::define_accessor(cx, proto.handle(), &k, get.map(Value::handle), set.map(Value::handle), false).map_err(|t| drop(cx.catch(t))))
+        });
+    }
+}

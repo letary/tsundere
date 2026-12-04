@@ -308,11 +308,20 @@ pub(crate) fn new_accessor(get: Value, set: Value) -> Value {
     }
 }
 
-/// An array: `len` elements in one block. An element that is not there (a hole: `new
-/// Array(3)`, `delete a[1]`, a write past the end) is `Value::HOLE` in its place, and `holes`
-/// counts them; whoever reads `elems` turns one into undefined, and the listing of indices
-/// skips it. There is no sparse representation: a write far past the end fills the gap with
-/// holes, up to `MAX_GAP` at once.
+/// An array: `len` elements at `elems`, room for `cap`. An element that is not there (a hole:
+/// `new Array(3)`, `delete a[1]`, a write past the end) is `Value::HOLE` in its place, and
+/// `holes` counts them; whoever reads `elems` turns one into undefined, and the listing of
+/// indices skips it. There is no sparse representation: a write far past the end fills the gap
+/// with holes, up to `MAX_GAP` at once.
+///
+/// **Storage.** An array made with its length known (a literal, `new Array(n)`, what a builtin
+/// returns: `new_array`) has its elements in its own cell, after the struct (`inline_elems`):
+/// `hdr.c` is how many the cell has room for, at most `INLINE_MAX`, so the cell is a small one
+/// and one allocation makes the array. One that grows past that room moves its elements to a
+/// block of their own (`array_grow`), and the cell's room stays unused: a block of up to
+/// `BLOCK_MAX` elements is a cell of the size classes too (`KIND_ELEMS`), a larger one comes from
+/// the system allocator. Every reader goes through `elems`, wherever it points; what tells the
+/// three apart is `elems` (the cell's own room or not) and `cap` (`free_elems`).
 ///
 /// Its named properties (`index` and `input` on a match result) are in `extra`, right after
 /// `Obj` as in a plain object: an array's shapes have no inline slots (`rt.array_shape` and its
@@ -328,6 +337,66 @@ pub(crate) struct Array {
     pub elems: *mut Value,
     /// How many of the `len` elements are holes.
     pub holes: u32,
+}
+
+/// Where an array's own room for elements starts in its cell (`inline_elems`).
+pub(crate) const ARRAY_HEAD: usize = size_of::<Array>();
+
+/// The most elements an array's cell has room for: the cell stays within the size classes.
+pub(crate) const INLINE_MAX: usize = (rt::MAX_SMALL - ARRAY_HEAD) / 8;
+
+/// The most elements a block of the size classes holds (a header, then the values): a larger
+/// block comes from the system allocator.
+pub(crate) const BLOCK_MAX: usize = (rt::MAX_SMALL - 8) / 8;
+
+/// The kind of an element block of the size classes (`Array`, "Storage"): a cell the heap walk
+/// meets and passes over, since it holds nothing of its own (its array names its elements).
+pub(crate) const KIND_ELEMS: u8 = 11;
+
+/// An array's own room for elements, in its cell (there may be none: `hdr.c` = 0).
+#[inline(always)]
+pub(crate) unsafe fn inline_elems(a: *mut Array) -> *mut Value {
+    unsafe { (a as *mut u8).add(ARRAY_HEAD) as *mut Value }
+}
+
+/// A block for at least `n` elements out of an array's cell (`n` > 0): where its elements go,
+/// and how many it has room for. From the size classes up to `BLOCK_MAX` (every element the
+/// class has room for is used), else from the system allocator.
+#[inline]
+unsafe fn elems_alloc(n: usize) -> (*mut Value, usize) {
+    unsafe {
+        if n <= BLOCK_MAX {
+            let room = rt::cell_room(8 + 8 * n);
+            let h = rt::alloc(room) as *mut Header;
+            h.write(Header { rc: 0, kind: KIND_ELEMS, a: 0, b: 0, c: 0 });
+            ((h as *mut Value).add(1), (room - 8) / 8)
+        } else {
+            (checked(alloc(values_layout(n)) as *mut Value), n)
+        }
+    }
+}
+
+/// Frees an array's block of elements, if it has one out of its cell (`elems_alloc`'s).
+#[inline]
+unsafe fn free_elems(a: *mut Array) {
+    unsafe {
+        let p = (*a).elems;
+        if p == inline_elems(a) {
+            return;
+        }
+        let cap = (*a).cap as usize;
+        if cap <= BLOCK_MAX {
+            rt::free(p.sub(1) as *mut u8, 8 + 8 * cap);
+        } else {
+            dealloc(p as *mut u8, values_layout(cap));
+        }
+    }
+}
+
+/// The bytes of an array's cell: the struct and its own room (`hdr.c`).
+#[inline(always)]
+unsafe fn array_cell_size(a: *const Array) -> usize {
+    unsafe { ARRAY_HEAD + 8 * (*a).obj.hdr.c as usize }
 }
 
 /// Whether `x` (an object) is an ordinary array without holes that is not closed: the test of the
@@ -413,6 +482,10 @@ pub(crate) unsafe fn array_extend(a: *mut Array, len: u32) {
         if gap > MAX_GAP {
             crate::error::unsupported("a sparse array (more than 16 million holes added at once)");
         }
+        // Room for the holes and the element a write past the end puts after them (`array_set`),
+        // grown as pushes would grow it: past the size classes, to a power of two.
+        let want = len as usize + 1;
+        array_reserve(a, if want > BLOCK_MAX { want.next_power_of_two() } else { want });
         for _ in 0..gap {
             array_push(a, Value::HOLE);
         }
@@ -650,14 +723,12 @@ unsafe fn free_one(h: *mut Header) {
                 for j in 0..(*a).len as usize {
                     decref_if_heap(*(*a).elems.add(j));
                 }
-                if (*a).cap > 0 {
-                    dealloc((*a).elems as *mut u8, Layout::array::<Value>((*a).cap as usize).unwrap());
-                }
+                free_elems(a);
                 // Named properties move it off the array shape (and only they do).
                 if (*a).obj.shape != (*rt::rt()).array_shape as *const Shape {
                     release_function_props(h);
                 }
-                rt::free(h as *mut u8, size_of::<Array>());
+                rt::free(h as *mut u8, array_cell_size(a));
             }
             KIND_CLOSURE => {
                 release_function_props(h);
@@ -744,46 +815,119 @@ pub(crate) unsafe fn array_push(a: *mut Array, v: Value) {
     }
 }
 
-/// An array is shorter than `MAX_LENGTH` (2^31 - 2^16 elements, 16 GB of values): one grown past
-/// it ends the program, as one past the memory would (the compiler's counter proof relies on the
-/// limit). The capacity (a u32) can always grow by one more element below it.
+/// Room for twice the elements (4 at least); past the size classes, a power of two (a block of
+/// the size classes has room for an odd number, which doubling would carry on).
 #[inline(never)]
 unsafe fn array_grow(a: *mut Array) {
     unsafe {
+        let n = ((*a).cap as usize * 2).max(4);
+        array_reserve(a, if n > BLOCK_MAX { n.next_power_of_two() } else { n })
+    }
+}
+
+/// Gives the array room for `n` elements at least, moving them to a block of their own when it
+/// has less ("Storage" at `Array`). An array is shorter than `MAX_LENGTH` (2^31 - 2^16 elements,
+/// 16 GB of values): one grown past it ends the program, as one past the memory would (the
+/// compiler's counter proof relies on the limit). The capacity (a u32) can always grow by one more
+/// element below it.
+pub(crate) unsafe fn array_reserve(a: *mut Array, n: usize) {
+    unsafe {
         let old = (*a).cap as usize;
+        if n <= old {
+            return;
+        }
         let limit = crate::MAX_LENGTH as usize - 1;
         if old >= limit {
             crate::error::unsupported("an array of 2^31 - 2^16 elements or more");
         }
-        let new = (old * 2).clamp(4, limit);
-        let layout = values_layout(new);
-        (*a).elems = checked(if old == 0 {
-            alloc(layout) as *mut Value
-        } else {
-            realloc((*a).elems as *mut u8, values_layout(old), layout.size()) as *mut Value
-        });
-        (*a).cap = new as u32;
+        let n = n.min(limit);
+        let p = (*a).elems;
+        if old > BLOCK_MAX && p != inline_elems(a) {
+            // A block of the system allocator becomes a larger one.
+            (*a).elems = checked(realloc(p as *mut u8, values_layout(old), values_layout(n).size()) as *mut Value);
+            (*a).cap = n as u32;
+            return;
+        }
+        let (q, cap) = elems_alloc(n);
+        core::ptr::copy_nonoverlapping(p, q, (*a).len as usize);
+        free_elems(a);
+        (*a).elems = q;
+        (*a).cap = cap as u32;
     }
 }
 
-/// A new array that takes ownership of `n` values (`n` below 2^32 - 1: the callers check JS's
-/// limit first).
-pub(crate) unsafe fn new_array(src: *const Value, n: usize) -> *mut Array {
+/// A new array with room for `n` elements and none in it (`n` below 2^32 - 1: the callers check
+/// JS's limit first): in its own cell up to `INLINE_MAX` (every element the cell's size class has
+/// room for is used), else in a block of their own.
+#[inline(always)]
+unsafe fn alloc_array(n: usize) -> *mut Array {
     unsafe {
         if n >= u32::MAX as usize {
             crate::vm::fatal("internal error: an array made past its length limit");
         }
-        let a = rt::alloc(size_of::<Array>()) as *mut Array;
-        let elems = if n > 0 { checked(alloc(values_layout(n)) as *mut Value) } else { core::ptr::null_mut() };
-        core::ptr::copy_nonoverlapping(src, elems, n);
+        let (a, room, elems, cap) = if n <= INLINE_MAX {
+            let size = rt::cell_room(ARRAY_HEAD + 8 * n);
+            let a = rt::alloc(size) as *mut Array;
+            let room = (size - ARRAY_HEAD) / 8;
+            (a, room, inline_elems(a), room)
+        } else {
+            let a = rt::alloc(ARRAY_HEAD) as *mut Array;
+            let (elems, cap) = elems_alloc(n);
+            (a, 0, elems, cap)
+        };
         a.write(Array {
-            obj: Obj { hdr: Header { rc: 1, kind: KIND_ARRAY, a: 0, b: 0, c: 0 }, shape: (*rt::rt()).array_shape },
+            obj: Obj { hdr: Header { rc: 1, kind: KIND_ARRAY, a: 0, b: 0, c: room as u8 }, shape: (*rt::rt()).array_shape },
             extra: core::ptr::null_mut(),
-            len: n as u32,
-            cap: n as u32,
+            len: 0,
+            cap: cap as u32,
             elems,
             holes: 0,
         });
+        a
+    }
+}
+
+/// A new array that takes ownership of `n` values (`n` below 2^32 - 1).
+pub(crate) unsafe fn new_array(src: *const Value, n: usize) -> *mut Array {
+    unsafe {
+        let a = alloc_array(n);
+        // No call of `memcpy` for an empty array (`[]`), the commonest.
+        if n > 0 {
+            core::ptr::copy_nonoverlapping(src, (*a).elems, n);
+        }
+        (*a).len = n as u32;
+        a
+    }
+}
+
+/// `new_array` of `n` values moved out of the registers at `src`, which are left undefined (an
+/// array literal, `NewArr`): one pass, no call of `memcpy` for a few values.
+#[inline(always)]
+pub(crate) unsafe fn new_array_moved(src: *mut Value, n: usize) -> *mut Array {
+    unsafe {
+        let a = alloc_array(n);
+        let dst = (*a).elems;
+        for j in 0..n {
+            *dst.add(j) = *src.add(j);
+            *src.add(j) = Value::UNDEFINED;
+        }
+        (*a).len = n as u32;
+        a
+    }
+}
+
+/// A new array of `n` holes (`new Array(n)`; `n` at most `MAX_GAP`), with room for them made at
+/// once.
+pub(crate) unsafe fn new_holes(n: usize) -> *mut Array {
+    unsafe {
+        let a = alloc_array(n);
+        let dst = (*a).elems;
+        for j in 0..n {
+            *dst.add(j) = Value::HOLE;
+        }
+        (*a).len = n as u32;
+        (*a).holes = n as u32;
+        note_holes(a);
         a
     }
 }

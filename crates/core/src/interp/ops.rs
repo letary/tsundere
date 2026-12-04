@@ -1,12 +1,13 @@
-//! The operators of the rest of the expression language: `**`, `==` / `!=` (IsLooselyEqual) and
-//! the nullish tests that `??`, `?.` and `x == null` compile to.
+//! The operators of the rest of the expression language: `**`, `==` / `!=` (IsLooselyEqual), the
+//! nullish tests that `??`, `?.` and `x == null` compile to, and `typeof x === "number"` as a test
+//! of the value's tag (`JTypeOf`).
 
 use super::coerce::{Arith, arith_slow};
 use super::numbers::num2;
 use super::{Ctl, St, branch, next, reg, set};
 use crate::js::Js;
 use crate::number::exponentiate;
-use crate::object::decref_if_heap;
+use crate::object::{decref_if_heap, is_callable};
 use crate::opcode::{Op as O, a, b, c, len};
 use crate::string::primitive::{Hint, to_primitive};
 use crate::string::{self, convert};
@@ -18,7 +19,49 @@ const _: () = assert!(
         && len(O::JLooseNe) == super::JUMP_WORDS
         && len(O::JmpNil) == super::JUMP_WORDS
         && len(O::JmpNotNil) == super::JUMP_WORDS
+        && len(O::JTypeOf) == super::JUMP_WORDS
+        && len(O::JNTypeOf) == super::JUMP_WORDS
 );
+
+/// What `typeof` gives, by the operand B of `JTypeOf` / `JNTypeOf`: a comparison of `typeof x` with
+/// one of these strings is a test of `x`'s tag, no string made (the engine has no BigInt: a
+/// comparison with "bigint", or with any other string, is false, which the compiler folds).
+pub const TYPEOF_NAMES: [&str; 7] = ["undefined", "object", "boolean", "number", "string", "symbol", "function"];
+pub const TYPEOF_UNDEFINED: u32 = 0;
+pub const TYPEOF_OBJECT: u32 = 1;
+pub const TYPEOF_BOOLEAN: u32 = 2;
+pub const TYPEOF_NUMBER: u32 = 3;
+pub const TYPEOF_STRING: u32 = 4;
+pub const TYPEOF_SYMBOL: u32 = 5;
+pub const TYPEOF_FUNCTION: u32 = 6;
+
+/// Whether `typeof v` is `TYPEOF_NAMES[t]`: what `convert::type_of` decides, without the string.
+/// `v` is a register's value (no cell: the verifier's `Val`).
+#[inline(always)]
+pub(crate) fn type_is(v: Value, t: u32) -> bool {
+    match t {
+        TYPEOF_UNDEFINED => v == Value::UNDEFINED,
+        TYPEOF_OBJECT => v == Value::NULL || (v.is_object() && !unsafe { is_callable(v.ptr()) }),
+        TYPEOF_BOOLEAN => v == Value::TRUE || v == Value::FALSE,
+        TYPEOF_NUMBER => v.is_int() || v.is_double(),
+        TYPEOF_STRING => v.is_string(),
+        TYPEOF_SYMBOL => v.is_symbol(),
+        TYPEOF_FUNCTION => v.is_object() && unsafe { is_callable(v.ptr()) },
+        _ => false,
+    }
+}
+
+/// `JTypeOf A B` + AUX: jumps when `typeof R[A]` is `TYPEOF_NAMES[B]`.
+#[inline(always)]
+pub(super) unsafe fn op_jtypeof(s: &mut St, i: u32) -> Ctl {
+    unsafe { branch(s, type_is(*reg(s, a(i)), b(i) as u32)) }
+}
+
+/// `JNTypeOf A B` + AUX: jumps when `typeof R[A]` is not `TYPEOF_NAMES[B]`.
+#[inline(always)]
+pub(super) unsafe fn op_jntypeof(s: &mut St, i: u32) -> Ctl {
+    unsafe { branch(s, !type_is(*reg(s, a(i)), b(i) as u32)) }
+}
 
 /// `Pow A B C`: R[A] = R[B] ** R[C] (ToNumber of both, which can run an object's `valueOf`,
 /// then Number::exponentiate).

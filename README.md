@@ -32,32 +32,68 @@ channel = "nightly-2026-11-18"
 tsundere-vm = "0.1"
 ```
 
-Compile a file to bytecode, and run it:
+## Embedding
+
+An `Engine` is the VM with the builtins (`console`, `Math`, `JSON`, promises, typed arrays, ...);
+programs run in a `Context` of it, a global object and builtins of its own; a `Value` is a JS
+value the host owns, tied to its engine by a lifetime. A program is one script: a bundler has
+linked its modules (the engine has no `import`).
 
 ```rust
+use tsundere_vm::{Engine, Program, Value};
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let code = std::fs::read_to_string("app.ts")?;
-    // TypeScript or JavaScript (by the name) to a bytecode file.
-    let file = tsundere_vm::compile(&code, "app.ts")?;
-    std::fs::write("app.tsb", &file)?;
-    // A bytecode file is verified when it is loaded; a script's text is compiled first.
-    tsundere_vm::run(&std::fs::read("app.tsb")?, "app.tsb")?;
+    // A build compiles the program once: TypeScript or JavaScript (by the name) to a bytecode
+    // file, verified.
+    let program = tsundere_vm::compile(&std::fs::read_to_string("app.ts")?, "app.ts")?;
+    std::fs::write("app.tsb", program.as_bytes())?;
+
+    // A host loads it (verified again: nothing in a file is trusted) and runs it in a context,
+    // with functions of its own on the global object.
+    let program = Program::from_bytes(&std::fs::read("app.tsb")?)?;
+    let engine = Engine::new()?;
+    let ctx = engine.context();
+    let log = ctx.function("log", 1, |ctx, _this, args| {
+        let text = args.first().map_or(Ok(String::new()), |a| a.to_string(ctx))?;
+        println!("{text}");
+        Ok(Value::undefined())
+    });
+    ctx.global().set(&ctx, "log", log)?;
+    ctx.run(&program)?;
+    ctx.run_jobs()?; // promise reactions run when the host says
+
+    // Then the host calls what the program left on the global object.
+    let update = ctx.global().get(&ctx, "update")?;
+    update.call(&ctx, &Value::undefined(), &[Value::from(0.016)])?;
     Ok(())
 }
 ```
 
-A program is one script: a bundler has linked its modules (the engine has no `import`). `run` is
-provisional: it runs a program to its end with the engine's builtins (`print`, `console`,
-`Math`, ...) and gives back only how it ended. The embedding API (globals and native functions of
-the host's, calls into the program) is not there yet. `tsundere_vm::file` reads a bytecode file
-without running it: `is_bytecode`, `fits`, `preamble`, `with_preamble`, `verify`, `disassemble`,
-the format's `VERSION`.
+- **Values** are counted references: `clone` is one more owner, dropping one less. They cannot
+  outlive their engine nor leave its thread; one engine exists in a process at a time. Reading
+  what a value is runs no JS; what can run JS (`get`, `set`, `call`, `to_string`, ...) takes the
+  context it runs in and fails with the `Exception` JS threw, with its message and its stack.
+- **Native functions** are `'static` Rust closures; `Err(value)` throws. They may be re-entered
+  (they call JS that calls them), so their state is in a `Cell` or a `RefCell`. A panic in one
+  unwinds the JS below it as an exception and comes back to the host's call into the engine.
+- **Host classes** (`ctx.class::<T>(name)`): JS objects that own a Rust `T`, dropped exactly once
+  when JS and the host are done with the object: how a host hands out native resources with no
+  `dispose()`. Methods and accessors on the class's prototype get the instance's `&T`.
+- **Bytes**: ArrayBuffers and typed arrays made from a copy or (`unsafe`) over the host's memory
+  with a release callback; their bytes lent to a closure while no JS runs.
+- **Contexts** keep programs apart (what one does to `Array.prototype` the next does not see) over
+  one heap: values pass between them. A `Persistent` keeps a value past its scope (a callback for
+  later); `Engine::collect` frees cycles; `Engine::on_rejection` hears unhandled rejections.
+
+The crate's documentation has the tutorial and every rule. `tsundere_vm::file` reads a bytecode
+file without running it: `is_bytecode`, `fits`, `preamble`, `with_preamble`, `verify`,
+`disassemble`, the format's `VERSION`.
 
 | Feature | What it adds |
 |---|---|
-| `compiler` (default) | `compile`, and `run` of text. Without it the library loads and runs bytecode files only and links no parser: what a device links when its programs are compiled elsewhere (about half the size). |
+| `compiler` (default) | `compile` and `Context::eval` (a script run with no file between). Without it the library loads and runs bytecode files only and links no parser: what a device links when its programs are compiled elsewhere (about half the size). |
 | `bundler` | `tsundere_vm::bundler`: a bundler's SWC tree and the declared types it collected, compiled to a file whose stacks name the source files, lines and real function names (`bytecode_tree`), and the check of its modules (`check`). Its tree is SWC's `swc_ecma_ast` 31 / `swc_common` 28, the versions `swc_core` 85 resolves, re-exported as `tsundere_vm::bundler::swc_ecma_ast` / `swc_common`. |
-| `dere` | `run` compiles the functions with typed code to machine code with Cranelift (the JIT, the half of the engine that warms to the code it likes); `TSUN_DERE=0` leaves it off at run time. |
+| `dere` | The engine compiles the functions with typed code to machine code with Cranelift (the JIT, the half of the engine that warms to the code it likes); `TSUN_DERE=0` leaves it off at run time. |
 
 The other crates (`tsundere-core`, `-compiler`, `-builtins`, `-regexp`, `-jit`) are published only
 because the library needs them. They are internal to it and promise nothing.

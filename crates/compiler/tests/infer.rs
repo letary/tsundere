@@ -47,9 +47,10 @@ const STRUCT: &str = "class P implements Struct { x: f64; y: f64; constructor(x:
 
 #[test]
 fn a_tree_of_field_reads_types_its_local() {
-    // `dx` is typed: the arithmetic on it is unchecked, its reads convert on a miss (stubs).
+    // `dx` is typed: the arithmetic on it is unchecked, its reads convert on a miss (each one
+    // instruction, `GetFieldNF`).
     let src = format!("{STRUCT}function f(a: P, b: P) {{ const dx = a.x - b.x; const dy = a.y - b.y; return dx * dx + dy * dy }}");
-    typed(&src, "f", &["GetFieldF", "SubF", "MulF", "AddF", "ToF64"], &["Sub", "Mul", "Add"]);
+    typed(&src, "f", &["GetFieldNF", "SubF", "MulF", "AddF"], &["Sub", "Mul", "Add", "ToF64"]);
 }
 
 #[test]
@@ -98,4 +99,71 @@ fn functions_called_as_values_gate_their_parameters() {
     let src = format!("{STRUCT}class Q {{ scale(k: f64): f64 {{ return k * 2 }} }}\nconst g = (a: i32) => a | 1;");
     typed(&src, "scale", &["ToF64", "MulKF"], &[]);
     typed(&src, "g", &["ToI32", "BitOrW"], &[]);
+}
+
+#[test]
+fn a_lone_field_read_is_one_instruction() {
+    // `+p.x` in one instruction (`GetFieldNF`, an `i32` field `GetFieldNW`): no stub.
+    let src = "class P implements Struct { x: f64; n: i32; constructor(x: number, n: number) { this.x = x; this.n = n } }\nfunction f(a: P) { const x = a.x; const n = a.n; return x * 2 + n }";
+    typed(src, "f", &["GetFieldNF", "GetFieldNW", "MulKF"], &["GetFieldF", "GetFieldW", "GetProp", "ToF64"]);
+    // With a default, the read as written is a stub's.
+    let src = format!("{STRUCT}function f(a: P) {{ const x = a.x ?? 1; return x * 2 }}");
+    typed(&src, "f", &["GetFieldF", "ToF64"], &["GetFieldNF"]);
+}
+
+#[test]
+fn a_helper_made_before_any_code_runs_folds_before_its_statement() {
+    // The class's method calls `gx`, defined after the class: every statement up to the helper's
+    // runs no code, so no call of the method can come before the helper is made.
+    let after = "class P implements Struct { x: f64; constructor(x: number) { this.x = x }\n  m(o: P): number { return gx(o) * 2 + this.x } }\nconst K = 3, gx = (p: any) => p.x ?? p[0]\n";
+    // The fold is a guarded read of `o` (r1) in the region; its code as written keeps the call.
+    let folded = |d: &str| d.lines().any(|l| l.contains("GetFieldF") && l.split_whitespace().nth(3) == Some("r1"));
+    let d = dis(after, "m");
+    assert!(folded(&d), "not folded:\n{d}");
+    // A statement before the helper that can run code (a call) keeps the call as written.
+    let early = "class P implements Struct { x: f64; constructor(x: number) { this.x = x }\n  m(o: P): number { return gx(o) * 2 + this.x } }\nconst K = Math.max(1, 2)\nconst gx = (p: any) => p.x ?? p[0]\n";
+    let d = dis(early, "m");
+    assert!(!folded(&d), "folded:\n{d}");
+}
+
+#[test]
+fn a_typeof_test_is_one_instruction() {
+    // `typeof x === "number"` in any form tests the tag: no string made, no comparison of strings.
+    typed("function f(x: any) { return typeof x === \"number\" ? 1 : 2 }", "f", &["JNTypeOf"], &["TypeOf", "JEqK", "JNeK"]);
+    typed("function f(x: any) { if (\"function\" == typeof x) return 1; return typeof x != \"string\" }", "f", &["JNTypeOf", "JTypeOf"], &["TypeOf", "JLooseEq", "JLooseNe"]);
+    // A string `typeof` never gives folds: the operand is still read, nothing is tested.
+    typed("function f(x: any) { return typeof x === \"bigint\" }", "f", &["LoadPrim"], &["TypeOf", "JTypeOf", "JNTypeOf"]);
+    // Where inference narrows on the test, the consequent converts a number (no string either).
+    typed("function f(v: any) { const s = typeof v === \"number\" ? v : 1; return s * 2 }", "f", &["JNTypeOf", "ToF64", "MulKF"], &["TypeOf"]);
+    // `typeof` as a value stays the string.
+    typed("function f(x: any) { return typeof x }", "f", &["TypeOf"], &["JTypeOf"]);
+}
+
+#[test]
+fn a_literal_stored_into_a_dense_field_is_made_dense_where_it_is_made() {
+    // `new M([...], true)`: the constructor's first use of `src` on that path is the store into its
+    // `f64[]` field, so the literal is made dense at the call (`ToDense` after it).
+    let m = "class M implements Struct { m: f64[]; constructor(src?: number[], own?: boolean) { if (own) { this.m = src as f64[]; return } this.m = [0, 0] } }\n";
+    typed(&format!("{m}function f(x: f64) {{ return new M([x, 1, 2], true) }}"), "f", &["NewArr", "ToDense"], &[]);
+    typed(&format!("{m}function f(x: f64) {{ return new M([x, 1, 2], !0) }}"), "f", &["ToDense"], &[]);
+    // A class expression's own name inside it (a bundler's `let y = class Mat4 { ... }`), and its
+    // binding outside.
+    let y = "let y = class M implements Struct { m: f64[]; constructor(src?: number[], own?: boolean) { if (own) { this.m = src as f64[]; return } this.m = [0, 0] }
+  mul(x: f64): M { return new M([x, 1, 2], !0) } }
+";
+    typed(y, "mul", &["NewArr", "ToDense"], &[]);
+    typed(&format!("{y}function f(x: f64) {{ return new y([x, 1], true) }}"), "f", &["ToDense"], &[]);
+    // Through a function that passes it on (`fromArray`), declared or not.
+    typed(&format!("{m}const from = (a: number[]) => new M(a, true)\nfunction f(x: f64) {{ return from([x, 1]) }}"), "f", &["ToDense"], &[]);
+    typed(&format!("{m}function from(a) {{ return new M(a, 1) }}\nfunction f(x: f64) {{ return from([x, 1]) }}"), "f", &["ToDense"], &[]);
+    // Not: the flag is not a constant, false or missing; a method; a callee the module assigns; a
+    // parameter declared `f64[]` that is only read; a constructor that names the parameter first.
+    typed(&format!("{m}function f(x: f64, o: boolean) {{ return new M([x, 1], o) }}"), "f", &[], &["ToDense"]);
+    typed(&format!("{m}function f(x: f64) {{ return new M([x, 1], false) }}"), "f", &[], &["ToDense"]);
+    typed(&format!("{m}function f(x: f64) {{ return new M([x, 1]) }}"), "f", &[], &["ToDense"]);
+    typed(&format!("{m}const o = {{ from: (a: number[]) => new M(a, true) }}\nfunction f(x: f64) {{ return o.from([x, 1]) }}"), "f", &[], &["ToDense"]);
+    typed(&format!("{m}let from = (a: number[]) => new M(a, true)\nfrom = (a) => new M(a, true)\nfunction f(x: f64) {{ return from([x, 1]) }}"), "f", &[], &["ToDense"]);
+    typed("function sum(a: f64[]) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s }\nfunction f(x: f64) { return sum([x, 1]) }", "f", &[], &["ToDense"]);
+    let w = "class W implements Struct { m: f64[]; constructor(src: number[]) { src.push(1); this.m = src as f64[] } }\n";
+    typed(&format!("{w}function f(x: f64) {{ return new W([x, 1]) }}"), "f", &[], &["ToDense"]);
 }

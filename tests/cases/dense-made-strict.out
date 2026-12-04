@@ -1,0 +1,12 @@
+declared f64[]: ordinary 6
+number[]: ordinary 6
+a method: ordinary 6
+assigned callee: ordinary 6
+shadowed: ordinary 6
+converted: string 7 string 7
+stored first: 1,2,3 1,2,3
+written first: 1,2,3,0,9 1,2,3,0,9 1,2,3,0,9
+arguments: 1,2,3,0,9
+converted at the call: 1,0,NaN,NaN,2.5 5
+grown: 1,0,NaN,NaN,2.5,7 6
+hole: Cannot write index 10 of an f64[] array of length 6: a dense array has no holes

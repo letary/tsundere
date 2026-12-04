@@ -1097,10 +1097,8 @@ dependencies = [
 name = "tsundere-capi"
 version = "0.1.0"
 dependencies = [
- "tsundere-builtins",
- "tsundere-compiler",
  "tsundere-core",
- "tsundere-jit",
+ "tsundere-vm",
 ]
 
 [[package]]

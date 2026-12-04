@@ -323,7 +323,7 @@ impl Compiler {
 
     /// A placeholder local of the walk.
     fn w_local(&mut self, name: &str, ty: Ty, kind: Kind, ready: bool, cand: Option<usize>) {
-        let mut l = Local { name: name.to_string(), b: Binding::Reg(PLACE), ty, ready, kind, from: None, pred: Default::default(), inf: Default::default() };
+        let mut l = Local { name: name.to_string(), b: Binding::Reg(PLACE), ty, ready, kind, from: None, pred: Default::default(), inf: Default::default(), class_of: None };
         l.inf.cand = cand;
         self.f().scopes.last_mut().unwrap().push(l);
     }

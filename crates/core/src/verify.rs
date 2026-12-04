@@ -133,7 +133,7 @@
 //! - `main` is a function of the module, with no captured variables (`eval_module` makes its
 //!   closure with no frame) and no generator or class flags. Proved.
 //! - A slot type `Fn(f)` names a typed function of the module; typed slots start as a zero of
-//!   their type (`Vm::eval_module`) and return to it when their world is freed. The globals'
+//!   their type (`Vm::eval_module`) and return to it when their context is freed. The globals'
 //!   slots are untyped: `eval_module` refuses a module whose global slot is typed (it does not
 //!   know the realm's names, the VM does). Proved / tested.
 //!

@@ -201,6 +201,9 @@ impl Compiler {
             self.declare(n, Ty::Dyn, Kind::Const, false, c.span)?;
             let p = self.class_pred(c, sid);
             self.set_pred(n, p);
+            if let Some(l) = self.f().scopes.last_mut().and_then(|s| s.iter_mut().rev().find(|l| l.name == n)) {
+                l.class_of = Some(c.span.lo);
+            }
         }
         let (fields, statics) = self.class_fields(c, sid.is_some())?;
         // A struct's fields are its instances' slots from the start: one without an initialiser

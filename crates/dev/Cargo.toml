@@ -16,7 +16,7 @@ stats = ["tsundere-core/stats"]
 # The Cranelift JIT for typed functions (crates/jit); `TSUN_DERE=0` leaves it off at run time.
 # The name is the engine's other half: `tsun` is the strict one (the verifier, the declared
 # types), `dere` the one that warms to the code it likes.
-dere = ["dep:tsundere-jit"]
+dere = ["dep:tsundere-jit", "tsundere-vm/dere"]
 # The process ends when it has more than `TSUN_MAX_MB` megabytes allocated (tests/test262.ts).
 mem-limit = []
 # `tsun-dev fuzz-scan` / `fuzz-run`: the verifier's mutation fuzzer (tests/verify-fuzz.ts).

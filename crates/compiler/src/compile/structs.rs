@@ -46,7 +46,9 @@
 //!   op= e` where the value is such a tree: computed typed and written with `SetFieldF` /
 //!   `SetFieldW`, `SetElemF` / `SetElemW`, `SetTypedF` / `SetTypedW`, whose miss is the generic
 //!   write of the same value; a guard's miss in the value runs the assignment as written. The
-//!   receiver (and the index) are evaluated first, once, as JS evaluates them.
+//!   receiver (and the index) are evaluated first, once, as JS evaluates them. With nothing guarded
+//!   in the value (a typed local, a literal), `a[i] = e` is one instruction, `SetNumF` /
+//!   `SetNumW` (`elem_store_num`), whose slow path is the generic write: no region, no miss.
 //! - **Dense stores** (`dense_store`): a variable, a class's field or a function's result declared
 //!   `f64[]` / `i32[]` makes the array stored into it dense, in place (`ToDense`): a literal, `new
 //!   Array(n)` (its holes 0), what a method returned. A parameter so declared is a prediction
@@ -131,6 +133,9 @@ struct Helper {
     index: usize,
     /// A function declaration, made before any statement runs.
     hoisted: bool,
+    /// Made before any code of the module can run (`inert` statements up to its own): no call of
+    /// it, wherever it is, can come first.
+    early: bool,
 }
 
 /// What a compile knows of the module's struct classes and predictions.
@@ -183,9 +188,28 @@ pub(super) struct Structs {
     /// The `a.length = n` (by where they start) that make holes in a variable declared `f64[]` /
     /// `i32[]` where the module shows it (`short_lengths`).
     pub(super) short_lengths: HashSet<BytePos>,
+    /// The module's functions and classes whose parameters take arrays made dense where they are
+    /// made (`fresh`).
+    pub(super) dense_callees: super::fresh::DenseCallees,
 }
 
 impl Structs {
+    /// The fields of the class at `pos` declared `f64[]` / `i32[]` (a struct's references, a hinted
+    /// class's fields), with their kinds.
+    pub(super) fn dense_fields(&self, pos: BytePos) -> Vec<(String, Ty)> {
+        let dense = |p: &Pred| match p {
+            Pred::Dense(k, _) => Some(*k),
+            _ => None,
+        };
+        if let Some(id) = self.at.get(&pos) {
+            return self.list[*id].refs.iter().filter_map(|(n, p)| Some((n.clone(), dense(p)?))).collect();
+        }
+        match self.class_obj.get(&pos) {
+            Some(i) => self.objs[*i].fields.iter().filter_map(|(n, p)| Some((n.clone(), dense(p)?))).collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// Whether the compile predicts anything at all: else no region is looked for.
     fn any(&self) -> bool {
         !self.list.is_empty() || !self.bindings.is_empty() || !self.results.is_empty() || !self.objs.is_empty()
@@ -644,6 +668,7 @@ impl Compiler {
         }
         if s.any() {
             s.helpers = helpers(stmts);
+            s.dense_callees = super::fresh::dense_callees(stmts, &s);
         }
         // The methods' declared results: the table's, else the annotations'.
         for c in &classes.0 {
@@ -966,14 +991,15 @@ impl Compiler {
     }
 
     /// The field a call of `name` here reads, when `name` is the module's helper and has run
-    /// before this call can (a function declaration; else a statement before the one compiled).
+    /// before this call can (a function declaration, or one made before any code ran; else a
+    /// statement before the one compiled).
     fn helper_call(&self, name: &str) -> Option<String> {
         let h = self.structs.helpers.get(name)?;
         let (l, _) = self.find(name)?;
         if !matches!(l.b, Binding::Slot(_)) || l.kind == Kind::Global {
             return None;
         }
-        let ran = h.hoisted || matches!(self.structs.top, Some((i, false)) if i > h.index);
+        let ran = h.hoisted || h.early || matches!(self.structs.top, Some((i, false)) if i > h.index);
         ran.then(|| h.field.clone())
     }
 
@@ -1371,10 +1397,9 @@ impl Compiler {
             _ => return Ok(false),
         };
         let Some((rt, guards, _)) = self.spec_walk(&a.right) else { return Ok(false) };
-        // Nothing guarded but the write: the generic write's fast paths (a dense array's number,
-        // a typed array's) are as fast.
+        // Nothing guarded in the value: one instruction, with no region and no miss.
         if op.is_none() && guards == 0 {
-            return Ok(false);
+            return self.elem_store_num(mem, c, &a.right, rt, dst);
         }
         let vt = match op {
             None => rt,
@@ -1489,6 +1514,34 @@ impl Compiler {
         }
         let end = self.here();
         self.patch(j, end)?;
+        self.release(m);
+        Ok(true)
+    }
+
+    /// `a[i] = e` where `e` is typed with nothing guarded in it (a typed local, a literal,
+    /// arithmetic on them) and `a` a predicted dense or typed array: `e` computed typed and
+    /// written by one instruction, `SetNumF` / `SetNumW` (`interp/elements.rs`), whose slow path is
+    /// the generic write of the same value, so neither a region nor a miss: an `f64` into an
+    /// `i32[]` is converted as the array converts what is stored, the assignment's value stays the
+    /// `f64`. The receiver and the index first, once, as JS evaluates them. `false`: nothing
+    /// compiled (the value is dynamic).
+    fn elem_store_num(&mut self, mem: &MemberExpr, c: &ComputedPropName, value: &Expr, vt: ETy, dst: Option<usize>) -> R<bool> {
+        let int = match vt {
+            ETy::I32 => true,
+            ETy::Lit(n) => super::typed::int_lit(n).is_some(),
+            ETy::F64 => false,
+            ETy::Dyn => return Ok(false),
+        };
+        let m = self.mark();
+        let obj = self.expr_any(&mem.obj)?;
+        // The value assigns nothing (a typed tree): a variable's own register is the index.
+        let ix = self.key_any(&c.expr)?;
+        let v = if int { self.i32_reg(value, vt, None)? } else { self.f64_reg(value, vt, None)? };
+        self.emit(enc_abc(if int { Op::SetNumW } else { Op::SetNumF }, obj as u32, ix as u32, v as u32));
+        self.structs.elem_writes += 1;
+        if let Some(d) = dst {
+            self.mov(d, v);
+        }
         self.release(m);
         Ok(true)
     }
@@ -1829,8 +1882,63 @@ fn number_like(e: &Expr) -> bool {
     }
 }
 
+/// Whether a module statement runs no code of the program, so that nothing it does can call a
+/// function: a function declaration, a class whose definition evaluates nothing (no computed key,
+/// no static initializer but an inert one, no static block, a heritage that is a name), a
+/// declaration whose initializers are `inert_expr`s, an empty statement.
+fn inert(s: &Stmt) -> bool {
+    match s {
+        Stmt::Empty(_) => true,
+        Stmt::Decl(Decl::Fn(_)) => true,
+        Stmt::Decl(Decl::Class(c)) => inert_class(&c.class),
+        Stmt::Decl(Decl::Var(v)) => v.decls.iter().all(|d| matches!(d.name, Pat::Ident(_)) && d.init.as_deref().is_none_or(inert_expr)),
+        _ => false,
+    }
+}
+
+fn inert_class(c: &Class) -> bool {
+    c.decorators.is_empty()
+        && c.super_class.as_deref().is_none_or(|e| matches!(unparen(e), Expr::Ident(_)))
+        && c.body.iter().all(|m| match m {
+            ClassMember::Constructor(_) | ClassMember::Empty(_) | ClassMember::TsIndexSignature(_) => true,
+            ClassMember::Method(m) => !matches!(m.key, PropName::Computed(_)),
+            ClassMember::PrivateMethod(_) => true,
+            ClassMember::ClassProp(p) => !matches!(p.key, PropName::Computed(_)) && (!p.is_static || p.value.as_deref().is_none_or(inert_expr)),
+            ClassMember::PrivateProp(p) => !p.is_static || p.value.as_deref().is_none_or(inert_expr),
+            _ => false,
+        })
+}
+
+/// An expression whose evaluation runs no code of the program: a literal, a function or a class
+/// made (`inert_class`), a name read, a number with a sign, an array or object literal of such
+/// (no spread, no computed key: a method or an accessor defined runs nothing). A property read or
+/// an operator on anything but literals could run a getter or a `valueOf`.
+fn inert_expr(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Lit(_) | Expr::Fn(_) | Expr::Arrow(_) | Expr::Ident(_) => true,
+        Expr::Tpl(t) => t.exprs.is_empty(),
+        Expr::Class(c) => inert_class(&c.class),
+        Expr::Unary(u) => matches!(u.op, UnaryOp::Minus | UnaryOp::Plus | UnaryOp::Bang) && matches!(unparen(&u.arg), Expr::Lit(_)),
+        Expr::Array(a) => a.elems.iter().all(|x| x.as_ref().is_none_or(|x| x.spread.is_none() && inert_expr(&x.expr))),
+        Expr::Object(o) => o.props.iter().all(|p| match p {
+            PropOrSpread::Spread(_) => false,
+            PropOrSpread::Prop(p) => match &**p {
+                Prop::Shorthand(_) => true,
+                Prop::KeyValue(kv) => !matches!(kv.key, PropName::Computed(_)) && inert_expr(&kv.value),
+                Prop::Method(m) => !matches!(m.key, PropName::Computed(_)),
+                Prop::Getter(g) => !matches!(g.key, PropName::Computed(_)),
+                Prop::Setter(s) => !matches!(s.key, PropName::Computed(_)),
+                Prop::Assign(_) => false,
+            },
+        }),
+        _ => false,
+    }
+}
+
 /// The module-level helpers (see `Helper`) whose binding the module never assigns.
 fn helpers(stmts: &[Stmt]) -> HashMap<String, Helper> {
+    // The statements from the first, each of which runs no code.
+    let inert_prefix = stmts.iter().take_while(|s| inert(s)).count();
     let mut out = HashMap::new();
     for (index, s) in stmts.iter().enumerate() {
         match s {
@@ -1849,14 +1957,14 @@ fn helpers(stmts: &[Stmt]) -> HashMap<String, Helper> {
                         _ => None,
                     };
                     if let Some(field) = field {
-                        out.insert(id.id.sym.to_string(), Helper { field, index, hoisted: false });
+                        out.insert(id.id.sym.to_string(), Helper { field, index, hoisted: false, early: index < inert_prefix });
                     }
                 }
             }
             Stmt::Decl(Decl::Fn(f)) if !f.function.is_async && !f.function.is_generator => {
                 let params: Vec<Pat> = f.function.params.iter().map(|p| p.pat.clone()).collect();
                 if let Some(field) = helper_of(&params, f.function.body.as_ref().and_then(|b| returned(&b.stmts))) {
-                    out.insert(f.ident.sym.to_string(), Helper { field, index, hoisted: true });
+                    out.insert(f.ident.sym.to_string(), Helper { field, index, hoisted: true, early: true });
                 }
             }
             _ => {}

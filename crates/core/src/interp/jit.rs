@@ -53,7 +53,26 @@ pub mod layout {
     /// The overflow array of every kind that has own properties.
     pub const EXTRA: i32 = offset_of!(Object, extra) as i32;
     pub const ARRAY_LEN: i32 = offset_of!(Array, len) as i32;
+    /// Right after `ARRAY_LEN` (the two are stored as one word, the length in its low half).
+    pub const ARRAY_CAP: i32 = offset_of!(Array, cap) as i32;
     pub const ARRAY_ELEMS: i32 = offset_of!(Array, elems) as i32;
+    pub const ARRAY_HOLES: i32 = offset_of!(Array, holes) as i32;
+    /// An array's own room for elements (`object.rs`, "Storage" at `Array`), and how many it may
+    /// have.
+    pub const ARRAY_HEAD: i32 = crate::object::ARRAY_HEAD as i32;
+    pub const ARRAY_INLINE_MAX: usize = crate::object::INLINE_MAX;
+    /// The largest cell of the size classes (`rt::MAX_SMALL`).
+    pub const MAX_SMALL: usize = crate::rt::MAX_SMALL;
+    /// A free cell's link to the next one of its size class.
+    pub const FREE_NEXT: i32 = 8;
+    /// The bits of an object's value are this tag and the cell's address.
+    pub const OBJECT_TAG: u64 = crate::value::TAG_OBJECT;
+    /// A string's and a symbol's tag: the top 16 bits of their values.
+    pub const STRING_TAG: u64 = crate::value::TAG_STRING >> 48;
+    pub const SYMBOL_TAG: u64 = crate::value::TAG_SYMBOL >> 48;
+    const _: () = assert!(ARRAY_CAP == ARRAY_LEN + 4 && ARRAY_HOLES + 8 == ARRAY_HEAD && cfg!(target_endian = "little"));
+    // A closure's `entry` is a function pointer or null (`None`).
+    const _: () = assert!(size_of::<Option<crate::object::JitEntry>>() == 8);
     pub const TYPED_DATA: i32 = crate::typedarray::DATA_OFFSET as i32;
     pub const TYPED_LEN: i32 = crate::typedarray::LEN_OFFSET as i32;
     pub const CELL_VALUE: i32 = offset_of!(Cell, value) as i32;
@@ -63,6 +82,37 @@ pub mod layout {
     pub const NATIVE_F: i32 = offset_of!(Native, f) as i32;
     /// `Vm::new_target`: what `New` hands the constructor's first instruction (`NewTarget`).
     pub const VM_NEW_TARGET: i32 = offset_of!(crate::vm::Vm, new_target) as i32;
+    /// What `new` inline reads (`func::new_this`'s fast path): a closure's proto, the proto's
+    /// flags and the instance it last made (`Proto::inst_*`), a shape's prototype and its mark.
+    pub const CLOSURE_PROTO: i32 = offset_of!(Closure, proto) as i32;
+    pub const CLOSURE_CODE: i32 = offset_of!(Closure, code) as i32;
+    pub const CLOSURE_ENTRY: i32 = offset_of!(Closure, entry) as i32;
+    /// `Header::b` (a closure's register count) and `Header::a` (its parameter count).
+    pub const HDR_B: i32 = offset_of!(Header, b) as i32;
+    pub const VM_STACK_END: i32 = offset_of!(crate::vm::Vm, stack_end) as i32;
+    pub const PROTO_FLAGS: i32 = offset_of!(crate::vm::Proto, flags) as i32;
+    pub const PROTO_INST_SHAPE: i32 = offset_of!(crate::vm::Proto, inst_shape) as i32;
+    pub const PROTO_INST_FN_SHAPE: i32 = offset_of!(crate::vm::Proto, inst_fn_shape) as i32;
+    pub const PROTO_INST_PROTO_SLOT: i32 = offset_of!(crate::vm::Proto, inst_proto_slot) as i32;
+    pub const PROTO_INST_FREE: i32 = offset_of!(crate::vm::Proto, inst_free) as i32;
+    pub const PROTO_INST_ZEROS: i32 = offset_of!(crate::vm::Proto, inst_zeros_at) as i32;
+    pub const PROTO_INST_NZEROS: i32 = offset_of!(crate::vm::Proto, inst_nzeros) as i32;
+    pub const SHAPE_PROTO: i32 = offset_of!(crate::rt::Shape, proto) as i32;
+    pub const SHAPE_IS_PROTO: i32 = offset_of!(crate::rt::Shape, is_proto) as i32;
+}
+
+/// A function's flags `new` reads (`func.rs`).
+pub mod flags {
+    pub const CTOR: u8 = crate::func::CTOR;
+    pub const DERIVED: u8 = crate::func::DERIVED;
+    pub const FORWARD: u8 = crate::func::FORWARD;
+    pub const NEW_TARGET: u8 = crate::func::NEW_TARGET;
+}
+
+/// The opcodes compiled code reads at a callee's return.
+pub mod ops {
+    pub const RET: u8 = crate::opcode::Op::Ret as u8;
+    pub const RET_UNDEF: u8 = crate::opcode::Op::RetUndef as u8;
 }
 
 /// The kinds and bits of the header compiled code tests.
@@ -72,6 +122,9 @@ pub mod kinds {
     pub const TYPED: u8 = crate::typedarray::KIND_TYPED;
     pub const NATIVE: u8 = crate::object::KIND_NATIVE;
     pub const CLOSURE: u8 = crate::object::KIND_CLOSURE;
+    pub const BOUND: u8 = crate::object::KIND_BOUND;
+    /// A proxy: its `hdr.a` is 1 when its target is callable (`object::is_callable`).
+    pub const PROXY: u8 = crate::object::KIND_PROXY;
     /// An array's `hdr.a` bits: holes, and the dense kinds.
     pub const HOLEY: u8 = crate::object::HOLEY;
     pub const DENSE_F64: u8 = crate::object::DENSE_F64;
@@ -80,6 +133,43 @@ pub mod kinds {
 
 /// A typed array's element type (`hdr.a`).
 pub use crate::typedarray::Elem;
+
+/// The bytes a cell of `size` takes: its size class's (`rt::cell_room`).
+pub fn cell_room(size: usize) -> usize {
+    rt::cell_room(size)
+}
+
+/// Where the head of the free list of the size class of `size` bytes (1..=`layout::MAX_SMALL`)
+/// is: compiled code pops a cell from it as `rt::alloc` does.
+pub fn free_list(size: usize) -> *mut *mut u8 {
+    rt::free_head(size)
+}
+
+/// The counter of cells handed out, in the `stats` build (compiled code counts the cells it takes
+/// off a free list, so that the balance holds); `None` in any other.
+pub fn alloc_counter() -> Option<*mut u64> {
+    cfg!(feature = "stats").then(rt::alloc_counter)
+}
+
+/// The first word of a new cell: a count of 1, the kind and the kind's three bytes.
+pub fn header_word(kind: u8, a: u8, b: u8, c: u8) -> u64 {
+    // SAFETY: `Header` is 8 bytes of plain integers.
+    unsafe { core::mem::transmute::<Header, u64>(Header { rc: 1, kind, a, b, c }) }
+}
+
+/// Where the shape of every new array is (`Runtime::array_shape`, the realm's).
+pub fn array_shape_at() -> *const usize {
+    unsafe { (&raw const (*rt::rt()).array_shape) as *const usize }
+}
+
+/// The inline slots of an object literal's shape (`NewObj`'s, a word of the code).
+///
+/// # Safety
+///
+/// `shape` is the shape a verified `NewObj` names.
+pub unsafe fn literal_cap(shape: usize) -> usize {
+    unsafe { (*(shape as *const rt::Shape)).inline_cap as usize }
+}
 
 /// The module slots of `p`'s module (`GetMod` / `SetMod` read them from the running closure's
 /// constants; every closure of a proto has the same).
@@ -364,6 +454,21 @@ pub unsafe extern "C" fn construct(vm: *mut Vm, base: *mut Value, pc: *const u32
     }
 }
 
+/// `New A B C` / `NewSelf` at `pc` after compiled code made the instance itself (`Proto::inst_*`):
+/// R[C] and `this` (R[A+3]) hold it, `Vm::new_target` holds the new target when the constructor
+/// takes it: the constructor in R[A] is entered as `construct` would, the result as `construct`'s.
+/// `CALL_LEAVE` when the native stack is low (nothing was entered: the interpreter's `New` makes
+/// the instance again, and what compiled code made is released by its stores).
+pub unsafe extern "C" fn enter_new(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
+        if native_stack_low() {
+            return CALL_LEAVE;
+        }
+        let i = *pc;
+        enter(vm, base, base.add(a(i)), b(i))
+    }
+}
+
 /// Enters the closure in the window at `fp` (of the frame at `base`) as `calls::enter` does, with
 /// `JIT_RET` as its return address, and runs it to its end.
 unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> u32 {
@@ -381,30 +486,78 @@ unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> 
         }
         set(fp.add(1), Value::raw_ptr(&raw const super::base::JIT_RET[0]));
         set(fp.add(2), Value::raw_ptr(base));
-        let mut s = St { pc: (*cl).code, base: nb, k: (*cl).k, vm };
         if let Some(entry) = (*cl).entry {
-            let r = entry(nb, vm);
-            s.pc = (*cl).code.add((r & !JIT_THROW) as usize);
-            if r & JIT_THROW != 0 {
-                s = super::throw::unwind(s);
-            } else {
-                // Compiled code that got to its return: the return is done here.
-                let w = *s.pc;
-                if (w & 0xff) as u8 == Op::Ret as u8 {
-                    let _ = super::calls::op_ret(&mut s, w);
-                    return CALL_DONE;
-                }
-                if (w & 0xff) as u8 == Op::RetUndef as u8 {
-                    let _ = super::calls::op_retundef(&mut s, w);
-                    return CALL_DONE;
-                }
-            }
+            return entered(vm, fp, entry(nb, vm));
         }
+        run_nested(St { pc: (*cl).code, base: nb, k: (*cl).k, vm })
+    }
+}
+
+/// The interpreter on the callee's frame `s` until it returns to `JIT_RET`.
+#[inline(always)]
+unsafe fn run_nested(s: St) -> u32 {
+    unsafe {
+        let vm = s.vm;
         (*vm).nesting += 1;
         let r = super::run(s);
         (*vm).nesting -= 1;
         if r == Value::EXCEPTION.0 { CALL_THREW } else { CALL_DONE }
     }
+}
+
+/// The rest of a call whose callee (the closure in the window at `fp`) ran compiled code that
+/// returned `r` (`JitEntry`): its return when the code got there, else the interpreter from the
+/// instruction it left at, or the unwinding of what it raised.
+#[inline(always)]
+unsafe fn entered(vm: *mut Vm, fp: *mut Value, r: u32) -> u32 {
+    unsafe {
+        let cl = (*fp).ptr::<Closure>();
+        let mut s = St { pc: (*cl).code.add((r & !JIT_THROW) as usize), base: fp.add(3), k: (*cl).k, vm };
+        if r & JIT_THROW != 0 {
+            s = super::throw::unwind(s);
+        } else {
+            // Compiled code that got to its return: the return is done here.
+            let w = *s.pc;
+            if (w & 0xff) as u8 == Op::Ret as u8 {
+                let _ = super::calls::op_ret(&mut s, w);
+                return CALL_DONE;
+            }
+            if (w & 0xff) as u8 == Op::RetUndef as u8 {
+                let _ = super::calls::op_retundef(&mut s, w);
+                return CALL_DONE;
+            }
+        }
+        run_nested(s)
+    }
+}
+
+/// A call compiled code made itself (the window at R[A] of the instruction at `pc`, its callee
+/// entered at its compiled code, which returned `r`) that did not end at a return compiled code
+/// can do: finished as `call` would have (`entered`).
+pub unsafe extern "C" fn finish(vm: *mut Vm, base: *mut Value, pc: *const u32, r: u32) -> u32 {
+    unsafe { entered(vm, base.add(a(*pc)), r) }
+}
+
+/// Frees the cell of `v`, whose last count compiled code has just given back (`decref`'s other
+/// half).
+///
+/// # Safety
+///
+/// `v` is a heap value with a count of 0.
+pub unsafe extern "C" fn free(v: u64) {
+    unsafe { crate::object::free_object(Value(v).ptr::<Header>() as *mut Header) }
+}
+
+/// Where the lowest native stack address a nested run may reach is (`Runtime::stack_limit`), and the
+/// margin compiled code keeps above it for its own calls (`native_stack_low`).
+pub fn stack_limit_at() -> *const usize {
+    unsafe { &raw const (*rt::rt()).stack_limit }
+}
+pub const STACK_RESERVE: usize = NATIVE_RESERVE;
+
+/// Where `JIT_RET` is: the return address of a call compiled code makes (a raw pointer).
+pub fn jit_ret() -> usize {
+    (&raw const super::base::JIT_RET[0]) as usize
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -418,6 +571,30 @@ unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> 
 /// `vals` points to `n` values.
 pub unsafe extern "C" fn new_array(vals: *const u64, n: usize) -> u64 {
     unsafe { Value::object(crate::object::new_array(vals as *const Value, n) as *const Header).0 }
+}
+
+/// `NewObj` with the shape `shape` (a word of the instruction) of `n` values compiled code gathered at
+/// `vals` (each gives the object the count it has): the new object (owned), its slots past the
+/// values undefined, as `op_newobj` makes it.
+///
+/// # Safety
+///
+/// `shape` is a literal's shape with room for `n` slots inline; `vals` points to `n` values.
+pub unsafe extern "C" fn new_object(shape: u64, vals: *const u64, n: usize) -> u64 {
+    unsafe {
+        let shape = shape as *mut rt::Shape;
+        let cap = (*shape).inline_cap as usize;
+        let o = rt::alloc_cell(crate::object::OBJECT_HEAD + 8 * cap) as *mut Object;
+        o.write(Object {
+            obj: Obj { hdr: Header { rc: 1, kind: crate::object::KIND_OBJECT, a: 0, b: 0, c: 0 }, shape },
+            extra: core::ptr::null_mut(),
+        });
+        let dst = inline_slots(o);
+        for j in 0..cap {
+            *dst.add(j) = if j < n { Value(*vals.add(j)) } else { Value::UNDEFINED };
+        }
+        Value::object(o as *const Header).0
+    }
 }
 
 /// `ToDense` of `x` to the kind `int` says (0 `F64`, 1 `I32`): runs no code.

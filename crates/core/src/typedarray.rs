@@ -1,11 +1,11 @@
 //! Typed arrays and the buffers they view.
 //!
 //! An `ArrayBuffer` is a host object (`object::alloc_host`) whose data is a `Buffer`: a block of
-//! bytes of a fixed length, zeroed. A typed array is a cell of its own kind (`Typed`) that holds
-//! a count on its buffer and a pointer into its bytes: the element paths (`get_elem`,
-//! `set_elem`, asked by the generic element paths before anything else) read and write there
-//! with no conversion but the element's own. A buffer never moves or shrinks while it lives, so
-//! the pointer stays good for as long as the count is held.
+//! bytes of a fixed length, zeroed, or the host's memory (`buffer_external`). A typed array is a
+//! cell of its own kind (`Typed`) that holds a count on its buffer and a pointer into its bytes:
+//! the element paths (`get_elem`, `set_elem`, asked by the generic element paths before anything
+//! else) read and write there with no conversion but the element's own. A buffer never moves or
+//! shrinks while it lives, so the pointer stays good for as long as the count is held.
 //!
 //! A typed array's `length`, `byteLength`, `byteOffset` and `buffer` are answered here
 //! (`named`), its methods are its prototype's (one prototype per element type; its shape grows
@@ -70,9 +70,35 @@ impl Elem {
     }
 }
 
-/// An ArrayBuffer's data.
+/// An ArrayBuffer's data: `len` bytes at `data`, a box of the buffer's own, or the host's memory
+/// with what gives it back (`release`, called with its pointer when the buffer is freed).
 pub(crate) struct Buffer {
-    bytes: Box<[u8]>,
+    data: *mut u8,
+    len: usize,
+    release: Option<(crate::host::Finalizer, *mut core::ffi::c_void)>,
+}
+
+impl Buffer {
+    fn own(bytes: Box<[u8]>) -> Buffer {
+        let len = bytes.len();
+        Buffer { data: Box::into_raw(bytes) as *mut u8, len, release: None }
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: `data` is good for `len` bytes while the buffer lives (`own`, or the host's
+        // promise in `buffer_external`); `&mut self` is the one way to them from here.
+        unsafe { core::slice::from_raw_parts_mut(self.data, self.len) }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        match self.release {
+            // SAFETY: the bytes are the box `own` took apart.
+            None => drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(self.data, self.len)) }),
+            Some((release, opaque)) => unsafe { release(opaque) },
+        }
+    }
 }
 
 /// A typed array: `len` elements of the type in `hdr.a`, at `data`.
@@ -113,23 +139,41 @@ pub const MAX_BYTES: usize = crate::MAX_LENGTH as usize - 1;
 
 /// A new buffer's data: `len` zero bytes.
 pub(crate) fn buffer(len: usize) -> Buffer {
-    Buffer { bytes: vec![0u8; len].into_boxed_slice() }
+    Buffer::own(vec![0u8; len].into_boxed_slice())
 }
 
 /// The length in bytes of the ArrayBuffer `v`, when it is one.
 pub(crate) unsafe fn buffer_len(v: Value) -> Option<usize> {
-    unsafe { host_data(v)?.downcast_ref::<Buffer>().map(|b| b.bytes.len()) }
+    unsafe { host_data(v)?.downcast_ref::<Buffer>().map(|b| b.len) }
 }
 
 /// A new buffer's data: a copy of `bytes`.
 pub(crate) fn buffer_from(bytes: &[u8]) -> Buffer {
-    Buffer { bytes: bytes.into() }
+    Buffer::own(bytes.into())
+}
+
+/// A new buffer's data: `len` bytes of the host's at `data`, not copied; `release` gets `opaque`
+/// when the buffer is freed.
+///
+/// # Safety
+///
+/// `data` is valid for reads and writes of `len` bytes until `release` is called (any pointer
+/// when `len` is 0).
+pub(crate) unsafe fn buffer_external(data: *mut u8, len: usize, release: crate::host::Finalizer, opaque: *mut core::ffi::c_void) -> Buffer {
+    let data = if len == 0 || data.is_null() { core::ptr::NonNull::<u8>::dangling().as_ptr() } else { data };
+    Buffer { data, len, release: Some((release, opaque)) }
+}
+
+/// Where the bytes of the ArrayBuffer `v` are and how many, when it is one: no reference to them
+/// is made here, so a host may hold views of its own while it asks.
+pub(crate) unsafe fn buffer_bytes(v: Value) -> Option<(*mut u8, usize)> {
+    unsafe { host_data(v)?.downcast_mut::<Buffer>().map(|b| (b.data, b.len)) }
 }
 
 /// The bytes of the ArrayBuffer `v`, when it is one, lent to `f`. The views of the buffer point
 /// into the same bytes; `f` reaches no VM, so none of them is read or written while it runs.
 pub(crate) unsafe fn with_bytes<R>(v: Value, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
-    unsafe { host_data(v)?.downcast_mut::<Buffer>().map(|b| f(&mut b.bytes)) }
+    unsafe { host_data(v)?.downcast_mut::<Buffer>().map(|b| f(b.bytes())) }
 }
 
 /// A typed array of `len` elements of `elem` over the ArrayBuffer `buffer` (borrowed) from byte
@@ -139,7 +183,7 @@ pub(crate) unsafe fn new(proto: *mut Obj, elem: Elem, buffer: Value, offset: usi
     unsafe {
         let b = host_data(buffer)?.downcast_mut::<Buffer>()?;
         let end = len.checked_mul(elem.size())?.checked_add(offset)?;
-        if offset % elem.size() != 0 || end > b.bytes.len() {
+        if offset % elem.size() != 0 || end > b.len {
             return None;
         }
         incref(buffer);
@@ -147,7 +191,7 @@ pub(crate) unsafe fn new(proto: *mut Obj, elem: Elem, buffer: Value, offset: usi
         t.write(Typed {
             obj: Obj { hdr: Header { rc: 1, kind: KIND_TYPED, a: elem as u8, b: 0, c: 0 }, shape: rt::root_shape(proto, 0) },
             extra: core::ptr::null_mut(),
-            data: b.bytes.as_mut_ptr().add(offset),
+            data: b.data.add(offset),
             len: len as u32,
             offset: offset as u32,
             buffer,

@@ -9,10 +9,12 @@
 //!   int32 (every array, typed array and string has an int32 length, so a miss converts nothing a
 //!   legal program holds).
 //! - **The instructions**: an element is `GetNumF` (`+a[i]` whatever `a` is, one instruction with
-//!   its own slow path). A field is `GetFieldF` / `GetFieldW`, a `length` `GetLenW`, each with a
-//!   *stub*: the read as written (`p.x`, `p.x ?? e`, a field helper's call on the receiver already
-//!   read), the conversion into the read's register, and a jump back after the read. The receiver
-//!   is read once, as written (a getter on it runs once), before the guard.
+//!   its own slow path), and so is a field read alone, `p.x`: `GetFieldNF` / `GetFieldNW` (`+p.x`,
+//!   its slow path the read as written and the conversion). A field read with a default or through a
+//!   helper is `GetFieldF` / `GetFieldW`, a `length` `GetLenW`, each with a *stub*: the read as
+//!   written (`p.x ?? e`, a field helper's call on the receiver already read), the conversion into
+//!   the read's register, and a jump back after the read. The receiver is read once, as written (a
+//!   getter on it runs once), before the guard.
 //! - **Where a stub lies** (`flush_stubs`): its code is compiled where the read is (its names
 //!   resolve there) into a buffer of its own (`side_code`) and placed after the statement the read
 //!   is in, behind a jump over all of the statement's stubs. So a stub is inside the same `try`
@@ -153,11 +155,22 @@ impl Compiler {
         r
     }
 
-    /// A field's converting read (`e` is `p.x`, `p.x ?? d` or a helper's call `h(p)`).
+    /// A field's converting read (`e` is `p.x`, `p.x ?? d` or a helper's call `h(p)`). `p.x` alone
+    /// is one instruction (`GetFieldNF` / `GetFieldNW`, whose slow path is the read as written and
+    /// `+x`); the others a guarded read and a stub with the code as written.
     fn conv_field(&mut self, e: &Expr, recv: &Expr, slot: usize, field: &str, kind: Ty, dst: usize) -> R<()> {
         let span = e.span();
         let m = self.mark();
         let r = self.conv_recv(recv)?;
+        if matches!(unparen(e), Expr::Member(_)) {
+            let op = if kind == Ty::I32 { Op::GetFieldNW } else { Op::GetFieldNF };
+            self.emit(enc_abc(op, dst as u32, r as u32, slot as u32));
+            self.emit(intern(field));
+            self.emit(0);
+            self.emit(0);
+            self.release(m);
+            return Ok(());
+        }
         let wide = kind == Ty::I32;
         let t = if wide { self.alloc(1, span)? } else { dst };
         let op = if wide { Op::GetFieldW } else { Op::GetFieldF };

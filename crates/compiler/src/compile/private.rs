@@ -291,7 +291,7 @@ impl Compiler {
             if once {
                 let b = Binding::Slot(self.slots.len());
                 self.slots.push(name.clone());
-                self.f().scopes.last_mut().unwrap().push(Local { name: name.clone(), b, ty: Ty::Dyn, ready: true, kind: Kind::Let, from: None, pred: Default::default(), inf: Default::default() });
+                self.f().scopes.last_mut().unwrap().push(Local { name: name.clone(), b, ty: Ty::Dyn, ready: true, kind: Kind::Let, from: None, pred: Default::default(), inf: Default::default(), class_of: None });
             } else {
                 self.f().captured.insert(name.clone());
                 self.declare(&name, Ty::Dyn, Kind::Let, false, span)?;

@@ -1,6 +1,8 @@
-//! The C API: `include/tsundere.h` over the VM's embedding doors (`tsundere_core::host`) and the builtin
-//! contract (`tsundere_core::native::Cx`). The header is the documentation of every function here; the
-//! comments below say only what the header does not.
+//! The C API: `include/tsundere.h` over the VM's embedding doors (`tsundere_core::host`), the builtin
+//! contract (`tsundere_core::native::Cx`) and the layer `tsundere-vm`'s Rust API is written with
+//! (`tsundere_vm::shared`: the VM made, programs loaded and compiled, buffers, accessors), so that
+//! the two APIs do the same things the same way. The header is the documentation of every
+//! function here; the comments below say only what the header does not.
 //!
 //! A value crosses as its 64-bit word. An owned word is a `Handle` given up (`into_bits`); a
 //! borrowed one is seen as a handle in place (`borrow`). A throw is the word `EXCEPTION`, with
@@ -9,34 +11,34 @@
 #![allow(clippy::missing_safety_doc)]
 
 use core::ffi::{CStr, c_char, c_int, c_void};
-use tsundere_builtins::REALM;
+use std::borrow::Cow;
 use tsundere_core::Vm;
 use tsundere_core::host::{self, EXCEPTION, Finalizer, HostCall, HostFn, borrow, borrow_all, into_bits};
-use tsundere_core::native::{Cx, Descriptor, Elem, ErrorKind, Handle, Throw};
-use std::borrow::Cow;
+use tsundere_core::native::{Cx, ErrorKind, Handle, Throw};
+use tsundere_vm::shared;
 
 #[allow(non_camel_case_types)]
 pub type tsun_value = u64;
 
-/// A context of the C API: one world of the VM. The VM owns nothing of it; the handles are
+/// A context of the C API: one context of the VM. The VM owns nothing of it; the handles are
 /// never freed (a few words each), so one a host function still holds stays good.
 #[repr(C)]
-pub struct World {
+pub struct Context {
     vm: *mut Vm,
     id: u32,
 }
 
-/// Runs `f` with a `Cx` in the context's world.
-unsafe fn enter<R>(w: *mut World, f: impl FnOnce(&mut Cx) -> R) -> R {
+/// Runs `f` with a `Cx` in the handle's context.
+unsafe fn enter<R>(w: *mut Context, f: impl FnOnce(&mut Cx) -> R) -> R {
     unsafe { (*(*w).vm).enter_in((*w).id, f) }
 }
 
-/// The handle of each world, by its number: what a listener of the whole VM is given for the
-/// world that is current when it is called. The VM is one thread's; so is this.
-static mut HANDLES: Vec<*mut World> = Vec::new();
+/// The handle of each context, by its number: what a listener of the whole VM is given for the
+/// context that is current when it is called. The VM is one thread's; so is this.
+static mut HANDLES: Vec<*mut Context> = Vec::new();
 
-fn handle(vm: *mut Vm, id: u32) -> *mut World {
-    let w = Box::into_raw(Box::new(World { vm, id }));
+fn handle(vm: *mut Vm, id: u32) -> *mut Context {
+    let w = Box::into_raw(Box::new(Context { vm, id }));
     unsafe {
         let handles = &mut *(&raw mut HANDLES);
         handles.resize(handles.len().max(id as usize + 1), core::ptr::null_mut());
@@ -46,7 +48,7 @@ fn handle(vm: *mut Vm, id: u32) -> *mut World {
 }
 
 #[allow(non_camel_case_types)]
-pub type tsun_rejection = unsafe extern "C" fn(vm: *mut World, data: *mut c_void, promise: tsun_value, reason: tsun_value, handled: c_int);
+pub type tsun_rejection = unsafe extern "C" fn(ctx: *mut Context, data: *mut c_void, promise: tsun_value, reason: tsun_value, handled: c_int);
 
 /// The host's listener and its data (`tsun_set_rejection_hook`).
 static mut REJECTION: Option<(tsun_rejection, *mut c_void)> = None;
@@ -54,17 +56,17 @@ static mut REJECTION: Option<(tsun_rejection, *mut c_void)> = None;
 unsafe extern "C" fn rejection(vm: *mut c_void, promise: u64, reason: u64, handled: bool) {
     unsafe {
         let Some((hook, data)) = *(&raw const REJECTION) else { return };
-        let current = (*(vm as *mut Vm)).current_world();
-        let world = (&*(&raw const HANDLES))[current as usize];
-        hook(world, data, promise, reason, handled as c_int);
+        let current = (*(vm as *mut Vm)).current_context();
+        let context = (&*(&raw const HANDLES))[current as usize];
+        hook(context, data, promise, reason, handled as c_int);
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_set_rejection_hook(vm: *mut World, hook: Option<tsun_rejection>, data: *mut c_void) {
+pub unsafe extern "C" fn tsun_set_rejection_hook(ctx: *mut Context, hook: Option<tsun_rejection>, data: *mut c_void) {
     unsafe {
         *(&raw mut REJECTION) = hook.map(|h| (h, data));
-        (*(*vm).vm).set_rejection_hook(hook.map(|_| rejection as host::RejectionHook), (*vm).vm as *mut c_void);
+        (*(*ctx).vm).set_rejection_hook(hook.map(|_| rejection as host::RejectionHook), (*ctx).vm as *mut c_void);
     }
 }
 
@@ -99,98 +101,49 @@ unsafe fn args<'a>(argc: c_int, argv: *const tsun_value) -> &'a [Handle] {
 }
 
 fn kind(k: c_int) -> ErrorKind {
-    match k {
-        1 => ErrorKind::Type,
-        2 => ErrorKind::Range,
-        3 => ErrorKind::Reference,
-        4 => ErrorKind::Syntax,
-        5 => ErrorKind::Eval,
-        6 => ErrorKind::URI,
-        _ => ErrorKind::Error,
-    }
+    shared::error_kind(shared::error_kind_of(k))
 }
 
 // ---------------------------------------------------------------------------------------------
 // The VM
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tsun_new() -> *mut World {
-    #[cfg(feature = "dere")]
-    jit();
-    handle(Box::into_raw(Vm::new(&REALM)), 0)
-}
-
-/// Installs the JIT, once, unless `TSUN_DERE=0` (the `dere` feature; `tsundere-vm`'s `run` does the
-/// same).
-#[cfg(feature = "dere")]
-fn jit() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if std::env::var("TSUN_DERE").as_deref() != Ok("0") {
-            // SAFETY: written once, before the VM `tsun_new` makes runs; a VM only reads it, when
-            // it decides to compile a function.
-            unsafe { tsundere_core::vm::JIT_COMPILE = Some(tsundere_jit::compile) };
-        }
-    });
+pub extern "C" fn tsun_new() -> *mut Context {
+    match shared::new_vm() {
+        Some(vm) => handle(Box::into_raw(vm), 0),
+        None => core::ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_world_new(vm: *mut World) -> *mut World {
-    unsafe { handle((*vm).vm, (*(*vm).vm).new_world()) }
+pub unsafe extern "C" fn tsun_context_new(ctx: *mut Context) -> *mut Context {
+    unsafe { handle((*ctx).vm, (*(*ctx).vm).new_context()) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_world_free(vm: *mut World) {
-    unsafe { (*(*vm).vm).free_world((*vm).id) };
+pub unsafe extern "C" fn tsun_context_free(ctx: *mut Context) {
+    unsafe { (*(*ctx).vm).free_context((*ctx).id) };
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_free(vm: *mut World) {
-    drop(unsafe { Box::from_raw((*vm).vm) });
+pub unsafe extern "C" fn tsun_free(ctx: *mut Context) {
+    drop(unsafe { Box::from_raw((*ctx).vm) });
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_set_stack_budget(vm: *mut World, bytes: usize) {
-    unsafe { (*(*vm).vm).set_stack_budget(bytes) };
-}
-
-/// The module of `len` bytes of source, or why there is none.
-#[cfg(feature = "compiler")]
-unsafe fn compile(source: *const c_char, len: usize, filename: *const c_char) -> Result<tsundere_core::Module, String> {
-    unsafe { tsundere_compiler::compile(&text(source, len), &c_text(filename), &REALM.global_names()).map_err(|e| e.to_string()) }
-}
-
-/// The bytecode file of `len` bytes of source, or why there is none.
-#[cfg(feature = "compiler")]
-unsafe fn file_of(source: *const c_char, len: usize, filename: *const c_char) -> Result<Vec<u8>, String> {
-    unsafe { tsundere_compiler::bytecode(&text(source, len), &c_text(filename), &REALM.global_names()) }
-}
-
-#[cfg(not(feature = "compiler"))]
-unsafe fn file_of(source: *const c_char, len: usize, filename: *const c_char) -> Result<Vec<u8>, String> {
-    unsafe { compile(source, len, filename).map(|_| Vec::new()) }
-}
-
-/// A build without the compiler has no module for source.
-#[cfg(not(feature = "compiler"))]
-unsafe fn compile(_source: *const c_char, _len: usize, filename: *const c_char) -> Result<tsundere_core::Module, String> {
-    Err(format!("{}: this build of the engine has no compiler: it loads bytecode files only", unsafe { c_text(filename) }))
+pub unsafe extern "C" fn tsun_set_stack_budget(ctx: *mut Context, bytes: usize) {
+    unsafe { (*(*ctx).vm).set_stack_budget(bytes) };
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_eval(vm: *mut World, source: *const c_char, len: usize, filename: *const c_char) -> tsun_value {
+pub unsafe extern "C" fn tsun_eval(ctx: *mut Context, source: *const c_char, len: usize, filename: *const c_char) -> tsun_value {
     unsafe {
-        let bytes = core::slice::from_raw_parts(source as *const u8, len);
-        let module = if tsundere_core::bytecode::is_bytecode(bytes) {
-            tsundere_core::bytecode::read(bytes, &REALM.global_names()).map_err(|e| e.to_string())
-        } else {
-            compile(source, len, filename)
-        };
-        let module = match module {
+        let code = if source.is_null() { &[][..] } else { core::slice::from_raw_parts(source as *const u8, len) };
+        let module = match shared::load(code, &c_text(filename)) {
             Ok(m) => m,
-            Err(msg) => return enter(vm, |cx| out(Err(cx.error(ErrorKind::Syntax, &msg)))),
+            Err(msg) => return enter(ctx, |cx| out(Err(cx.error(ErrorKind::Syntax, &msg)))),
         };
-        let (id, vm) = ((*vm).id, &mut *(*vm).vm);
+        let (id, vm) = ((*ctx).id, &mut *(*ctx).vm);
         match vm.eval_in(id, module) {
             Ok(v) => into_bits(v),
             Err(e) => {
@@ -204,7 +157,7 @@ pub unsafe extern "C" fn tsun_eval(vm: *mut World, source: *const c_char, len: u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_compile(source: *const c_char, len: usize, filename: *const c_char, out_len: *mut usize) -> *mut u8 {
     unsafe {
-        let bytes = file_of(source, len, filename);
+        let bytes = shared::compile_file(&text(source, len), &c_text(filename));
         // The message in place of the file when there is none: the caller tells by the result.
         let (ok, bytes) = match bytes {
             Ok(b) => (true, b),
@@ -260,9 +213,9 @@ pub unsafe extern "C" fn tsun_bytes_free(bytes: *mut u8) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_run_job(vm: *mut World) -> c_int {
+pub unsafe extern "C" fn tsun_run_job(ctx: *mut Context) -> c_int {
     unsafe {
-        let vm = &mut *(*vm).vm;
+        let vm = &mut *(*ctx).vm;
         match vm.run_one_job() {
             None => 0,
             Some(Ok(())) => 1,
@@ -275,9 +228,9 @@ pub unsafe extern "C" fn tsun_run_job(vm: *mut World) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_collect(vm: *mut World, cells: *mut usize) -> usize {
+pub unsafe extern "C" fn tsun_collect(ctx: *mut Context, cells: *mut usize) -> usize {
     unsafe {
-        let c = (*(*vm).vm).collect();
+        let c = (*(*ctx).vm).collect();
         if !cells.is_null() {
             *cells = c.cells;
         }
@@ -313,24 +266,24 @@ pub unsafe extern "C" fn tsun_release(v: tsun_value) {
 // Exceptions
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_take_exception(vm: *mut World) -> tsun_value {
-    into_bits(unsafe { (*(*vm).vm).take_pending() })
+pub unsafe extern "C" fn tsun_take_exception(ctx: *mut Context) -> tsun_value {
+    into_bits(unsafe { (*(*ctx).vm).take_pending() })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_throw(vm: *mut World, v: tsun_value) -> tsun_value {
-    unsafe { (*(*vm).vm).set_pending(host::from_bits(v)) };
+pub unsafe extern "C" fn tsun_throw(ctx: *mut Context, v: tsun_value) -> tsun_value {
+    unsafe { (*(*ctx).vm).set_pending(host::from_bits(v)) };
     EXCEPTION
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_error(vm: *mut World, k: c_int, message: *const c_char) -> tsun_value {
-    unsafe { enter(vm, |cx| out(cx.new_error(kind(k), &c_text(message)))) }
+pub unsafe extern "C" fn tsun_error(ctx: *mut Context, k: c_int, message: *const c_char) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(cx.new_error(kind(k), &c_text(message)))) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_throw_error(vm: *mut World, k: c_int, message: *const c_char) -> tsun_value {
-    unsafe { enter(vm, |cx| out(Err(cx.error(kind(k), &c_text(message))))) }
+pub unsafe extern "C" fn tsun_throw_error(ctx: *mut Context, k: c_int, message: *const c_char) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(Err(cx.error(kind(k), &c_text(message))))) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -387,14 +340,14 @@ pub unsafe extern "C" fn tsun_to_boolean(v: tsun_value) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_to_number(vm: *mut World, v: tsun_value, result: *mut f64) -> c_int {
+pub unsafe extern "C" fn tsun_to_number(ctx: *mut Context, v: tsun_value, result: *mut f64) -> c_int {
     unsafe {
         // The usual argument is a number: no VM entry for it.
         if let Some(x) = borrow(&v).as_f64() {
             *result = x;
             return 0;
         }
-        status(enter(vm, |cx| cx.to_number(borrow(&v))).map(|x| *result = x))
+        status(enter(ctx, |cx| cx.to_number(borrow(&v))).map(|x| *result = x))
     }
 }
 
@@ -404,14 +357,14 @@ pub unsafe extern "C" fn tsun_number_of(v: tsun_value) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_to_string(vm: *mut World, v: tsun_value) -> tsun_value {
-    unsafe { enter(vm, |cx| out(cx.to_string(borrow(&v)))) }
+pub unsafe extern "C" fn tsun_to_string(ctx: *mut Context, v: tsun_value) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(cx.to_string(borrow(&v)))) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_to_utf8(vm: *mut World, v: tsun_value, len: *mut usize) -> *mut c_char {
+pub unsafe extern "C" fn tsun_to_utf8(ctx: *mut Context, v: tsun_value, len: *mut usize) -> *mut c_char {
     unsafe {
-        let Ok(s) = enter(vm, |cx| cx.to_rust_string(borrow(&v))) else { return core::ptr::null_mut() };
+        let Ok(s) = enter(ctx, |cx| cx.to_rust_string(borrow(&v))) else { return core::ptr::null_mut() };
         let mut bytes = s.into_bytes();
         if !len.is_null() {
             *len = bytes.len();
@@ -442,72 +395,67 @@ pub extern "C" fn tsun_boolean(b: c_int) -> tsun_value {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_string(vm: *mut World, utf8: *const c_char, len: usize) -> tsun_value {
-    unsafe { enter(vm, |cx| out(cx.string(&text(utf8, len)))) }
+pub unsafe extern "C" fn tsun_string(ctx: *mut Context, utf8: *const c_char, len: usize) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(cx.string(&text(utf8, len)))) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_object(vm: *mut World) -> tsun_value {
-    unsafe { enter(vm, |cx| into_bits(cx.object())) }
+pub unsafe extern "C" fn tsun_object(ctx: *mut Context) -> tsun_value {
+    unsafe { enter(ctx, |cx| into_bits(cx.object())) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_array(vm: *mut World) -> tsun_value {
-    unsafe { enter(vm, |cx| into_bits(cx.array(Vec::new()))) }
+pub unsafe extern "C" fn tsun_array(ctx: *mut Context) -> tsun_value {
+    unsafe { enter(ctx, |cx| into_bits(cx.array(Vec::new()))) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_global(vm: *mut World) -> tsun_value {
-    unsafe { enter(vm, |_| into_bits(host::global())) }
+pub unsafe extern "C" fn tsun_global(ctx: *mut Context) -> tsun_value {
+    unsafe { enter(ctx, |_| into_bits(host::global())) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Properties
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_get(vm: *mut World, obj: tsun_value, name: *const c_char, len: usize) -> tsun_value {
-    unsafe { enter(vm, |cx| out(cx.get(borrow(&obj), &*text(name, len)))) }
+pub unsafe extern "C" fn tsun_get(ctx: *mut Context, obj: tsun_value, name: *const c_char, len: usize) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(cx.get(borrow(&obj), &*text(name, len)))) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_set(vm: *mut World, obj: tsun_value, name: *const c_char, len: usize, v: tsun_value) -> c_int {
-    unsafe { enter(vm, |cx| status(cx.set(borrow(&obj), &*text(name, len), borrow(&v)))) }
+pub unsafe extern "C" fn tsun_set(ctx: *mut Context, obj: tsun_value, name: *const c_char, len: usize, v: tsun_value) -> c_int {
+    unsafe { enter(ctx, |cx| status(cx.set(borrow(&obj), &*text(name, len), borrow(&v)))) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_has(vm: *mut World, obj: tsun_value, name: *const c_char, len: usize) -> c_int {
+pub unsafe extern "C" fn tsun_has(ctx: *mut Context, obj: tsun_value, name: *const c_char, len: usize) -> c_int {
+    unsafe { enter(ctx, |cx| shared::has(cx, borrow(&obj), &text(name, len)).map_or(-1, |b| b as c_int)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_get_index(ctx: *mut Context, obj: tsun_value, index: u32) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(cx.get_index(borrow(&obj), index as u64))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_set_index(ctx: *mut Context, obj: tsun_value, index: u32, v: tsun_value) -> c_int {
+    unsafe { enter(ctx, |cx| status(cx.set_index(borrow(&obj), index as u64, borrow(&v)))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_get_key(ctx: *mut Context, obj: tsun_value, key: tsun_value) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(cx.get_key(borrow(&obj), borrow(&key)))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_set_key(ctx: *mut Context, obj: tsun_value, key: tsun_value, v: tsun_value) -> c_int {
+    unsafe { enter(ctx, |cx| status(cx.set_key(borrow(&obj), borrow(&key), borrow(&v)))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_keys(ctx: *mut Context, obj: tsun_value) -> tsun_value {
     unsafe {
-        enter(vm, |cx| {
-            let found = cx.string(&text(name, len)).and_then(|key| cx.has_property(borrow(&obj), &key));
-            found.map_or(-1, |b| b as c_int)
-        })
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_get_index(vm: *mut World, obj: tsun_value, index: u32) -> tsun_value {
-    unsafe { enter(vm, |cx| out(cx.get_index(borrow(&obj), index as u64))) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_set_index(vm: *mut World, obj: tsun_value, index: u32, v: tsun_value) -> c_int {
-    unsafe { enter(vm, |cx| status(cx.set_index(borrow(&obj), index as u64, borrow(&v)))) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_get_key(vm: *mut World, obj: tsun_value, key: tsun_value) -> tsun_value {
-    unsafe { enter(vm, |cx| out(cx.get_key(borrow(&obj), borrow(&key)))) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_set_key(vm: *mut World, obj: tsun_value, key: tsun_value, v: tsun_value) -> c_int {
-    unsafe { enter(vm, |cx| status(cx.set_key(borrow(&obj), borrow(&key), borrow(&v)))) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_keys(vm: *mut World, obj: tsun_value) -> tsun_value {
-    unsafe {
-        enter(vm, |cx| {
+        enter(ctx, |cx| {
             let keys = cx.own_keys(borrow(&obj));
             into_bits(cx.array(keys))
         })
@@ -515,12 +463,9 @@ pub unsafe extern "C" fn tsun_keys(vm: *mut World, obj: tsun_value) -> tsun_valu
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_define_getter(vm: *mut World, obj: tsun_value, name: *const c_char, len: usize, getter: tsun_value) -> c_int {
+pub unsafe extern "C" fn tsun_define_getter(ctx: *mut Context, obj: tsun_value, name: *const c_char, len: usize, getter: tsun_value) -> c_int {
     unsafe {
-        enter(vm, |cx| {
-            let d = Descriptor { get: Some(borrow(&getter).clone()), enumerable: Some(true), configurable: Some(true), ..Descriptor::default() };
-            status(cx.string(&text(name, len)).and_then(|key| cx.define_property(borrow(&obj), &key, &d, true)))
-        })
+        enter(ctx, |cx| status(cx.string(&text(name, len)).and_then(|key| shared::define_accessor(cx, borrow(&obj), &key, Some(borrow(&getter)), None, true))))
     }
 }
 
@@ -528,18 +473,15 @@ pub unsafe extern "C" fn tsun_define_getter(vm: *mut World, obj: tsun_value, nam
 // Calls
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_call(vm: *mut World, f: tsun_value, this: tsun_value, argc: c_int, argv: *const tsun_value) -> tsun_value {
-    unsafe { enter(vm, |cx| out(cx.call(borrow(&f), borrow(&this), args(argc, argv)))) }
+pub unsafe extern "C" fn tsun_call(ctx: *mut Context, f: tsun_value, this: tsun_value, argc: c_int, argv: *const tsun_value) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(cx.call(borrow(&f), borrow(&this), args(argc, argv)))) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_construct(vm: *mut World, ctor: tsun_value, argc: c_int, argv: *const tsun_value) -> tsun_value {
+pub unsafe extern "C" fn tsun_construct(ctx: *mut Context, ctor: tsun_value, argc: c_int, argv: *const tsun_value) -> tsun_value {
     unsafe {
-        enter(vm, |cx| {
+        enter(ctx, |cx| {
             let f = borrow(&ctor);
-            if !cx.is_constructor(f) {
-                return out(Err(cx.type_error("not a constructor")));
-            }
             out(cx.construct(f, args(argc, argv), f))
         })
     }
@@ -550,7 +492,7 @@ pub unsafe extern "C" fn tsun_construct(vm: *mut World, ctor: tsun_value, argc: 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_function(
-    vm: *mut World,
+    ctx: *mut Context,
     name: *const c_char,
     length: c_int,
     call: HostCall,
@@ -560,8 +502,8 @@ pub unsafe extern "C" fn tsun_function(
 ) -> tsun_value {
     unsafe {
         let name = c_text(name);
-        // A function's shape is its world's (`Function.prototype`).
-        enter(vm, |_| into_bits(host::function(&name, length.clamp(0, 255) as u8, HostFn { context: vm as *mut c_void, call, data, magic, finalizer })))
+        // A function's shape is its context's (`Function.prototype`).
+        enter(ctx, |_| into_bits(host::function(&name, length.clamp(0, 255) as u8, HostFn { context: ctx as *mut c_void, call, data, magic, finalizer })))
     }
 }
 
@@ -569,7 +511,7 @@ pub unsafe extern "C" fn tsun_function(
 static mut CLASSES: Vec<Option<Finalizer>> = Vec::new();
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_class(_vm: *mut World, _name: *const c_char, finalizer: Option<Finalizer>) -> u32 {
+pub unsafe extern "C" fn tsun_class(_vm: *mut Context, _name: *const c_char, finalizer: Option<Finalizer>) -> u32 {
     unsafe {
         let classes = &mut *(&raw mut CLASSES);
         classes.push(finalizer);
@@ -578,10 +520,10 @@ pub unsafe extern "C" fn tsun_class(_vm: *mut World, _name: *const c_char, final
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_host_object(vm: *mut World, cls: u32, opaque: *mut c_void) -> tsun_value {
+pub unsafe extern "C" fn tsun_host_object(ctx: *mut Context, cls: u32, opaque: *mut c_void) -> tsun_value {
     unsafe {
         let finalizer = (&*(&raw const CLASSES)).get(cls.wrapping_sub(1) as usize).copied().flatten();
-        enter(vm, |cx| into_bits(host::object(cx, cls, opaque, finalizer)))
+        enter(ctx, |cx| into_bits(host::object(cx, cls, opaque, finalizer)))
     }
 }
 
@@ -593,47 +535,40 @@ pub unsafe extern "C" fn tsun_opaque(v: tsun_value, cls: u32) -> *mut c_void {
 // ---------------------------------------------------------------------------------------------
 // Bytes
 
-const ELEMS: [(Elem, &tsundere_core::native::Class); 9] = {
-    use tsundere_builtins::typedarray::*;
-    [
-        (Elem::Int8, &INT8_ARRAY),
-        (Elem::Uint8, &UINT8_ARRAY),
-        (Elem::Uint8Clamped, &UINT8_CLAMPED_ARRAY),
-        (Elem::Int16, &INT16_ARRAY),
-        (Elem::Uint16, &UINT16_ARRAY),
-        (Elem::Int32, &INT32_ARRAY),
-        (Elem::Uint32, &UINT32_ARRAY),
-        (Elem::Float32, &FLOAT32_ARRAY),
-        (Elem::Float64, &FLOAT64_ARRAY),
-    ]
-};
-
 unsafe fn bytes_of<'a>(data: *const c_void, n: usize) -> &'a [u8] {
     if data.is_null() || n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(data as *const u8, n) } }
 }
 
-fn buffer(cx: &mut Cx, bytes: &[u8]) -> Result<Handle, Throw> {
-    if bytes.len() > tsundere_core::native::MAX_BYTES {
-        return Err(cx.range_error("Array buffer allocation failed"));
-    }
-    Ok(cx.array_buffer_from(&tsundere_builtins::buffer::ARRAY_BUFFER, bytes))
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_array_buffer(ctx: *mut Context, data: *const c_void, bytes: usize) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(shared::array_buffer(cx, bytes_of(data, bytes)))) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_array_buffer(vm: *mut World, data: *const c_void, bytes: usize) -> tsun_value {
-    unsafe { enter(vm, |cx| out(buffer(cx, bytes_of(data, bytes)))) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tsun_typed_array(vm: *mut World, elem: c_int, data: *const c_void, bytes: usize) -> tsun_value {
+pub unsafe extern "C" fn tsun_typed_array(ctx: *mut Context, elem: c_int, data: *const c_void, bytes: usize) -> tsun_value {
     unsafe {
-        enter(vm, |cx| {
-            let Some(&(elem, class)) = ELEMS.get(elem as usize) else { return out(Err(cx.type_error("no such typed array"))) };
-            let made = buffer(cx, bytes_of(data, bytes)).and_then(|b| {
-                let whole = bytes % elem.size() == 0;
-                whole.then(|| cx.typed_array(class, elem, &b, 0, bytes / elem.size())).flatten().ok_or_else(|| cx.range_error("Invalid typed array length"))
-            });
-            out(made)
+        enter(ctx, |cx| match shared::typed_array_kind_of(elem) {
+            Some(kind) => out(shared::typed_array(cx, kind, bytes_of(data, bytes))),
+            None => out(Err(cx.type_error("no such typed array"))),
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_array_buffer_external(ctx: *mut Context, data: *mut c_void, bytes: usize, release: Finalizer, opaque: *mut c_void) -> tsun_value {
+    unsafe { enter(ctx, |cx| out(shared::external_buffer(cx, data as *mut u8, bytes, release, opaque))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_typed_array_external(ctx: *mut Context, elem: c_int, data: *mut c_void, bytes: usize, release: Finalizer, opaque: *mut c_void) -> tsun_value {
+    unsafe {
+        enter(ctx, |cx| match shared::typed_array_kind_of(elem) {
+            Some(kind) => out(shared::external_typed_array(cx, kind, data as *mut u8, bytes, release, opaque)),
+            None => {
+                // Exactly once, as for any failure.
+                release(opaque);
+                out(Err(cx.type_error("no such typed array")))
+            }
         })
     }
 }
@@ -641,22 +576,22 @@ pub unsafe extern "C" fn tsun_typed_array(vm: *mut World, elem: c_int, data: *co
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_typed_array_data(v: tsun_value, elem: *mut c_int, count: *mut usize) -> *mut c_void {
     unsafe {
-        let Some((e, p, n)) = host::typed_array_data(borrow(&v)) else { return core::ptr::null_mut() };
+        let Some((kind, p, bytes)) = shared::typed_array_data(borrow(&v)) else { return core::ptr::null_mut() };
         if !elem.is_null() {
-            *elem = ELEMS.iter().position(|(x, _)| *x as u8 == e as u8).unwrap_or(0) as c_int;
+            *elem = kind as c_int;
         }
         if !count.is_null() {
-            *count = n;
+            *count = bytes / kind.size();
         }
-        // An empty array's bytes are nowhere, and null means "not a typed array".
-        if p.is_null() { core::ptr::NonNull::<u8>::dangling().as_ptr() as *mut c_void } else { p as *mut c_void }
+        // An empty array's bytes are nowhere (a dangling pointer), and null means "not a typed array".
+        p as *mut c_void
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_array_buffer_data(v: tsun_value, bytes: *mut usize) -> *mut c_void {
     unsafe {
-        let Some((p, n)) = host::array_buffer_data(borrow(&v)) else { return core::ptr::null_mut() };
+        let Some((p, n)) = shared::array_buffer_data(borrow(&v)) else { return core::ptr::null_mut() };
         if !bytes.is_null() {
             *bytes = n;
         }

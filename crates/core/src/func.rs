@@ -337,6 +337,12 @@ pub(crate) unsafe fn new_this(nt: Value) -> Value {
                     (*p).inst_shape = shape;
                     (*p).inst_fn_shape = fs;
                     (*p).inst_proto_slot = slot as u32;
+                    let size = OBJECT_HEAD + 8 * (*shape).inline_cap as usize;
+                    (*p).inst_free = if size <= rt::MAX_SMALL { rt::free_head(size) } else { core::ptr::null_mut() };
+                    let zeros: Box<[u64]> = (*shape).kinds.as_deref().unwrap_or(&[]).iter().map(|k| crate::structs::zero(*k).0).collect();
+                    (*p).inst_zeros_at = zeros.as_ptr();
+                    (*p).inst_nzeros = zeros.len() as u32;
+                    (*p).inst_zeros = zeros;
                 }
             }
             alloc_object(shape)

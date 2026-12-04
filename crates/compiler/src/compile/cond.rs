@@ -1,18 +1,40 @@
 //! Conditions and comparisons. `cond` compiles an expression for its truthiness straight to
 //! jumps: `!`, `&&` and `||` become control flow, a comparison is one compare-and-jump instruction
 //! (against the constant table when one side is a numeric literal). A comparison or `!` used as
-//! a value goes through the same jumps (`bool_value`).
+//! a value goes through the same jumps (`bool_value`). `typeof x` against a string literal is a
+//! test of `x`'s tag (`typeof_test`), with no string made.
 //!
 //! When both sides of a comparison are typed it uses the unchecked forms (`cmp_float`): in doubles
 //! when either side is an `f64` or a literal that is not an int32, else as int32.
 
 use tsundere_core::Value;
+use tsundere_core::interp::TYPEOF_NAMES;
 use tsundere_core::opcode::{Op, enc_abc, typed};
 use swc_ecma_ast::*;
 
 use super::expr::{const_num, unparen};
 use super::typed::{ETy, int_lit};
 use super::{Compiler, Patch, R};
+
+/// `typeof x` compared with a string literal, in either order (`===`, `!==`, `==`, `!=`: `typeof`
+/// gives a string, so the loose forms are the strict ones): `x`, and the index of the string in
+/// `TYPEOF_NAMES`, none for a string `typeof` never gives.
+pub(super) fn typeof_cmp(b: &BinExpr) -> Option<(&Expr, Option<u32>)> {
+    fn arg(e: &Expr) -> Option<&Expr> {
+        match unparen(e) {
+            Expr::Unary(u) if u.op == UnaryOp::TypeOf => Some(&*u.arg),
+            _ => None,
+        }
+    }
+    let lit = |e: &Expr| match unparen(e) {
+        Expr::Lit(Lit::Str(s)) => Some(TYPEOF_NAMES.iter().position(|n| &*s.value == *n).map(|n| n as u32)),
+        _ => None,
+    };
+    match (arg(&b.left), lit(&b.right), arg(&b.right), lit(&b.left)) {
+        (Some(x), Some(t), ..) | (.., Some(x), Some(t)) => Some((x, t)),
+        _ => None,
+    }
+}
 
 impl Compiler {
     /// A comparison or `!` used as a value.
@@ -87,6 +109,9 @@ impl Compiler {
 
     fn compare(&mut self, b: &BinExpr, when: bool) -> R<Vec<Patch>> {
         use BinaryOp::*;
+        if let Some((x, t)) = typeof_cmp(b) {
+            return self.typeof_test(x, t, (b.op == EqEqEq) == when);
+        }
         // An int32 against a predicted array's `length` (`i < a.length`): an int32 compare, the
         // length a converting read (`convert`: every array, typed array and string has an int32
         // length, so its conversion changes nothing a legal program holds).
@@ -180,6 +205,27 @@ impl Compiler {
         self.emit(0);
         self.release(m);
         Ok(vec![Patch::Aux(pos)])
+    }
+
+    /// `typeof x` compared with a string literal (`typeof_cmp`): jumps taken when the type is `t`
+    /// (`is`), or when it is not. One instruction, which tests the value's tag (`JTypeOf` /
+    /// `JNTypeOf`); a string `typeof` never gives (`t` none) is never equal, which folds. The
+    /// operand is evaluated either way, as `typeof` evaluates it (a name in its dead zone raises, a
+    /// name declared nowhere does not).
+    pub(super) fn typeof_test(&mut self, x: &Expr, t: Option<u32>, is: bool) -> R<Vec<Patch>> {
+        let m = self.mark();
+        let r = self.typeof_operand(x)?;
+        let out = match t {
+            Some(t) => {
+                let pos = self.emit(enc_abc(if is { Op::JTypeOf } else { Op::JNTypeOf }, r as u32, t, 0));
+                self.emit(0);
+                vec![Patch::Aux(pos)]
+            }
+            None if is => Vec::new(),
+            None => vec![self.jmp()],
+        };
+        self.release(m);
+        Ok(out)
     }
 
     /// Whether `b` compares an int32 with the `length` of a predicted array (either side).

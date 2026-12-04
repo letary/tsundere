@@ -367,6 +367,13 @@ impl Cx {
         }
     }
 
+    /// An array of `len` holes (`new Array(len)`), made at once; `None` past the most holes one
+    /// operation may make (`object::MAX_GAP`), which the caller makes as JS does (an array whose
+    /// `length` is set) and the VM refuses.
+    pub fn array_of_holes(&mut self, len: u64) -> Option<Handle> {
+        (len <= crate::object::MAX_GAP as u64).then(|| Handle::from_raw(Value::object(unsafe { crate::object::new_holes(len as usize) } as *const _)))
+    }
+
     /// A plain object with no properties.
     pub fn object(&mut self) -> Handle {
         Handle::from_raw(new_object(&[]))

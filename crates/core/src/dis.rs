@@ -3,8 +3,8 @@
 //! `#-1` an immediate, `x4` a count, `m1` a mode, `slot:name`, `fn#2`, `up1`, `a0 (5 values)`
 //! an array template, `-> 17` a jump.
 
-use crate::interp::{OP_NAMES, SUPER_KEY_REG};
-use crate::opcode::{self, Aux, Field, Layout};
+use crate::interp::{OP_NAMES, SUPER_KEY_REG, TYPEOF_NAMES};
+use crate::opcode::{self, Aux, Field, Layout, Op};
 use crate::vm::{Module, Proto, SlotTy};
 use std::fmt::Write;
 
@@ -75,6 +75,14 @@ fn proto(out: &mut String, index: usize, p: &Proto, m: &Module) {
             };
         };
         match form.layout {
+            // A `typeof` test names its type.
+            Layout::Abc(..) if matches!(op, Op::JTypeOf | Op::JNTypeOf) => {
+                field(out, Field::Reg, opcode::a(i), 0);
+                let _ = match TYPEOF_NAMES.get(opcode::b(i)) {
+                    Some(t) => write!(out, " {t:?}"),
+                    None => write!(out, " m{}", opcode::b(i)),
+                };
+            }
             Layout::Abc(a, b, c) => {
                 field(out, a, opcode::a(i), opcode::a(i) as i32);
                 field(out, b, opcode::b(i), opcode::b(i) as i32);
@@ -103,6 +111,7 @@ fn proto(out: &mut String, index: usize, p: &Proto, m: &Module) {
                 Aux::PrivCache => Ok(()),
                 Aux::PrivCheck => write!(out, " {}", atom(w[4])),
                 Aux::Field => write!(out, " .{} miss -> {}", atom(w[1]), pc as isize + len as isize + w[4] as i32 as isize),
+                Aux::FieldNum => write!(out, " .{}", atom(w[1])),
             };
         }
         out.push('\n');

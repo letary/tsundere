@@ -277,6 +277,8 @@ pub enum Class {
     Truthy { neg: bool },
     /// `JmpNil` / `JmpNotNil` (`neg`).
     Nil { neg: bool },
+    /// `JTypeOf` / `JNTypeOf` (`neg`): a test of the value's tag (and of an object's kind).
+    TypeIs { neg: bool },
     /// `JEq` / `JNe` (`neg`) on any values, `JEqK` / `JNeK` (`k`).
     Eq { k: bool, neg: bool },
     NewEnd,
@@ -294,8 +296,13 @@ pub enum Class {
     SetTyped(Kind),
     /// `GetLenW`.
     LenW,
+    /// `GetFieldNF` / `GetFieldNW` (`int`): the guard inline, the slow path a step, a double after.
+    GetFieldNum { int: bool },
     /// `GetNumF` / `W` (`int`), with a small index in C (`imm`).
     GetNum { int: bool, imm: bool },
+    /// `SetNumF` / `SetNumW` (`int`): a typed value into a dense or typed array (or an ordinary
+    /// one) inline, the slow path a step.
+    SetNum { int: bool },
     /// `GetElem` / `GetElemI` (`imm`), `SetElem`.
     GetElem { imm: bool },
     SetElem,
@@ -306,8 +313,12 @@ pub enum Class {
     Neg,
     /// `JLt` / `JLe` / `JNLt` / `JNLe` on any values (`JGtK x k` is `k < x`): numbers inline.
     Cmp(Jcc),
-    /// `NewArr`: the values gathered by compiled code, the array made by the VM.
+    /// `NewArr`, `NewObj`: the array or the object made inline (a cell off the heap's free list),
+    /// its values moved in; the VM makes it when the list is empty.
     NewArr,
+    NewObj,
+    /// `NewArrK`: an array of the function's template made inline.
+    NewArrK,
     /// `NewTarget A C`: the new target the VM holds for this frame's first instruction.
     NewTarget,
     /// `TypeOf A B`.
@@ -346,6 +357,8 @@ impl Class {
                 | Class::SetTyped(_)
                 | Class::LenW
                 | Class::GetNum { .. }
+                | Class::GetFieldNum { .. }
+                | Class::SetNum { .. }
         )
     }
 }
@@ -434,6 +447,8 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::JmpIfNot => Truthy { neg: true },
         Op::JmpNil => Nil { neg: false },
         Op::JmpNotNil => Nil { neg: true },
+        Op::JTypeOf => TypeIs { neg: false },
+        Op::JNTypeOf => TypeIs { neg: true },
         Op::JEq => Eq { k: false, neg: false },
         Op::JNe => Eq { k: false, neg: true },
         Op::JEqK => Eq { k: true, neg: false },
@@ -457,10 +472,14 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::SetTypedF => SetTyped(Kind::F),
         Op::SetTypedW => SetTyped(Kind::W),
         Op::GetLenW => LenW,
+        Op::GetFieldNF => GetFieldNum { int: false },
+        Op::GetFieldNW => GetFieldNum { int: true },
         Op::GetNumF => GetNum { int: false, imm: false },
         Op::GetNumFI => GetNum { int: false, imm: true },
         Op::GetNumW => GetNum { int: true, imm: false },
         Op::GetNumWI => GetNum { int: true, imm: true },
+        Op::SetNumF => SetNum { int: false },
+        Op::SetNumW => SetNum { int: true },
         Op::GetElem => GetElem { imm: false },
         Op::GetElemI => GetElem { imm: true },
         Op::SetElem => SetElem,
@@ -475,6 +494,8 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::Div => Arith(AOp::Div, Rhs::Reg),
         Op::DivK if p.k.get(opcode::c(w)).is_some_and(|v| v.to_f64().is_some()) => Arith(AOp::Div, Rhs::K),
         Op::NewArr => NewArr,
+        Op::NewObj => NewObj,
+        Op::NewArrK => NewArrK,
         Op::NewTarget => NewTarget,
         Op::TypeOf => TypeOf,
         Op::JLooseEq => LooseEq { neg: false },
@@ -519,12 +540,12 @@ pub fn effects(w: u32) -> Effects {
         Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | UShr | InstanceOf | In | GetElem | DelElem
         | GetElemF | GetElemW | GetElemV | GetTypedF | GetTypedW | GetNumF | GetNumW => e(&[b, c], &[a]),
         Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | ToNum | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
-        | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 => e(&[b], &[a]),
+        | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW => e(&[b], &[a]),
         JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread
         | DefProp | CopyProps | SetCell => e(&[a, b], &[]),
-        SetElem | SetTypedF | SetTypedW => e(&[a, b, c], &[]),
+        SetElem | SetTypedF | SetTypedW | SetNumF | SetNumW => e(&[a, b, c], &[]),
         JLtK | JLeK | JGtK | JGeK | JNLtK | JNLeK | JNGtK | JNGeK | JEqK | JNeK | JmpIf | JmpIfNot | JmpNil | JmpNotNil | ReqObj
-        | ToDense | SetUp | SetMod => e(&[a], &[]),
+        | ToDense | SetUp | SetMod | JTypeOf | JNTypeOf => e(&[a], &[]),
         NewArrK | GetGlobal | NewCell | GetUp | GetMod | LoadPrim | LoadI | LoadK | NewTarget | LoadCallee => e(&[], &[a]),
         // The cells it captures are heap values, which the frame holds.
         Closure => e(&[], &[a]),
@@ -617,6 +638,9 @@ pub struct Plan {
     pub live: HashMap<usize, Regs>,
     /// The calls of a `Math` function compiled code computes itself, by pc.
     pub intrinsics: HashMap<usize, Intrinsic>,
+    /// The registers whose typed array, if they hold one, compiled code tests once, at its entry
+    /// (`invariant_receivers`).
+    pub invariant: Vec<usize>,
 }
 
 impl Plan {
@@ -734,7 +758,13 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     // without types runs about as fast compiled as interpreted (its instructions are calls into
     // the VM, or inline paths that do what the handlers do), and costs compile time and memory
     // (`TSUN_DERE_ALL=1` compiles every function: what the `jit-all` executors test).
-    let typed = ins.iter().filter(|i| i.class.typed()).count();
+    // A struct class's constructor counts its stores (`this.x = ...`: the struct's converting
+    // writes, `SetPropNum`, inline in compiled code) as typed: one that is mostly stores is
+    // compiled, and compiled code that makes an instance enters it at once. One that does mostly
+    // other work stays interpreted (`Mat4`'s, which copies its source: compiled, `new Mat4(buf)`
+    // took 13 ns more).
+    let stores = if p.struct_fields.is_empty() { 0 } else { ins.iter().filter(|i| i.class == Class::SetProp).count() };
+    let typed = ins.iter().filter(|i| i.class.typed()).count() + stores;
     if std::env::var_os("TSUN_DERE_ALL").is_none() {
         if typed == 0 {
             return Err("no typed opcode".to_string());
@@ -777,8 +807,9 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         }
     }
     let live = liveness(p)?;
-    let mut plan = Plan { ins, starts, block_at, entry, block_in: Vec::new(), live, intrinsics: HashMap::new() };
+    let mut plan = Plan { ins, starts, block_at, entry, block_in: Vec::new(), live, intrinsics: HashMap::new(), invariant: Vec::new() };
     plan.intrinsics = intrinsics(&plan, p);
+    plan.invariant = invariant_receivers(&plan, p);
 
     // Forward dataflow to a fixpoint, without checks: reads are verified on the final states.
     let nb = plan.starts.len();
@@ -979,7 +1010,7 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             load(st, i.a())?;
             load(st, i.b())?;
         }
-        Class::Truthy { .. } | Class::Nil { .. } => drop(load(st, i.a())?),
+        Class::Truthy { .. } | Class::Nil { .. } | Class::TypeIs { .. } => drop(load(st, i.a())?),
         Class::Eq { k, .. } => {
             load(st, i.a())?;
             if !k {
@@ -1041,6 +1072,15 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             load(st, i.b())?;
             read(st, i.c(), if kind == Kind::F { Want::F } else { Want::W })?;
         }
+        Class::SetNum { int } => {
+            load(st, i.a())?;
+            load(st, i.b())?;
+            read(st, i.c(), if int { Want::W } else { Want::F })?;
+        }
+        Class::GetFieldNum { .. } => {
+            load(st, i.b())?;
+            write(st, i.a(), Rep::Float)?;
+        }
         Class::GetNum { int, imm } => {
             load(st, i.b())?;
             if !imm {
@@ -1059,7 +1099,7 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             load(st, i.b())?;
             write(st, i.a(), Rep::Boxed)?;
         }
-        Class::NewArr => {
+        Class::NewArr | Class::NewObj => {
             // The values move into the array: R[B..] are undefined after it.
             for r in i.b()..i.b() + i.c() {
                 let r = reg(r)?;
@@ -1069,6 +1109,7 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             write(st, i.a(), Rep::Loaded)?;
         }
         Class::ToDense => drop(load(st, i.a())?),
+        Class::NewArrK => write(st, i.a(), Rep::Loaded)?,
         Class::NewTarget => write(st, i.a(), Rep::Frame)?,
         Class::TypeOf => {
             load(st, i.b())?;
@@ -1186,24 +1227,25 @@ fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         },
         Class::JF(j) | Class::JW(j) => both(&if j.k { vec![a] } else { vec![a, b] }, &[]),
         Class::LoadI | Class::LoadK | Class::LoadKRef | Class::LoadPrim | Class::GetMod | Class::GetUp => both(&[], &[a]),
-        Class::SetMod | Class::SetUp | Class::Truthy { .. } | Class::Nil { .. } => both(&[a], &[]),
+        Class::SetMod | Class::SetUp | Class::Truthy { .. } | Class::Nil { .. } | Class::TypeIs { .. } => both(&[a], &[]),
         Class::SetCell | Class::SetProp => both(&[a, b], &[]),
         Class::Eq { k, .. } => both(&if k { vec![a] } else { vec![a, b] }, &[]),
         Class::NewEnd => both(&[a, c], &[a, c]),
         Class::GetField(_) => fall_only(&[b], &[a]),
         Class::SetField(_) => both(&[a, b], &[]),
         Class::GetDense(_) | Class::GetTyped(_) => fall_only(&[b, c], &[a]),
-        Class::SetDense(_) | Class::SetTyped(_) | Class::SetElem => both(&[a, b, c], &[]),
+        Class::SetDense(_) | Class::SetTyped(_) | Class::SetElem | Class::SetNum { .. } => both(&[a, b, c], &[]),
         Class::GetNum { imm, .. } | Class::GetElem { imm } => both(&if imm { vec![b] } else { vec![b, c] }, &[a]),
+        Class::GetFieldNum { .. } => both(&[b], &[a]),
         Class::Arith(_, rhs) => both(&if rhs == Rhs::Reg { vec![b, c] } else { vec![b] }, &[a]),
         Class::Neg => both(&[b], &[a]),
-        Class::NewArr => {
+        Class::NewArr | Class::NewObj => {
             let mut defs: Vec<usize> = (b..b + c).collect();
             defs.push(a);
             both(&(b..b + c).collect::<Vec<_>>(), &defs)
         }
         Class::ToDense => both(&[a], &[]),
-        Class::NewTarget => both(&[], &[a]),
+        Class::NewTarget | Class::NewArrK => both(&[], &[a]),
         Class::TypeOf => both(&[b], &[a]),
         Class::LooseEq { .. } => both(&[a, b], &[]),
         Class::Cmp(j) => both(&if j.k { vec![a] } else { vec![a, b] }, &[]),
@@ -1293,6 +1335,35 @@ pub fn liveness(p: &Proto) -> Result<HashMap<usize, Regs>, String> {
         }
     }
     Ok(live)
+}
+
+/// The registers that hold what they held at the entry wherever compiled code runs: `this` and the
+/// parameters (which arrive in the frame) that no instruction compiled code executes writes. A
+/// step that may write any register, and a call or `new` whose window holds the register (it is
+/// dead after them), count as writes; an instruction compiled code leaves at does not (the
+/// interpreter runs it, and compiled code never resumes in that activation). Of those, the ones an
+/// element access reads as its array. A typed array's kind, element type, data and length never
+/// change while it lives (no buffer moves, shrinks or detaches: `typedarray.rs`), so what compiled
+/// code finds of such a register at its entry holds throughout (codegen.rs, `facts`): the image
+/// loops' arrays are parameters, tested once instead of at every access.
+fn invariant_receivers(plan: &Plan, p: &Proto) -> Vec<usize> {
+    let nregs = p.nregs as usize;
+    let mut written = Regs::default();
+    let mut recv = Regs::default();
+    for i in &plan.ins {
+        match i.class {
+            Class::Exit | Class::Ret | Class::RetUndef => continue,
+            Class::Call | Class::New => (i.a()..nregs).for_each(|r| written.add(r)),
+            Class::Step if effects(i.w).all => return Vec::new(),
+            Class::GetTyped(_) | Class::GetNum { .. } | Class::GetElem { .. } => recv.add(i.b()),
+            Class::SetTyped(_) | Class::SetNum { .. } | Class::SetElem => recv.add(i.a()),
+            _ => {}
+        }
+        let ud = use_def(i.w, p, nregs);
+        written.union(&ud.def_fall);
+        written.union(&ud.def_jump);
+    }
+    (0..=p.nparams as usize).filter(|&r| r < nregs && recv.has(r) && !written.has(r)).collect()
 }
 
 /// The calls whose callee was read, in the same block, as a property named like a `Math` function

@@ -34,6 +34,7 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 use std::collections::HashMap;
 use tsundere_core::Value;
 use tsundere_core::interp::jit::{self as vmj, Elem, kinds, layout};
+use tsundere_core::interp::{TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPEOF_NUMBER, TYPEOF_OBJECT, TYPEOF_STRING, TYPEOF_SYMBOL, TYPEOF_UNDEFINED};
 use tsundere_core::object::JIT_THROW;
 use tsundere_core::opcode::{self, Op};
 use tsundere_core::value::{DEFAULT_NAN, HEAP_FIRST, HEAP_SPAN, INT_BASE, PTR_MASK};
@@ -62,6 +63,17 @@ pub struct Fuel {
 
 /// What `step` returns for an edge whose state differs from the fall-through's.
 type Edges = (State, Option<State>);
+
+/// What compiled code found at its entry of a register that holds the same value throughout
+/// (`Plan::invariant`): whether it is a typed array (an `i8`), and then its element type, its data
+/// and its length, which never change while it lives.
+#[derive(Clone, Copy)]
+struct TypedFact {
+    ok: ir::Value,
+    elem: ir::Value,
+    data: ir::Value,
+    len: ir::Value,
+}
 
 /// A typed array's element as compiled code loaded it: an int32 or a double.
 #[derive(Clone, Copy)]
@@ -103,6 +115,10 @@ pub struct Gen<'a> {
     /// that runs code since: the register, the length and the elements' block (a length of 0:
     /// none). `GetNum`s of one array in a row (a `Mat4`'s sixteen) test the index alone.
     num_cache: Option<(usize, ir::Value, ir::Value)>,
+    /// The index in `plan.ins` of the instruction being generated.
+    at: usize,
+    /// The typed arrays of the registers `Plan::invariant` names, found at the entry.
+    facts: Vec<Option<TypedFact>>,
 }
 
 /// Frame slots and heap cells: aligned, and never a trap.
@@ -130,7 +146,8 @@ impl<'a> Gen<'a> {
         let init = plan.entry.init.clone();
         let some = plan.entry.some.clone();
         let slots = vmj::module_slots(p);
-        Gen { b, p, plan, fns, fuel, call_conv, vi, vf, vb, reps, init, some, base, vm, entry, blocks, cur: 0, sigs: HashMap::new(), slots, scratch: None, num_cache: None }
+        let facts = vec![None; n];
+        Gen { b, p, plan, fns, fuel, call_conv, vi, vf, vb, reps, init, some, base, vm, entry, blocks, cur: 0, sigs: HashMap::new(), slots, scratch: None, num_cache: None, at: 0, facts }
     }
 
     pub fn run(mut self, config: TargetFrontendConfig) {
@@ -154,6 +171,10 @@ impl<'a> Gen<'a> {
                 _ => {}
             }
         }
+        // The typed arrays of the registers that hold the same value throughout, tested once.
+        for &r in &self.plan.invariant {
+            self.facts[r] = Some(self.typed_fact(r));
+        }
         self.coerce(0);
         self.b.ins().jump(start, &[]);
         for bi in 0..self.blocks.len() {
@@ -170,6 +191,7 @@ impl<'a> Gen<'a> {
                     self.burn(i.pc, (bi == 0 && n == range.start).then_some(start));
                 }
                 let edges = self.expect(i);
+                self.at = n;
                 // Only instructions that run no code and write no array keep what a `GetNum`
                 // proved; one that writes its register drops it.
                 let keeps = matches!(i.class, Class::F(..) | Class::W(..) | Class::WToF | Class::LoadI | Class::LoadK | Class::LoadPrim | Class::Move | Class::GetNum { .. });
@@ -850,6 +872,10 @@ impl<'a> Gen<'a> {
                 let c = self.strict_eq(i, k);
                 self.branch(c, neg);
             }
+            Class::TypeIs { neg } => {
+                let c = self.type_is(i.a(), i.b() as u32);
+                self.branch(c, neg);
+            }
             Class::NewEnd => self.new_end(i),
             Class::GetProp => self.get_prop(i),
             Class::SetProp => self.set_prop(i),
@@ -861,11 +887,15 @@ impl<'a> Gen<'a> {
             Class::SetTyped(kind) => self.set_typed(i, kind),
             Class::LenW => self.len_w(i, edges),
             Class::GetNum { int, imm } => self.get_num(i, int, imm),
+            Class::GetFieldNum { int } => self.get_field_num(i, int),
             Class::GetElem { imm } => self.get_elem(i, imm),
             Class::SetElem => self.set_elem(i),
+            Class::SetNum { int } => self.set_num(i, int),
             Class::Arith(op, rhs) => self.arith(i, op, rhs),
             Class::Neg => self.neg(i),
             Class::NewArr => self.new_arr(i),
+            Class::NewObj => self.new_obj(i),
+            Class::NewArrK => self.new_arr_k(i),
             Class::NewTarget => self.new_target(i),
             Class::TypeOf => {
                 let v = self.bits(i.b());
@@ -954,6 +984,27 @@ impl<'a> Gen<'a> {
         res
     }
 
+    /// ToInt32 of a double (`number::to_int32`), inline: below 2^63 in magnitude the truncation to
+    /// an i64 is exact and its low 32 bits are the answer (NaN truncates to 0, as ToInt32 has it);
+    /// a truncation that saturated (the infinities, the magnitudes past it) goes to the VM's
+    /// function, cold.
+    fn to_int32(&mut self, x: ir::Value) -> ir::Value {
+        let n = self.b.ins().fcvt_to_sint_sat(I64, x);
+        // `i64::MAX` and `i64::MIN` (saturated, or -2^63 itself): `n - i64::MAX` is 0 or 1.
+        let t = self.b.ins().iadd_imm_s(n, -i64::MAX);
+        let sat = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, t, 1);
+        let (slow, join) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let res = self.b.append_block_param(join, I32);
+        let low = self.b.ins().ireduce(I32, n);
+        self.b.ins().brif(sat, slow, &[], join, &[low.into()]);
+        self.b.switch_to_block(slow);
+        let r = self.call_fn(self.fns.to_int32, &[F64], Some(I32), &[x]).unwrap();
+        self.b.ins().jump(join, &[r.into()]);
+        self.b.switch_to_block(join);
+        res
+    }
+
     /// `ToF64 A B`: a typed operand converts; a boxed number converts; anything else goes
     /// through the gate's handler (ToNumber, which may run the program's `valueOf`).
     fn to_f64(&mut self, i: &Ins) -> ir::Value {
@@ -1003,7 +1054,7 @@ impl<'a> Gen<'a> {
             Rep::Int => self.b.use_var(self.vi[r]),
             Rep::Float => {
                 let x = self.b.use_var(self.vf[r]);
-                self.call_fn(self.fns.to_int32, &[F64], Some(I32), &[x]).unwrap()
+                self.to_int32(x)
             }
             _ => {
                 let v = self.bits(r);
@@ -1021,7 +1072,7 @@ impl<'a> Gen<'a> {
                 self.b.ins().brif(is_double, dbl, &[], slow, &[]);
                 self.b.switch_to_block(dbl);
                 let f = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
-                let x = self.call_fn(self.fns.to_int32, &[F64], Some(I32), &[f]).unwrap();
+                let x = self.to_int32(f);
                 self.b.ins().jump(join, &[x.into()]);
                 self.b.switch_to_block(slow);
                 let saved = self.reps.clone();
@@ -1065,6 +1116,62 @@ impl<'a> Gen<'a> {
                 self.b.switch_to_block(join);
                 res
             }
+        }
+    }
+
+    /// Whether `typeof R[r]` is `TYPEOF_NAMES[t]` (`interp::type_is`), as an `i8`: a test of the
+    /// tag; for "object" and "function", of an object's kind too (a function, or a proxy of one,
+    /// is callable). A compiled number is a number.
+    fn type_is(&mut self, r: usize, t: u32) -> ir::Value {
+        if matches!(self.reps[r], Rep::Int | Rep::Float) {
+            return self.b.ins().iconst(I8, (t == TYPEOF_NUMBER) as i64);
+        }
+        let v = self.bits(r);
+        match t {
+            TYPEOF_NUMBER => {
+                let d = self.is_double(v);
+                let n = self.is_int(v);
+                self.b.ins().bor(d, n)
+            }
+            TYPEOF_UNDEFINED => self.b.ins().icmp_imm_u(IntCC::Equal, v, Value::UNDEFINED.bits() as i64),
+            // `false` and `true` differ in the low bit only.
+            TYPEOF_BOOLEAN => {
+                let x = self.b.ins().bor_imm_s(v, 1);
+                self.b.ins().icmp_imm_u(IntCC::Equal, x, Value::TRUE.bits() as i64)
+            }
+            TYPEOF_STRING | TYPEOF_SYMBOL => {
+                let tag = self.b.ins().ushr_imm_u(v, 48);
+                let want = if t == TYPEOF_STRING { layout::STRING_TAG } else { layout::SYMBOL_TAG };
+                self.b.ins().icmp_imm_u(IntCC::Equal, tag, want as i64)
+            }
+            TYPEOF_OBJECT | TYPEOF_FUNCTION => {
+                let (objb, join) = (self.b.create_block(), self.b.create_block());
+                let res = self.b.append_block_param(join, I8);
+                let obj = self.is_object(v);
+                // No object: `null` is an "object", nothing else is either.
+                let other = if t == TYPEOF_OBJECT {
+                    self.b.ins().icmp_imm_u(IntCC::Equal, v, Value::NULL.bits() as i64)
+                } else {
+                    self.b.ins().iconst(I8, 0)
+                };
+                self.b.ins().brif(obj, objb, &[], join, &[other.into()]);
+                self.b.switch_to_block(objb);
+                let xp = self.ptr(v);
+                let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
+                let a = self.b.ins().uload8(I32, mem(), xp, layout::HDR_A);
+                let is = |g: &mut Self, k: u8| g.b.ins().icmp_imm_u(IntCC::Equal, kind, k as i64);
+                let (c, n, bd, px) = (is(self, kinds::CLOSURE), is(self, kinds::NATIVE), is(self, kinds::BOUND), is(self, kinds::PROXY));
+                let target = self.b.ins().icmp_imm_u(IntCC::NotEqual, a, 0);
+                let px = self.b.ins().band(px, target);
+                let f = self.b.ins().bor(c, n);
+                let f = self.b.ins().bor(f, bd);
+                let callable = self.b.ins().bor(f, px);
+                let r = if t == TYPEOF_FUNCTION { callable } else { self.b.ins().bxor_imm_s(callable, 1) };
+                self.b.ins().jump(join, &[r.into()]);
+                self.b.switch_to_block(join);
+                res
+            }
+            _ => self.b.ins().iconst(I8, 0),
         }
     }
 
@@ -1400,6 +1507,41 @@ impl<'a> Gen<'a> {
         self.guarded_step(i, Some(kind), edges);
     }
 
+    /// `GetFieldNF` / `GetFieldNW`: the cached shape inline (the slot a double, or an int32 widened),
+    /// else the handler (which proves a new shape, or reads and converts the property), whose
+    /// double R[A] then holds.
+    fn get_field_num(&mut self, i: &Ins, int: bool) {
+        let x = self.bits(i.b());
+        let pcp = self.code_at(i.pc);
+        let (objb, hitb, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let v = self.b.append_block_param(join, F64);
+        let obj = self.is_object(x);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let same = self.same_shape(xp, pcp, 2);
+        let same = self.guard(same);
+        self.b.ins().brif(same, hitb, &[], slow, &[]);
+        self.b.switch_to_block(hitb);
+        let at = layout::INLINE + 8 * i.c() as i32;
+        let f = if int {
+            let n = self.b.ins().load(I32, mem(), xp, at);
+            self.b.ins().fcvt_from_sint(F64, n)
+        } else {
+            self.b.ins().load(F64, mem(), xp, at)
+        };
+        self.b.ins().jump(join, &[f.into()]);
+        self.b.switch_to_block(slow);
+        let before = self.reps.clone();
+        self.step_vm(i);
+        let f = self.reload(i.a(), Kind::F);
+        self.b.ins().jump(join, &[f.into()]);
+        self.reps = before;
+        self.b.switch_to_block(join);
+        self.set(i.a(), Rep::Float, v);
+    }
+
     /// `SetFieldF` / `W`: the cached shape inline, else the handler.
     fn set_field(&mut self, i: &Ins, kind: Kind) {
         let x = self.bits(i.a());
@@ -1571,10 +1713,64 @@ impl<'a> Gen<'a> {
         self.goto(target);
     }
 
-    /// A typed array's guard: `x` a typed array and `ix` below its length; then its element type
-    /// and its data, in `then`.
-    fn typed_guard(&mut self, x: ir::Value, ix: ir::Value, then: Block, miss: Block) -> (ir::Value, ir::Value) {
-        let (objb, kindb) = (self.b.create_block(), self.b.create_block());
+    /// The typed array R[r] holds at the entry, if it holds one (`TypedFact`): its element type,
+    /// data and length loaded once, here.
+    fn typed_fact(&mut self, r: usize) -> TypedFact {
+        let x = self.load_slot(r);
+        let (objb, tb, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let ok = self.b.append_block_param(join, I8);
+        let elem = self.b.append_block_param(join, I32);
+        let data = self.b.append_block_param(join, I64);
+        let len = self.b.append_block_param(join, I32);
+        let (no, z32, z64) = (self.b.ins().iconst(I8, 0), self.k32(0), self.k64(0));
+        let none = [no.into(), z32.into(), z64.into(), z32.into()];
+        let obj = self.is_object(x);
+        self.b.ins().brif(obj, objb, &[], join, &none);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
+        let typed = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::TYPED as i64);
+        self.b.ins().brif(typed, tb, &[], join, &none);
+        self.b.switch_to_block(tb);
+        let yes = self.b.ins().iconst(I8, 1);
+        let e = self.b.ins().uload8(I32, mem(), xp, layout::HDR_A);
+        let d = self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA);
+        let l = self.b.ins().load(I32, mem(), xp, layout::TYPED_LEN);
+        self.b.ins().jump(join, &[yes.into(), e.into(), d.into(), l.into()]);
+        self.b.switch_to_block(join);
+        TypedFact { ok, elem, data, len }
+    }
+
+    /// When R[r] is a typed array known at the entry (`facts`): to `typed` if it is one (a guard),
+    /// else on in a new block.
+    fn typed_known(&mut self, r: usize, typed: Block) {
+        let Some(f) = self.facts[r] else { return };
+        let ok = self.guard(f.ok);
+        let other = self.b.create_block();
+        self.b.ins().brif(ok, typed, &[], other, &[]);
+        self.b.switch_to_block(other);
+    }
+
+    /// A typed array's guard: `x` (R[r]) a typed array and `ix` below its length; then, in `then`,
+    /// its element type and its data. A typed array known at the entry (`facts`) tests the index
+    /// alone.
+    fn typed_guard(&mut self, r: usize, x: ir::Value, ix: ir::Value, then: Block, miss: Block) -> (ir::Value, ir::Value) {
+        let elem = self.b.append_block_param(then, I32);
+        let data = self.b.append_block_param(then, I64);
+        // R[r] holds what it held at the entry: no typed array there, none here.
+        if let Some(f) = self.facts[r] {
+            let (fast, fin) = (self.b.create_block(), self.b.create_block());
+            let ok = self.guard(f.ok);
+            self.b.ins().brif(ok, fast, &[], miss, &[]);
+            self.b.switch_to_block(fast);
+            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, f.len);
+            self.b.ins().brif(inside, fin, &[], miss, &[]);
+            self.b.switch_to_block(fin);
+            self.b.ins().jump(then, &[f.elem.into(), f.data.into()]);
+            self.b.switch_to_block(then);
+            return (elem, data);
+        }
+        let (objb, kindb, inb) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         let obj = self.is_object(x);
         self.b.ins().brif(obj, objb, &[], miss, &[]);
         self.b.switch_to_block(objb);
@@ -1586,10 +1782,12 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(kindb);
         let len = self.b.ins().load(I32, mem(), xp, layout::TYPED_LEN);
         let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, len);
-        self.b.ins().brif(inside, then, &[], miss, &[]);
+        self.b.ins().brif(inside, inb, &[], miss, &[]);
+        self.b.switch_to_block(inb);
+        let e = self.b.ins().uload8(I32, mem(), xp, layout::HDR_A);
+        let d = self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA);
+        self.b.ins().jump(then, &[e.into(), d.into()]);
         self.b.switch_to_block(then);
-        let elem = self.b.ins().uload8(I32, mem(), xp, layout::HDR_A);
-        let data = self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA);
         (elem, data)
     }
 
@@ -1625,7 +1823,7 @@ impl<'a> Gen<'a> {
         let x = self.bits(i.b());
         let ix = self.index(i.c());
         let (then, missb, slow) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        let (elem, data) = self.typed_guard(x, ix, then, missb);
+        let (elem, data) = self.typed_guard(i.b(), x, ix, then, missb);
         let before = self.reps.clone();
         let (u8b, i32b) = (self.b.create_block(), self.b.create_block());
         if kind == Kind::F {
@@ -1677,11 +1875,15 @@ impl<'a> Gen<'a> {
         let ix = self.index(i.b());
         let (then, missb, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let val = if kind == Kind::F { self.f(i.c()) } else { self.w(i.c()) };
-        let (elem, data) = self.typed_guard(x, ix, then, missb);
+        let (elem, data) = self.typed_guard(i.a(), x, ix, then, missb);
         let (clampb, i32b) = (self.b.create_block(), self.b.create_block());
         if kind == Kind::F {
-            let (f64b, f32b) = (self.b.create_block(), self.b.create_block());
-            self.switch_elem(elem, &[(&[Elem::Uint8Clamped], clampb), (&[Elem::Float64], f64b), (&[Elem::Float32], f32b)], slow);
+            let (f64b, f32b, u8b) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+            self.switch_elem(
+                elem,
+                &[(&[Elem::Uint8Clamped], clampb), (&[Elem::Float64], f64b), (&[Elem::Float32], f32b), (&[Elem::Uint8, Elem::Int8], u8b), (&[Elem::Int32, Elem::Uint32], i32b)],
+                slow,
+            );
             self.b.switch_to_block(f64b);
             let at = self.typed_addr(data, ix, 8);
             self.b.ins().store(raw(), val, at, 0);
@@ -1702,9 +1904,18 @@ impl<'a> Gen<'a> {
             let at = self.typed_addr(data, ix, 1);
             self.b.ins().istore8(raw(), n, at, 0);
             self.b.ins().jump(done, &[]);
-            // `i32b` is not used for doubles: ToInt32 goes through the handler.
+            // ToInt32, whose low bits are an `Int8` / `Uint8` element's, all of an `Int32` / `Uint32`
+            // one's (ToUint32 has the same bits).
+            self.b.switch_to_block(u8b);
+            let n = self.to_int32(val);
+            let at = self.typed_addr(data, ix, 1);
+            self.b.ins().istore8(raw(), n, at, 0);
+            self.b.ins().jump(done, &[]);
             self.b.switch_to_block(i32b);
-            self.b.ins().jump(slow, &[]);
+            let n = self.to_int32(val);
+            let at = self.typed_addr(data, ix, 4);
+            self.b.ins().store(raw(), n, at, 0);
+            self.b.ins().jump(done, &[]);
         } else {
             let u8b = self.b.create_block();
             self.switch_elem(elem, &[(&[Elem::Uint8, Elem::Int8], u8b), (&[Elem::Uint8Clamped], clampb), (&[Elem::Int32, Elem::Uint32], i32b)], slow);
@@ -1768,13 +1979,11 @@ impl<'a> Gen<'a> {
         self.miss(i, edges);
     }
 
-    /// The element `ix` of the typed array at `xp` (a typed array, `ix` below its length) for the
+    /// The element `ix` of a typed array (its element type `elem`, its `data`, `ix` below its length) for the
     /// common element types, each case handed to `on` (which ends its block): bytes and int32s as
     /// an `i32`, floats as an `f64` (exact, as `typedarray::load` reads them). Any other type
     /// goes to `other`.
-    fn typed_cases(&mut self, xp: ir::Value, ix: ir::Value, other: Block, on: &mut dyn FnMut(&mut Self, Elt)) {
-        let elem = self.b.ins().uload8(I32, mem(), xp, layout::HDR_A);
-        let data = self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA);
+    fn typed_cases(&mut self, elem: ir::Value, data: ir::Value, ix: ir::Value, other: Block, on: &mut dyn FnMut(&mut Self, Elt)) {
         let (u8b, i32b, f64b, f32b) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.switch_elem(
             elem,
@@ -1798,25 +2007,6 @@ impl<'a> Gen<'a> {
         let f = self.b.ins().load(F32, raw(), at, 0);
         let f = self.b.ins().fpromote(F64, f);
         on(self, Elt::F(f));
-    }
-
-    /// `x` a typed array and `ix` below its length: then `then` with the cell, else `miss`.
-    fn typed_check(&mut self, x: ir::Value, ix: ir::Value, then: Block, miss: Block) -> ir::Value {
-        let (objb, kindb) = (self.b.create_block(), self.b.create_block());
-        let obj = self.is_object(x);
-        self.b.ins().brif(obj, objb, &[], miss, &[]);
-        self.b.switch_to_block(objb);
-        let xp = self.ptr(x);
-        let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
-        let ok = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::TYPED as i64);
-        let ok = self.guard(ok);
-        self.b.ins().brif(ok, kindb, &[], miss, &[]);
-        self.b.switch_to_block(kindb);
-        let len = self.b.ins().load(I32, mem(), xp, layout::TYPED_LEN);
-        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, len);
-        self.b.ins().brif(inside, then, &[], miss, &[]);
-        self.b.switch_to_block(then);
-        xp
     }
 
     /// `GetNumF` / `W`: a number of an array without holes or of a typed array at an int32 index
@@ -1846,9 +2036,11 @@ impl<'a> Gen<'a> {
             g.b.ins().jump(join, &[r.into(), len.into(), elems.into()]);
             g.b.switch_to_block(dblb);
             let d = g.b.ins().bitcast(F64, MemFlagsData::new(), v);
-            let r = if int { g.call_fn(g.fns.to_int32, &[F64], Some(I32), &[d]).unwrap() } else { g.canonical(d) };
+            let r = if int { g.to_int32(d) } else { g.canonical(d) };
             g.b.ins().jump(join, &[r.into(), len.into(), elems.into()]);
         };
+        // A typed array known at the entry: straight to its element.
+        self.typed_known(i.b(), typed);
         let full = self.b.create_block();
         match self.num_cache.filter(|c| c.0 == i.b()) {
             Some((_, len, elems)) => {
@@ -1879,13 +2071,12 @@ impl<'a> Gen<'a> {
         number(self, v, len, elems);
 
         self.b.switch_to_block(typed);
-        let xp = self.typed_check(x, ix, tthen, slow);
-        let to_int32 = self.fns.to_int32;
-        self.typed_cases(xp, ix, slow, &mut |g: &mut Self, e| {
+        let (elem, data) = self.typed_guard(i.b(), x, ix, tthen, slow);
+        self.typed_cases(elem, data, ix, slow, &mut |g: &mut Self, e| {
             let r = match (e, int) {
                 (Elt::I(n), true) => n,
                 (Elt::I(n), false) => g.b.ins().fcvt_from_sint(F64, n),
-                (Elt::F(f), true) => g.call_fn(to_int32, &[F64], Some(I32), &[f]).unwrap(),
+                (Elt::F(f), true) => g.to_int32(f),
                 (Elt::F(f), false) => g.canonical(f),
             };
             g.b.ins().jump(join, &[r.into(), none.0.into(), none.1.into()]);
@@ -1915,6 +2106,7 @@ impl<'a> Gen<'a> {
         // A typed array's element is a number: its fast path stores it without a count.
         let numb = self.b.create_block();
         let num = self.b.append_block_param(numb, I64);
+        self.typed_known(i.b(), typed);
         let (xp, _) = self.array_guard(x, ix, Self::kind_word(0xff, kinds::HOLEY), Self::kind_word(kinds::ARRAY, 0), then, typed);
         self.b.switch_to_block(then);
         let at = self.elem_addr(xp, ix);
@@ -1926,8 +2118,8 @@ impl<'a> Gen<'a> {
         self.reps = before.clone();
 
         self.b.switch_to_block(typed);
-        let xp = self.typed_check(x, ix, tthen, slow);
-        self.typed_cases(xp, ix, slow, &mut |g: &mut Self, e| {
+        let (elem, data) = self.typed_guard(i.b(), x, ix, tthen, slow);
+        self.typed_cases(elem, data, ix, slow, &mut |g: &mut Self, e| {
             let v = match e {
                 Elt::I(n) => g.box_int(n),
                 Elt::F(f) => {
@@ -1962,6 +2154,7 @@ impl<'a> Gen<'a> {
         let (then, typed, tthen, slow, done) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let denseb = self.b.create_block();
+        self.typed_known(i.a(), typed);
         let (xp, _) = self.array_guard(x, ix, 0xffff, Self::kind_word(kinds::ARRAY, 0), then, denseb);
         self.b.switch_to_block(then);
         let at = self.elem_addr(xp, ix);
@@ -2010,9 +2203,7 @@ impl<'a> Gen<'a> {
 
         // A number into a typed array, converted as its element type converts it.
         self.b.switch_to_block(typed);
-        let xp = self.typed_check(x, ix, tthen, slow);
-        let elem = self.b.ins().uload8(I32, mem(), xp, layout::HDR_A);
-        let data = self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA);
+        let (elem, data) = self.typed_guard(i.a(), x, ix, tthen, slow);
         let (intv, other, dblv) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         let is_int = self.is_int(v);
         self.b.ins().brif(is_int, intv, &[], other, &[]);
@@ -2025,11 +2216,13 @@ impl<'a> Gen<'a> {
             let d = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
             let (u8b, clampb, i32b, f64b, f32b) =
                 (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
-            let mut cases: Vec<(&[Elem], Block)> = vec![(&[Elem::Uint8Clamped], clampb), (&[Elem::Float64], f64b), (&[Elem::Float32], f32b)];
-            if int {
-                cases.push((&[Elem::Uint8, Elem::Int8], u8b));
-                cases.push((&[Elem::Int32, Elem::Uint32], i32b));
-            }
+            let cases: Vec<(&[Elem], Block)> = vec![
+                (&[Elem::Uint8Clamped], clampb),
+                (&[Elem::Float64], f64b),
+                (&[Elem::Float32], f32b),
+                (&[Elem::Uint8, Elem::Int8], u8b),
+                (&[Elem::Int32, Elem::Uint32], i32b),
+            ];
             self.switch_elem(elem, &cases, slow);
             let f = if int {
                 self.b.switch_to_block(u8b);
@@ -2051,10 +2244,17 @@ impl<'a> Gen<'a> {
                 self.b.switch_to_block(f64b);
                 self.b.ins().fcvt_from_sint(F64, n)
             } else {
+                // ToInt32 (`to_int32`): its low bits are what a byte or an int32 element keeps.
                 self.b.switch_to_block(u8b);
-                self.b.ins().jump(slow, &[]);
+                let n = self.to_int32(d);
+                let at = self.typed_addr(data, ix, 1);
+                self.b.ins().istore8(raw(), n, at, 0);
+                self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(i32b);
-                self.b.ins().jump(slow, &[]);
+                let n = self.to_int32(d);
+                let at = self.typed_addr(data, ix, 4);
+                self.b.ins().store(raw(), n, at, 0);
+                self.b.ins().jump(done, &[]);
                 let f = d;
                 self.b.switch_to_block(clampb);
                 let zero = self.b.ins().f64const(0.0);
@@ -2088,31 +2288,399 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(done);
     }
 
-    /// `NewArr A B C`: the C values at R[B..] (compiled ones boxed, the frame's moved out of it)
-    /// gathered on the stack and made an array by the VM; R[B..] are undefined after it.
-    fn new_arr(&mut self, i: &Ins) {
-        let (a, b, n) = (i.a(), i.b(), i.c());
-        let slot = self.scratch();
+    /// `SetNumF` / `SetNumW`: the typed value R[C] into an element below the length of a typed
+    /// array (converted as its element type converts), of a dense array (as its kind holds it) or
+    /// of an open array without holes (the number boxed, the element it replaces released),
+    /// inline; anything else (another receiver, an index past the length, an element type with no
+    /// inline store) through the handler, whose slow path is the generic write.
+    fn set_num(&mut self, i: &Ins, int: bool) {
+        let x = self.bits(i.a());
+        let ix = self.index(i.b());
+        let val = if int { self.w(i.c()) } else { self.f(i.c()) };
+        let (objb, typedb, tin, arrb, slow, done) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let elem = self.b.append_block_param(tin, I32);
+        let data = self.b.append_block_param(tin, I64);
+        // A typed array known at the entry: the index alone.
+        if let Some(f) = self.facts[i.a()] {
+            let (fast, fin, general) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+            let ok = self.guard(f.ok);
+            self.b.ins().brif(ok, fast, &[], general, &[]);
+            self.b.switch_to_block(fast);
+            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, f.len);
+            self.b.ins().brif(inside, fin, &[], slow, &[]);
+            self.b.switch_to_block(fin);
+            self.b.ins().jump(tin, &[f.elem.into(), f.data.into()]);
+            self.b.switch_to_block(general);
+        }
+        let obj = self.is_object(x);
+        let obj = self.guard(obj);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let word = self.b.ins().uload16(I32, mem(), xp, layout::KIND);
+        let kind = self.b.ins().band_imm_u(word, 0xff);
+        let is_typed = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::TYPED as i64);
+        self.b.ins().brif(is_typed, typedb, &[], arrb, &[]);
+
+        // A typed array's element.
+        self.b.switch_to_block(typedb);
+        let len = self.b.ins().load(I32, mem(), xp, layout::TYPED_LEN);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, len);
+        let tload = self.b.create_block();
+        self.b.ins().brif(inside, tload, &[], slow, &[]);
+        self.b.switch_to_block(tload);
+        let e = self.b.ins().uload8(I32, mem(), xp, layout::HDR_A);
+        let d = self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA);
+        self.b.ins().jump(tin, &[e.into(), d.into()]);
+        self.b.switch_to_block(tin);
+        let (u8b, clampb, i32b, f64b, f32b) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.switch_elem(
+            elem,
+            &[(&[Elem::Uint8, Elem::Int8], u8b), (&[Elem::Uint8Clamped], clampb), (&[Elem::Int32, Elem::Uint32], i32b), (&[Elem::Float64], f64b), (&[Elem::Float32], f32b)],
+            slow,
+        );
+        // An int32 as it is, a double through ToInt32: the low bits are a byte's, all of them an
+        // int32 element's.
+        let n = |g: &mut Self| if int { val } else { g.to_int32(val) };
+        let d = |g: &mut Self| if int { g.b.ins().fcvt_from_sint(F64, val) } else { val };
+        self.b.switch_to_block(u8b);
+        let v = n(self);
+        let at = self.typed_addr(data, ix, 1);
+        self.b.ins().istore8(raw(), v, at, 0);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(i32b);
+        let v = n(self);
+        let at = self.typed_addr(data, ix, 4);
+        self.b.ins().store(raw(), v, at, 0);
+        self.b.ins().jump(done, &[]);
+        // Clamped to [0, 255]: an int32 at once, a double rounded to even, NaN 0 (`typedarray::store`).
+        self.b.switch_to_block(clampb);
+        let c = if int {
+            let lo = self.k32(0);
+            let hi = self.k32(255);
+            let c = self.b.ins().smax(val, lo);
+            self.b.ins().smin(c, hi)
+        } else {
+            let zero = self.b.ins().f64const(0.0);
+            let max = self.b.ins().f64const(255.0);
+            let c = self.b.ins().fmax(val, zero);
+            let c = self.b.ins().fmin(c, max);
+            let c = self.b.ins().nearest(c);
+            self.b.ins().fcvt_to_uint_sat(I32, c)
+        };
+        let at = self.typed_addr(data, ix, 1);
+        self.b.ins().istore8(raw(), c, at, 0);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(f64b);
+        let v = d(self);
+        let at = self.typed_addr(data, ix, 8);
+        self.b.ins().store(raw(), v, at, 0);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(f32b);
+        let v = d(self);
+        let v = self.b.ins().fdemote(F32, v);
+        let at = self.typed_addr(data, ix, 4);
+        self.b.ins().store(raw(), v, at, 0);
+        self.b.ins().jump(done, &[]);
+
+        // An array's element: a dense one's of its kind, an ordinary one's (open, no holes).
+        self.b.switch_to_block(arrb);
+        let (arrin, f64a, i32a, plain, n1, n2, store) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let bits = self.b.append_block_param(store, I64);
+        let is_arr = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::ARRAY as i64);
+        self.b.ins().brif(is_arr, arrin, &[], slow, &[]);
+        self.b.switch_to_block(arrin);
+        let len = self.b.ins().load(I32, mem(), xp, layout::ARRAY_LEN);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, len);
+        let wf = self.b.ins().icmp_imm_u(IntCC::Equal, word, Self::kind_word(kinds::ARRAY, kinds::DENSE_F64) as i64);
+        let wf = self.b.ins().band(wf, inside);
+        self.b.ins().brif(wf, f64a, &[], n1, &[]);
+        self.b.switch_to_block(n1);
+        let wi = self.b.ins().icmp_imm_u(IntCC::Equal, word, Self::kind_word(kinds::ARRAY, kinds::DENSE_I32) as i64);
+        let wi = self.b.ins().band(wi, inside);
+        self.b.ins().brif(wi, i32a, &[], n2, &[]);
+        self.b.switch_to_block(n2);
+        let wp = self.b.ins().icmp_imm_u(IntCC::Equal, word, Self::kind_word(kinds::ARRAY, 0) as i64);
+        let wp = self.b.ins().band(wp, inside);
+        self.b.ins().brif(wp, plain, &[], slow, &[]);
+        self.b.switch_to_block(f64a);
+        let v = d(self);
+        let v = self.b.ins().bitcast(I64, MemFlagsData::new(), v);
+        self.b.ins().jump(store, &[v.into()]);
+        self.b.switch_to_block(i32a);
+        let v = n(self);
+        let v = self.box_int(v);
+        self.b.ins().jump(store, &[v.into()]);
+        // Nothing is released: a dense array's element is a number.
+        self.b.switch_to_block(store);
+        let at = self.elem_addr(xp, ix);
+        self.b.ins().store(mem(), bits, at, 0);
+        self.b.ins().jump(done, &[]);
+        // The number as a value (boxed); the element it replaces may be a heap value.
+        self.b.switch_to_block(plain);
+        let v = if int { self.box_int(val) } else { self.b.ins().bitcast(I64, MemFlagsData::new(), val) };
+        let at = self.elem_addr(xp, ix);
+        self.set_at(at, 0, v);
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(slow);
+        let before = self.reps.clone();
+        self.step_vm(i);
+        self.b.ins().jump(done, &[]);
+        self.reps = before;
+        self.b.switch_to_block(done);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Allocation
+
+    /// Pops a cell of `size` bytes (a size class's: at most `MAX_SMALL`) off the heap's free list,
+    /// as `rt::alloc` does: its address. An empty list goes to `slow` (the VM allocates), and so
+    /// does every third pop in the fuel mode (`guard`). Nothing collects here, and nothing between
+    /// the pop and the store of the new value can: no call runs.
+    fn pop_cell(&mut self, size: usize, slow: Block) -> ir::Value {
+        let head = self.k64(vmj::free_list(size) as u64);
+        let cell = self.b.ins().load(I64, mem(), head, 0);
+        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, cell, 0);
+        let some = self.guard(some);
+        let pop = self.b.create_block();
+        self.b.ins().brif(some, pop, &[], slow, &[]);
+        self.b.switch_to_block(pop);
+        let next = self.b.ins().load(I64, mem(), cell, layout::FREE_NEXT);
+        self.b.ins().store(mem(), next, head, 0);
+        if let Some(c) = vmj::alloc_counter() {
+            let at = self.k64(c as u64);
+            let n = self.b.ins().load(I64, mem(), at, 0);
+            let n = self.b.ins().iadd_imm_s(n, 1);
+            self.b.ins().store(mem(), n, at, 0);
+        }
+        cell
+    }
+
+    /// The value of the object at `cell`.
+    fn object_value(&mut self, cell: ir::Value) -> ir::Value {
+        let tag = self.k64(layout::OBJECT_TAG);
+        self.b.ins().bor(cell, tag)
+    }
+
+    /// The values `NewArr` / `NewObj` move in: R[B..B+n] as bits (a frame register's count moves).
+    fn gather(&mut self, b: usize, n: usize) -> (Vec<ir::Value>, Vec<bool>) {
         let moved: Vec<bool> = (b..b + n).map(|r| self.reps[r].in_frame()).collect();
-        for j in 0..n {
-            let v = self.bits(b + j);
-            self.b.ins().stack_store(I64, v, slot, (8 * j) as i32);
+        let vals = (b..b + n).map(|r| self.bits(r)).collect();
+        (vals, moved)
+    }
+
+    /// The VM's slow path of an allocation: `vals` stored on the stack and handed to `f` (`args`
+    /// first, then their address and their number), which returns the new value.
+    fn alloc_call(&mut self, f: usize, args: &[ir::Value], vals: &[ir::Value]) -> ir::Value {
+        let slot = self.scratch();
+        for (j, v) in vals.iter().enumerate() {
+            self.b.ins().stack_store(I64, *v, slot, (8 * j) as i32);
         }
         let at = self.b.ins().stack_addr(I64, slot, 0);
-        let len = self.k64(n as u64);
-        let arr = self.call_fn(vmj::new_array as *const () as usize, &[I64, I64], Some(I64), &[at, len]).unwrap();
+        let len = self.k64(vals.len() as u64);
+        let mut all = args.to_vec();
+        all.extend([at, len]);
+        let types = vec![I64; all.len()];
+        self.call_fn(f, &types, Some(I64), &all).unwrap()
+    }
+
+    /// After a literal took the values of R[B..]: each is undefined (a frame register's count went
+    /// into the new value), and R[A] holds the new value.
+    fn literal_made(&mut self, a: usize, b: usize, moved: &[bool], v: ir::Value) {
         let undef = self.k64(Value::UNDEFINED.bits());
-        for j in 0..n {
+        for (j, &m) in moved.iter().enumerate() {
             let r = b + j;
-            if moved[j] {
-                // The count went into the array.
+            if m {
                 self.b.ins().store(mem(), undef, self.base, (8 * r) as i32);
                 self.reps[r] = Rep::Frame;
             } else {
                 self.set(r, Rep::Boxed, undef);
             }
         }
-        self.write_through(a, arr, true);
+        self.write_through(a, v, true);
+    }
+
+    /// The kind of dense array (`DENSE_F64`, `DENSE_I32`) an array literal is made as at once: the
+    /// next instruction makes it one (`ToDense` of R[A]) and each of its values is a number of the
+    /// kind compiled code holds, which it stores as the conversion would (an int32 widened). The
+    /// `ToDense` then finds the array of its kind and does nothing.
+    fn dense_literal(&self, i: &Ins) -> Option<u8> {
+        let next = self.plan.ins.get(self.at + 1)?;
+        if next.pc != i.next() || next.class != Class::ToDense || next.a() != i.a() {
+            return None;
+        }
+        let int = next.b() == 1;
+        let vals = i.b()..i.b() + i.c();
+        if int {
+            vals.clone().all(|r| self.reps[r] == Rep::Int).then_some(kinds::DENSE_I32)
+        } else {
+            vals.clone().all(|r| matches!(self.reps[r], Rep::Int | Rep::Float)).then_some(kinds::DENSE_F64)
+        }
+    }
+
+    /// The kind of dense array (`DENSE_F64`, `DENSE_I32`) an array of the template `t` is made as at
+    /// once: the next instruction makes it one (`ToDense` of R[A]) and every value is a number.
+    fn dense_template(&self, i: &Ins, t: &[Value]) -> Option<u8> {
+        let next = self.plan.ins.get(self.at + 1)?;
+        if next.pc != i.next() || next.class != Class::ToDense || next.a() != i.a() || !t.iter().all(|v| v.to_f64().is_some()) {
+            return None;
+        }
+        Some(if next.b() == 1 { kinds::DENSE_I32 } else { kinds::DENSE_F64 })
+    }
+
+    /// The bits of R[r] as an element of a dense array of the kind `dense`: a double, or an int32.
+    fn dense_bits(&mut self, r: usize, dense: u8) -> ir::Value {
+        if dense == kinds::DENSE_I32 {
+            return self.bits(r);
+        }
+        let f = match self.reps[r] {
+            Rep::Int => {
+                let x = self.b.use_var(self.vi[r]);
+                self.b.ins().fcvt_from_sint(F64, x)
+            }
+            _ => self.b.use_var(self.vf[r]),
+        };
+        self.b.ins().bitcast(I64, MemFlagsData::new(), f)
+    }
+
+    /// A new array at `cell` of `size` bytes, holding `elems` in its own room (`object.rs`,
+    /// "Storage" at `Array`), `hdr_a` its bits (a dense kind): `alloc_array` and the stores of
+    /// `new_array_moved`.
+    fn init_array(&mut self, cell: ir::Value, size: usize, hdr_a: u8, elems: &[ir::Value]) -> ir::Value {
+        let room = (size - layout::ARRAY_HEAD as usize) / 8;
+        let hdr = self.k64(vmj::header_word(kinds::ARRAY, hdr_a, 0, room as u8));
+        self.b.ins().store(mem(), hdr, cell, 0);
+        let shape_at = self.k64(vmj::array_shape_at() as u64);
+        let shape = self.b.ins().load(I64, mem(), shape_at, 0);
+        self.b.ins().store(mem(), shape, cell, layout::SHAPE);
+        let zero = self.k64(0);
+        self.b.ins().store(mem(), zero, cell, layout::EXTRA);
+        let len_cap = self.k64(elems.len() as u64 | (room as u64) << 32);
+        self.b.ins().store(mem(), len_cap, cell, layout::ARRAY_LEN);
+        let own = self.b.ins().iadd_imm_s(cell, layout::ARRAY_HEAD as i64);
+        self.b.ins().store(mem(), own, cell, layout::ARRAY_ELEMS);
+        // `holes`, and the padding after it.
+        self.b.ins().store(mem(), zero, cell, layout::ARRAY_HOLES);
+        for (j, v) in elems.iter().enumerate() {
+            self.b.ins().store(mem(), *v, cell, layout::ARRAY_HEAD + 8 * j as i32);
+        }
+        self.object_value(cell)
+    }
+
+    /// `NewArr A B C`: the C values at R[B..] (compiled ones boxed, the frame's moved out of it)
+    /// made an array inline, in a cell off the free list, or by the VM (`vmj::new_array`); R[B..]
+    /// are undefined after it. An array literal that the next instruction makes dense is made
+    /// dense at once when its values allow (`dense_literal`).
+    fn new_arr(&mut self, i: &Ins) {
+        let (a, b, n) = (i.a(), i.b(), i.c());
+        let dense = if n <= layout::ARRAY_INLINE_MAX { self.dense_literal(i) } else { None };
+        let elems: Option<Vec<ir::Value>> = dense.map(|kind| (b..b + n).map(|r| self.dense_bits(r, kind)).collect());
+        let (vals, moved) = self.gather(b, n);
+        let (slow, join) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let arr = self.b.append_block_param(join, I64);
+        if n <= layout::ARRAY_INLINE_MAX {
+            let size = vmj::cell_room(layout::ARRAY_HEAD as usize + 8 * n);
+            let cell = self.pop_cell(size, slow);
+            let v = self.init_array(cell, size, dense.unwrap_or(0), elems.as_deref().unwrap_or(&vals));
+            self.b.ins().jump(join, &[v.into()]);
+        } else {
+            self.b.ins().jump(slow, &[]);
+        }
+        self.b.switch_to_block(slow);
+        let made = self.alloc_call(vmj::new_array as *const () as usize, &[], &vals);
+        self.b.ins().jump(join, &[made.into()]);
+        self.b.switch_to_block(join);
+        self.literal_made(a, b, &moved, arr);
+    }
+
+    /// `NewArrK A Bx`: an array of the function's template Bx (numbers and primitives: nothing to
+    /// count), made inline as `NewArr` makes one, or by the VM from the template itself (which
+    /// lives as long as the function's code).
+    fn new_arr_k(&mut self, i: &Ins) {
+        let t: &[Value] = &self.p.arrays[opcode::bx(i.w)];
+        let (n, at) = (t.len(), t.as_ptr() as u64);
+        let (slow, join) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let arr = self.b.append_block_param(join, I64);
+        if n <= layout::ARRAY_INLINE_MAX {
+            // A template of numbers that the next instruction makes dense is made dense at once, each
+            // number as `dense::make` converts it (`Value::number`, an int32 through ToInt32).
+            let dense = self.dense_template(i, t);
+            let vals: Vec<ir::Value> = match dense {
+                Some(kind) => t
+                    .iter()
+                    .map(|v| {
+                        let f = v.to_f64().unwrap();
+                        let b = if kind == kinds::DENSE_I32 { Value::int(tsundere_core::number::to_int32(f)) } else { Value::number(f) };
+                        self.k64(b.bits())
+                    })
+                    .collect(),
+                None => t.iter().map(|v| self.k64(v.bits())).collect(),
+            };
+            let size = vmj::cell_room(layout::ARRAY_HEAD as usize + 8 * n);
+            let cell = self.pop_cell(size, slow);
+            let v = self.init_array(cell, size, dense.unwrap_or(0), &vals);
+            self.b.ins().jump(join, &[v.into()]);
+        } else {
+            self.b.ins().jump(slow, &[]);
+        }
+        self.b.switch_to_block(slow);
+        let (at, len) = (self.k64(at), self.k64(n as u64));
+        let made = self.call_fn(vmj::new_array as *const () as usize, &[I64, I64], Some(I64), &[at, len]).unwrap();
+        self.b.ins().jump(join, &[made.into()]);
+        self.b.switch_to_block(join);
+        self.write_through(i.a(), arr, true);
+    }
+
+    /// `NewObj A B C` with its shape: an object literal of the C values at R[B..], made inline as
+    /// `op_newobj` makes it (the slots past the values undefined), or by the VM
+    /// (`vmj::new_object`).
+    fn new_obj(&mut self, i: &Ins) {
+        let (a, b, n) = (i.a(), i.b(), i.c());
+        // The literal's shape, in the realm that runs it (the words after the instruction, set
+        // when the module was loaded: `Proto::literals_in_realm`).
+        let shape = self.p.code[i.pc + 1] as u64 | (self.p.code[i.pc + 2] as u64) << 32;
+        let cap = unsafe { vmj::literal_cap(shape as usize) };
+        let (vals, moved) = self.gather(b, n);
+        let (slow, join) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let obj = self.b.append_block_param(join, I64);
+        let size = layout::INLINE as usize + 8 * cap;
+        if size <= layout::MAX_SMALL {
+            let cell = self.pop_cell(vmj::cell_room(size), slow);
+            let hdr = self.k64(vmj::header_word(kinds::OBJECT, 0, 0, 0));
+            self.b.ins().store(mem(), hdr, cell, 0);
+            let s = self.k64(shape);
+            self.b.ins().store(mem(), s, cell, layout::SHAPE);
+            let zero = self.k64(0);
+            self.b.ins().store(mem(), zero, cell, layout::EXTRA);
+            let undef = self.k64(Value::UNDEFINED.bits());
+            for j in 0..cap {
+                let v = if j < n { vals[j] } else { undef };
+                self.b.ins().store(mem(), v, cell, layout::INLINE + 8 * j as i32);
+            }
+            let v = self.object_value(cell);
+            self.b.ins().jump(join, &[v.into()]);
+        } else {
+            self.b.ins().jump(slow, &[]);
+        }
+        self.b.switch_to_block(slow);
+        let s = self.k64(shape);
+        let made = self.alloc_call(vmj::new_object as *const () as usize, &[s], &vals);
+        self.b.ins().jump(join, &[made.into()]);
+        self.b.switch_to_block(join);
+        self.literal_made(a, b, &moved, obj);
     }
 
     /// `NewTarget A C`: R[A] takes the new target from the VM (undefined after: a call without
@@ -2453,6 +3021,266 @@ impl<'a> Gen<'a> {
         self.branch(taken, false);
     }
 
+    /// `NewSelf A B C` with its window stored: the instance made inline when the constructor's proto
+    /// caches it and the cache holds for this closure (`func::new_this`'s fast path: the closure's
+    /// shape, its `prototype` the one the instance's shape was made for, still a prototype), then
+    /// the constructor entered (`vmj::enter_new`): the call's status. Anything else jumps to
+    /// `generic` before it has done anything. The instance's count is 2 (R[C], `this`); the
+    /// prototype gets the count its instances hold (`Shape::counted`: every cached instance shape
+    /// has one); a constructor that reads its new target (`NEW_TARGET`) finds the callee in the VM.
+    fn new_inline(&mut self, i: &Ins, pcp: ir::Value, generic: Block) -> ir::Value {
+        let (a, c) = (i.a(), i.c());
+        let f = self.load_slot(a);
+        let next = |s: &mut Self, ok: ir::Value| {
+            let b = s.b.create_block();
+            s.b.ins().brif(ok, b, &[], generic, &[]);
+            s.b.switch_to_block(b);
+        };
+        let obj = self.is_object(f);
+        next(self, obj);
+        let fp = self.ptr(f);
+        let kind = self.b.ins().uload8(I32, mem(), fp, layout::KIND);
+        let closure = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::CLOSURE as i64);
+        next(self, closure);
+        let p = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_PROTO);
+        let fl = self.b.ins().uload8(I32, mem(), p, layout::PROTO_FLAGS);
+        let m = self.b.ins().band_imm_u(fl, (vmj::flags::CTOR | vmj::flags::DERIVED | vmj::flags::FORWARD) as i64);
+        let plain = self.b.ins().icmp_imm_u(IntCC::Equal, m, vmj::flags::CTOR as i64);
+        next(self, plain);
+        let free = self.b.ins().load(I64, mem(), p, layout::PROTO_INST_FREE);
+        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, free, 0);
+        next(self, some);
+        let fs = self.b.ins().load(I64, mem(), p, layout::PROTO_INST_FN_SHAPE);
+        let cs = self.b.ins().load(I64, mem(), fp, layout::SHAPE);
+        let same = self.b.ins().icmp(IntCC::Equal, fs, cs);
+        next(self, same);
+        let slot = self.b.ins().uload32(mem(), p, layout::PROTO_INST_PROTO_SLOT);
+        let extra = self.b.ins().load(I64, mem(), fp, layout::EXTRA);
+        let off = self.b.ins().ishl_imm_u(slot, 3);
+        let at = self.b.ins().iadd(extra, off);
+        let pv = self.b.ins().load(I64, mem(), at, 0);
+        let pobj = self.is_object(pv);
+        next(self, pobj);
+        let pp = self.ptr(pv);
+        let shape = self.b.ins().load(I64, mem(), p, layout::PROTO_INST_SHAPE);
+        let sp = self.b.ins().load(I64, mem(), shape, layout::SHAPE_PROTO);
+        let made_for = self.b.ins().icmp(IntCC::Equal, sp, pp);
+        next(self, made_for);
+        let ps = self.b.ins().load(I64, mem(), pp, layout::SHAPE);
+        let marked = self.b.ins().uload8(I32, mem(), ps, layout::SHAPE_IS_PROTO);
+        let marked = self.b.ins().icmp_imm_u(IntCC::NotEqual, marked, 0);
+        next(self, marked);
+        // The cell, off the free list of its size class.
+        let cell = self.b.ins().load(I64, mem(), free, 0);
+        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, cell, 0);
+        let some = self.guard(some);
+        next(self, some);
+        let link = self.b.ins().load(I64, mem(), cell, layout::FREE_NEXT);
+        self.b.ins().store(mem(), link, free, 0);
+        if let Some(n) = vmj::alloc_counter() {
+            let at = self.k64(n as u64);
+            let n = self.b.ins().load(I64, mem(), at, 0);
+            let n = self.b.ins().iadd_imm_s(n, 1);
+            self.b.ins().store(mem(), n, at, 0);
+        }
+        let hdr = self.k64(vmj::header_word(kinds::OBJECT, 0, 0, 0) + 1);
+        self.b.ins().store(mem(), hdr, cell, 0);
+        self.b.ins().store(mem(), shape, cell, layout::SHAPE);
+        let zero = self.k64(0);
+        self.b.ins().store(mem(), zero, cell, layout::EXTRA);
+        // A struct's fields: each a zero of its kind.
+        let nz = self.b.ins().uload32(mem(), p, layout::PROTO_INST_NZEROS);
+        let zs = self.b.ins().load(I64, mem(), p, layout::PROTO_INST_ZEROS);
+        let (head, body, out) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let k = self.b.append_block_param(head, I64);
+        self.b.ins().jump(head, &[zero.into()]);
+        self.b.switch_to_block(head);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, k, nz);
+        self.b.ins().brif(more, body, &[], out, &[]);
+        self.b.switch_to_block(body);
+        let off = self.b.ins().ishl_imm_u(k, 3);
+        let from = self.b.ins().iadd(zs, off);
+        let z = self.b.ins().load(I64, mem(), from, 0);
+        let to = self.b.ins().iadd(cell, off);
+        self.b.ins().store(mem(), z, to, layout::INLINE);
+        let k1 = self.b.ins().iadd_imm_s(k, 1);
+        self.b.ins().jump(head, &[k1.into()]);
+        self.b.switch_to_block(out);
+        // The prototype's count, which every instance of a counted shape holds.
+        let rc = self.b.ins().load(I32, mem(), pp, layout::RC);
+        let rc = self.b.ins().iadd_imm_s(rc, 1);
+        self.b.ins().store(mem(), rc, pp, layout::RC);
+        let this = self.object_value(cell);
+        self.set_frame(c, this);
+        self.set_frame(a + 3, this);
+        // The new target, for a constructor whose first instruction takes it.
+        let wants = self.b.ins().band_imm_u(fl, vmj::flags::NEW_TARGET as i64);
+        let (give, enter) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(wants, give, &[], enter, &[]);
+        self.b.switch_to_block(give);
+        let rc = self.b.ins().load(I32, mem(), fp, layout::RC);
+        let rc = self.b.ins().iadd_imm_s(rc, 1);
+        self.b.ins().store(mem(), rc, fp, layout::RC);
+        let old = self.b.ins().load(I64, mem(), self.vm, layout::VM_NEW_TARGET);
+        self.b.ins().store(mem(), f, self.vm, layout::VM_NEW_TARGET);
+        self.release_if_heap(old);
+        self.b.ins().jump(enter, &[]);
+        self.b.switch_to_block(enter);
+        let (via_vm, after) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(via_vm);
+        let status = self.b.append_block_param(after, I32);
+        let r = self.direct_call(i, fp, pcp, false, via_vm);
+        self.b.ins().jump(after, &[r.into()]);
+        self.b.switch_to_block(via_vm);
+        let (vm, base) = (self.vm, self.base);
+        let r = self.call_fn(vmj::enter_new as *const () as usize, &[I64, I64, I64], Some(I32), &[vm, base, pcp]).unwrap();
+        self.b.ins().jump(after, &[r.into()]);
+        self.b.switch_to_block(after);
+        status
+    }
+
+    /// `decref` of a heap value inline: its cell is freed by the VM when this was its last count.
+    fn decref_inline(&mut self, v: ir::Value) {
+        let p = self.ptr(v);
+        let rc = self.b.ins().load(I32, mem(), p, layout::RC);
+        let rc = self.b.ins().iadd_imm_s(rc, -1);
+        self.b.ins().store(mem(), rc, p, layout::RC);
+        let (freeb, cont) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(freeb);
+        self.b.ins().brif(rc, cont, &[], freeb, &[]);
+        self.b.switch_to_block(freeb);
+        self.call_fn(vmj::free as *const () as usize, &[I64], None, &[v]);
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+
+    /// The call of the closure at `fp` (R[A]'s cell) on the window at R[A], which the frame holds:
+    /// its compiled code entered from here, and its return at a `Ret` / `RetUndef` made here as
+    /// `op_ret` makes it (the callee's registers released, the result in R[A], the count on the
+    /// callee given back). It needs the closure to have compiled code, every parameter given (no
+    /// default to fill, no rest to gather: `calls::fill_missing`), room for its registers on the
+    /// register stack and on the native stack as `vmj::call` does (`NATIVE_RESERVE`); else `slow`,
+    /// where nothing has been done yet. `undef_this`: `Call`'s `this`. What the callee's code
+    /// leaves to the interpreter, and what it raises, the VM finishes (`vmj::finish`). The call's
+    /// status: `CALL_DONE` or `CALL_THREW`.
+    fn direct_call(&mut self, i: &Ins, fp: ir::Value, pcp: ir::Value, undef_this: bool, slow: Block) -> ir::Value {
+        let (a, nargs) = (i.a(), i.b());
+        let next = |s: &mut Self, ok: ir::Value| {
+            let b = s.b.create_block();
+            s.b.ins().brif(ok, b, &[], slow, &[]);
+            s.b.switch_to_block(b);
+        };
+        let entry = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_ENTRY);
+        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, entry, 0);
+        let some = self.guard(some);
+        next(self, some);
+        let nparams = self.b.ins().uload8(I32, mem(), fp, layout::HDR_A);
+        let given = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, nparams, nargs as i64);
+        next(self, given);
+        let nregs = self.b.ins().uload8(I64, mem(), fp, layout::HDR_B);
+        let nb = self.b.ins().iadd_imm_s(self.base, 8 * (a as i64 + 3));
+        let size = self.b.ins().ishl_imm_u(nregs, 3);
+        let top = self.b.ins().iadd(nb, size);
+        let end = self.b.ins().load(I64, mem(), self.vm, layout::VM_STACK_END);
+        let fits = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, top, end);
+        next(self, fits);
+        let sp = self.b.ins().get_stack_pointer(I64);
+        let at = self.k64(vmj::stack_limit_at() as u64);
+        let limit = self.b.ins().load(I64, mem(), at, 0);
+        let limit = self.b.ins().iadd_imm_s(limit, vmj::STACK_RESERVE as i64);
+        let room = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, sp, limit);
+        next(self, room);
+        // The window's links (raw pointers) and, for `Call`, its `this`.
+        let ret = self.k64(vmj::jit_ret() as u64);
+        self.set_frame(a + 1, ret);
+        let base = self.base;
+        self.set_frame(a + 2, base);
+        if undef_this {
+            let u = self.k64(Value::UNDEFINED.bits());
+            self.set_frame(a + 3, u);
+        }
+        let mut sig = Signature::new(self.call_conv);
+        sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+        sig.returns.push(AbiParam::new(I32));
+        let sig = self.b.import_signature(sig);
+        let vm = self.vm;
+        let call = self.b.ins().call_indirect(sig, entry, &[nb, vm]);
+        let r = self.b.inst_results(call)[0];
+        // The callee's code stopped at its return: the return, here.
+        let (retb, done) = (self.b.create_block(), self.b.create_block());
+        let finb = self.b.create_block();
+        self.b.set_cold_block(finb);
+        let status = self.b.append_block_param(done, I32);
+        let code = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_CODE);
+        let thrown = self.b.ins().band_imm_u(r, JIT_THROW as i64);
+        let ok = self.b.ins().icmp_imm_u(IntCC::Equal, thrown, 0);
+        let atb = self.b.create_block();
+        self.b.ins().brif(ok, atb, &[], finb, &[]);
+        self.b.switch_to_block(atb);
+        let r64 = self.b.ins().uextend(I64, r);
+        let off = self.b.ins().ishl_imm_u(r64, 2);
+        let wat = self.b.ins().iadd(code, off);
+        let w = self.b.ins().load(I32, raw(), wat, 0);
+        let op = self.b.ins().band_imm_u(w, 0xff);
+        let is_ret = self.b.ins().icmp_imm_u(IntCC::Equal, op, vmj::ops::RET as i64);
+        let is_undef = self.b.ins().icmp_imm_u(IntCC::Equal, op, vmj::ops::RET_UNDEF as i64);
+        let (retv, undefb) = (self.b.create_block(), self.b.create_block());
+        let result = self.b.append_block_param(retb, I64);
+        let maybe = self.b.create_block();
+        self.b.ins().brif(is_ret, retv, &[], maybe, &[]);
+        self.b.switch_to_block(maybe);
+        self.b.ins().brif(is_undef, undefb, &[], finb, &[]);
+        self.b.switch_to_block(undefb);
+        let u = self.k64(Value::UNDEFINED.bits());
+        self.b.ins().jump(retb, &[u.into()]);
+        // `Ret A`: R[A] of the callee leaves with its count.
+        self.b.switch_to_block(retv);
+        let ra = self.b.ins().ushr_imm_u(w, 8);
+        let ra = self.b.ins().band_imm_u(ra, 0xff);
+        let ra = self.b.ins().uextend(I64, ra);
+        let off = self.b.ins().ishl_imm_u(ra, 3);
+        let slot = self.b.ins().iadd(nb, off);
+        let v = self.b.ins().load(I64, mem(), slot, 0);
+        let u = self.k64(Value::UNDEFINED.bits());
+        self.b.ins().store(mem(), u, slot, 0);
+        self.b.ins().jump(retb, &[v.into()]);
+        // The callee's registers released, as `ret` releases them.
+        self.b.switch_to_block(retb);
+        let (head, body, rel, out) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let j = self.b.append_block_param(head, I64);
+        let zero = self.k64(0);
+        self.b.ins().jump(head, &[zero.into()]);
+        self.b.switch_to_block(head);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, j, nregs);
+        self.b.ins().brif(more, body, &[], out, &[]);
+        self.b.switch_to_block(body);
+        let off = self.b.ins().ishl_imm_u(j, 3);
+        let at = self.b.ins().iadd(nb, off);
+        let x = self.b.ins().load(I64, mem(), at, 0);
+        let j1 = self.b.ins().iadd_imm_s(j, 1);
+        let heap = self.is_heap(x);
+        self.b.ins().brif(heap, rel, &[], head, &[j1.into()]);
+        self.b.switch_to_block(rel);
+        let u = self.k64(Value::UNDEFINED.bits());
+        self.b.ins().store(mem(), u, at, 0);
+        self.decref_inline(x);
+        self.b.ins().jump(head, &[j1.into()]);
+        self.b.switch_to_block(out);
+        // The result replaces the callee, whose count goes.
+        let callee = self.load_slot(a);
+        self.b.ins().store(mem(), result, self.base, (8 * a) as i32);
+        self.decref_inline(callee);
+        let d = self.k32(vmj::CALL_DONE as i64);
+        self.b.ins().jump(done, &[d.into()]);
+        // Anything else: the VM.
+        self.b.switch_to_block(finb);
+        let (vm, base) = (self.vm, self.base);
+        let st = self.call_fn(vmj::finish as *const () as usize, &[I64, I64, I64, I32], Some(I32), &[vm, base, pcp, r]).unwrap();
+        self.b.ins().jump(done, &[st.into()]);
+        self.b.switch_to_block(done);
+        status
+    }
+
     /// `Call` / `CallM` / `New` / `NewSelf`: the window stored, then the VM's call
     /// (`vmj::call`, `vmj::construct`), which leaves the result in R[A]. Everything above R[A]
     /// is dead after it.
@@ -2478,7 +3306,23 @@ impl<'a> Gen<'a> {
         let f = if i.class == Class::New { vmj::construct as *const () as usize } else { vmj::call as *const () as usize };
         let pcp = self.code_at(i.pc);
         let (vm, base) = (self.vm, self.base);
-        let r = self.call_fn(f, &[I64, I64, I64], Some(I32), &[vm, base, pcp]).unwrap();
+        // `new` makes its instance inline (`new_inline`). A call does not enter its callee's
+        // compiled code itself (`direct_call` does that for a constructor): measured, a function's
+        // call gains about 1 ns so (7.4 to 6.5 ns on a loop of typed calls), the apps nothing, a
+        // method's call lost 2.5 ns, and the paths grow the machine code of drift by 8 to 17 %.
+        let r = if i.op() == Op::NewSelf {
+            let (generic, after) = (self.b.create_block(), self.b.create_block());
+            let status = self.b.append_block_param(after, I32);
+            let r = self.new_inline(i, pcp, generic);
+            self.b.ins().jump(after, &[r.into()]);
+            self.b.switch_to_block(generic);
+            let r = self.call_fn(f, &[I64, I64, I64], Some(I32), &[vm, base, pcp]).unwrap();
+            self.b.ins().jump(after, &[r.into()]);
+            self.b.switch_to_block(after);
+            status
+        } else {
+            self.call_fn(f, &[I64, I64, I64], Some(I32), &[vm, base, pcp]).unwrap()
+        };
         // An exception: the callee's window is gone (the unwinder released it), so what the
         // frame holds above R[A] is the VM's.
         let before = self.reps.clone();

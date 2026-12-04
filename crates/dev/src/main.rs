@@ -1,7 +1,9 @@
 //! `tsun-dev`: the repository's tool for its tests and benchmarks (tests/run.ts, tests/test262.ts,
 //! bench/run.ts), published nowhere. A program uses the library, `tsundere-vm`.
 //!
-//! `tsun-dev run <file>` runs a script; `tsun-dev dis <file>` prints its bytecode;
+//! `tsun-dev run <file>` runs a script, through the library's embedding API as a host would
+//! (`tsundere_vm::Engine`: the script evaluated in a context, then its jobs); `tsun-dev dis <file>`
+//! prints its bytecode;
 //! `tsun-dev verify <file>` compiles it and runs the bytecode verifier (`tsundere_core::verify`),
 //! printing how long each took (with `--jit`, in a `dere` build, it then loads the module without
 //! running it and compiles every function with the JIT: what compiled, its time and its size); `tsun-dev compile <file> -o <out>` writes its bytecode file
@@ -18,7 +20,6 @@
 //! (`TSUN_DERE_LOG`, `TSUN_DERE_CLIF`, `TSUN_DERE_FUEL`) are listed in crates/jit.
 
 use tsundere_builtins::REALM;
-use tsundere_core::Vm;
 
 fn main() {
     #[cfg(feature = "mem-limit")]
@@ -37,6 +38,9 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if cmd == "run" {
+        run(path, stats);
+    }
     let t0 = std::time::Instant::now();
     let module = module_of(path);
     if cmd == "verify" {
@@ -65,29 +69,67 @@ fn main() {
             }
         }
     }
-    if cmd == "dis" {
-        print!("{}", tsundere_core::dis::module(&module));
-        return;
+    print!("{}", tsundere_core::dis::module(&module));
+}
+
+/// `tsun-dev run`: the program's top-level code in a context of an engine (with the `dere`
+/// feature the engine installs the JIT), then the jobs it left (promise reactions) until none is.
+/// An exception nothing caught is printed as `Uncaught ` and its ToString; `--stats` prints the
+/// cells left once the engine is dropped, which are a leak.
+fn run(path: &str, stats: bool) -> ! {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    let engine = tsundere_vm::Engine::new().unwrap_or_else(|e| die(&e.to_string()));
+    let ctx = engine.context();
+    let mut uncaught = run_in(&ctx, path, bytes);
+    if uncaught.is_none() {
+        loop {
+            match ctx.run_jobs() {
+                Ok(()) => break,
+                // A job lets out only an engine or builtin fault; the others still run.
+                Err(e) => drop(uncaught.get_or_insert_with(|| e.to_string())),
+            }
+        }
     }
-    #[cfg(feature = "dere")]
-    if std::env::var("TSUN_DERE").as_deref() != Ok("0") {
-        unsafe { tsundere_core::vm::JIT_COMPILE = Some(tsundere_jit::compile) };
-    }
-    let mut vm = Vm::new(&REALM);
-    // The module's top-level code, then the jobs it left (promise reactions) until none is.
-    let uncaught = vm.run_module(module).and_then(|()| vm.run_jobs()).err();
     if let Some(e) = &uncaught {
         eprintln!("Uncaught {e}");
     }
     if stats {
-        // Dropping the VM releases everything it made, so what is left is a leak.
-        drop(vm);
+        // Dropping the engine releases everything it made, so what is left is a leak.
+        drop(ctx);
+        drop(engine);
         let (allocs, frees) = tsundere_core::rt::cell_counts();
         eprintln!("cells: {allocs} allocated, {frees} freed, {} live", allocs - frees);
     }
-    if uncaught.is_some() {
-        std::process::exit(1);
-    }
+    std::process::exit(if uncaught.is_some() { 1 } else { 0 });
+}
+
+/// Runs a file in `ctx`: a bytecode file loaded, a script compiled (by the environment's switches,
+/// through a bytecode file first); the text of an exception nothing caught.
+fn run_in(ctx: &tsundere_vm::Context, path: &str, bytes: Vec<u8>) -> Option<String> {
+    let load = |bytes: &[u8]| tsundere_vm::Program::from_bytes(bytes).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    let r = if tsundere_core::bytecode::is_bytecode(&bytes) {
+        ctx.run(&load(&bytes))
+    } else {
+        let src = String::from_utf8(bytes).unwrap_or_else(|_| die(&format!("{path}: the file is not UTF-8")));
+        if std::env::var("TSUN_BYTECODE").as_deref() == Ok("1") {
+            // Every script through a bytecode file, written and read back.
+            let file = tsundere_vm::compile(&src, path).unwrap_or_else(|e| die(&e.to_string())).to_bytes();
+            ctx.run(&load(&file))
+        } else if std::env::var("TSUN_TREE").as_deref() == Ok("1") {
+            // Every script parsed, and its tree compiled as a bundler's is.
+            let cm = Default::default();
+            let tree = tsundere_compiler::parse(&cm, &src, path).unwrap_or_else(|e| die(&e));
+            let (file, _) = tsundere_vm::bundler::bytecode_tree(&tree, &cm, &Default::default(), &Default::default(), &tsundere_vm::bundler::Options::default()).unwrap_or_else(|e| die(&e.to_string()));
+            ctx.run(&load(&file))
+        } else {
+            match ctx.eval(&src, path) {
+                Ok(v) => Ok(v),
+                Err(tsundere_vm::Error::Thrown(e)) => Err(e),
+                Err(e) => die(&e.to_string()),
+            }
+        }
+    };
+    r.err().map(|e| e.to_string())
 }
 
 /// `verify --jit`: the module loaded (not run) and every function given to the JIT, as each would be
@@ -95,7 +137,7 @@ fn main() {
 /// time and the machine code. `TSUN_DERE_LOG=1` lists each function.
 #[cfg(feature = "dere")]
 fn jit_all(module: tsundere_core::Module) {
-    let mut vm = Vm::new(&REALM);
+    let mut vm = tsundere_core::Vm::new(&REALM);
     let protos = vm.load_module(module);
     let (mut compiled, mut typed, mut typed_compiled, mut bytes, mut ms, mut slowest) = (0, 0, 0, 0, 0.0f64, (0.0f64, String::new()));
     let mut refused: std::collections::BTreeMap<String, usize> = Default::default();
@@ -143,7 +185,8 @@ fn die(what: &str) -> ! {
     std::process::exit(1);
 }
 
-/// The module of a file: a bytecode file's, loaded and verified, or a script's, compiled.
+/// The module of a file (`dis`, `verify`): a bytecode file's, loaded and verified, or a
+/// script's, compiled.
 fn module_of(path: &str) -> tsundere_core::Module {
     let bytes = std::fs::read(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
     if tsundere_core::bytecode::is_bytecode(&bytes) {
@@ -153,7 +196,7 @@ fn module_of(path: &str) -> tsundere_core::Module {
     let globals = REALM.global_names();
     // `TSUN_BYTECODE=1`: every script goes through a bytecode file, written and read back.
     if std::env::var("TSUN_BYTECODE").as_deref() == Ok("1") {
-        let bytes = tsundere_vm::compile(&src, path).unwrap_or_else(|e| die(&e.to_string()));
+        let bytes = tsundere_vm::compile(&src, path).unwrap_or_else(|e| die(&e.to_string())).to_bytes();
         return tsundere_core::bytecode::read(&bytes, &globals).unwrap_or_else(|e| die(&format!("{path}: {e}")));
     }
     // `TSUN_TREE=1`: every script is parsed, and its tree compiled as a bundler's is
@@ -176,7 +219,7 @@ fn compile(path: &str, out: &str) -> ! {
         bytes
     } else {
         let src = String::from_utf8(bytes).unwrap_or_else(|_| die(&format!("{path}: the file is not UTF-8")));
-        tsundere_vm::compile(&src, path).unwrap_or_else(|e| die(&e.to_string()))
+        tsundere_vm::compile(&src, path).unwrap_or_else(|e| die(&e.to_string())).to_bytes()
     };
     std::fs::write(out, bytes).unwrap_or_else(|e| die(&format!("{out}: {e}")));
     std::process::exit(0);

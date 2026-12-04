@@ -233,6 +233,12 @@ impl Walker<'_> {
                 self.val(st, a)?;
                 out.jump = Jump::Same;
             }
+            // B names what `typeof` gives (`interp::TYPEOF_NAMES`).
+            JTypeOf | JNTypeOf => {
+                self.mode(b, crate::interp::TYPEOF_NAMES.len() - 1, "the type")?;
+                self.val(st, a)?;
+                out.jump = Jump::Same;
+            }
 
             // ---------------------------------------------------------------------------------
             // Iteration
@@ -494,6 +500,12 @@ impl Walker<'_> {
                 st.regs[a] = if op == GetFieldF { Kind::F64 } else { Kind::I32 };
                 out.jump = Jump::Own(miss);
             }
+            // A converting read: the slow path's read and conversion can raise.
+            GetFieldNF | GetFieldNW => {
+                self.val(st, b)?;
+                out.raise = Self::raise(st, handler);
+                st.regs[a] = Kind::F64;
+            }
             SetFieldF | SetFieldW => {
                 self.val(st, a)?;
                 if op == SetFieldF {
@@ -539,6 +551,17 @@ impl Walker<'_> {
                     self.i32(st, c)?;
                 }
                 out.jump = Jump::Same;
+            }
+            // A typed value written to any receiver: the generic write can raise.
+            SetNumF | SetNumW => {
+                self.val(st, a)?;
+                self.val(st, b)?;
+                if op == SetNumF {
+                    self.f64(st, c)?;
+                } else {
+                    self.i32(st, c)?;
+                }
+                out.raise = Self::raise(st, handler);
             }
             GetLenW => {
                 self.val(st, b)?;

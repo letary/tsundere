@@ -15,6 +15,14 @@
 //! The kind is the opcode's (`..F` an `F64` slot, `..W` an `I32` one), so the verifier knows what
 //! the register holds on the fall-through edge, and the slot is proved at run time, as a property
 //! cache's is: the shape proves it, and the cache is filled only by the proof.
+//!
+//!   GetFieldNF / GetFieldNW   [op A B C] [atom] [shape: 2 words]
+//!
+//! A converting read (ARCHITECTURE.md, "Inference") of a field as one instruction: R[A] = `+R[B].x`,
+//! a double. The guard and the proof are the ones above; on any other receiver the slow path reads
+//! the property as `GetProp` would (a getter runs nested, a primitive's prototype is asked, undefined
+//! and null raise) and converts it with ToNumber, which may run the program's `valueOf`. So it
+//! computes what the read as written and a `ToF64` after it compute, with no miss to jump to.
 
 use super::props::{cached_shape, write_shape};
 use super::{Ctl, St, reg, set};
@@ -135,6 +143,62 @@ pub(super) unsafe fn op_getfieldw(s: &mut St, i: u32) -> Ctl {
             set(reg(s, a(i)), *inline_slots(x.ptr::<Object>()).add(c(i)));
         }
         go(s, hit)
+    }
+}
+
+/// The words of a converting field read.
+const FIELDN_LEN: usize = len(O::GetFieldNF);
+const _: () = assert!(len(O::GetFieldNW) == FIELDN_LEN);
+
+/// `GetFieldNF A B C` + field: R[A] = the `F64` field in slot C of R[B], else `+R[B][name]`.
+#[inline(always)]
+pub(super) unsafe fn op_getfieldnf(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let v = if guard(s.pc, x, c(i), Ty::F64) {
+            *inline_slots(x.ptr::<Object>()).add(c(i))
+        } else {
+            check!(s, read_number(s.vm, s.base, x, *s.pc.add(1)))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(FIELDN_LEN);
+        Ctl::Next
+    }
+}
+
+/// `GetFieldNW A B C` + field: R[A] = the `I32` field in slot C of R[B] as a double, else
+/// `+R[B][name]`.
+#[inline(always)]
+pub(super) unsafe fn op_getfieldnw(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let v = if guard(s.pc, x, c(i), Ty::I32) {
+            Value::number((*inline_slots(x.ptr::<Object>()).add(c(i))).as_int() as f64)
+        } else {
+            check!(s, read_number(s.vm, s.base, x, *s.pc.add(1)))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(FIELDN_LEN);
+        Ctl::Next
+    }
+}
+
+/// `+x[name]` of the frame at `base`: the property read as `GetProp` reads it, then ToNumber; a
+/// double, or `EXCEPTION`.
+#[inline(never)]
+unsafe fn read_number(vm: *mut crate::vm::Vm, base: *mut Value, x: Value, atom: u32) -> Value {
+    unsafe {
+        let js = crate::js::Js::frame(vm, base);
+        let v = super::natives::get_atom(js, x, atom);
+        if v == Value::EXCEPTION {
+            return v;
+        }
+        let n = crate::string::convert::to_number(js, v);
+        crate::object::decref_if_heap(v);
+        match n {
+            Ok(f) => Value::number(f),
+            Err(_) => Value::EXCEPTION,
+        }
     }
 }
 

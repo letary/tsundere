@@ -5,21 +5,21 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 # Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
-description = "tsundere, a TypeScript interpreter in Rust: compile TypeScript or JavaScript to verified bytecode and run it. The library of the engine."
+description = "tsundere, a TypeScript interpreter in Rust: compile TypeScript or JavaScript to verified bytecode and run it, embedded in a Rust program with its own functions and objects. The library of the engine."
 keywords = ["typescript", "javascript", "interpreter", "bytecode", "engine"]
 categories = ["compilers", "game-development"]
 readme = "../../README.md"
 
 [features]
 default = ["compiler"]
-# `compile`, and `run` of a script's text. Without it the library runs bytecode files only and
-# links no parser (no SWC).
+# `compile`, and `Context::eval` of a script's text. Without it the library runs bytecode files
+# only and links no parser (no SWC).
 compiler = ["dep:tsundere-compiler"]
 # The `bundler` module: a bundler's SWC tree and declared types to a bytecode file, and the check
 # of its modules.
 bundler = ["compiler", "dep:swc_common", "dep:swc_ecma_ast"]
-# The Cranelift JIT for typed functions (crates/jit), installed by `run`; `TSUN_DERE=0` leaves it
-# off at run time.
+# The Cranelift JIT for typed functions (crates/jit), installed by `Engine::new`; `TSUN_DERE=0`
+# leaves it off at run time.
 dere = ["dep:tsundere-jit"]
 
 [dependencies]
@@ -45,4 +45,8 @@ required-features = ["bundler"]
 
 [[test]]
 name = "run"
+required-features = ["compiler"]
+
+[[test]]
+name = "embed"
 required-features = ["compiler"]

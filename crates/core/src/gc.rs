@@ -27,17 +27,17 @@
 //! **The mark** of step 2 is the top bit of the count, which no count reaches. Counts are
 //! changed in place and are true again when the collector returns.
 //!
-//! **Worlds.** A world's prototypes are held by its state, a count each, and by the objects that
+//! **Contexts.** A context's prototypes are held by its state, a count each, and by the objects that
 //! inherit from them through their shapes, with no count (`Shape::counted` is for a program's
-//! own prototypes). For a world the host has freed, the state's counts are taken off in step 1
+//! own prototypes). For a context the host has freed, the state's counts are taken off in step 1
 //! like any cell's, and step 2 follows the uncounted reference of a live object to its
-//! prototype. A freed world one of whose prototypes is reached that way is still in use, all of
+//! prototype. A freed context one of whose prototypes is reached that way is still in use, all of
 //! it (its prototypes reach each other); one none of whose prototypes is reached is dead: its
 //! prototypes are garbage like any other, and its state is dropped. A closure points into its
-//! module's code the same uncounted way: a freed world's module with no live closure is dropped
-//! after the dead closures are. The current world is never taken (the statics are its state).
+//! module's code the same uncounted way: a freed context's module with no live closure is dropped
+//! after the dead closures are. The current context is never taken (the statics are its state).
 //!
-//! **When.** `Vm::collect`: the host calls it (a world freed, a collection asked for), a
+//! **When.** `Vm::collect`: the host calls it (a context freed, a collection asked for), a
 //! program can (`gc()`), the VM's drop does, and the VM does by itself when the heap has grown
 //! by half since the last collection, at the host's next call into it (`collect_if_grown`). A
 //! program that runs as one long call (the command line's) is never collected by itself. A
@@ -199,17 +199,17 @@ pub struct Collected {
     pub cells: usize,
     /// How many of them were garbage, and are freed.
     pub freed: usize,
-    /// The freed worlds nothing was left of: their prototypes are among the freed.
-    pub worlds: usize,
-    /// The modules of freed worlds no closure was left of: their code is dropped.
+    /// The freed contexts nothing was left of: their prototypes are among the freed.
+    pub contexts: usize,
+    /// The modules of freed contexts no closure was left of: their code is dropped.
     pub modules: usize,
-    /// The shapes freed with those worlds (of every prototype that is gone).
+    /// The shapes freed with those contexts (of every prototype that is gone).
     pub shapes: usize,
 }
 
 /// The prototype an object reaches through its shape without a count: one of a realm's
 /// (`Shape::counted` false). No count stands for this reference, so step 1 has nothing to take
-/// off; it is followed in step 2 so that a freed world's prototypes are known to be in use.
+/// off; it is followed in step 2 so that a freed context's prototypes are known to be in use.
 unsafe fn uncounted_proto(h: *mut Header) -> Option<*mut Header> {
     unsafe {
         if matches!((*h).kind, KIND_CELL | KIND_ACCESSOR) {
@@ -251,9 +251,9 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
                 all.push(h);
             }
         });
-        // The worlds the host has freed: what their state still holds (a count on each of
+        // The contexts the host has freed: what their state still holds (a count on each of
         // their prototypes) is not a reference from outside, if nothing else is left of them.
-        let mut freed = vm.freed_worlds();
+        let mut freed = vm.freed_contexts();
 
         // 1. What the heap holds of each cell is taken off its count.
         for &h in &all {
@@ -275,9 +275,9 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
             }
         }
         reach(&mut work);
-        // A freed world one of whose prototypes was reached is still in use: its state's counts
+        // A freed context one of whose prototypes was reached is still in use: its state's counts
         // are references again, and all its prototypes alive, which can reach another freed
-        // world's in turn.
+        // context's in turn.
         loop {
             let used: Vec<usize> = (0..freed.len()).filter(|i| (*freed[*i].1).owned().iter().any(|p| (*p.ptr::<Header>()).rc & MARK != 0)).collect();
             if used.is_empty() {
@@ -296,7 +296,7 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
             }
             reach(&mut work);
         }
-        // The code of a freed world's module is in use while a closure of it is alive.
+        // The code of a freed context's module is in use while a closure of it is alive.
         let mut modules = vm.freed_modules();
         if !modules.is_empty() {
             for &h in &all {
@@ -308,7 +308,7 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
         }
 
         // 3. The rest is garbage. Its counts become true again (what dead cells hold of each
-        // other and of live ones, what a dead world's state holds), the marks go, and the dead
+        // other and of live ones, what a dead context's state holds), the marks go, and the dead
         // are taken apart.
         let mut dead: Vec<*mut Header> = Vec::new();
         for &h in &all {
@@ -327,9 +327,9 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
                 let h = p.ptr::<Header>() as *mut Header;
                 (*h).rc = (*h).rc.wrapping_add(1);
             }
-            // The world is gone: its state gives up the prototypes, which are among the dead.
+            // The context is gone: its state gives up the prototypes, which are among the dead.
             released.extend((**state).take_owned());
-            vm.worlds[*id as usize].reclaimed = true;
+            vm.contexts[*id as usize].reclaimed = true;
         }
         // Pinned, so that none is freed while another is emptied.
         for &h in &dead {
@@ -344,7 +344,7 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
         for &h in &dead {
             decref(cell_value(h));
         }
-        // A prototype of a dead world may get its address back as another object: what a cache
+        // A prototype of a dead context may get its address back as another object: what a cache
         // proved by reading past a receiver's shape is void (`shape.rs`, "The prototype epoch").
         if !freed.is_empty() {
             crate::shape::bump_proto_epoch();
@@ -352,7 +352,7 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
         // No closure of these modules is left, alive or dead.
         let gone = modules.len();
         vm.drop_modules(modules.into_iter().map(|(i, _)| i).collect());
-        // With a world go the shapes of its objects: of every prototype that is gone. Only
+        // With a context go the shapes of its objects: of every prototype that is gone. Only
         // then, since the caches that know shapes by address are emptied with it, which every
         // function then pays for once.
         let mut shapes = 0;
@@ -362,7 +362,7 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
             shapes = crate::shape::free_dead_roots(|p| alive.contains(&(p as usize)));
             vm.forget_shapes();
         }
-        Collected { cells: all.len(), freed: dead.len(), worlds: freed.len(), modules: gone, shapes }
+        Collected { cells: all.len(), freed: dead.len(), contexts: freed.len(), modules: gone, shapes }
     }
 }
 

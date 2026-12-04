@@ -9,7 +9,9 @@
 static int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { failures++; printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 
-static tsun_world* vm;
+static tsun_context* vm;
+static int released = 0;
+static void release_bytes(void* opaque) { released += *(int*)opaque; }
 static int finalized_functions = 0;
 static int finalized_objects = 0;
 static uint32_t node_class;
@@ -38,7 +40,7 @@ static const char* text_owned(tsun_value v) {
 static tsun_value eval(const char* src) { return tsun_eval(vm, src, strlen(src), "test.js"); }
 
 /* add(a, b) + magic + *data */
-static tsun_value host_add(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_add(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)this_;
   double a = 0, b = 0;
   if (argc < 2) return tsun_throw_error(v, TSUN_TYPE_ERROR, "add needs two numbers");
@@ -46,7 +48,7 @@ static tsun_value host_add(tsun_world* v, void* data, int32_t magic, tsun_value 
   return tsun_number(a + b + magic + *(int*)data);
 }
 /* callTwice(f, x): f(f(x)), a call back into JS from inside a host function. */
-static tsun_value host_call_twice(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_call_twice(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)this_;
   if (argc < 2) return TSUN_UNDEFINED;
   tsun_value once = tsun_call(v, argv[0], TSUN_UNDEFINED, 1, &argv[1]);
@@ -56,12 +58,12 @@ static tsun_value host_call_twice(tsun_world* v, void* data, int32_t magic, tsun
   return twice;
 }
 /* whoAmI(): `this.name`, to see that a method call's receiver arrives. */
-static tsun_value host_who(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_who(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)argc; (void)argv;
   return tsun_get(v, this_, "name", 4);
 }
 /* node(id): a host object of the node class carrying a malloc'd int. */
-static tsun_value host_node(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_node(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)this_;
   int* p = malloc(sizeof *p);
   double id = 0;
@@ -70,13 +72,13 @@ static tsun_value host_node(tsun_world* v, void* data, int32_t magic, tsun_value
   return tsun_host_object(v, node_class, p);
 }
 /* nodeId(o): the int of a node, -1 for anything else. */
-static tsun_value host_node_id(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_node_id(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)v; (void)data; (void)magic; (void)this_;
   int* p = argc > 0 ? tsun_opaque(argv[0], node_class) : NULL;
   return tsun_number(p ? *p : -1);
 }
 /* sum(typedArray): reads the array's own bytes; fill(typedArray, x) writes them. */
-static tsun_value host_sum(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_sum(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)v; (void)data; (void)this_;
   int elem = -1;
   size_t n = 0;
@@ -90,14 +92,14 @@ static tsun_value host_sum(tsun_world* v, void* data, int32_t magic, tsun_value 
   return tsun_number(s);
 }
 /* done(): `{ done: true }`, a host function as an iterator's `next`. */
-static tsun_value host_done(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_done(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)this_; (void)argc; (void)argv;
   tsun_value r = tsun_object(v);
   tsun_set(v, r, "done", 4, TSUN_TRUE);
   return r;
 }
 /* run(source): evaluates more source from inside a call, as a launcher starts a project. */
-static tsun_value host_run(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_run(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)this_;
   size_t len = 0;
   char* src = argc > 0 ? tsun_to_utf8(v, argv[0], &len) : NULL;
@@ -106,31 +108,31 @@ static tsun_value host_run(tsun_world* v, void* data, int32_t magic, tsun_value 
   tsun_free_utf8(src, len);
   return r;
 }
-static tsun_value host_platform(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+static tsun_value host_platform(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)this_; (void)argc; (void)argv;
   return tsun_string(v, "test", 4);
 }
-/* where(): notes the world it was given. */
-static tsun_world* last_world;
-static tsun_value host_where(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+/* where(): notes the context it was given. */
+static tsun_context* last_context;
+static tsun_value host_where(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)this_; (void)argc; (void)argv;
-  last_world = v;
+  last_context = v;
   return TSUN_UNDEFINED;
 }
-/* launch(): a new world, a program evaluated in it; returns what that program computed. */
-static tsun_world* launched_world;
-static tsun_value host_launch(tsun_world* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+/* launch(): a new context, a program evaluated in it; returns what that program computed. */
+static tsun_context* launched_context;
+static tsun_value host_launch(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)this_; (void)argc; (void)argv;
-  launched_world = tsun_world_new(v);
+  launched_context = tsun_context_new(v);
   const char* src = "Array.prototype.mark = 'c'; globalThis.launched = [].mark;";
-  tsun_value r = tsun_eval(launched_world, src, strlen(src), "launched.js");
+  tsun_value r = tsun_eval(launched_context, src, strlen(src), "launched.js");
   if (r == TSUN_EXCEPTION) return r;
-  tsun_value g = tsun_global(launched_world);
-  r = tsun_get(launched_world, g, "launched", 8);
+  tsun_value g = tsun_global(launched_context);
+  r = tsun_get(launched_context, g, "launched", 8);
   tsun_release(g);
   return r;
 }
-static tsun_value get_in(tsun_world* w, tsun_value o, const char* name) { return tsun_get(w, o, name, strlen(name)); }
+static tsun_value get_in(tsun_context* w, tsun_value o, const char* name) { return tsun_get(w, o, name, strlen(name)); }
 /* The value of an expression: evaluated as `globalThis.__v = (expr)`, then read back. */
 static tsun_value eval_value(const char* expr) {
   char src[512];
@@ -144,7 +146,7 @@ static tsun_value eval_value(const char* expr) {
 /* The rejections the host heard of: "u:<reason>" unhandled, "h" handled later. */
 static char rejections[256];
 static const void* rejected_promise;
-static void on_rejection(tsun_world* w, void* data, tsun_value promise, tsun_value reason, int handled) {
+static void on_rejection(tsun_context* w, void* data, tsun_value promise, tsun_value reason, int handled) {
   (void)data;
   size_t len = 0;
   char* text = handled ? NULL : tsun_to_utf8(w, reason, &len);
@@ -318,6 +320,24 @@ int main(void) {
   CHECK(raw != NULL && bytes == 4 && raw[3] == 'd');
   CHECK(num(get(buf, "byteLength")) == 4);
   tsun_release(buf);
+  /* Bytes of the host's: JS writes them in place; the release runs once, also for a refusal. */
+  {
+    static uint8_t memory[4] = { 1, 2, 3, 4 };
+    static int unit = 1, tenfold = 10;
+    tsun_value ext = tsun_array_buffer_external(vm, memory, sizeof memory, release_bytes, &unit);
+    set_owned(global, "ext", tsun_dup(ext));
+    CHECK(eval("new Uint8Array(ext)[0] = 9; delete globalThis.ext;") == TSUN_UNDEFINED);
+    CHECK(memory[0] == 9 && tsun_array_buffer_data(ext, &bytes) == (void*)memory && bytes == 4);
+    tsun_release(ext);
+    CHECK(released == 1);
+    CHECK(tsun_typed_array_external(vm, TSUN_I16, memory, 3, release_bytes, &tenfold) == TSUN_EXCEPTION);
+    tsun_release(tsun_take_exception(vm));
+    CHECK(released == 11);
+    tsun_value words = tsun_typed_array_external(vm, TSUN_U16, memory, 4, release_bytes, &unit);
+    CHECK(tsun_typed_array_data(words, &elem, &count) == (void*)memory && elem == TSUN_U16 && count == 2);
+    tsun_release(words);
+    CHECK(released == 12);
+  }
 
   /* Strings: UTF-8 both ways, a NUL inside, a syntax error as an exception. */
   tsun_value s = tsun_string(vm, "a\0\xD0\xB1", 4);
@@ -365,6 +385,7 @@ int main(void) {
 
   /* A second VM after the first is gone, and a syntax error. */
   vm = tsun_new();
+  CHECK(vm != NULL && tsun_new() == NULL);
   CHECK(eval("let let = 1") == TSUN_EXCEPTION);
   thrown = tsun_take_exception(vm);
   CHECK(tsun_is_error(thrown));
@@ -434,28 +455,28 @@ int main(void) {
   tsun_set_rejection_hook(vm, NULL, NULL);
   CHECK(eval("Promise.reject(2)") == TSUN_UNDEFINED && strcmp(rejections, "h;") == 0);
 
-  /* Worlds: a program does not see what another did to the builtins or to the globals. */
-  tsun_world* a = vm;
+  /* Contexts: a program does not see what another did to the builtins or to the globals. */
+  tsun_context* a = vm;
   CHECK(eval("Array.prototype.mark = 'a'; globalThis.shared = 1; let top = 5;\n"
              "globalThis.readTop = () => top; globalThis.mark = () => [].mark;") == TSUN_UNDEFINED);
-  tsun_world* b = tsun_world_new(a);
+  tsun_context* b = tsun_context_new(a);
   CHECK(b != NULL && b != a);
   vm = b;
   CHECK(strcmp(text_owned(eval_value("[typeof shared, typeof [].mark, typeof readTop, [1, 2].map(x => x * 2).join()].join(' ')")),
                "undefined undefined undefined 2,4") == 0);
   CHECK(eval("Array.prototype.mark = 'b'") == TSUN_UNDEFINED);
-  /* A function is given the world it was made in, whoever calls it. */
+  /* A function is given the context it was made in, whoever calls it. */
   tsun_value ga = tsun_global(a), gb = tsun_global(b);
   CHECK(!tsun_strict_equals(ga, gb));
   tsun_value where_a = tsun_function(a, "where", 0, host_where, NULL, 0, NULL);
   tsun_value where_b = tsun_function(b, "where", 0, host_where, NULL, 0, NULL);
   CHECK(tsun_set(b, gb, "whereA", 6, where_a) == 0 && tsun_set(b, gb, "whereB", 6, where_b) == 0);
-  last_world = NULL;
-  CHECK(eval("whereA()") == TSUN_UNDEFINED && last_world == a);
-  CHECK(eval("whereB()") == TSUN_UNDEFINED && last_world == b);
+  last_context = NULL;
+  CHECK(eval("whereA()") == TSUN_UNDEFINED && last_context == a);
+  CHECK(eval("whereB()") == TSUN_UNDEFINED && last_context == b);
   tsun_release(where_a);
   tsun_release(where_b);
-  /* A value of one world in another; what the host makes in a world is that world's. */
+  /* A value of one context in another; what the host makes in a context is that context's. */
   tsun_value mark_a = get_in(a, ga, "mark");
   CHECK(strcmp(text_owned(tsun_call(a, mark_a, TSUN_UNDEFINED, 0, NULL)), "a") == 0);
   tsun_value arr_a = tsun_array(a), arr_b = tsun_array(b);
@@ -463,20 +484,20 @@ int main(void) {
   CHECK(strcmp(text_owned(get_in(b, arr_b, "mark")), "b") == 0);
   tsun_release(arr_a);
   tsun_release(arr_b);
-  /* A launcher: code of world A calls the host, which makes world C and runs a program in it;
+  /* A launcher: code of context A calls the host, which makes context C and runs a program in it;
    * back in A, the builtins are A's again. */
   tsun_value launch = tsun_function(a, "launch", 0, host_launch, NULL, 0, NULL);
   CHECK(tsun_set(a, ga, "launch", 6, launch) == 0);
   tsun_release(launch);
   vm = a;
   CHECK(strcmp(text_owned(eval_value("[launch(), [].mark, typeof launched].join(' ')")), "c a undefined") == 0);
-  CHECK(launched_world != NULL && launched_world != a && launched_world != b);
+  CHECK(launched_context != NULL && launched_context != a && launched_context != b);
   /* The host is done with A: B and C go on, and what the host still holds of A stays good. */
   tsun_value read_top = get_in(a, ga, "readTop");
   CHECK(num(tsun_call(a, read_top, TSUN_UNDEFINED, 0, NULL)) == 5);
   tsun_release(ga);
-  tsun_world_free(a);
-  tsun_world_free(a);
+  tsun_context_free(a);
+  tsun_context_free(a);
   vm = b;
   CHECK(strcmp(text_owned(eval_value("[].mark + [3, 1, 2].sort().join('')")), "b123") == 0);
   tsun_value after = tsun_call(b, read_top, TSUN_UNDEFINED, 0, NULL);
@@ -486,10 +507,10 @@ int main(void) {
   tsun_release(read_top);
   tsun_release(mark_a);
   tsun_release(gb);
-  tsun_world_free(launched_world);
+  tsun_context_free(launched_context);
 
-  /* Reloads: a world made, a program run in it, the world freed, a collection. Nothing of a
-   * world is left after it (its builtins and its code go with its heap), so the live cells do
+  /* Reloads: a context made, a program run in it, the context freed, a collection. Nothing of a
+   * context is left after it (its builtins and its code go with its heap), so the live cells do
    * not grow from one reload to the next. */
   {
     const char* app =
@@ -502,7 +523,7 @@ int main(void) {
       "globalThis.keep = (() => { const data = [1, 2, 3]; return () => data.length; })();\n";
     uint64_t live_early = 0, live = 0;
     tsun_value kept_fn = TSUN_UNDEFINED;
-    /* The same program as a bytecode file: every second world loads it in place of the source.
+    /* The same program as a bytecode file: every second context loads it in place of the source.
      * Source that does not compile gives its message; a damaged file is refused, not run. */
     size_t file_len = 0, msg_len = 0;
     uint8_t* file = tsun_compile(app, strlen(app), "app.js", &file_len);
@@ -521,21 +542,21 @@ int main(void) {
       free(cut);
     }
     for (int i = 0; i < 40; i++) {
-      tsun_world* w = tsun_world_new(b);
+      tsun_context* w = tsun_context_new(b);
       if (i & 1) CHECK(tsun_eval(w, (const char*)file, file_len, "app.js") == TSUN_UNDEFINED);
       else CHECK(tsun_eval(w, app, strlen(app), "app.js") == TSUN_UNDEFINED);
       tsun_value g = tsun_global(w);
       tsun_value tick = tsun_get(w, g, "tick", 4);
       CHECK(num(tsun_call(w, tick, TSUN_UNDEFINED, 0, NULL)) == 4);
       tsun_release(tick);
-      /* The host keeps one function of the fifth world for a while. */
+      /* The host keeps one function of the fifth context for a while. */
       if (i == 5) kept_fn = tsun_get(w, g, "keep", 4);
       tsun_release(g);
-      tsun_release(tsun_array(b));   /* the host goes on in another world */
-      tsun_world_free(w);
+      tsun_release(tsun_array(b));   /* the host goes on in another context */
+      tsun_context_free(w);
       tsun_collect(b, NULL);
       if (i == 20) {
-        /* Still good after its world was freed and collected around it; then it goes too. */
+        /* Still good after its context was freed and collected around it; then it goes too. */
         CHECK(num(tsun_call(b, kept_fn, TSUN_UNDEFINED, 0, NULL)) == 3);
         tsun_release(kept_fn);
         tsun_collect(b, NULL);

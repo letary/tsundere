@@ -1,10 +1,10 @@
 /* tsun: the C API of the engine, what a host that is not written in Rust embeds it through.
  *
  * One VM per process (the runtime state is the process's), used from one thread: the one that
- * made it. The VM has one or more WORLDS: each a global object and a set of builtins of its own,
+ * made it. The VM has one or more CONTEXTS: each a global object and a set of builtins of its own,
  * so that a program does not see what another did to `Array.prototype` or to the globals. The
- * heap is the VM's: a value of one world can be handed to another. Every function here takes a
- * world (`vm`), and what it makes is made with that world's builtins. It may run JS (a getter,
+ * heap is the VM's: a value of one context can be handed to another. Every function here takes a
+ * context (`ctx`), and what it makes is made with that context's builtins. It may run JS (a getter,
  * a conversion's method) unless its comment says it does not.
  *
  * Ownership, the rules QuickJS's API has:
@@ -33,7 +33,7 @@ extern "C" {
 /** A JS value in one word. Its bits are the engine's own (a number is its IEEE bits, everything
  *  else a tagged NaN); only the constants below may be relied on. */
 typedef uint64_t tsun_value;
-typedef struct tsun_world tsun_world;
+typedef struct tsun_context tsun_context;
 
 #define TSUN_UNDEFINED ((tsun_value)0xFFFC000000000000ull)
 #define TSUN_NULL      ((tsun_value)0xFFFC000000000001ull)
@@ -72,31 +72,32 @@ static inline tsun_value tsun_make_number(double x) {
 
 /* ---- the VM ------------------------------------------------------------------------------- */
 
-/** The VM with the builtins: its first world. One VM exists at a time. A library built with the
- *  JIT (cargo's `--features dere`) compiles the functions with typed code to machine code from
- *  here on, unless the environment has `TSUN_DERE=0`; its programs give the same results. */
-tsun_world* tsun_new(void);
-/** Releases the VM (given any of its worlds) and all its worlds. Every value the host still
+/** The VM with the builtins: its first context. One VM exists at a time, in the process: NULL
+ *  while another lives. A library built with the JIT (cargo's `--features dere`) compiles the
+ *  functions with typed code to machine code from here on, unless the environment has
+ *  `TSUN_DERE=0`; its programs give the same results. */
+tsun_context* tsun_new(void);
+/** Releases the VM (given any of its contexts) and all its contexts. Every value the host still
  *  owns must be released before. */
-void tsun_free(tsun_world* vm);
-/** One more world of the same VM, with a fresh global object and fresh builtins. */
-tsun_world* tsun_world_new(tsun_world* vm);
-/** The host is done with a world: its global object, its globals and the top-level
+void tsun_free(tsun_context* ctx);
+/** One more context of the same VM, with a fresh global object and fresh builtins. */
+tsun_context* tsun_context_new(tsun_context* ctx);
+/** The host is done with a context: its global object, its globals and the top-level
  *  declarations of what was evaluated in it are dropped, and with them what only they held.
- *  Not from inside a call that world's code made. Values of it the host still owns stay good;
+ *  Not from inside a call that context's code made. Values of it the host still owns stay good;
  *  a function of it that is called later reads its top-level names as undefined. The handle
- *  stays valid (a native function made in the world is still given it). */
-void tsun_world_free(tsun_world* vm);
+ *  stays valid (a native function made in the context is still given it). */
+void tsun_context_free(tsun_context* ctx);
 /** The native stack JS may use below the host's call into the VM, in bytes. */
-void tsun_set_stack_budget(tsun_world* vm, size_t bytes);
+void tsun_set_stack_budget(tsun_context* ctx, size_t bytes);
 /** Compiles `len` bytes of source (UTF-8) and runs its top-level code: undefined, or
  *  `TSUN_EXCEPTION` (a SyntaxError for source that does not compile). `filename` is for messages.
  *  Bytes that are a bytecode file (`tsun_compile`'s, `tsun-dev compile`'s: they start with a 0 byte,
  *  as no source does) are loaded in place of compiling: checked in full before anything of them
  *  runs, and refused with a SyntaxError when they are damaged or of another version of the
  *  engine (the host then evaluates the source, and writes the file again). */
-tsun_value tsun_eval(tsun_world* vm, const char* source, size_t len, const char* filename);
-/** The bytecode file of `len` bytes of source, `*out_len` bytes for `tsun_eval` in any world of
+tsun_value tsun_eval(tsun_context* ctx, const char* source, size_t len, const char* filename);
+/** The bytecode file of `len` bytes of source, `*out_len` bytes for `tsun_eval` in any context of
  *  any VM of this version of the engine; or, for source that does not compile, the message
  *  (UTF-8, `*out_len` bytes): `tsun_compiled` tells which. Needs no VM. Freed with
  *  `tsun_bytes_free`. A library built without the compiler (cargo's `--no-default-features`)
@@ -118,20 +119,20 @@ int tsun_compiled(const uint8_t* bytes);
 void tsun_bytes_free(uint8_t* bytes);
 /** Runs one waiting job (a promise's reaction): 1 when one ran, 0 when none waits, -1 when the
  *  one that ran threw (pending). Only when no JS runs (not from a native function). */
-int tsun_run_job(tsun_world* vm);
+int tsun_run_job(tsun_context* ctx);
 /** The listener for promise rejections: called when a promise is rejected while nothing handles
  *  it (`handled` 0), and again with the same promise when a handler is added to it later
- *  (`handled` 1). `vm` is the world that is current, `promise` and `reason` are borrowed. It may
- *  call back into the VM (to make the reason's text), not free a world. */
-typedef void (*tsun_rejection)(tsun_world* vm, void* data, tsun_value promise, tsun_value reason, int handled);
+ *  (`handled` 1). `ctx` is the context that is current, `promise` and `reason` are borrowed. It may
+ *  call back into the VM (to make the reason's text), not free a context. */
+typedef void (*tsun_rejection)(tsun_context* ctx, void* data, tsun_value promise, tsun_value reason, int handled);
 /** Sets the VM's listener for rejections (NULL removes it). */
-void tsun_set_rejection_hook(tsun_world* vm, tsun_rejection hook, void* data);
+void tsun_set_rejection_hook(tsun_context* ctx, tsun_rejection hook, void* data);
 /** Frees the objects that only keep each other alive (cycles), which counting alone never
  *  frees: returns how many cells went, and in `*cells` (may be NULL) how many cells that can
  *  hold references there were. The engine does not collect on its own: the host says when (a
- *  world freed, a quiet moment). The time is that of a walk over the whole heap. May run
+ *  context freed, a quiet moment). The time is that of a walk over the whole heap. May run
  *  finalizers, never JS. */
-size_t tsun_collect(tsun_world* vm, size_t* cells);
+size_t tsun_collect(tsun_context* ctx, size_t* cells);
 /** Cells allocated and freed since the process started: their difference is what is live. */
 void tsun_cell_counts(uint64_t* allocated, uint64_t* freed);
 
@@ -145,17 +146,17 @@ void tsun_release(tsun_value v);
 /* ---- exceptions --------------------------------------------------------------------------- */
 
 /** The pending exception (OWNED; undefined when none), no longer pending. */
-tsun_value tsun_take_exception(tsun_world* vm);
+tsun_value tsun_take_exception(tsun_context* ctx);
 /** Throws `v` (CONSUMED): returns `TSUN_EXCEPTION`, for a native function to return. */
-tsun_value tsun_throw(tsun_world* vm, tsun_value v);
+tsun_value tsun_throw(tsun_context* ctx, tsun_value v);
 enum {
   TSUN_ERROR = 0, TSUN_TYPE_ERROR = 1, TSUN_RANGE_ERROR = 2, TSUN_REFERENCE_ERROR = 3, TSUN_SYNTAX_ERROR = 4,
   TSUN_EVAL_ERROR = 5, TSUN_URI_ERROR = 6
 };
 /** A new error object of `kind` with `message` (UTF-8, NUL-terminated). */
-tsun_value tsun_error(tsun_world* vm, int kind, const char* message);
+tsun_value tsun_error(tsun_context* ctx, int kind, const char* message);
 /** `tsun_throw` of `tsun_error`. */
-tsun_value tsun_throw_error(tsun_world* vm, int kind, const char* message);
+tsun_value tsun_throw_error(tsun_context* ctx, int kind, const char* message);
 
 /* ---- what a value is (borrowed; no JS runs) ----------------------------------------------- */
 
@@ -177,14 +178,14 @@ const void* tsun_identity(tsun_value v);
 /** ToBoolean. Runs no JS. */
 int tsun_to_boolean(tsun_value v);
 /** ToNumber into `out`: 0, or -1 when it threw (a symbol, an object's method). */
-int tsun_to_number(tsun_world* vm, tsun_value v, double* out);
+int tsun_to_number(tsun_context* ctx, tsun_value v, double* out);
 /** The number a number value holds (no conversion: NaN for anything else). Runs no JS. */
 double tsun_number_of(tsun_value v);
 /** ToString: a string value, or `TSUN_EXCEPTION`. */
-tsun_value tsun_to_string(tsun_world* vm, tsun_value v);
+tsun_value tsun_to_string(tsun_context* ctx, tsun_value v);
 /** ToString as UTF-8, NUL-terminated (a lone surrogate becomes U+FFFD): `*len` bytes without the
  *  NUL. NULL when the conversion threw. Free with `tsun_free_utf8(text, len)`. */
-char* tsun_to_utf8(tsun_world* vm, tsun_value v, size_t* len);
+char* tsun_to_utf8(tsun_context* ctx, tsun_value v, size_t* len);
 void tsun_free_utf8(char* text, size_t len);
 
 /* ---- making values (every result OWNED) --------------------------------------------------- */
@@ -192,55 +193,55 @@ void tsun_free_utf8(char* text, size_t len);
 tsun_value tsun_number(double x);
 tsun_value tsun_boolean(int b);
 /** A string from `len` bytes of UTF-8 (a broken sequence becomes U+FFFD). */
-tsun_value tsun_string(tsun_world* vm, const char* utf8, size_t len);
-tsun_value tsun_object(tsun_world* vm);
-tsun_value tsun_array(tsun_world* vm);
+tsun_value tsun_string(tsun_context* ctx, const char* utf8, size_t len);
+tsun_value tsun_object(tsun_context* ctx);
+tsun_value tsun_array(tsun_context* ctx);
 /** The global object. */
-tsun_value tsun_global(tsun_world* vm);
+tsun_value tsun_global(tsun_context* ctx);
 
 /* ---- properties (the object borrowed; names are UTF-8, `len` bytes) ------------------------ */
 
 /** `obj[name]`: OWNED, or `TSUN_EXCEPTION` (undefined and null have no properties). */
-tsun_value tsun_get(tsun_world* vm, tsun_value obj, const char* name, size_t len);
+tsun_value tsun_get(tsun_context* ctx, tsun_value obj, const char* name, size_t len);
 /** `obj[name] = v` (`v` borrowed): 0, or -1. */
-int tsun_set(tsun_world* vm, tsun_value obj, const char* name, size_t len, tsun_value v);
+int tsun_set(tsun_context* ctx, tsun_value obj, const char* name, size_t len, tsun_value v);
 /** `name in obj`: 1, 0, or -1. */
-int tsun_has(tsun_world* vm, tsun_value obj, const char* name, size_t len);
-tsun_value tsun_get_index(tsun_world* vm, tsun_value obj, uint32_t index);
-int tsun_set_index(tsun_world* vm, tsun_value obj, uint32_t index, tsun_value v);
+int tsun_has(tsun_context* ctx, tsun_value obj, const char* name, size_t len);
+tsun_value tsun_get_index(tsun_context* ctx, tsun_value obj, uint32_t index);
+int tsun_set_index(tsun_context* ctx, tsun_value obj, uint32_t index, tsun_value v);
 /** `obj[key]` and `obj[key] = v` for a key that is a value (a string, a symbol, a number). */
-tsun_value tsun_get_key(tsun_world* vm, tsun_value obj, tsun_value key);
-int tsun_set_key(tsun_world* vm, tsun_value obj, tsun_value key, tsun_value v);
+tsun_value tsun_get_key(tsun_context* ctx, tsun_value obj, tsun_value key);
+int tsun_set_key(tsun_context* ctx, tsun_value obj, tsun_value key, tsun_value v);
 /** The object's own enumerable string keys, as a new array of strings (`Object.keys`). */
-tsun_value tsun_keys(tsun_world* vm, tsun_value obj);
+tsun_value tsun_keys(tsun_context* ctx, tsun_value obj);
 /** Defines `obj[name]` as a read-only accessor whose getter is `getter` (a function, borrowed):
  *  enumerable, configurable. 0, or -1. */
-int tsun_define_getter(tsun_world* vm, tsun_value obj, const char* name, size_t len, tsun_value getter);
+int tsun_define_getter(tsun_context* ctx, tsun_value obj, const char* name, size_t len, tsun_value getter);
 
 /* ---- calls -------------------------------------------------------------------------------- */
 
 /** `f.call(this_, ...argv)`: OWNED, or `TSUN_EXCEPTION`. */
-tsun_value tsun_call(tsun_world* vm, tsun_value f, tsun_value this_, int argc, const tsun_value* argv);
+tsun_value tsun_call(tsun_context* ctx, tsun_value f, tsun_value this_, int argc, const tsun_value* argv);
 /** `new ctor(...argv)`. */
-tsun_value tsun_construct(tsun_world* vm, tsun_value ctor, int argc, const tsun_value* argv);
+tsun_value tsun_construct(tsun_context* ctx, tsun_value ctor, int argc, const tsun_value* argv);
 
 /* ---- native functions --------------------------------------------------------------------- */
 
 /** A function of the host: `data` and `magic` are what it was made with. It returns an OWNED
  *  value, or `TSUN_EXCEPTION` after `tsun_throw`. */
-typedef tsun_value (*tsun_native)(tsun_world* vm, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv);
+typedef tsun_value (*tsun_native)(tsun_context* ctx, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv);
 /** Called once, when the function (or the object) it was given with is freed: never runs JS. */
 typedef void (*tsun_finalizer)(void* data);
 /** A function value named `name` (NUL-terminated) with `length`; `finalizer` may be NULL. */
-tsun_value tsun_function(tsun_world* vm, const char* name, int length, tsun_native fn, void* data, int32_t magic, tsun_finalizer finalizer);
+tsun_value tsun_function(tsun_context* ctx, const char* name, int length, tsun_native fn, void* data, int32_t magic, tsun_finalizer finalizer);
 
 /* ---- objects that carry a host pointer ---------------------------------------------------- */
 
 /** A new class of host objects: an id for `tsun_host_object` / `tsun_opaque`. `finalizer` (may be
  *  NULL) gets an instance's pointer when the instance is freed. Classes are never freed. */
-uint32_t tsun_class(tsun_world* vm, const char* name, tsun_finalizer finalizer);
+uint32_t tsun_class(tsun_context* ctx, const char* name, tsun_finalizer finalizer);
 /** A new plain object that carries `opaque` as an instance of `cls`. */
-tsun_value tsun_host_object(tsun_world* vm, uint32_t cls, void* opaque);
+tsun_value tsun_host_object(tsun_context* ctx, uint32_t cls, void* opaque);
 /** The pointer of an instance of `cls`; NULL for anything else. Runs no JS. */
 void* tsun_opaque(tsun_value v, uint32_t cls);
 
@@ -251,14 +252,22 @@ enum {
   TSUN_F32 = 7, TSUN_F64 = 8
 };
 /** A new ArrayBuffer over its own copy of `bytes` bytes. */
-tsun_value tsun_array_buffer(tsun_world* vm, const void* data, size_t bytes);
+tsun_value tsun_array_buffer(tsun_context* ctx, const void* data, size_t bytes);
 /** A new typed array of `elem` over its own copy of `bytes` bytes (a multiple of the element). */
-tsun_value tsun_typed_array(tsun_world* vm, int elem, const void* data, size_t bytes);
+tsun_value tsun_typed_array(tsun_context* ctx, int elem, const void* data, size_t bytes);
 /** The bytes of a typed array (`*elem` its element kind, `*count` its elements) or NULL when `v`
  *  is not one. Borrowed: valid while `v` is alive and its buffer is not replaced. Runs no JS. */
 void* tsun_typed_array_data(tsun_value v, int* elem, size_t* count);
 /** The bytes of an ArrayBuffer, or NULL. */
 void* tsun_array_buffer_data(tsun_value v, size_t* bytes);
+/** A new ArrayBuffer over `bytes` bytes of the host's at `data`, not copied: JS reads and writes
+ *  them there. `release(opaque)` is called exactly once: when the buffer is freed, or at once
+ *  when it cannot be made (`TSUN_EXCEPTION`: past the longest buffer). Until then the memory stays
+ *  valid, and the host touches it only while no JS runs. */
+tsun_value tsun_array_buffer_external(tsun_context* ctx, void* data, size_t bytes, tsun_finalizer release, void* opaque);
+/** A new typed array of `elem` over all of such a buffer (`bytes` a multiple of the element,
+ *  else `TSUN_EXCEPTION`); `release(opaque)` is called exactly once, as above. */
+tsun_value tsun_typed_array_external(tsun_context* ctx, int elem, void* data, size_t bytes, tsun_finalizer release, void* opaque);
 
 #ifdef __cplusplus
 }

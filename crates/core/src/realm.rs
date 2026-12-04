@@ -76,8 +76,8 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// No realm: what the state is while no VM exists, and the place of a world's state while
-    /// that world is the current one (`world.rs`).
+    /// No realm: what the state is while no VM exists, and the place of a context's state while
+    /// that context is the current one (`context.rs`).
     pub(crate) const EMPTY: State = State {
         realm: None,
         intrinsics: [Value::UNDEFINED; INTRINSICS],
@@ -93,8 +93,8 @@ impl State {
         fn_shapes: [core::ptr::null_mut(); 3],
     };
 
-    /// Drops the global bindings and the global object: a world the host has freed
-    /// (`Vm::free_world`). They are counts, so what else holds them keeps them. So are the
+    /// Drops the global bindings and the global object: a context the host has freed
+    /// (`Vm::free_context`). They are counts, so what else holds them keeps them. So are the
     /// builtin functions the state remembers to know them by (the iterators, a generator's
     /// `next`, `hasInstance`): forgotten, a fast path that asks about them takes the general one.
     pub(crate) fn release_globals(&mut self) {
@@ -112,13 +112,13 @@ impl State {
     }
 
     /// The prototypes made from the realm, a count each: all the state still holds of a freed
-    /// world (`gc.rs`).
+    /// context (`gc.rs`).
     pub(crate) fn owned(&self) -> &[Value] {
         &self.owned
     }
 
     /// Gives up the prototypes (the counts are the caller's) and everything else: the state of
-    /// a world the collector found dead.
+    /// a context the collector found dead.
     pub(crate) fn take_owned(&mut self) -> Vec<Value> {
         let owned = core::mem::take(&mut self.owned);
         *self = State::EMPTY;
@@ -126,10 +126,10 @@ impl State {
     }
 }
 
-/// The current world's state (`world.rs` swaps another's in).
+/// The current context's state (`context.rs` swaps another's in).
 static mut STATE: State = State::EMPTY;
 
-/// The current world's state, for `world.rs` to exchange with another's.
+/// The current context's state, for `context.rs` to exchange with another's.
 pub(crate) fn state() -> *mut State {
     &raw mut STATE
 }
@@ -319,7 +319,7 @@ pub(crate) fn init(realm: &'static Realm) {
             (*st).fn_shapes[j] = if p.is_null() { core::ptr::null_mut() } else { rt::function_root(p, false) };
         }
         // What the realm defined is not the program's (`Runtime::hooks`): the flags are what
-        // they were before (what the programs of the worlds made so far have set).
+        // they were before (what the programs of the contexts made so far have set).
         (*rt::rt()).hooks = hooks;
     }
 }

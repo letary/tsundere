@@ -117,7 +117,7 @@ impl Compiler {
             Body::Expr(_) => false,
         };
         let b = if self.f().captured.contains("this") { Binding::Cell(0) } else { Binding::Reg(0) };
-        self.f().scopes[0].push(Local { name: "this".into(), b, ty: Ty::Dyn, ready: true, kind: Kind::Param, from: None, pred: Default::default(), inf: Default::default() });
+        self.f().scopes[0].push(Local { name: "this".into(), b, ty: Ty::Dyn, ready: true, kind: Kind::Param, from: None, pred: Default::default(), inf: Default::default(), class_of: None });
         if self.f().is_main() && b == Binding::Cell(0) {
             self.fresh_cell(0, Ty::Dyn, span)?;
         }

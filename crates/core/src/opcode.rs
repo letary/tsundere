@@ -156,6 +156,9 @@ pub enum Aux {
     /// A struct's field (`GetFieldF` ...): its name's atom, the cache (shape: 2), then the offset
     /// of the miss (signed, from the next instruction).
     Field,
+    /// A struct's field read and converted (`GetFieldNF`, `GetFieldNW`): its name's atom, the cache
+    /// (shape: 2); no miss: the slow path reads the property itself.
+    FieldNum,
 }
 
 impl Aux {
@@ -165,6 +168,7 @@ impl Aux {
             Aux::None => 0,
             Aux::Jump | Aux::Atom | Aux::Key | Aux::Mode | Aux::ClassInfo => 1,
             Aux::Shape => 2,
+            Aux::FieldNum => 3,
             Aux::PrivCache | Aux::PrivCheck | Aux::Field => 4,
             Aux::PropCache => 6,
         }
@@ -232,6 +236,8 @@ pub fn quiet(op: Op) -> bool {
             | JmpIfNot
             | JmpNil
             | JmpNotNil
+            | JTypeOf
+            | JNTypeOf
             | JEq
             | JNe
             | JEqK

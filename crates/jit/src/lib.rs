@@ -270,6 +270,8 @@ impl Jit {
         };
         self.ctx.func.signature = sig;
         self.ctx.func.name = UserFuncName::user(0, id.as_u32());
+        // `clear_context` turns the disassembly off: every function's machine code is printed.
+        self.ctx.set_disasm(self.clif);
         let fns = codegen::Fns {
             fmod: h_fmod as *const () as usize,
             to_int32: h_to_int32 as *const () as usize,

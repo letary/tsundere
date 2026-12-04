@@ -13,7 +13,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 #[test]
 fn a_program_becomes_a_file_and_an_error_names_its_place() {
     let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let file = tsundere_vm::compile("const a = { b: 1 }; print(a.b)", "app.js").unwrap();
+    let file = tsundere_vm::compile("const a = { b: 1 }; print(a.b)", "app.js").unwrap().to_bytes();
     assert!(tsundere_vm::file::is_bytecode(&file));
     assert!(!tsundere_vm::file::is_bytecode(b"print(1)"));
     assert_eq!(tsundere_vm::compile("let x = ;", "app.js").unwrap_err().to_string(), "app.js:1:9: Expression expected");
@@ -26,16 +26,16 @@ fn the_header_of_a_script_is_the_preamble_of_its_file() {
     let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let head = "// sdk: 2.0.0\n// name: demo\n\n";
     let body = "function f() {\n  throw new Error('x')\n}\nf()\n";
-    let whole = tsundere_vm::compile(&format!("{head}{body}"), "app.js").unwrap();
+    let whole = tsundere_vm::compile(&format!("{head}{body}"), "app.js").unwrap().to_bytes();
     assert_eq!(tsundere_vm::file::preamble(&whole), Some(head));
     // The body alone, then the header put in: the same file.
-    let bare = tsundere_vm::compile(body, "app.js").unwrap();
+    let bare = tsundere_vm::compile(body, "app.js").unwrap().to_bytes();
     assert_eq!(tsundere_vm::file::preamble(&bare), Some(""));
     assert_eq!(tsundere_vm::file::with_preamble(&bare, head).unwrap(), whole);
     assert_eq!(tsundere_vm::file::with_preamble(&whole, "").unwrap(), bare);
     // Not a preamble: a comment after code, a block comment, an empty line first.
     for src in ["f()\n// a\n", "/* a */\nf()\n", "\n// a\nf()\n"] {
-        assert_eq!(tsundere_vm::file::preamble(&tsundere_vm::compile(&format!("function f() {{}}\n{src}"), "app.js").unwrap()), Some(""));
+        assert_eq!(tsundere_vm::compile(&format!("function f() {{}}\n{src}"), "app.js").unwrap().preamble(), Some(""));
     }
     assert_eq!(tsundere_vm::file::preamble(b"// sdk: 2.0.0\n"), None);
     // A compile error names the line of the whole script.

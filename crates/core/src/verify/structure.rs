@@ -318,6 +318,10 @@ fn aux(m: &ModuleInfo, p: &Proto, op: Op, w: &[u32]) -> Result<(), String> {
             zero(&w[1..4], "the cache")?;
             atom(w[4], "the member's name")
         }
+        Aux::FieldNum => {
+            atom(w[1], "the field's name")?;
+            zero(&w[2..4], "the cache")
+        }
         // The miss is a jump (`jump_target`).
         Aux::Field => {
             atom(w[1], "the field's name")?;

@@ -186,24 +186,27 @@ impl Compiler {
     /// `typeof x`. A name declared nowhere is looked up on the global object, where a name it
     /// does not have is "undefined", not an error.
     pub(super) fn type_of(&mut self, arg: &Expr, dst: usize) -> R<()> {
+        let m = self.mark();
+        let r = self.typeof_operand(arg)?;
+        self.emit(enc_abc(Op::TypeOf, dst as u32, r as u32, 0));
+        self.release(m);
+        Ok(())
+    }
+
+    /// The register holding the operand of `typeof` (the caller owns the mark): a name declared
+    /// nowhere is the global object's property, undefined when it has none (`GetGlobal` with
+    /// C = 1), not an error.
+    pub(super) fn typeof_operand(&mut self, arg: &Expr) -> R<usize> {
         if let Expr::Ident(id) = unparen(arg)
             && id.sym != "arguments"
             && self.find(id.sym.as_str()).is_none()
         {
-            // The global object's property, undefined when it has none (`GetGlobal` with C = 1).
-            let m = self.mark();
             let t = self.alloc(1, id.span)?;
             self.emit(enc_abc(Op::GetGlobal, t as u32, 0, 1));
             self.emit(build::intern(id.sym.as_str()));
-            self.emit(enc_abc(Op::TypeOf, dst as u32, t as u32, 0));
-            self.release(m);
-            return Ok(());
+            return Ok(t);
         }
-        let m = self.mark();
-        let r = self.expr_any(arg)?;
-        self.emit(enc_abc(Op::TypeOf, dst as u32, r as u32, 0));
-        self.release(m);
-        Ok(())
+        self.expr_any(arg)
     }
 
     /// A regular expression literal `/pattern/flags`: `new RegExp("pattern", "flags")` with the

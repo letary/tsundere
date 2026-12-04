@@ -215,6 +215,18 @@ pub(crate) unsafe fn alloc(size: usize) -> *mut u8 {
     }
 }
 
+/// Where the head of the free list of the size class of `size` bytes (1..=MAX_SMALL) is: compiled
+/// code pops a cell from it inline, as `alloc` does (a free cell's second word is the next one).
+pub(crate) fn free_head(size: usize) -> *mut *mut u8 {
+    unsafe { (&raw mut (*rt()).heap.free[(size - 1) >> CLASS_SHIFT]) as *mut *mut u8 }
+}
+
+/// The cells handed out so far, which compiled code counts too (the `stats` build's balance).
+#[cfg(feature = "jit")]
+pub(crate) fn alloc_counter() -> *mut u64 {
+    &raw mut ALLOCS
+}
+
 #[inline(never)]
 unsafe fn alloc_bump(class: usize) -> *mut u8 {
     unsafe {

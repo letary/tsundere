@@ -1,0 +1,190 @@
+//! Why something did not compile, load or run: [`Error`], and the JS exception one carries,
+//! [`Exception`].
+
+use crate::Value;
+use core::fmt;
+
+/// Why a program did not compile, load or run, or why an engine could not be made.
+///
+/// A thrown value ([`Error::Thrown`]) is a [`Value`] of the engine, so an `Error` that holds one
+/// lives no longer than its [`Engine`](crate::Engine): its text goes further, as
+/// `e.to_string()` or as a `Box<dyn std::error::Error>`, which `?` converts it into (the text
+/// with the stack). That is also why `Error` does not implement `std::error::Error` itself: it
+/// could only for a `'static` engine.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Error<'e> {
+    /// The source does not compile: `<file>:<line>:<column>: <what>`.
+    Compile(String),
+    /// The bytes are not a program this engine runs: a bytecode file the reader or the verifier
+    /// refuses (another version of the engine, a damaged or unsound file, a global this engine
+    /// does not have), or text in a build without the `compiler` feature.
+    Load(String),
+    /// The program threw a value that nothing caught.
+    Thrown(Exception<'e>),
+    /// [`Engine::new`](crate::Engine::new) while an engine exists (on any thread): the engine's
+    /// runtime state is the process's, so there is one at a time.
+    EngineExists,
+}
+
+impl fmt::Display for Error<'_> {
+    /// The message a person reads. The alternate form (`{:#}`) adds a thrown error's stack on
+    /// the lines after it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Compile(m) | Error::Load(m) => f.write_str(m),
+            Error::Thrown(e) if f.alternate() => write!(f, "Uncaught {e:#}"),
+            Error::Thrown(e) => write!(f, "Uncaught {e}"),
+            Error::EngineExists => f.write_str("an engine exists already: the engine's state is the process's, one engine at a time"),
+        }
+    }
+}
+
+impl<'e> From<Exception<'e>> for Error<'e> {
+    fn from(e: Exception<'e>) -> Error<'e> {
+        Error::Thrown(e)
+    }
+}
+
+/// An error's text, detached from its engine: what `?` turns an [`Error`] or an [`Exception`]
+/// into for a `Box<dyn std::error::Error>`. Its `Debug` is its text (what `main` prints).
+struct Detached(String);
+
+impl fmt::Display for Detached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for Detached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Detached {}
+
+impl From<Error<'_>> for Box<dyn std::error::Error + Send + Sync> {
+    /// The error's text with a thrown error's stack (`{:#}`).
+    fn from(e: Error<'_>) -> Self {
+        Box::new(Detached(format!("{e:#}")))
+    }
+}
+
+impl From<Error<'_>> for Box<dyn std::error::Error> {
+    /// The error's text with a thrown error's stack (`{:#}`).
+    fn from(e: Error<'_>) -> Self {
+        Box::new(Detached(format!("{e:#}")))
+    }
+}
+
+impl From<Exception<'_>> for Box<dyn std::error::Error + Send + Sync> {
+    /// `Uncaught ` and the exception's text with its stack.
+    fn from(e: Exception<'_>) -> Self {
+        Error::Thrown(e).into()
+    }
+}
+
+impl From<Exception<'_>> for Box<dyn std::error::Error> {
+    /// `Uncaught ` and the exception's text with its stack.
+    fn from(e: Exception<'_>) -> Self {
+        Error::Thrown(e).into()
+    }
+}
+
+/// A value JS threw, as the host catches it: from a run, a call, a property's getter, a
+/// conversion. What every operation that can run JS fails with.
+///
+/// Its texts are read when it is caught, with the engine at hand: [`message`](Exception::message),
+/// [`stack`](Exception::stack) and its `Display`, which is the value's ToString (`Error: no`, as
+/// an uncaught exception prints it; the alternate form `{:#}` adds the stack).
+///
+/// In a native function, `?` throws it on: it converts into the [`Value`] it carries, with the
+/// stack it has.
+#[derive(Clone)]
+pub struct Exception<'e> {
+    value: Value<'e>,
+    text: String,
+    message: String,
+    stack: Option<String>,
+}
+
+impl<'e> Exception<'e> {
+    pub(crate) fn new(value: Value<'e>, text: String, message: String, stack: Option<String>) -> Exception<'e> {
+        Exception { value, text, message, stack }
+    }
+
+    /// The thrown value.
+    pub fn value(&self) -> &Value<'e> {
+        &self.value
+    }
+
+    /// The thrown value, to throw on or keep.
+    pub fn into_value(self) -> Value<'e> {
+        self.value
+    }
+
+    /// An error's `message` (`"no"` of `new Error("no")`); the ToString of any other value
+    /// (`"7"` of `throw 7`).
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// An error's `stack` as the engine records it when the error is thrown: a line per frame
+    /// the throw unwound, innermost first, `    at name (file:line:column)` (a function of a
+    /// bytecode file without debug information shows its place, `#function+instruction`).
+    /// `None` for a value that is not an error, or an error with no stack.
+    pub fn stack(&self) -> Option<&str> {
+        self.stack.as_deref()
+    }
+}
+
+impl fmt::Display for Exception<'_> {
+    /// The thrown value's ToString (`Error: no`, `7`); `{:#}` adds the stack on the lines after.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)?;
+        match &self.stack {
+            Some(stack) if f.alternate() => write!(f, "\n{stack}"),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl fmt::Debug for Exception<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Exception").field("text", &self.text).field("message", &self.message).field("stack", &self.stack).finish()
+    }
+}
+
+impl<'e> From<Exception<'e>> for Value<'e> {
+    /// The thrown value: `?` in a native function throws it on.
+    fn from(e: Exception<'e>) -> Value<'e> {
+        e.value
+    }
+}
+
+/// The kind of a new error ([`Context::error`](crate::Context::error)): which of JS's error
+/// constructors it is an instance of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// `Error`
+    Error,
+    /// `TypeError`
+    Type,
+    /// `RangeError`
+    Range,
+    /// `ReferenceError`
+    Reference,
+    /// `SyntaxError`
+    Syntax,
+    /// `EvalError`
+    Eval,
+    /// `URIError`
+    Uri,
+}
+
+impl ErrorKind {
+    /// In the C API's order (`TSUN_ERROR` = 0, ...).
+    pub(crate) const ALL: [ErrorKind; 7] = [ErrorKind::Error, ErrorKind::Type, ErrorKind::Range, ErrorKind::Reference, ErrorKind::Syntax, ErrorKind::Eval, ErrorKind::Uri];
+}

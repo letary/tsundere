@@ -41,14 +41,16 @@ is treated as any other.
 ## Layout
 
 ```
-crates/vm       tsundere-vm, the library a program uses: compile, the bytecode file, run, the
+crates/vm       tsundere-vm, the library a program uses: compile, the bytecode file, the
+                embedding API (engine, contexts, values, native functions, host classes), the
                 bundler's entry (`bundler` feature); the embedder of the crates below
 crates/compiler SWC parse -> scope analysis -> bytecode compiler
 crates/core     value, heap, atoms, shapes, interpreter, the native contract
 crates/builtins the builtins, on the native contract only (no `unsafe`)
 crates/regexp   the regular expression engine behind `RegExp`; knows nothing of the VM (no `unsafe`)
 crates/jit      the Cranelift JIT for typed code (only through the `dere` feature)
-crates/capi     the C API (`include/tsundere.h`): the engine as a static library or a DLL
+crates/capi     the C API (`include/tsundere.h`): the engine as a static library or a DLL, on
+                tsundere-vm's shared layer
 crates/dev      tsun-dev run <file> [--stats] | dis <file> | verify <file> | compile <file> -o <out>:
                 the repository's tool for its tests and benchmarks (published nowhere)
 bench/         the benchmark programs, the runner (run.ts), the QuickJS baseline host
@@ -105,6 +107,10 @@ bun bench/run.ts [filter]    # the table; engines whose binary is missing are sk
   a header marked free. A larger cell (a long string, a closure that captures 59 or more
   variables, an object with more than 62 inline slots) is a block of its own (the system
   allocator; mmap on Unix), freed by the size its kind recomputes.
+- An array's elements ("Array storage", below) are in its own cell when it is made with its
+  length known, else in a block of the size classes (a cell of kind `KIND_ELEMS`, which the heap
+  walk passes over: its array names its elements), and only past 63 elements in a block of the
+  system allocator.
 - Cycle collector (not written): trial deletion, but over the chunks instead of a list of
   objects: the free mark tells cells apart, so an object carries no list links (QuickJS spends
   16 bytes and a list insert per object on them). It cannot be built on the allocator as it is:
@@ -158,6 +164,47 @@ atoms with a multiply.
 - A function's properties grow from roots of their own (prototype `Function.prototype` or a parent
   class, no inline slots), so no cache proved on an object matches a function; they live in the
   function's overflow array, at the same offset as an object's.
+
+**Array storage** (`object.rs`, "Storage" at `Array`). An array is a cell of 48 bytes (its shape,
+its named properties, `len`, `cap`, `elems`, `holes`) and its elements, which every reader reaches
+through `elems`, wherever they are:
+
+- *In its own cell*, after the struct, when it is made with its length known: a literal (`NewArr`,
+  `NewArrK`), `new Array(n)` (its holes), whatever a builtin or the VM makes from a list (`slice`,
+  `map`, a spread, a rest parameter, `Object.keys`). The cell takes the size class of its elements
+  and uses all of it (`[a, b, c]` is an 80-byte cell with room for 4), up to 58 elements, the
+  largest cell of the size classes; `hdr.c` says how many, which the free needs. One allocation
+  and one free make and drop the array.
+- *In a block of the size classes* once it grows past that room (`array_grow`: twice the room, 4 at
+  least): a cell of kind `KIND_ELEMS` (a header, then up to 63 values), which the heap walk meets
+  and passes over (`gc.rs` names an array's elements through `elems`, as it always did). The
+  cell's own room is left unused. `[]` has none, so `[]` and its first pushes take a cell and a
+  block.
+- *In a block of the system allocator* past 63 elements, grown by `realloc` to powers of two.
+
+What the three share: `elems` points at the elements, `cap` is the room there, a block is freed by
+`free_elems` (none when `elems` is the cell's own room; by `cap`, a size class's or the system's).
+Nothing else changed: the dense kinds, holes, `length` writes, the closed bits and every native that
+reads elements see `elems` and `len` as before, and a move out of the cell copies the values with
+their counts. Measured (x64, Windows, 2 million in a loop, the previous engine with its `[]` fixed:
+it called `copy_nonoverlapping` with a null pointer, undefined behaviour that the build turned into
+an allocation of 0 bytes per `[]`, never freed, 62 ns):
+
+| | before | after |
+|---|---|---|
+| `[i, 1, 2]` | 23.2 ns | 6.8 |
+| `[0, 1, 2]` (a template) | 20.5 | 5.1 |
+| 16 numbers | 35.2 | 19.4 |
+| `f64[]` of 16 | 48.8 | 31.2 |
+| `new Array(16)` | 96.7 | 17.5 |
+| `[]` and 4 `push`es | 47.5 | 33.0 |
+
+The element block was the cost (the system allocator's `malloc` and `free` about 19 ns of the 23 on
+Windows, and a call of `memcpy` for three values); `new Array(n)` now makes its holes at once
+(`Cx::array_of_holes`) instead of setting `length` through the generic path and growing three times.
+Memory: `[a, b, c]` is 80 bytes in one cell, where it was 48 and a 24-byte block of the system
+allocator (with that allocator's header, 16 bytes on Windows); a `Mat4` (`m: f64[]` of 16) is 32 +
+176 bytes, where it was 32 + 48 + 128 and a header.
 
 ### 5. Inline caches
 
@@ -590,6 +637,19 @@ is an ordinary array's (`Array.isArray`, iteration, spread, JSON, `length`, ever
   another primitive as ToNumber gives it, an object or a symbol NaN (0 for `i32`). A closed array,
   a dense array of the other kind and anything that is no array are left as they are (their reads
   miss). A parameter so declared is a prediction only: the caller's array is the caller's.
+- **Dense where made** (`compile/fresh.rs`): an array literal passed to a module-level function or
+  class, known by its name at the call (never assigned, no local of that name between), whose
+  parameter is first named, on the path the call's constant arguments choose through the callee's
+  tests of its parameters (`if (own)`), by its store into a dense place (`this.m = src` of a
+  constructor, or passing it on to such a callee), is made dense right after it is made (`ToDense`):
+  the store's `ToDense` then finds it of its kind, and compiled code makes it dense at once. Nothing
+  between the two can reach the literal (it is a register of the caller, then a parameter no
+  statement before the store names; a function that names `arguments` or `eval` has none) and the
+  conversion runs no code, so the program is the same. The SDK's `new Mat4([...16], true)`, which
+  the bundler writes for `fromArray([...16])`, and `fromArray` itself. Not: a parameter declared
+  `f64[]` alone (a prediction), a method or a call through a value (no rule without a guard is sound
+  where the callee is unknown: a dense array is strict, so an ordinary `number[]` made dense would
+  throw where JS makes a hole), a `slice()` or `new Array(n)` passed (not provably fresh).
   *Why in place and not a guarded slot*: a slot whose reads are guarded would be correct too, but
   the creations need the conversion anyway (a literal is an ordinary array until something makes
   it dense), and one mechanism serves both; the place's reads hit from the first store on; and the
@@ -597,7 +657,11 @@ is an ordinary array's (`Array.isArray`, iteration, spread, JSON, `length`, ever
 - **Reads and writes in typed code** (`interp/elements.rs`): a place declared so is a prediction,
   as a struct's is. `a[i]` in a region is `GetElemF` / `GetElemW`: the header's kind and the index
   (an int32, or a double that is one, below the length) are the guard, then a raw load, typed, with
-  no gate; `a.length` is `GetLenW`, an int32; `a[i] = e` / `a[i] op= e` with a typed value is
+  no gate; `a.length` is `GetLenW`, an int32; `a[i] = e` with a typed value and nothing guarded in
+  it (a typed local, a literal, arithmetic on them: a pixel's `a[p + 1] = g`) is one instruction,
+  `SetNumF` / `SetNumW`, with no miss: an element below the length of a typed array, a dense array
+  or an open array without holes written at once (converted as the receiver converts), anything
+  else the generic write of the same value; `a[i] = e` / `a[i] op= e` with a guarded read in it is
   `SetElemF` / `SetElemW` (an `i32` into an `f64[]` widens), the receiver and the index evaluated
   first, as JS evaluates them. Every miss is the code as written: an ordinary array, a tuple, a
   typed array, an array-like, a hole, an index past the end or no integer compute what the untyped
@@ -737,7 +801,8 @@ stub placed after its statement could hold their `yield`).
   parameter, a typed call's result, a gate); a tree of guarded reads with an operation in it (`a.x
   - b.x`: its reads convert, below); a call whose result is a number (`Math.f(...)` of the realm's
   `Math`, a method of a predicted instance declared to return a number type, read `ToF64`); a
-  branch the test narrows (`typeof v === "number" ? v : ...`). *Converted*: a lone guarded read of a
+  branch the test narrows (`typeof v === "number" ? v : ...`, the test one instruction, `JTypeOf`:
+  "13. JIT", "The cheap part"). *Converted*: a lone guarded read of a
   field or an element (`const x = a[i]`), and `let x;` (undefined). Anything else (a call, a
   string, `**`, a logical assignment, a pattern, a `for..of` head) leaves the variable dynamic.
   Its type is the join of its flows' (`i32` < `f64`). Integer arithmetic that no range keeps in
@@ -749,9 +814,10 @@ stub placed after its statement could hold their `yield`).
 - *Converting reads* (`compile/convert.rs`): a guarded read whose value flows into a typed local
   converts on a miss, as a gate written around it would, and execution goes on in typed code: no
   restart, no untyped copy of the tree, so typed code spans statements. An element is one
-  instruction, `GetNumF` (`+a[i]` whatever `a` is). A field (`GetFieldF`; an `i32` one `GetFieldW`
-  widened) and a `length` (`GetLenW`) miss to a *stub*: the read as written (`p.x`, `p.x ?? e`, a
-  field helper's call given the receiver already read), its conversion into the read's register, a
+  instruction, `GetNumF` (`+a[i]` whatever `a` is), and so is a field read alone (`GetFieldNF`,
+  `GetFieldNW`: `+p.x`, below). A field read with a default or through a helper (`GetFieldF`; an
+  `i32` one `GetFieldW` widened) and a `length` (`GetLenW`) miss to a *stub*: the read as written
+  (`p.x ?? e`, a field helper's call given the receiver already read), its conversion into the read's register, a
   jump back. The receiver is read once, as written. A stub is compiled where its read is (its names
   resolve there) and placed after the read's statement, behind one jump over all of the statement's
   stubs: inside the same `try` ranges, and one jump per statement on the hot path, as a region has.
@@ -894,10 +960,21 @@ off (drift 184,818 bytes, 143 regions; Ermine 412,476, 69): 1,304 and 486 bytes.
 drift's regions and 5 of Ermine's (the rest are values that stay values: an argument, a property
 written), and a lone field read into a typed local is a guarded read and a stub (`GetFieldF`, then
 `GetProp`, `ToF64`, a jump: 14 words) where it was one cached read (7); a `Math` call gains its
-`ToF64`. A converting field read as one instruction (its slow path the generic read and `+x`, as
-`GetNumF`'s) would make those reads shorter than they were; not built. The rest of drift's growth
-is the field helpers found by scope: with inference off, 28 regions became 143, each a fold that
-replaces a helper's call and carries the call as written.
+`ToF64`. The rest of drift's growth is the field helpers found by scope: with inference off, 28
+regions became 143, each a fold that replaces a helper's call and carries the call as written.
+
+*Since built*: a lone converting read of a field (`p.x` alone, no `??`, no helper) is one
+instruction, `GetFieldNF` / `GetFieldNW` (an `I32` field read as a double), 4 words: the guard and
+the proof of `GetFieldF`, and as its slow path the read as written (a getter nested, a primitive's
+prototype, the TypeError of undefined and null) and ToNumber, so it computes what `GetProp` and
+`ToF64` computed, with no stub and no miss (`interp/fields.rs`; the file's `VERSION` 8). drift's
+bundle has 96 of them, where 96 stubs were: 189,829 to 188,737 bytes (brotli 83,441 to 82,855);
+Ermine's 4: 413,088 to 413,048 (brotli 225,709 to 226,361). The vector app's 3,570 to 3,350, the
+N-body's 2,994 to 2,725. *And*: a field helper whose statement, and every module statement before
+it, runs no code (a function or a class defined, a declaration of literals, functions and names:
+`structs::inert`) folds wherever its calls are, before its statement in the text included (a
+class's methods above it): no call can come before it is made. Both bundles define their helpers
+before their classes, so neither changes.
 
 Checked: the net with every executor (the new cases: `infer-flows`, `infer-uses` (each kind of
 use that types or un-types a local, every probe of a hole exact), `infer-misses` (tuples, plain
@@ -930,10 +1007,10 @@ its own it is within noise.
 3. *Calls into the VM that are not exits*: built, and more general than listed: any instruction
    whose handler stays on its frame runs through that handler (a step), a property's slow path
    through the VM's (a getter nested), `ToDense` and the array literals through the VM's functions.
-4. *Allocation*: an array literal gathers the values compiled code holds and the VM makes the
-   array (`ToDense` of it is then nothing); `new` of a struct class goes through `construct` and
-   the class's constructor, compiled when it has typed code. Not built: `new` with the stores
-   inline.
+4. *Allocation*: built ("13. JIT", "Allocation"): array literals, templates and object literals
+   are made inline (a dense literal dense at once), and `new` makes its instance inline and enters
+   the constructor's compiled code; a struct class's constructor that is mostly stores is
+   compiled.
 5. *Calls*: built: a call runs the callee on the caller's window (a compiled callee entered at
    once), not inlined.
 
@@ -1083,6 +1160,32 @@ answered whether that pays (typed Mandelbrot 86 ms interpreted, 13.5 ms compiled
   running out of stack (`jit-calls`: 5,000 levels, about 450 of them compiled). A property read
   or write that would run an inherited accessor nested (where the interpreter enters it as a
   frame) leaves the same way.
+- **Allocation** (`codegen.rs`, "Allocation"): an array literal (`NewArr`, the template of
+  `NewArrK`) and an object literal (`NewObj`, its shape a word of the code, fixed when the module
+  was loaded) take a cell off the heap's free list of their size class in machine code, as
+  `rt::alloc` does, write the header, the shape and the values moved in, and are the VM's
+  allocation only when the list is empty (`vmj::new_array`, `vmj::new_object`; the `stats` build's
+  cell counter is kept by compiled code too). An array literal whose next instruction makes it
+  dense (`ToDense` of the same register) and whose values compiled code holds as numbers of the
+  kind is made dense at once, its int32s widened, so the `ToDense` finds it of its kind; a
+  template of numbers (`NewArrK`) the same, each number as `dense::make` converts it. `NewSelf`
+  of a constructor makes the instance itself when the constructor's proto caches its instance
+  (`func::new_this`'s fast path, its checks done in machine code: the closure's shape, its
+  `prototype` the object the instance's shape was made for and still a prototype): the cell off the
+  free list the proto names (`Proto::inst_free`), a struct's fields at their zeros
+  (`Proto::inst_zeros`), the count on the prototype, `this` and the save register, the new target
+  in the VM for a constructor that reads it; then the constructor's compiled code is entered from
+  machine code and its return made there (`direct_call`: the callee's registers released, the
+  result in the callee's slot), or the VM enters it. A struct class's constructor counts its stores
+  to `this` as typed instructions (they are the cached converting writes, inline): one that is
+  mostly stores (`Vec3`'s, `Quat`'s) is compiled, one that does other work stays interpreted
+  (`Mat4`'s copies its source: compiled, `new Mat4(buf)` took 13 ns more). Nothing
+  between a pop and the store of the new value can collect, so the frame rules hold. Measured (x64,
+  2 million in a loop, compiled): `[i, 1, 2]` 22.3 to 4.4 ns, 16 numbers 26.1 to 7.5, an `f64[]` of
+  16 39.3 to 8.3, `{x, y, z}` 8.7 to 4.3, `new` of a struct of three `f64` 21.7 to 17.5, `new` of an
+  empty class 15.2 to 9.9. *Calls* do not enter compiled code directly: measured with
+  `direct_call` at every call, a loop of typed calls went from 7.4 to 6.5 ns a call, the apps did
+  not move, a method's call lost 2.5 ns (11.7 to 14.4) and drift's machine code grew by 8 to 17 %.
 - **`Math`'s functions** (`plan::intrinsics`): a call whose callee was read as `Math.sqrt`, `abs`,
   `floor`, `ceil`, `trunc`, `round`, `sign`, `min` / `max` (of two), `sin` or `cos` is computed
   inline when the callee is that builtin (its `Native::f`, taken from the realm's table, so what a
@@ -1195,6 +1298,239 @@ Against the JIT before this step (the same benchmarks, `bench/run.ts`): intloop 
 → 13.8 ms: its inner loop compiles to the same instructions as before (one stack store fewer),
 and neither the functions' alignment nor the code before the loop moves the 5 %; not explained.
 The interpreter's columns are within 1.5 % of the branch point's.
+
+**Allocation in compiled code, measured** (the apps rebuilt with the file's `VERSION` 8; x64,
+Windows; the minimum of 5 interleaved runs, each part its own best inside the program; the
+branch point with its `[]` fixed, then this engine; two runs of the measurement give the ranges).
+Compiled: `Mat4.mul` alone 12.0 → 11.8-12.0 ms, the `mul` chain 142-143 → 133-135, `invert` 53 →
+50-52, `compose` → `decompose` → `compose` 92-95 → 89, a `Mat4` made from a `Float32Array` 11.2 →
+8.4-9.1, the vector swarm 7.3 → 7.0, the N-body over `Vec3` methods 125 → 122 (and 137 in one build
+of the same sources: below), the image loops unchanged (they make nothing). Interpreted: `mul` chain 194 → 178, `invert` 83 → 79, `compose` 96 → 87, the
+`Float32Array` edge 18.6 → 16.1; the blur of the image app 177 → 185-194 ms with the same bytecode
+and none of its handlers changed (the opcodes the converting read added moved where the linker put
+the handlers; placing them elsewhere in the table did not bring it back).
+
+*Code placement*. Two effects of where code lies, measured and not removed: the N-body over `Vec3`
+methods runs at 137 ms compiled, and at 124 ms when `TSUN_DERE_COUNT` adds a counter increment
+before each call (the same build, the same bytecode; on Linux the same code takes 122 ms either
+way). Its hot function executes 36,000 instructions per step at 5.8 a cycle (`perf stat`): it is
+bound by the front end, where a counter's few bytes move the loops across fetch boundaries.
+Mandelbrot's 13.0 / 13.8 ms is the other side: its inner loop is bound by the latency of its two
+loop-carried floating-point chains (`x*x - y*y + x0` and `2*x*y + y0`, three dependent operations
+each): 9.7 cycles and 20.6 instructions an iteration measured (`perf stat`, the 800-pixel run less
+the 400-pixel one, 23 million iterations), the chains' bound about 9; no instruction off the chains
+(the overflow test of `i++`, the materialised `4.0`, the moves) changes it, and the 5 % between
+runs is the clock (boost) of the moment.
+
+*Lazy compilation* (compile a function at its Nth call): not built. drift's compiled functions are
+its per-frame math (`lookAt`, `mul`, the vector methods), which the first frames call: compiling
+at the first call moves drift's 210 ms (59 functions, 942 KB, `tsun-dev verify --jit`) from the
+load to the first frames, where it is a stall, and removes only the functions never called, which
+cannot be counted without the LeCodes host. Compiling at the Nth call (N > 1) would leave a
+function with a hot loop that runs once (a benchmark part, a level load) interpreted throughout, as
+there is no entry into compiled code in the middle of a function.
+
+drift compiles 59 functions as before, 942 KB of machine code (939 KB before) in 210 ms (193;
+compile times move by 10 % between runs): the inline paths of the literals and of `new` grow its
+code, the converting reads in one instruction shrink it. Ermine: 40 functions, 326 KB (310), 76 ms
+(71).
+
+**What is left, against V8** (x64; ns per iteration as the difference of a run over 2N and one
+over N, so start-up and compile cancel; node's JIT the same way, from `performance.now()`;
+instructions and cycles per iteration from `perf stat` on Linux, the same difference; cells and
+calls through the VM per iteration from the `stats` build and `TSUN_DERE_COUNT`):
+
+| | ns: tsundere | ns: node | instructions: tsundere / node | cycles: tsundere / node | cells | calls through the VM |
+|---|---|---|---|---|---|---|
+| `a.mul(b).m[5]` (`mulOnly`) | 108 | 25 | 3,198 / (noise) | 578 / (noise) | 2 | 2 |
+| the same, all 16 elements read | 129 | 19 | 3,415 / 581 | 682 / 96 | 2 | 2 |
+| the same, `a` changing every iteration | 105 | 21 | 3,241 / 397 | 764 / 111 | 2 | 2 |
+| `mul` chain | 1,581 | 208 | 26,079 / 4,833 | 7,912 / 1,125 | 13 | 5 (and 3 property reads) |
+| `invert` | 528 | 55 | 11,313 / 1,127 | 3,523 / 277 | 6 | 7 |
+| `compose` → `decompose` → `compose` | 968 | 134 | 18,595 / 3,336 | 4,118 / 1,813 | 10 | 6, and interpreted calls |
+| vector swarm, one vector | 70 | 35 | 2,335 / 566 | 368 / 120 | 2 | 2 |
+| N-body over `Vec3` methods, one step | 1,378 | 274 | 36,388 / 6,777 | 6,234 / 1,740 | 26 | 26 |
+| image grayscale, one pixel | 10.9 | 1.1 | 398 / 36 | 58 / 4.1 | 0 | 0 |
+| image 3x3 blur, one pixel | 55 | 9 | 2,027 / 288 | 336 / 53 | 0 | 0 |
+
+(node's counts are node 18 on Linux, whose `mulOnly` difference came out negative: its JIT's tiering
+within the run is larger than the work.)
+
+V8 does the whole product in every form of `mulOnly` (19-25 ns whether one element or all 16 is
+read, or `a` changes): the benchmark lets it skip nothing measurable, and the gap is 4-7x, where the
+apps' best-of-five times (whole milliseconds) had it at 6x. Where the time goes (the Linux profile,
+Cranelift's compile left out): `mulOnly`, the compiled `mul` itself (32 guarded element reads, 112
+floating-point operations, the literal of 16 made inline) 24 %, the calls and returns through the VM
+26 % (`a.mul(b)` from the loop enters compiled code through `vmj::call`, about 7 ns; `mul` calls
+`fromArray`, an interpreted arrow, about 13 ns, whose `new Mat4(m, true)` and constructor run
+interpreted), the frees of the two cells 8 %, the `ToDense` the constructor makes of the 16
+products 7 % (the literal is an argument in `mul`, so nothing makes it dense at its creation), the
+rest under 1 % each. The `mul` chain and `invert` are the same mix with more of it (18-19 % calls
+and returns, 5 % frees, 5-7 % `ToDense`, and `slice` of the identity through the builtins' generic
+copy, 5 %). The compose chain is mostly interpreted code (16 % in the interpreter's handlers,
+`Math.hypot` 9 %, untyped `decompose`). The swarm and the N-body are 57-77 % compiled code, 7-11 %
+the `typeof x === "number"` of `Vec3`'s constructor (`TypeOf` makes the string and a compare
+follows), 5-7 % frees. The image loops are compiled code (77-88 %) and an out-of-line ToInt32 (10 %
+of grayscale): taken apart, grayscale's three reads and arithmetic cost 5.8 ns a pixel, its three
+writes 4.9 (generic `SetElem`: the index `p + 1` is a generic sum, so the write takes the dispatch of
+every kind of receiver), the loop 0.2. Each typed read tests the receiver's tag, kind and element
+type and the index; the first three are the same every iteration (the array is a parameter no code
+in the loop writes) and could be tested once before the loop.
+
+Next, by the share each measured: (1) the calls and returns of small untyped functions and
+constructors on the hot paths (`fromArray`, `Mat4`'s constructor): 18-26 % of the matrix parts,
+which inlining in the JIT, or compiling them with typed calls, would remove; (2) `typeof v ===
+"literal"` as a test of the tag inline (no string made): 7-11 % of the vector parts; (3) a literal
+passed to an `f64[]` parameter made dense where it is made (5-7 % of the matrix parts); (4) the
+image loops' loop-invariant guards tested once before the loop, an inline ToInt32 (10 % of
+grayscale), typed writes for `a[p + k]` with `p` a proved counter (writes are 45 % of grayscale);
+(5) frees (4-8 %): a free that finds the size and what to release without reading the shape.
+Behind all of them is the instruction count, 4 to 11 times node's for the same work (the table):
+every value that may be a heap value is written to the frame with its count and the old value's
+release, at every call-out and every exit, which is the price of compiled code that the VM can stop
+anywhere; and each guarded access tests what an earlier one in the same iteration proved.
+
+**The cheap part of that list, built** (items 2 to 5; item 1, the calls, is the next step's):
+
+- *`typeof x === "literal"` as a test of the tag* (`JTypeOf` / `JNTypeOf A B` + jump,
+  `interp/ops.rs`): B names one of the seven strings `typeof` gives (`TYPEOF_NAMES`), and the
+  instruction jumps when `typeof R[A]` is (is not) that one: a number is an int32 or a double tag, a
+  string and a symbol their tag, a boolean `TRUE` / `FALSE`, "object" `null` or an object that is not
+  callable, "function" a function's kind (a closure, a native, a bound one) or a proxy of a callable;
+  no string is made. The compiler emits it for `typeof x` compared with a string literal by `===`,
+  `!==`, `==` or `!=` in either order (`typeof` gives a string, so the loose forms are the strict
+  ones), as a condition and as a value, wherever it appears, the narrowing of inference included; a
+  string `typeof` never gives (`"bigint"`: the engine has none) folds to unequal with the operand
+  still evaluated (a name in its dead zone still raises), and a name declared nowhere still reads the
+  global object (`GetGlobal` with C = 1). Compiled code tests the tag inline (a compiled number is a
+  number at compile time). The SDK's `Vec3` / `Quat` constructors (`"number" == typeof x ? ...`)
+  and `Mat4.scale` were a `TypeOf` (an atom's string, its count) and a call of `strict_eq`.
+- *Dense where made* ("11. Types", "Dense arrays"): compiled code made an array literal that the
+  next instruction makes dense dense at once already; the compiler now puts that `ToDense` right
+  after the literals `new Mat4([...16], true)` and `fromArray([...16])` pass, so the constructor's
+  `ToDense` finds the array of its kind (an inline test where it called `dense::make`). A template of
+  numbers (`NewArrK`) followed by `ToDense` is made dense at once too. In the interpreter the
+  `ToDense` moves from the constructor to the call: one more dispatch (`new M([...16], true)`
+  interpreted: 59.6 to 61.6 ns).
+- *Pixel loops*: (a) **a typed value written to an element** is one instruction, `SetNumF` /
+  `SetNumW` A B C (`interp/elements.rs`), with no miss: an element below the length of a typed
+  array (converted as its element type converts), of a dense array (as its kind holds it) or of an
+  open array without holes is written at once, anything else takes the generic write of the same
+  value, which may run code and raise (the verifier's rule: a raise). The compiler emits it for `a[i] =
+  e` where `a` is a predicted dense or typed array and `e` is typed with nothing guarded in it (a
+  typed local, a literal, arithmetic on them): the image loops' `a[p + 1] = g` and `d[o + 3] = 255`,
+  which were the generic `SetElem` (whose compiled form tested an ordinary array, then a dense one,
+  then a typed one). (b) **ToInt32 inline**: a truncation to an i64, whose low 32 bits are the answer
+  below 2^63 in magnitude (NaN truncates to 0), the VM's function past it (cold): the gate, `GetNumW`
+  of a double, and a double stored into an `Int8` / `Uint8` / `Int32` / `Uint32` array (which went
+  through the handler). (c) **typed arrays found at the entry** (`Plan::invariant`): `this` and a
+  parameter that no instruction compiled code executes writes hold their entry value wherever
+  compiled code runs (a step that may write any register, a call whose window holds it, count as
+  writes; an exit's instruction does not: compiled code never resumes after it), and a typed
+  array's kind, element type, data and length never change while it lives (no buffer moves,
+  shrinks or detaches). So compiled code reads them once at its entry for such a register that an
+  element access reads as its array, and each access of it tests the index alone; one that held no
+  typed array at the entry holds none at any access (its guarded reads and writes go straight to
+  their miss). The fuel mode forces that test's slow path as any guard's. Measured on the plain
+  blur, the facts kept in four values (whether, element type, data, length) beat reloading the last
+  three at each access (54 against 58 ms), and a general path kept behind the fast one (for a
+  register that is not a typed array) cost 30 % (the blur's 9 reads, each with a second path: 85 ms)
+  where going to the miss directly costs nothing.
+- *Not built*: **the same for dense arrays**. Their kind leaves only through `freeze`, `seal` and
+  `preventExtensions`, which any code can run, and their length and elements' block change with any
+  append (a generic write at the length, `push`, through any call or slow path). A sound form: a
+  forward analysis of the plan's blocks whose fact, a register holding a dense array of a kind with
+  its length and elements' block (SSA values on the edges, block parameters at joins), is made on a
+  guard's hit and killed by a write of the register and by every instruction that may run code or
+  write an array (calls, steps, slow paths, generic element writes); at a loop's header the entry
+  edge brings no fact, so it would help only within an iteration (what `num_cache` does within a
+  block), and testing before the loop needs the loop's bound proved against the length and a second
+  copy of the loop for the other case. Not simple: described and left. A local written once at the
+  entry (`const a = this.m`) is not an invariant register either (only `this` and the parameters
+  are); the image loops' arrays are parameters. **Frees**: an object's free needs its shape anyway
+  (an instance holds a count on its prototype, which the shape names, and its overflow and dictionary
+  state are the shape's), and the inline slots past its properties are not initialised (a cell off
+  the free list), so the slots to release need the shape's key count too: finding the size class
+  without the shape would save one dependent load of a line the free reads anyway. A summary word
+  at the shape's head (its live inline slots, its size, whether it is counted, a dictionary, has an
+  overflow) would need every change of a shape's keys to keep it: not a contained change; left.
+
+*Measured* (x64, Windows; the apps built by the bundler's main with its second inlining step,
+once against the branch point and once against this engine, so only the engine differs; the
+minimum of 5 interleaved runs, 9 for the matrix app, each part its own best inside the program;
+the checksums the same everywhere; node once). Milliseconds, branch point -> this engine:
+
+| | text | bytecode, interpreted | bytecode, compiled | node `--jitless` | node |
+|---|---|---|---|---|---|
+| vector swarm | 16.3 -> 13.6 | 13.4 -> 10.6 | 7.2 -> 5.8 | 25.3 | 3.4 |
+| vector chains, fields in place | 23.7 -> 23.3, 20.4 -> 20.9 | 19.7 -> 19.8, 16.7 -> 16.5 | 11.2 -> 11.2, 4.4 -> 4.4 | 27.9, 38.8 | 6.3, 6.2 |
+| N-body over `Vec3` methods (`nbvec`) | 228.8 -> 186.5 | 185.5 -> 162.1 | 140.3 -> 102.4 | 284.3 | 25.4 |
+| `Mat4.mul` alone | 26.0 -> 25.9 | 28.0 -> 28.6 | 8.8 -> 7.7 | 68.7 | 1.8 |
+| a `mul` chain with `rotateY` and a projection | 111.4 -> 112.2 | 108.0 -> 107.7 | 100.5 -> 101.1 | 216.7 | 13.1 |
+| `invert`, `invert`, `translate`, `determinant` | 99.6 -> 100.3 | 71.1 -> 72.0 | 54.3 -> 52.4 | 180.8 | 5.5 |
+| `compose` -> `decompose` -> `compose` | 90.5 -> 83.2 | 81.6 -> 72.7 | 85.3 -> 76.0 | 115.4 | 11.6 |
+| both edges | 15.3 -> 14.3 | 15.8 -> 15.3 | 16.8 -> 14.7 | 22.5 | 2.5 |
+| `qapp`: `mulRead`, `mul3` (`quat`, `edges` the same) | 54.4 -> 55.2, 31.9 -> 31.9 | 60.2 -> 61.1, 26.8 -> 26.8 | 54.3 -> 51.9, 14.1 -> 12.5 | 83.7, 63.1 | 7.4, 0.4 |
+| image grayscale, 1 MP (`iapp` / `iclean`) | 31 -> 29 / 31 -> 30 | 30 -> 29 / 30 -> 30 | 11 -> 11 / 9 -> 5 | 36 / 41 | 1 / 1 |
+| image 3x3 blur, 1 MP | 185 -> 185 / 190 -> 185 | 176 -> 176 / 174 -> 181 | 57 -> 48 / 66 -> 53 | 241 / 244 | 10 / 10 |
+
+The micro costs (`micro.ts` of this step: ns per iteration as the difference of a loop over 2N and
+over N, the best of 5 each):
+
+| | text | bytecode, interpreted | bytecode, compiled | node `--jitless` | node |
+|---|---|---|---|---|---|
+| `typeof x === "number"`, `x` one of four kinds | 11.6 -> 7.6 | 11.0 -> 7.1 | 7.5 -> 2.6 | 10.0 | 0.5 |
+| `new` of a struct whose constructor tests it (`Vec3`'s form) | 45.1 -> 41.5 | 38.9 -> 34.4 | 25.0 -> 20.7 | 54.6 | 2.6 |
+| `new M([16 products], true)` | 56.2 -> 55.9 | 59.6 -> 61.6 | 39.8 -> 27.3 | 108.2 | 4.8 |
+| `fromArray([16 products])` | 64.1 -> 64.2 | 67.0 -> 69.6 | 49.5 -> 38.1 | 121.4 | 4.8 |
+| a pixel's three stores `a[p + k] = g` | 16.9 -> 16.9 | 18.4 -> 18.0 | 6.1 -> 5.1 | 26.0 | 0.8 |
+
+The interpreter gains the `typeof` tests (a `TypeOf` and a string compare become one tag test) and
+loses a dispatch where a literal is made dense at the call; its blur of `iclean` reads 4 % slower
+with no handler of its loop changed (the four opcodes added move where the linker puts the
+handlers: the same effect "Allocation in compiled code, measured" saw), `iapp`'s the same. The mul
+chain does not move: its literals are made dense at once, but the two `new Mat4()` of
+`fromTranslation` still convert `IDENTITY.slice()` (`dense::make`, 3 % of it), and the rest is the
+calls.
+
+The gap, again (the gap analysis's one-part apps rebuilt by the same bundler: ns per iteration as
+the difference of a run over 2N and one over N, the minimum of 7; instructions and cycles per
+iteration from `perf stat` on Linux, the same difference, the best of 3; the image parts per pixel
+of the 1 MP image):
+
+| | ns: tsundere | ns: node | instructions | cycles |
+|---|---|---|---|---|
+| `a.mul(b).m[5]` (`mulOnly`; the bundler now inlines `mul` and keeps element 5) | 9 -> 10 | 2 | 390 -> 390 | 43 -> 39 |
+| `mul` chain | 1,135 -> 1,111 | 133 | 16,006 -> 16,151 | 5,695 -> 5,734 |
+| `invert` | 556 -> 539 | 52 | 9,215 -> 8,900 | 2,783 -> 2,723 |
+| `compose` -> `decompose` -> `compose` | 873 -> 766 | 110 | 17,987 -> 16,353 | 4,023 -> 3,441 |
+| vector swarm, one vector | 71 -> 62 | 31 | 2,335 -> 1,866 | 364 -> 299 |
+| N-body over `Vec3` methods, one step | 1,339 -> 984 | 262 | 36,388 -> 30,634 | 6,204 -> 5,160 |
+| image grayscale, one pixel (`i32(...)` gates / plainly) | 10.6 -> 10.5 / 8.4 -> 4.6 | 1.1 | 398 -> 355 / 370 -> 222 | 59 -> 59 / 52 -> 29 |
+| image 3x3 blur, one pixel | 54.1 -> 45.5 / 63.3 -> 50.4 | 8.9 / 8.5 | 2,011 -> 1,685 / 2,243 -> 2,009 | 316 -> 272 / 346 -> 307 |
+
+What is now the largest share in each: the matrix parts are still their calls and returns
+(`Mat4`'s constructor interpreted, `RetUndef`, `enter`: item 1), then frees (3 %), the
+`slice()` copies' conversion (3 %) and `Math`'s builtins; the vector parts are compiled code (70-78
+% of the N-body) and frees (9 %, now the largest share outside compiled code: the `typeof`'s
+`loose_eq_primitive` and `atom_string`, 6 %, are gone); the image loops are compiled code
+throughout, the plain grayscale 222 instructions a pixel against node's 36: the generic index
+arithmetic where no range keeps it in int32 (the blur's `q - r - 4`, the gated grayscale's `p + 1`
+of an `i32` that is no proved counter: boxed sums and their conversion to an index at each access),
+and the clamped store's conversion; with `i32` counters (`iclean`'s grayscale) the accesses test
+only their index.
+
+On the game bundles (built as LeCodes builds them): drift has 127 `typeof` tests (of its 137
+`TypeOf`) and 7 literals made dense where made (its dense stores 7 to 14), Ermine 91 tests (of
+96) and none; neither has a typed value written to an element alone. Their text is byte for byte
+what it was (147,385 and 607,797 bytes); the bytecode files shrink: drift 189,767 to 188,591 bytes
+(brotli 83,286 to 82,769), Ermine 413,021 to 412,137 (226,391 to 226,196); both verify. `verify
+--jit`: drift compiles the same 62 functions (1,016,536 to 1,016,728 bytes of machine code),
+Ermine the same 40 (326,016 to 329,592).
+
+The file's `VERSION` stays 8: the opcode table gained `JTypeOf`, `JNTypeOf`, `SetNumF` and
+`SetNumW`, after the others (no number moved); its fingerprint in the header changes, so a file of
+the branch point is refused as another version.
 
 ### 14. Strings
 
@@ -1430,6 +1766,12 @@ What it stands on in the VM is `host.rs`:
   the general path.
 - **An object with the host's pointer** is a host object (`object::HOST`) whose data is the
   pointer, the class the host numbered it with, and the finalizer.
+- **Bytes of the host's**: an ArrayBuffer whose bytes are the host's memory, not copied, given
+  back to the host's release when the buffer is freed (`external_buffer`; a buffer's data is a
+  pointer, a length and who frees them).
+- **A VM made only if none exists** (`Vm::try_new`), whether JS is running below the host's call
+  (`Vm::is_running`), a host object's data by pointer (`data`), and a file read again without the
+  verifier once it has accepted it (`bytecode::read_verified`).
 - **The global bindings are made once** (`realm::globals`), so the global object exists before
   the first module (the host installs its bridges on it) and every module sees the same
   functions.
@@ -1448,31 +1790,31 @@ What the adapter asks of an engine, and where this one stands:
 | calls and `new`, the pending exception taken, errors made and thrown | `tsundere.h`; an error's `stack` is the frames its throw unwound (below) |
 | native functions with bound data and a "magic" number, read-only accessors | `tsun_function`, `tsun_define_getter` |
 | a class with an opaque pointer and a finalizer | `tsun_class`, `tsun_host_object`, `tsun_opaque` |
-| typed arrays made from host memory, a borrowed view of one's bytes | `tsun_typed_array`, `tsun_typed_array_data` |
+| typed arrays made from host memory, a borrowed view of one's bytes | `tsun_typed_array` (a copy), `tsun_typed_array_external` / `tsun_array_buffer_external` (over the host's memory, released once), `tsun_typed_array_data` |
 | evaluating a bundle's source | `tsun_eval`: the compiler is linked in until chisel emits bytecode |
 | running the pending jobs one at a time | `tsun_run_job` |
 | a hook for rejections nothing handles | `tsun_set_rejection_hook`: a promise rejected with no handler, and the same promise again when one is added (`Cx::promise_rejection`, called by the promise builtin) |
-| several contexts in one runtime (a project swap makes a new "world" and frees the old one) | worlds: `tsun_world_new`, `tsun_world_free` (below) |
+| several contexts in one runtime (a project swap makes a new context and frees the old one) | contexts: `tsun_context_new`, `tsun_context_free` (below) |
 | a collection on demand, a heap census | `tsun_collect` (the cycle collector, below); `tsun_cell_counts` in a `stats` build |
 
-**Worlds** (`world.rs`). A host that swaps projects gives each a world: the realm's objects
+**Contexts** (`context.rs`). A host that swaps projects gives each a context: the realm's objects
 made once more (prototypes, global bindings, global object), over one heap, one set of atoms
-and one register stack, so a value of one world can be handed to another. Every function of
-the C API takes a world, and a host function is given the world it was made in.
+and one register stack, so a value of one context can be handed to another. Every function of
+the C API takes a context, and a host function is given the context it was made in.
 
-- **One world is current.** The realm's state stays a static the interpreter reads with no
-  indirection, with three pointers of the runtime beside it. Naming another world exchanges
+- **One context is current.** The realm's state stays a static the interpreter reads with no
+  indirection, with three pointers of the runtime beside it. Naming another context exchanges
   them with the VM's copy (some forty words), which only the host's calls do: at its own level
-  the world stays current, inside one of its functions the caller's is put back. A whole run
+  the context stays current, inside one of its functions the caller's is put back. A whole run
   of a game switches about two thousand times, all while the launcher starts it.
-- **JS does not switch worlds.** A function of another world that JS calls runs with its own
+- **JS does not switch contexts.** A function of another context that JS calls runs with its own
   literals (their shapes were fixed when its module was loaded) and the caller's builtins. In
   JS a function carries its realm; here that would be a load and a compare on every call, for
-  a host that does not call across worlds but for a late callback of one it is tearing down.
-- **Freeing a world** drops what the VM holds of it by count: the global bindings, the global
+  a host that does not call across contexts but for a late callback of one it is tearing down.
+- **Freeing a context** drops what the VM holds of it by count: the global bindings, the global
   object, the values of its modules' top-level declarations, and with them all that nothing
   else and no cycle holds. Its prototypes, its code and its shapes go at the next collection
-  that finds nothing of it left ("The cycle collector"). A closure of a freed world that is
+  that finds nothing of it left ("The cycle collector"). A closure of a freed context that is
   still called reads its top-level names as undefined.
 
 **An error's `stack`** (`trace.rs`). The compiler gives each function a table of positions, one
@@ -1519,23 +1861,51 @@ which is emptied and then freed by the ordinary path.
 - *Cost*: 12 ms for a heap of 800,000 cells that all live, 15 ms with 100,000 dead cycles in
   it (x64). The benchmarks did not move.
 
-- *A freed world goes whole.* Its prototypes are held by its state (a count each) and, with no
+- *A freed context goes whole.* Its prototypes are held by its state (a count each) and, with no
   count, by every object that inherits from them through its shape; a closure points into its
-  module's code the same way. For a world the host has freed, the collector takes the state's
-  counts off like any cell's and follows a live object's shape to its prototype: a world none
+  module's code the same way. For a context the host has freed, the collector takes the state's
+  counts off like any cell's and follows a live object's shape to its prototype: a context none
   of whose prototypes is reached is dead, and its prototypes are garbage like the rest; a
-  module of a freed world with no closure left is dropped. With a world go the shapes of every
+  module of a freed context with no closure left is dropped. With a context go the shapes of every
   prototype that is gone, and since a cache knows a shape by its address, every cached
   property instruction of the remaining code goes back to its first form and the shared cache
   is emptied: what a reload costs the code that stays, once.
-- *Measured* (x64, a world made, a stand-in host and a bundle evaluated, the world freed, a
+- *Measured* (x64, a context made, a stand-in host and a bundle evaluated, the context freed, a
   collection, 200 to 400 times): the process stays where it is after the first tens of rounds,
   25 MB for a 455 KB bundle and 42 to 47 MB for a 1.6 MB one. Without the collection the first
   grows by 2.1 MB a round.
 
-Not done: the shapes of a program's own prototype that dies while its world lives are kept (a
-class made and dropped in a loop), and a function of a freed world that is still called looks
-its unbound names up in the current world's global object.
+Not done: the shapes of a program's own prototype that dies while its context lives are kept (a
+class made and dropped in a loop), and a function of a freed context that is still called looks
+its unbound names up in the current context's global object.
+
+**The Rust API** (`tsundere-vm`, 2026-12-04). A Rust host embeds the engine through the library
+itself: an `Engine` (the VM; one per process, a second is an `Err`), its `Context`s, `Value`s,
+native functions as closures, host classes, buffers, the jobs and the rejection listener. Every
+operation goes through the same doors as the C API (`Vm::enter_in`, `eval_in`, `host.rs`), and
+what is more than a door (the VM made with the JIT, a program loaded or compiled, a typed array
+of bytes, an accessor defined, a typed array's data) is one layer both call
+(`tsundere_vm::shared`, hidden from the documentation; `crates/capi` depends on the library for
+it). The C API keeps its own handles, words with counts by hand, class numbers and statics for
+the listener: what a C host needs and a Rust one does not.
+
+What Rust adds is that misuse does not compile, or panics, instead of corrupting the heap:
+
+- a `Value` is a counted handle with the engine's lifetime: it cannot outlive the engine or leave
+  its thread. It has a `Drop` of its own so that the drop checker counts its drop as a use of the
+  engine (with only the handle's, a value could be dropped after the engine: a release into a
+  freed heap; the API's own test found that).
+- methods that can run JS live on `Value` and take the `&Context` they run in; those that cannot
+  (what a value is, a host object's data) take none. Context methods take `&self`: a native
+  function is re-entered when it calls JS that calls it, so closures are `Fn` and keep changing
+  state in a `Cell` / `RefCell`.
+- a host class's value is shared (`&T`, as through an `Rc`), behind a box of its own so that no
+  reference the VM makes to the object's data covers it; dropped once, with the object.
+- bytes are lent to a closure; meanwhile anything that can run JS panics (JS could write them).
+- a closure's panic is caught at the trampoline, thrown into JS as an `Error` (the JS below
+  unwinds), and resumed at the host's outermost call. A drop the engine runs while it frees
+  (a host value, a closure's state, an external buffer's release) cannot enter the engine and
+  aborts on a panic: nothing can unwind out of a free.
 
 **One Rust static library per binary.** Each carries its own copy of Rust's `std`, and two
 collide at the link; the runtime already links one (`engines/ui`). So the desktop trial links
@@ -1547,7 +1917,7 @@ toolchain, is the way there, and it ties the two projects' nightly versions toge
 an arm of `args.h` and `types.h`; `CREATOR_PKG_JS=tsundere`, `hosts/desktop/build.ps1 -Tsundere`). On the
 windowless host (`lecodes-server`) the launcher bundle and the projects of `checks/` run on
 this engine: `check-hosts --host sim` gives the same verdicts as the QuickJS build (6 of 7 pass
-on both, 2026-12-01). The launcher and each project have a world of their own.
+on both, 2026-12-01). The launcher and each project have a context of their own.
 
 The first real host found two things the bundles of the survey had not:
 
@@ -2394,7 +2764,7 @@ variable's cell holds (`NewCell`'s B: a typed cell is made holding a zero of its
 VM now does itself); a typed function's signature (`Proto::sig`: what its parameters hold on
 entry, what it returns; its closure is no value, so every call of it is a direct one the verifier
 checks against the signature); what a module slot holds (`Module::slot_types`: a typed slot starts,
-and after its world is freed ends, as a zero of its type; a typed function's slot holds only its
+and after its context is freed ends, as a zero of its type; a typed function's slot holds only its
 closure). What the bytecode cannot say is tested where it is used, on cold paths: `new`'s new target
 is a constructor (`new F()`'s `NewSelf` copies the callee there; one compare when it is the callee),
 `DefProp`'s receiver is an object (fields are defined on `this`), `GetSuper`'s home object is one, and a
@@ -2529,7 +2899,7 @@ through a file, every other outcome the same; the one is a test whose `//` line 
 a SyntaxError, a line the preamble takes out of the script, and was so at layout 2 too; layout 4:
 33,104 and 33,103, the same one), the
 605 bundles (layout 2; at layout 3 the game bundle below, with a stand-in host, ends the same
-from its file as from its source), `bun tests/capi.ts` (worlds loading the file and the source
+from its file as from its source), `bun tests/capi.ts` (contexts loading the file and the source
 in turn, counts balanced), and `crates/compiler/tests/bytecode.rs`: a module read back is the module
 written and writes the same bytes, a program of tables (decimals, integers past int32, random
 doubles as the shortest text of each, -0, the infinities) bit for bit; slots move for another

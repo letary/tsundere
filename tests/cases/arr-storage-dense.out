@@ -1,0 +1,25 @@
+3 6
+pushed 5 6.5 0.5
+pushed 6 7.5 1
+pushed 59 776 27.5
+pushed 60 804 28
+pushed 64 921 30
+pushed 65 951.5 30.5
+pushed 133 4198.5 64.5
+cut 4 1,2,3,0
+again 7 1,2,3,0,7.5,8.5,9.5
+splice 2,3,0 1,0.25,0.75,7.5,8.5,9.5
+shift 1 0.25,0.75,7.5,8.5,9.5
+sorted -3,-2,-1,0.25,0.75,7.5,8.5,9.5
+ints 72 0,1,2,3,4 67,68,69
+zeros 0 1 1 1 1
+zeros 1 2 1 0 1
+zeros 4 5 1 0 1
+zeros 5 6 1 0 1
+zeros 58 59 1 0 1
+zeros 59 60 1 0 1
+zeros 64 65 1 0 1
+zeros 100 101 1 0 1
+matrix 136 235 16
+frozen: TypeError
+still 16 136

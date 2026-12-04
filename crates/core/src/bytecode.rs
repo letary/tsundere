@@ -153,7 +153,7 @@ pub const MAGIC: [u8; 4] = *b"\0tsu";
 
 /// The layout's version: changed with the layout above, or when an opcode keeps its name and
 /// form but not its meaning. A change of the opcode table itself shows in its fingerprint.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// The most keys and inline slots an object literal's shape has (the compiler's bound).
 const LITERAL_SLOTS: u32 = 60;
@@ -642,6 +642,10 @@ fn instruction(c: &mut Code, t: &mut Tables, op: Op, w: &[u32], func: usize, nre
             empty(&w[2..4])?;
             o.n(t.atom(w[1]) as u64);
             o.z(w[4] as i32 as i64);
+        }
+        Aux::FieldNum => {
+            empty(&w[2..4])?;
+            o.n(t.atom(w[1]) as u64);
         }
     }
     Ok(())
@@ -1281,6 +1285,20 @@ const _: () = {
 /// (`Realm::global_names`): the module's first slots, whatever list the file was compiled with,
 /// as long as the realm has every global the file names.
 pub fn read(bytes: &[u8], globals: &[&str]) -> R<Module> {
+    read_module(bytes, globals, true)
+}
+
+/// `read` of a file that `read` has accepted before, not verified again: the same bytes give the
+/// same module. What a host that keeps a verified program and runs it many times reads it with.
+///
+/// # Safety
+///
+/// `read(bytes, globals)` returned `Ok` in this process, for these bytes and these globals.
+pub unsafe fn read_verified(bytes: &[u8], globals: &[&str]) -> R<Module> {
+    read_module(bytes, globals, false)
+}
+
+fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Module> {
     if !is_bytecode(bytes) {
         return Err(LoadError::NotBytecode);
     }
@@ -1587,6 +1605,10 @@ pub fn read(bytes: &[u8], globals: &[&str]) -> R<Module> {
                     words[0] = names.atom(t)?;
                     words[3] = nums.z(i32::MIN as i64, i32::MAX as i64)? as i32 as u32;
                 }
+                Aux::FieldNum => {
+                    let t = nums.index(names.texts.len(), "a text index past the texts")?;
+                    words[0] = names.atom(t)?;
+                }
             }
         }
         let k = core::mem::take(&mut k.0);
@@ -1620,6 +1642,10 @@ pub fn read(bytes: &[u8], globals: &[&str]) -> R<Module> {
     drop(names);
     if !debug.is_empty() {
         read_debug(debug, &mut protos, lines_before)?;
+    }
+    if !verify {
+        // SAFETY: the caller's (`read_verified`): `verified` accepted this module once.
+        return Ok(unsafe { Module::new(protos, main as usize, slots, slot_types) });
     }
     Module::verified(protos, main as usize, slots, slot_types).map_err(LoadError::Rejected)
 }

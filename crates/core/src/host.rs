@@ -12,9 +12,15 @@
 //!   object owns; every such object runs one `NativeFn`, `trampoline`, which finds its own
 //!   object in the callee slot of the call window and calls through.
 //! - **An object with the host's pointer** (`object` / `opaque`): a host object (`object::HOST`)
-//!   whose data is the pointer, its class and the finalizer.
+//!   whose data is the pointer, its class and the finalizer; or with data of any Rust type
+//!   (`Cx::new_object_with_prototype`), read back through `data`.
+//! - **Bytes of the host's** (`external_buffer`): an ArrayBuffer over the host's memory, which
+//!   the host gets back when the buffer is freed.
+//!
+//! `crates/capi` and `tsundere-vm`'s embedding API are both written with these doors (and the
+//! shared layer of `tsundere-vm` above them).
 
-use crate::native::{Args, Cx, Handle, Throw};
+use crate::native::{Args, Class, Cx, Handle, Realm, Throw};
 use crate::object::{Header, KIND_NATIVE, Native, decref_if_heap, host_data};
 use crate::rt;
 use crate::typedarray;
@@ -35,8 +41,8 @@ pub type RejectionHook = unsafe extern "C" fn(data: *mut c_void, promise: u64, r
 
 /// What a host function object carries.
 pub struct HostFn {
-    /// What the function gets as its first argument: the embedder's name for the world the
-    /// function was made in (the C API's context).
+    /// What the function gets as its first argument: the embedder's handle of the context the
+    /// function was made in (the C API's `tsun_context`).
     pub context: *mut c_void,
     pub call: HostCall,
     pub data: *mut c_void,
@@ -89,6 +95,22 @@ pub unsafe fn borrow_all<'a>(bits: &'a [u64]) -> &'a [Handle] {
 }
 
 impl Vm {
+    /// `Vm::new`, or `None` when a VM exists already, on this thread or another (where `new`
+    /// panics, or waits for it). A VM another thread makes at the same moment can still come
+    /// first: this one then waits for it to be dropped, as `new` does.
+    pub fn try_new(realm: &'static Realm) -> Option<Box<Vm>> {
+        if crate::vm::VM_LIVE.load(core::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        Some(Vm::new(realm))
+    }
+
+    /// Whether JS runs (or a job): the host is being called from inside one of its functions,
+    /// below which the VM's frames wait.
+    pub fn is_running(&self) -> bool {
+        self.running()
+    }
+
     /// Runs `f` with a `Cx`, wherever the host is: at its own level (no JS runs: the operations
     /// of `f` work at the bottom of the register stack, and the native stack budget is measured
     /// from here), or inside one of its functions (the `Cx` is that call's).
@@ -107,12 +129,12 @@ impl Vm {
         }
     }
 
-    /// `enter` in a world (`world.rs`): it is the current one while `f` runs. At the host's own
-    /// level it stays the current one; inside one of the host's functions the world the JS
+    /// `enter` in a context (`context.rs`): it is the current one while `f` runs. At the host's own
+    /// level it stays the current one; inside one of the host's functions the context the JS
     /// below runs in is put back.
-    pub fn enter_in<R>(&mut self, world: u32, f: impl FnOnce(&mut Cx) -> R) -> R {
-        let back = self.current_world();
-        self.switch(world);
+    pub fn enter_in<R>(&mut self, context: u32, f: impl FnOnce(&mut Cx) -> R) -> R {
+        let back = self.current_context();
+        self.switch(context);
         let r = self.enter(f);
         if self.running() {
             self.switch(back);
@@ -126,10 +148,10 @@ impl Vm {
         self.eval_module(module).map(Handle::from_raw).map_err(Handle::from_raw)
     }
 
-    /// `eval` in a world, as `enter_in` runs a closure in one.
-    pub fn eval_in(&mut self, world: u32, module: Module) -> Result<Handle, Handle> {
-        let back = self.current_world();
-        self.switch(world);
+    /// `eval` in a context, as `enter_in` runs a closure in one.
+    pub fn eval_in(&mut self, context: u32, module: Module) -> Result<Handle, Handle> {
+        let back = self.current_context();
+        self.switch(context);
         let r = self.eval(module);
         if self.running() {
             self.switch(back);
@@ -226,7 +248,36 @@ pub fn typed_array_data(v: &Handle) -> Option<(crate::native::Elem, *mut u8, usi
 
 /// The bytes of an ArrayBuffer, good while it lives.
 pub fn array_buffer_data(v: &Handle) -> Option<(*mut u8, usize)> {
-    unsafe { typedarray::with_bytes(v.raw(), |b| (b.as_mut_ptr(), b.len())) }
+    unsafe { typedarray::buffer_bytes(v.raw()) }
+}
+
+/// A new ArrayBuffer, an instance of `class` (the realm's `ArrayBuffer`), over `len` bytes of the
+/// host's at `data`, not copied: JS reads and writes them there. `release` gets `opaque` once,
+/// when the buffer is freed (it runs no JS).
+///
+/// # Safety
+///
+/// `len` is at most `MAX_BYTES`, and `data` is valid for reads and writes of `len` bytes (any
+/// pointer when `len` is 0) until `release` is called; meanwhile nothing else touches them while
+/// JS runs or a view of them is lent out (`Cx::with_buffer`, `array_buffer_data`).
+pub unsafe fn external_buffer(cx: &mut Cx, class: &'static Class, data: *mut u8, len: usize, release: Finalizer, opaque: *mut c_void) -> Handle {
+    let own = cx.class_prototype(class);
+    let data = Box::new(unsafe { typedarray::buffer_external(data, len, release, opaque) });
+    Handle::from_raw(unsafe { crate::func::host_instance(own.raw(), Value::UNDEFINED, data) })
+}
+
+/// Where the native data of a host object is (one `Cx::new_object_with_prototype` made, or a
+/// builtin's), to downcast to the type it was made with; `None` for any other value. The data
+/// lives as long as the object; whoever reads it through the pointer keeps the object alive and
+/// makes no reference that another one (the VM's, while it runs) could overlap.
+pub fn data(v: &Handle) -> Option<*mut dyn core::any::Any> {
+    unsafe { host_data(v.raw()) }.map(|d| d as *mut dyn core::any::Any)
+}
+
+/// A value's text as the VM prints it with no JS run (a primitive's ToString, an object's fixed
+/// text): what an uncaught exception shows when its own ToString fails.
+pub fn display(v: &Handle) -> String {
+    crate::string::convert::display(v.raw())
 }
 
 /// The global object.

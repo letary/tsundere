@@ -29,9 +29,19 @@
 //!
 //!   GetNumF / GetNumW     A B C     R[A] = f64(R[B][R[C]]) / i32(R[B][R[C]])
 //!   GetNumFI / GetNumWI   A B C     the same, C a small integer index
+//!
+//! A typed value written to an element, `a[i] = x` where `x` is an `f64` / `i32` with nothing
+//! guarded in it (a typed local, a literal, arithmetic on them), is one instruction too, with no
+//! miss: an element below the length of an open array without holes (the number as it is), of a
+//! dense array (converted to its kind, as `SetElem` converts) or of a typed array (as its element
+//! type converts) is written at once, anything else takes the generic write of the same value,
+//! which can run the program's code (a setter, a proxy) and raise.
+//!
+//!   SetNumF / SetNumW     A B C     R[A][R[B]] = R[C], a double / an int32
 
 use super::{Ctl, St, next, reg, set};
 use crate::object::{Array, DENSE_F64, DENSE_I32, Header, KIND_ARRAY, incref_if_heap};
+use crate::structs::value_of_kind;
 use crate::opcode::{Op as O, a, b, c, len};
 use crate::typedarray;
 use crate::value::Value;
@@ -339,4 +349,54 @@ pub(super) unsafe fn op_settypedw(s: &mut St, i: u32) -> Ctl {
         }
         go(s, hit.is_some())
     }
+}
+
+/// R[A][R[B]] = `v`, a number (`SetNumF`, `SetNumW`): see the module comment.
+#[inline(always)]
+unsafe fn set_num(s: &mut St, i: u32, v: Value) -> Ctl {
+    unsafe {
+        let x = *reg(s, a(i));
+        let ix = *reg(s, b(i));
+        if x.is_object() {
+            let n = index(ix);
+            let h = x.ptr::<Header>();
+            let word = (&raw const (*h).kind as *const u16).read_unaligned();
+            if (*h).kind == KIND_ARRAY && n < (*x.ptr::<Array>()).len {
+                let p = (*x.ptr::<Array>()).elems.add(n as usize);
+                if word == u16::from_ne_bytes([KIND_ARRAY, 0]) {
+                    set(p, v);
+                    return next(s);
+                }
+                if word == u16::from_ne_bytes([KIND_ARRAY, DENSE_F64]) {
+                    *p = value_of_kind(Ty::F64, v).unwrap_or(v);
+                    return next(s);
+                }
+                if word == u16::from_ne_bytes([KIND_ARRAY, DENSE_I32]) {
+                    *p = value_of_kind(Ty::I32, v).unwrap_or(v);
+                    return next(s);
+                }
+            } else if let Some((t, n)) = typed(x, ix) {
+                if v.is_int() {
+                    typedarray::store_i32(t, n as usize, v.as_int());
+                } else {
+                    typedarray::store_f64(t, n as usize, v.as_double());
+                }
+                return next(s);
+            }
+        }
+        check!(s, super::elems::set_elem_op(s.vm, s.base, x, ix, v));
+        next(s)
+    }
+}
+
+/// `SetNumF A B C`: R[A][R[B]] = the double R[C].
+#[inline(always)]
+pub(super) unsafe fn op_setnumf(s: &mut St, i: u32) -> Ctl {
+    unsafe { set_num(s, i, *reg(s, c(i))) }
+}
+
+/// `SetNumW A B C`: R[A][R[B]] = the int32 R[C].
+#[inline(always)]
+pub(super) unsafe fn op_setnumw(s: &mut St, i: u32) -> Ctl {
+    unsafe { set_num(s, i, *reg(s, c(i))) }
 }

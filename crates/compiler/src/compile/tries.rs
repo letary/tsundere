@@ -214,7 +214,7 @@ impl Compiler {
                 } else {
                     Binding::Reg(reg)
                 };
-                let l = Local { name: name.to_string(), b, ty: Ty::Dyn, ready: true, kind: Kind::Catch, from: None, pred: Default::default(), inf: Default::default() };
+                let l = Local { name: name.to_string(), b, ty: Ty::Dyn, ready: true, kind: Kind::Catch, from: None, pred: Default::default(), inf: Default::default(), class_of: None };
                 self.f().scopes.last_mut().unwrap().push(l);
             }
             Some(p) => {

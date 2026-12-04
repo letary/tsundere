@@ -41,11 +41,11 @@ pub const DEFAULT_NAN: u64 = 0xFFF8_0000_0000_0000;
 pub const HEAP_FIRST: u64 = DEFAULT_NAN + 1;
 pub const HEAP_SPAN: u64 = (4 << 48) - 1;
 const OBJECT_SPAN: u64 = (1 << 48) - 1;
-const TAG_OBJECT: u64 = 0xFFF8 << 48;
-const TAG_STRING: u64 = 0xFFF9 << 48;
+pub(crate) const TAG_OBJECT: u64 = 0xFFF8 << 48;
+pub(crate) const TAG_STRING: u64 = 0xFFF9 << 48;
 const TAG_CELL: u64 = 0xFFFA << 48;
 const TAG_SPECIAL: u64 = 0xFFFC << 48;
-const TAG_SYMBOL: u64 = 0xFFFD << 48;
+pub(crate) const TAG_SYMBOL: u64 = 0xFFFD << 48;
 pub const INT_BASE: u64 = 0xFFFF << 48;
 pub const PTR_MASK: u64 = (1 << 48) - 1;
 

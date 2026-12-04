@@ -144,6 +144,10 @@ impl Compiler {
     /// `a == b` / `a != b` as a condition (`cond`): jumps taken when its truth equals `when`.
     pub(super) fn loose_compare(&mut self, b: &BinExpr, when: bool) -> R<Vec<Patch>> {
         let eq = b.op == BinaryOp::EqEq;
+        // `typeof x == "number"`: `typeof` gives a string, so it is the strict comparison.
+        if let Some((x, t)) = super::cond::typeof_cmp(b) {
+            return self.typeof_test(x, t, eq == when);
+        }
         let m = self.mark();
         // `x == null`, `undefined == x`: the nullish test. The literal side has no effect.
         let other = if self.is_nil(&b.right) {

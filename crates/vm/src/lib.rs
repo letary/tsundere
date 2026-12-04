@@ -1,47 +1,245 @@
 //! tsundere: a TypeScript interpreter in Rust. This crate is the engine's library, the one a
-//! program depends on: TypeScript or JavaScript text compiled to a bytecode file, the file read,
-//! checked and run, and (feature `bundler`) the entry a bundler hands its tree to. The crates
-//! behind it (`tsundere-core`, `tsundere-compiler`, `tsundere-builtins`, `tsundere-regexp`,
-//! `tsundere-jit`) are published only because this one needs them; they promise nothing, and what
-//! is here is the promise.
+//! program depends on: TypeScript or JavaScript compiled to a verified bytecode file, and the
+//! engine that runs it inside a Rust program, with the host's own functions, objects and bytes.
+//! The crates behind it (`tsundere-core`, `tsundere-compiler`, `tsundere-builtins`,
+//! `tsundere-regexp`, `tsundere-jit`) are published only because this one needs them; they promise
+//! nothing, and what is here is the promise.
 //!
 //! The engine builds on a pinned nightly Rust (the repository's `rust-toolchain.toml`): it uses
 //! features stable Rust does not have yet, guaranteed tail calls for the interpreter's dispatch
 //! among them.
 //!
-//! # Compile and run
+//! # Run a script
 //!
-//! A program is one script: a bundler has linked its modules. [`compile`] makes its bytecode file;
-//! [`run`] runs a file or, with the compiler, the text itself.
+//! An [`Engine`] is the VM with the builtins (`console`, `Math`, `JSON`, promises, typed arrays,
+//! ...). Programs run in a [`Context`] of it: a global object and builtins of its own. A script
+//! is one program: a bundler has linked its modules (the engine has no `import`). Its top-level
+//! declarations are its own; what it shares with the host and with later programs it puts on the
+//! global object.
 //!
 //! ```
-//! # fn main() -> Result<(), tsundere_vm::Error> {
-//! let code = "function area(w: f64, h: f64): f64 {\n  return w * h;\n}\nprint(area(3, 1.5));\n";
-//! let file = tsundere_vm::compile(code, "app.ts")?;
-//! assert!(tsundere_vm::file::is_bytecode(&file));
-//! tsundere_vm::run(&file, "app.ts")?; // prints 4.5
+//! use tsundere_vm::Engine;
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! ctx.eval("function area(w: f64, h: f64): f64 { return w * h; }\nglobalThis.size = area(3, 1.5);", "app.ts")?;
+//! assert_eq!(ctx.global().get(&ctx, "size")?.as_number(), Some(4.5));
 //!
-//! // An exception nothing catches ends the run.
-//! let err = tsundere_vm::run(b"throw new Error('no')", "app.js").unwrap_err();
+//! // What a program throws comes back as the exception, with its stack.
+//! let err = ctx.eval("function f() {\n  throw new Error('no');\n}\nf();", "app.js").unwrap_err();
 //! assert_eq!(err.to_string(), "Uncaught Error: no");
+//! let tsundere_vm::Error::Thrown(e) = err else { unreachable!() };
+//! assert_eq!(e.message(), "no");
+//! assert_eq!(e.stack(), Some("    at f (app.js:2:3)\n    at app.js:4:1"));
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! The file is verified when it is loaded: nothing in it is trusted, and an engine of another
-//! version refuses it ([`file::VERSION`]). Its first lines can carry text a host reads without
-//! running anything ([`file::preamble`]).
+//! A program can also be compiled once into a bytecode file ([`compile`], [`Program`]), which a
+//! host loads with no compiler at all: verified when it is loaded, then run any number of times.
 //!
 //! ```
-//! # fn main() -> Result<(), tsundere_vm::Error> {
-//! let file = tsundere_vm::compile("// name: demo\n\nprint(1);\n", "app.js")?;
-//! assert_eq!(tsundere_vm::file::preamble(&file), Some("// name: demo\n\n"));
-//! let stamped = tsundere_vm::file::with_preamble(&file, "// name: demo\n// built: today\n\n").unwrap();
-//! tsundere_vm::file::verify(&stamped)?;
-//! assert!(tsundere_vm::file::disassemble(&stamped)?.len() > 0);
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use tsundere_vm::{Engine, Program};
+//! let bytes = tsundere_vm::compile("globalThis.greeting = 'hi';", "app.js")?.to_bytes();
+//! // ... written to a file, shipped, read back:
+//! let program = Program::from_bytes(&bytes)?;
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! ctx.run(&program)?;
+//! assert_eq!(ctx.global().get(&ctx, "greeting")?.to_string(&ctx)?, "hi");
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Expose a function
+//!
+//! A native function is a Rust closure ([`Context::function`]): it gets the context, `this` and
+//! the arguments, and returns its result or (`Err`) the value it throws. Put it where JS finds it,
+//! the global object for instance.
+//!
+//! ```
+//! use std::{cell::RefCell, rc::Rc};
+//! use tsundere_vm::{Engine, ErrorKind, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! let lines = Rc::new(RefCell::new(Vec::new()));
+//! let out = lines.clone();
+//! let log = ctx.function("log", 1, move |ctx, _this, args| {
+//!     let mut line = Vec::new();
+//!     for a in args {
+//!         line.push(a.to_string(ctx)?); // `?` throws on what a conversion threw
+//!     }
+//!     out.borrow_mut().push(line.join(" "));
+//!     Ok(Value::undefined())
+//! });
+//! let sqrt = ctx.function("sqrt", 1, |ctx, _, args| match args.first().and_then(Value::as_number) {
+//!     Some(x) if x >= 0.0 => Ok(x.sqrt().into()),
+//!     _ => ctx.throw(ErrorKind::Range, "sqrt of a number >= 0"),
+//! });
+//! let global = ctx.global();
+//! global.set(&ctx, "log", log)?;
+//! global.set(&ctx, "sqrt", sqrt)?;
+//! ctx.eval("log('a', 1 + 1, sqrt(16)); try { sqrt(-1) } catch (e) { log(e.name) }", "app.js")?;
+//! assert_eq!(*lines.borrow(), ["a 2 4", "RangeError"]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Call JS
+//!
+//! A function of the program is a [`Value`]: read it from where the program put it (the global
+//! object, an object a native function was given) and
+//! [`call`](Value::call) it. Objects are read and written with [`get`](Value::get) and
+//! [`set`](Value::set) by a name, an index or a key value.
+//!
+//! ```
+//! use tsundere_vm::{Engine, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! ctx.eval("globalThis.hit = (target, damage) => { target.hp -= damage; return target.hp > 0; };", "game.js")?;
+//! let hit = ctx.global().get(&ctx, "hit")?;
+//! let orc = ctx.object();
+//! orc.set(&ctx, "hp", 10)?;
+//! let alive = hit.call(&ctx, &Value::undefined(), &[orc.clone(), 4.into()])?;
+//! assert_eq!(alive.as_bool(), Some(true));
+//! assert_eq!(orc.get(&ctx, "hp")?.as_number(), Some(6.0));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # A host class
+//!
+//! A JS object can own a Rust value: an instance of a [`Class`]. The value is dropped when JS
+//! and the host are done with the object; that is how a host hands out its native resources
+//! ("owned handles"), with no `dispose()`. Methods and accessors on the class's prototype get
+//! the instance's Rust value.
+//!
+//! ```
+//! use std::cell::Cell;
+//! use tsundere_vm::{Engine, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! struct Sprite {
+//!     x: Cell<f64>,
+//! }
+//!
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! let sprite = ctx.class::<Sprite>("Sprite");
+//! sprite.getter(&ctx, "x", |_, s| Ok(s.x.get().into()));
+//! sprite.method(&ctx, "moveBy", 1, |ctx, s, args| {
+//!     let dx = args.first().map_or(Ok(0.0), |v| v.to_number(ctx))?;
+//!     s.x.set(s.x.get() + dx);
+//!     Ok(Value::undefined())
+//! });
+//! // A factory for JS: a `Class` is `Copy`, a native function keeps it.
+//! let make = ctx.function("sprite", 1, move |ctx, _, args| {
+//!     let x = args.first().and_then(Value::as_number).unwrap_or(0.0);
+//!     Ok(sprite.wrap(ctx, Sprite { x: Cell::new(x) }))
+//! });
+//! ctx.global().set(&ctx, "sprite", make)?;
+//! ctx.eval("const s = sprite(1); s.moveBy(2); globalThis.s = s; globalThis.text = String(s) + ' ' + s.x;", "app.js")?;
+//! let s = ctx.global().get(&ctx, "s")?;
+//! assert_eq!(s.downcast(sprite).map(|s| s.x.get()), Some(3.0));
+//! assert_eq!(ctx.global().get(&ctx, "text")?.to_string(&ctx)?, "[object Sprite] 3");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What keeps it sound
+//!
+//! - **Lifetimes.** A [`Value`], a [`Context`] and an [`Exception`] borrow their [`Engine`]:
+//!   none outlives it, and the engine is not dropped while one exists. None leaves the engine's
+//!   thread (`!Send`). One engine exists at a time, so every live value is the live engine's.
+//!   A value is an owned count, so the object it holds lives while the value does, whatever JS
+//!   does meanwhile.
+//! - **Native functions** are `'static` closures: they own their state and cannot capture a
+//!   `Value` (a [`Persistent`] keeps one past a scope). They are `Fn` and the context's methods
+//!   take `&self`, since a native function can be called again from inside itself (it calls JS
+//!   that calls it): state that changes is in a `Cell` or a `RefCell`, whose borrow rules hold
+//!   across the re-entry.
+//! - **Host values** are shared, as an `Rc`'s ([`Value::downcast`] gives `&T`): a host value that
+//!   changes uses interior mutability. It is dropped once, when the engine frees its object; its
+//!   `Drop` cannot enter the engine (that aborts: the engine is in the middle of a free).
+//! - **Bytes** of a buffer are lent to a closure ([`Value::with_bytes`]); while they are, nothing
+//!   that can run JS (which could write them) may be asked of the engine, which panics instead.
+//! - **Panics** in a native function never unwind through the interpreter: the closure's panic
+//!   is caught, thrown into JS as an `Error` (so the JS below it unwinds, its `finally` blocks
+//!   run), and resumed (`resume_unwind`) when control comes back to the host's outermost call
+//!   into the engine, even if JS caught the error. A host value's `Drop` that panics, or a
+//!   release of host memory that does, aborts the process: those run while the engine frees,
+//!   where nothing can unwind. The workspace's release profile is `panic = "abort"`, where any
+//!   panic ends the process at once; this catching is what a `panic = "unwind"` build (a test)
+//!   relies on.
+//!
+//! What the compiler refuses, for each of these:
+//!
+//! ```compile_fail,E0597
+//! // A value outliving its engine.
+//! let v;
+//! {
+//!     let engine = tsundere_vm::Engine::new().unwrap();
+//!     let ctx = engine.context();
+//!     v = ctx.object();
+//! }
+//! drop(v);
+//! ```
+//!
+//! ```compile_fail,E0505
+//! // The engine dropped while a value lives (the value's own drop comes after it).
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! let v = ctx.object();
+//! drop(ctx);
+//! drop(engine);
+//! ```
+//!
+//! ```compile_fail,E0277
+//! // A value sent to another thread.
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! let v = ctx.object();
+//! std::thread::scope(|s| {
+//!     s.spawn(move || drop(v));
+//! });
+//! ```
+//!
+//! ```compile_fail,E0277
+//! // The engine sent to another thread.
+//! fn send<T: Send>(_: T) {}
+//! send(tsundere_vm::Engine::new().unwrap());
+//! ```
+//!
+//! ```compile_fail,E0597
+//! // A native function keeping a value of its engine.
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! let v = ctx.object();
+//! ctx.function("f", 0, move |_, _, _| Ok(v.clone()));
+//! ```
+//!
+//! ```compile_fail,E0521
+//! // A native function smuggling out a value it was given.
+//! use std::cell::RefCell;
+//! use tsundere_vm::Value;
+//! let engine = tsundere_vm::Engine::new().unwrap();
+//! let ctx = engine.context();
+//! let out: &'static RefCell<Option<Value>> = Box::leak(Box::new(RefCell::new(None)));
+//! ctx.function("f", 1, |_, _, args| {
+//!     *out.borrow_mut() = Some(args[0].clone());
+//!     Ok(Value::undefined())
+//! });
+//! ```
+//!
+//! # Threads
+//!
+//! The engine's runtime state (its heap, its names) is the process's, guarded by a lock that an
+//! engine holds for its whole life. So one engine exists at a time, and compiling or loading a
+//! file ([`compile`], [`Program::from_bytes`]) on another thread while an engine lives waits for
+//! that engine to be dropped. On the engine's own thread they do not wait. A [`Program`] is plain
+//! bytes and goes anywhere.
 //!
 //! # Declared types
 //!
@@ -54,49 +252,49 @@
 //!
 //! # Features
 //!
-//! - `compiler` (default): [`compile`], and [`run`] of text. Without it the library loads and
+//! - `compiler` (default): [`compile`] and [`Context::eval`]. Without it the library loads and
 //!   runs bytecode files only, and links no parser (no SWC): what a device links when its
 //!   programs are compiled elsewhere.
 //! - `bundler`: the `bundler` module, the entry for a bundler that hands over its syntax tree
 //!   (SWC's) with the declared types it collected. Implies `compiler`.
-//! - `dere`: [`run`] compiles the functions with typed code to machine code with Cranelift (the
+//! - `dere`: the engine compiles the functions with typed code to machine code with Cranelift (the
 //!   engine's JIT, the half of it that warms to the code it likes); `TSUN_DERE=0` in the
 //!   environment leaves it off.
+//!
+//! # Left out
+//!
+//! What the C API has that a Rust host does not need here: values as raw words with counts by
+//! hand (a [`Value`] counts itself), a pending exception to take (an operation returns its
+//! [`Exception`]), a class's numbers (a [`Class`] is typed), the cell census of a `stats` build.
+//!
+//! Not here yet: integration with Rust's `async` (the host runs the jobs, with
+//! [`Context::run_jobs`]); weak references to JS objects; property names interned once (each
+//! access by a name looks the text up); symbols as keys made from Rust; a constructor for a host
+//! class that JS can `new` (instances are made by [`Class::wrap`], in a native function for JS).
+//! A native function cannot make or keep a context (the [`Engine`] is not `'static`): a host
+//! that swaps programs (a launcher starting a project) notes the request in the function and
+//! makes the context, runs the program and drops the old context between its calls into the
+//! engine.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
-/// The compiler interns names in state of the process: one compile at a time.
-#[cfg(feature = "compiler")]
-static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod class;
+mod engine;
+mod error;
+mod program;
+#[doc(hidden)]
+pub mod shared;
+mod value;
 
-/// Why a program did not compile, load or run to its end. `to_string` is the message a person
-/// reads.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Error {
-    /// The source does not compile: `<file>:<line>:<column>: <what>`.
-    Compile(String),
-    /// The bytes are not a program this engine runs: a bytecode file the reader or the verifier
-    /// refuses (another version of the engine, a malformed or unsound file, a global this engine
-    /// does not have), or text without the `compiler` feature.
-    Load(String),
-    /// The program threw a value that nothing caught: the value as a string (ToString).
-    Uncaught(String),
-}
+pub use class::Class;
+pub use engine::{Context, ContextId, Engine, Persistent};
+pub use error::{Error, ErrorKind, Exception};
+pub use program::Program;
+pub use value::{Key, Type, TypedArrayKind, Value};
 
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Error::Compile(m) | Error::Load(m) => f.write_str(m),
-            Error::Uncaught(v) => write!(f, "Uncaught {v}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-/// The bytecode file of a program: what `tsun-dev compile` writes, and what an engine of this
-/// version loads in place of the text ([`run`], the C API's `tsun_eval`), verifying it first.
+/// Compiles a program to its bytecode file, verified: what a build writes
+/// ([`Program::to_bytes`]) and an engine of this version runs ([`Context::run`]).
 ///
 /// `code` is one script, TypeScript or JavaScript: a bundler has linked the program. `name` is
 /// the file the bytecode file records as its source, which an error's `stack` reads
@@ -104,62 +302,18 @@ impl std::error::Error for Error {}
 /// JavaScript.
 ///
 /// The line comments `code` starts with (a bundler's header) are the file's preamble, kept as text
-/// ([`file::preamble`]); positions count their lines, so they are the lines of `code`.
+/// ([`Program::preamble`]); positions count their lines, so they are the lines of `code`.
 ///
 /// The file belongs to this version of the engine: it carries the format's version and a
 /// fingerprint of the opcode table, and an engine with another refuses it.
+///
+/// Compiling takes the engine's process-wide runtime lock (see "Threads" in the crate's
+/// documentation).
 #[cfg(feature = "compiler")]
 #[cfg_attr(docsrs, doc(cfg(feature = "compiler")))]
-pub fn compile(code: &str, name: &str) -> Result<Vec<u8>, Error> {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let globals = tsundere_builtins::REALM.global_names();
-    tsundere_compiler::bytecode(code, name, &globals).map_err(Error::Compile)
-}
-
-/// Runs a program to its end: its top-level code, then the jobs it left (promise reactions) until
-/// none is. `code` is a bytecode file, loaded and verified, or (with the `compiler` feature) a
-/// script's text, compiled; `name` names a script as [`compile`]'s does. Each call runs in a VM of
-/// its own with the engine's builtins (`print`, `console`, `Math`, ...), dropped at the end.
-///
-/// **Provisional.** This is what `tsun-dev run` does, and all a Rust program can do with the
-/// engine today: no globals of the caller's, no native functions, no calls into the program,
-/// nothing back but how it ended. The embedding API that will do those (a realm, values, calls)
-/// is not designed yet; this function may change or go when it is.
-pub fn run(code: &[u8], name: &str) -> Result<(), Error> {
-    let module = load(code, name)?;
-    #[cfg(feature = "dere")]
-    jit();
-    let mut vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
-    vm.run_module(module).and_then(|()| vm.run_jobs()).map_err(Error::Uncaught)
-}
-
-/// The module of a bytecode file or a script.
-fn load(code: &[u8], name: &str) -> Result<tsundere_core::Module, Error> {
-    let globals = tsundere_builtins::REALM.global_names();
-    if file::is_bytecode(code) {
-        return tsundere_core::bytecode::read(code, &globals).map_err(|e| Error::Load(e.to_string()));
-    }
-    #[cfg(feature = "compiler")]
-    {
-        let src = core::str::from_utf8(code).map_err(|_| Error::Load(format!("{name}: neither a bytecode file nor UTF-8 text")))?;
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        tsundere_compiler::compile(src, name, &globals).map_err(Error::Compile)
-    }
-    #[cfg(not(feature = "compiler"))]
-    Err(Error::Load(format!("{name}: not a bytecode file, and this build has no compiler (the `compiler` feature)")))
-}
-
-/// Installs the JIT, once, unless `TSUN_DERE=0`.
-#[cfg(feature = "dere")]
-fn jit() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if std::env::var("TSUN_DERE").as_deref() != Ok("0") {
-            // SAFETY: written once, before the first VM this library makes runs; a VM only reads
-            // it, when it decides to compile a function.
-            unsafe { tsundere_core::vm::JIT_COMPILE = Some(tsundere_jit::compile) };
-        }
-    });
+pub fn compile(code: &str, name: &str) -> Result<Program, Error<'static>> {
+    let bytes = shared::compile_file(code, name).map_err(Error::Compile)?;
+    Program::verified(bytes)
 }
 
 /// The bytecode file: what is in one, read without running it.
@@ -167,6 +321,18 @@ fn jit() {
 /// The layout belongs to one version of the engine (`tsundere-core`'s `bytecode.rs` describes it).
 /// What every version keeps in place is the start: the magic `\0tsu`, the format's
 /// [`VERSION`](file::VERSION), the opcode table's fingerprint, then the preamble.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let file = tsundere_vm::compile("// name: demo\n\nconsole.log(1);\n", "app.js")?.to_bytes();
+/// assert!(tsundere_vm::file::is_bytecode(&file) && tsundere_vm::file::fits(&file));
+/// assert_eq!(tsundere_vm::file::preamble(&file), Some("// name: demo\n\n"));
+/// let stamped = tsundere_vm::file::with_preamble(&file, "// name: demo\n// built: today\n\n").unwrap();
+/// tsundere_vm::file::verify(&stamped)?;
+/// assert!(tsundere_vm::file::disassemble(&stamped)?.len() > 0);
+/// # Ok(())
+/// # }
+/// ```
 pub mod file {
     use super::Error;
 
@@ -202,20 +368,16 @@ pub mod file {
         tsundere_core::bytecode::with_preamble(bytes, text)
     }
 
-    /// Loads the file as [`run`](super::run) does, which runs the bytecode verifier over it, and
-    /// runs nothing: `Ok` when this engine would run it.
-    pub fn verify(bytes: &[u8]) -> Result<(), Error> {
-        read(bytes).map(drop)
+    /// Loads the file as [`Program::from_bytes`](crate::Program::from_bytes) does, which runs the
+    /// bytecode verifier over it, and keeps nothing: `Ok` when this engine would run it.
+    pub fn verify(bytes: &[u8]) -> Result<(), Error<'static>> {
+        crate::shared::read(bytes).map(drop).map_err(Error::Load)
     }
 
     /// The file's functions and their instructions as text (what `tsun-dev dis` prints), once it
     /// is loaded and verified. The listing is for a person and changes with the engine.
-    pub fn disassemble(bytes: &[u8]) -> Result<String, Error> {
-        read(bytes).map(|m| tsundere_core::dis::module(&m))
-    }
-
-    fn read(bytes: &[u8]) -> Result<tsundere_core::Module, Error> {
-        tsundere_core::bytecode::read(bytes, &tsundere_builtins::REALM.global_names()).map_err(|e| Error::Load(e.to_string()))
+    pub fn disassemble(bytes: &[u8]) -> Result<String, Error<'static>> {
+        crate::shared::read(bytes).map(|m| tsundere_core::dis::module(&m)).map_err(Error::Load)
     }
 }
 
@@ -246,7 +408,7 @@ pub mod file {
 ///     cm: &swc_common::sync::Lrc<swc_common::SourceMap>,
 ///     names: &RealNames,
 ///     types: &TypeTable,
-/// ) -> Result<Vec<u8>, tsundere_vm::Error> {
+/// ) -> Result<Vec<u8>, tsundere_vm::Error<'static>> {
 ///     let (file, report) = bundler::bytecode_tree(module, cm, names, types, &Options::default())?;
 ///     for (_, why) in &report.dropped {
 ///         eprintln!("a declared type left out: {why}");
@@ -259,7 +421,8 @@ pub mod file {
 pub mod bundler {
     use std::collections::HashMap;
 
-    use super::{Error, ONE};
+    use super::Error;
+    use crate::shared::one_compile;
 
     pub use swc_common;
     pub use swc_ecma_ast;
@@ -297,16 +460,16 @@ pub mod bundler {
     /// The file has an empty preamble ([`file::with_preamble`](crate::file::with_preamble) gives it
     /// one; the positions do not move). Running it gives the results of running the text the
     /// bundler prints for the same tree, which [`compile`](crate::compile) compiles (typed or not);
-    /// the two files may differ.
+    /// the two files may differ. [`Program::from_bytes`](crate::Program::from_bytes) loads it.
     pub fn bytecode_tree(
         module: &swc_ecma_ast::Module,
         cm: &swc_common::sync::Lrc<swc_common::SourceMap>,
         names: &RealNames,
         types: &TypeTable,
         options: &Options,
-    ) -> Result<(Vec<u8>, TableReport), Error> {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        let globals = tsundere_builtins::REALM.global_names();
+    ) -> Result<(Vec<u8>, TableReport), Error<'static>> {
+        let _one = one_compile();
+        let globals = crate::shared::globals();
         tsundere_compiler::bytecode_tree(module, cm, &globals, names, types, options.debug).map_err(Error::Compile)
     }
 
@@ -322,8 +485,8 @@ pub mod bundler {
         types: &TypeTable,
         imports: &HashMap<String, Signature>,
     ) -> Vec<String> {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        let globals = tsundere_builtins::REALM.global_names();
+        let _one = one_compile();
+        let globals = crate::shared::globals();
         tsundere_compiler::check(module, cm, &globals, types, imports)
     }
 }

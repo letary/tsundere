@@ -9,7 +9,7 @@ use super::props::{get_named, get_primitive, set_other};
 use super::{Ctl, St, next, reg, set};
 use crate::error::{self, describe};
 use crate::js::Js;
-use crate::object::{Array, Header, KIND_ARRAY, decref_if_heap, incref_if_heap, new_array};
+use crate::object::{Array, Header, KIND_ARRAY, decref_if_heap, incref_if_heap, new_array, new_array_moved};
 use crate::opcode::{a, b, bx, c, sc};
 use crate::rt::{self, ATOM_LENGTH};
 use crate::string::{self, Str, convert};
@@ -21,12 +21,7 @@ use crate::vm::{MODULE_WORDS, Ty, Vm};
 #[inline(always)]
 pub(super) unsafe fn op_newarr(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let n = c(i);
-        let src = reg(s, b(i));
-        let arr = new_array(src, n);
-        for j in 0..n {
-            *src.add(j) = Value::UNDEFINED;
-        }
+        let arr = new_array_moved(reg(s, b(i)), c(i));
         set(reg(s, a(i)), Value::object(arr as *const Header));
         next(s)
     }
@@ -385,7 +380,7 @@ unsafe fn dense_number(x: Value, v: Value) -> Option<Value> {
 
 /// `set_elem_slow` from the opcode of the frame at `base`.
 #[inline(never)]
-unsafe fn set_elem_op(vm: *mut Vm, base: *mut Value, x: Value, ix: Value, v: Value) -> Value {
+pub(super) unsafe fn set_elem_op(vm: *mut Vm, base: *mut Value, x: Value, ix: Value, v: Value) -> Value {
     unsafe { set_elem_slow(Js::frame(vm, base), x, ix, v) }
 }
 

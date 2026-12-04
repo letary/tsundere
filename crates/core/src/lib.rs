@@ -18,6 +18,7 @@
 pub mod build;
 pub mod bytecode;
 mod closing;
+mod context;
 mod dense;
 mod descriptor;
 pub mod dis;
@@ -45,7 +46,6 @@ pub mod typedarray;
 pub mod trace;
 pub mod value;
 pub mod verify;
-mod world;
 pub mod vm;
 mod weak;
 

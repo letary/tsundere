@@ -55,6 +55,7 @@ mod cond;
 mod convert;
 mod counter;
 mod expr;
+mod fresh;
 mod generators;
 mod infer;
 mod labels;
@@ -491,7 +492,7 @@ impl Compiler {
         main.scopes.push(Vec::new());
         for g in globals {
             let b = Binding::Slot(c.slots.len());
-            main.scopes[0].push(Local { name: g.to_string(), b, ty: Ty::Dyn, ready: true, kind: Kind::Global, from: None, pred: Default::default(), inf: Default::default() });
+            main.scopes[0].push(Local { name: g.to_string(), b, ty: Ty::Dyn, ready: true, kind: Kind::Global, from: None, pred: Default::default(), inf: Default::default(), class_of: None });
             c.slots.push(g.to_string());
         }
         main.captured = Captures::of(&[], &Body::Block(&stmts));

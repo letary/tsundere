@@ -19,7 +19,7 @@
 //! typed    the opcodes of the declared types f64 / i32; fields: the guarded field reads and
 //!          writes of struct classes; elements: the guarded element reads and writes of dense
 //!          arrays and typed arrays
-//! ops      `**`, `==` and the nullish tests; iter: for..of / for..in, destructuring;
+//! ops      `**`, `==`, the nullish tests and `typeof` tests; iter: for..of / for..in, destructuring;
 //!          spread: spread calls and arrays, rest parameters
 //! generator  generators and the frames of async functions; delegate: `yield*`;
 //!          iter_async: `for await` and async iterators
@@ -236,6 +236,7 @@ pub use generator::{GenStep, ResumeMode, YIELD_DELEGATED};
 pub(crate) use generator::resume as resume_generator;
 pub(crate) use spread::REST;
 pub(crate) use numbers::strict_eq;
+pub use ops::{TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPEOF_NAMES, TYPEOF_NUMBER, TYPEOF_OBJECT, TYPEOF_STRING, TYPEOF_SYMBOL, TYPEOF_UNDEFINED};
 pub use typed::{mul_wrap, remf};
 
 /// The opcodes, in the order of their numbers: the name, the words an instruction occupies (the
@@ -466,6 +467,12 @@ macro_rules! for_each_op {
             GetNumFI(1, abc(Reg, Reg, Imm)) => elements::op_getnumfi,
             GetNumW(1, abc(Reg, Reg, Reg)) => elements::op_getnumw,
             GetNumWI(1, abc(Reg, Reg, Imm)) => elements::op_getnumwi,
+            GetFieldNF(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_getfieldnf,
+            GetFieldNW(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_getfieldnw,
+            JTypeOf(2, abc(Reg, Mode, No).aux(Aux::Jump)) => ops::op_jtypeof,
+            JNTypeOf(2, abc(Reg, Mode, No).aux(Aux::Jump)) => ops::op_jntypeof,
+            SetNumF(1, abc(Reg, Reg, Reg)) => elements::op_setnumf,
+            SetNumW(1, abc(Reg, Reg, Reg)) => elements::op_setnumw,
         }
     };
 }

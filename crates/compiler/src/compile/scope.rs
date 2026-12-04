@@ -103,6 +103,9 @@ pub(super) struct Local {
     pub(super) pred: super::structs::Pred,
     /// What the inference knows of it (`infer`).
     pub(super) inf: Inf,
+    /// A class expression's own name, bound inside it (a constant): the class at this position
+    /// (`fresh`).
+    pub(super) class_of: Option<BytePos>,
 }
 
 /// What the inference (`infer`) knows of a local: whether its type is inferred (no declaration
@@ -432,7 +435,7 @@ impl Compiler {
             self.release(t);
         }
         let ready = !matches!(kind, Kind::Let | Kind::Const);
-        self.f().scopes.last_mut().unwrap().push(Local { name: name.to_string(), b, ty, ready, kind, from, pred: Default::default(), inf: Default::default() });
+        self.f().scopes.last_mut().unwrap().push(Local { name: name.to_string(), b, ty, ready, kind, from, pred: Default::default(), inf: Default::default(), class_of: None });
         Ok(b)
     }
 
@@ -472,7 +475,7 @@ impl Compiler {
         self.check_redeclare(name, ty, from, Kind::Param, false, span)?;
         let r = self.alloc(1, span)?;
         let b = if self.f().captured.contains(name) { Binding::Cell(r) } else { Binding::Reg(r) };
-        self.f().scopes.last_mut().unwrap().push(Local { name: name.to_string(), b, ty, ready: true, kind: Kind::Param, from, pred: Default::default(), inf: Default::default() });
+        self.f().scopes.last_mut().unwrap().push(Local { name: name.to_string(), b, ty, ready: true, kind: Kind::Param, from, pred: Default::default(), inf: Default::default(), class_of: None });
         Ok(())
     }
 

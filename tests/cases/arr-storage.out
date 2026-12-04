@@ -1,0 +1,86 @@
+literal 0 6 100,101,102,103,104,105 615
+literal 1 7 1,100,101,102,103,104,105 616
+literal 2 8 1,2,100,101,102,103,104,105 618
+literal 3 9 1,2,3,100,101,102,103,104,105 621
+literal 4 10 1,2,3,4,100,101,102,103,104,105 625
+literal 5 11 1,2,3,4,5,100,101,102,103,104,105 630
+literal 6 12 1,2,3,4,5,6,100,101,102,103,104,105 636
+literal 7 13 1,2,3,4,5,6,7,100,101,102,103,104,105 643
+made 0 4 -10 4 -10 4 -10 4 -10 1 end end true true
+made 1 5 -10 5 -10 5 -10 5 -10 2 end undefined false true
+made 2 6 -9 6 -9 6 -9 6 -8 3 end undefined false true
+made 3 7 -7 7 -7 7 -7 7 -4 4 end undefined false true
+made 4 8 -4 8 -4 8 -4 8 2 5 end undefined false true
+made 5 9 0 9 0 9 0 9 10 6 end undefined false true
+made 15 19 95 19 95 19 95 19 200 16 end undefined false true
+made 16 20 110 20 110 20 110 20 230 17 end undefined false true
+made 17 21 126 21 126 21 126 21 262 18 end undefined false true
+made 57 61 1586 61 1586 61 1586 61 3182 58 end undefined false true
+made 58 62 1643 62 1643 62 1643 62 3296 59 end undefined false true
+made 59 63 1701 63 1701 63 1701 63 3412 60 end undefined false true
+made 62 66 1881 66 1881 66 1881 66 3772 63 end undefined false true
+made 63 67 1943 67 1943 67 1943 67 3896 64 end undefined false true
+made 64 68 2006 68 2006 68 2006 68 4022 65 end undefined false true
+made 65 69 2070 69 2070 69 2070 69 4150 66 end undefined false true
+made 127 131 7991 131 7991 131 7991 131 15992 128 end undefined false true
+made 128 132 8118 132 8118 132 8118 132 16246 129 end undefined false true
+made 129 133 8246 133 8246 133 8246 133 16502 130 end undefined false true
+holes 5 [null,null,null,null,null]
+filled 5 [null,"a",null,null,"b"]
+deleted 5 [null,null,null,null,"b"]
+shorter 3 [null,null,null]
+longer in its room 6 [null,null,null,null,null,null]
+longer out of its room 40 
+write past the end 46 45 undefined far
+emptied 0 []
+again 3 [1,2,3]
+w4 4 [1,2,3,null]
+w5 5 [1,2,3,null,null]
+w after 6 [1,9,8,7,6,5]
+cell splice ["d","c"] ["e","x","y","z","b","a"]
+cell shift e ["x","y","z","b","a"]
+cell unshift 7 ["p","q","x","y","z","b","a"]
+cell sort ["a","b","p","q","x","y","z"]
+cell reverse ["z","y","x","q","p","b","a"]
+cell copyWithin ["q","p","b","a","p","b","a"]
+cell fill ["q","p",0,0,"p","b","a"]
+cell pop a b ["q","p",0,0,"p"]
+cell splice all ["q","p",0,0,"p"] []
+cell push after ["after"]
+grown splice ["d","c"] ["e","x","y","z","b","a"]
+grown shift e ["x","y","z","b","a"]
+grown unshift 7 ["p","q","x","y","z","b","a"]
+grown sort ["a","b","p","q","x","y","z"]
+grown reverse ["z","y","x","q","p","b","a"]
+grown copyWithin ["q","p","b","a","p","b","a"]
+grown fill ["q","p",0,0,"p","b","a"]
+grown pop a b ["q","p",0,0,"p"]
+grown splice all ["q","p",0,0,"p"] []
+grown push after ["after"]
+large splice ["v01","v02"] ["v00","x","y","z","v03","v04","v05","v06","v07","v08","v09","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v32","v33","v34","v35","v36","v37","v38","v39","v40","v41","v42","v43","v44","v45","v46","v47","v48","v49","v50","v51","v52","v53","v54","v55","v56","v57","v58","v59","v60","v61","v62","v63","v64","v65","v66","v67","v68","v69"]
+large shift v00 ["x","y","z","v03","v04","v05","v06","v07","v08","v09","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v32","v33","v34","v35","v36","v37","v38","v39","v40","v41","v42","v43","v44","v45","v46","v47","v48","v49","v50","v51","v52","v53","v54","v55","v56","v57","v58","v59","v60","v61","v62","v63","v64","v65","v66","v67","v68","v69"]
+large unshift 72 ["p","q","x","y","z","v03","v04","v05","v06","v07","v08","v09","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v32","v33","v34","v35","v36","v37","v38","v39","v40","v41","v42","v43","v44","v45","v46","v47","v48","v49","v50","v51","v52","v53","v54","v55","v56","v57","v58","v59","v60","v61","v62","v63","v64","v65","v66","v67","v68","v69"]
+large sort ["p","q","v03","v04","v05","v06","v07","v08","v09","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v32","v33","v34","v35","v36","v37","v38","v39","v40","v41","v42","v43","v44","v45","v46","v47","v48","v49","v50","v51","v52","v53","v54","v55","v56","v57","v58","v59","v60","v61","v62","v63","v64","v65","v66","v67","v68","v69","x","y","z"]
+large reverse ["z","y","x","v69","v68","v67","v66","v65","v64","v63","v62","v61","v60","v59","v58","v57","v56","v55","v54","v53","v52","v51","v50","v49","v48","v47","v46","v45","v44","v43","v42","v41","v40","v39","v38","v37","v36","v35","v34","v33","v32","v31","v30","v29","v28","v27","v26","v25","v24","v23","v22","v21","v20","v19","v18","v17","v16","v15","v14","v13","v12","v11","v10","v09","v08","v07","v06","v05","v04","v03","q","p"]
+large copyWithin ["v69","v68","v67","v66","v65","v64","v63","v62","v61","v60","v59","v58","v57","v56","v55","v54","v53","v52","v51","v50","v49","v48","v47","v46","v45","v44","v43","v42","v41","v40","v39","v38","v37","v36","v35","v34","v33","v32","v31","v30","v29","v28","v27","v26","v25","v24","v23","v22","v21","v20","v19","v18","v17","v16","v15","v14","v13","v12","v11","v10","v09","v08","v07","v06","v05","v04","v03","q","p","v03","q","p"]
+large fill ["v69","v68",0,0,"v65","v64","v63","v62","v61","v60","v59","v58","v57","v56","v55","v54","v53","v52","v51","v50","v49","v48","v47","v46","v45","v44","v43","v42","v41","v40","v39","v38","v37","v36","v35","v34","v33","v32","v31","v30","v29","v28","v27","v26","v25","v24","v23","v22","v21","v20","v19","v18","v17","v16","v15","v14","v13","v12","v11","v10","v09","v08","v07","v06","v05","v04","v03","q","p","v03","q","p"]
+large pop p q ["v69","v68",0,0,"v65","v64","v63","v62","v61","v60","v59","v58","v57","v56","v55","v54","v53","v52","v51","v50","v49","v48","v47","v46","v45","v44","v43","v42","v41","v40","v39","v38","v37","v36","v35","v34","v33","v32","v31","v30","v29","v28","v27","v26","v25","v24","v23","v22","v21","v20","v19","v18","v17","v16","v15","v14","v13","v12","v11","v10","v09","v08","v07","v06","v05","v04","v03","q","p","v03"]
+large splice all ["v69","v68",0,0,"v65","v64","v63","v62","v61","v60","v59","v58","v57","v56","v55","v54","v53","v52","v51","v50","v49","v48","v47","v46","v45","v44","v43","v42","v41","v40","v39","v38","v37","v36","v35","v34","v33","v32","v31","v30","v29","v28","v27","v26","v25","v24","v23","v22","v21","v20","v19","v18","v17","v16","v15","v14","v13","v12","v11","v10","v09","v08","v07","v06","v05","v04","v03","q","p","v03"] []
+large push after ["after"]
+sorted 10 [0,1,2,3,4,5,6,7,8,9]
+frozen push: TypeError
+frozen 3 [1,2,3]
+sealed push: TypeError
+sealed 4 ["z","b","c","d"]
+not extensible: TypeError
+not extensible 1 [1]
+grown then frozen 6 [1,2,3,4,5,6]
+boxes 70 4585
+sliced boxes 10 41 50
+nested [[1,[2,[3]],[5,6]],[[4]],[1,[2,[3]],[5,6]]]
+named 7 two 1 0,1,2,3,4,5,6,label,other
+big holes 100000 1 undefined false
+grown 200000 19900000 199999
+cut 10 0,1,2,3,4,5,6,7,8,9
+from 5000 14995 6,0,1
+concat 1,2,3,4,5,6,7 0
