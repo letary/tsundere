@@ -338,6 +338,14 @@ fn view(cx: &mut Cx, kind: TypedArrayKind, buffer: Handle, bytes: usize) -> Resu
     whole.then(|| cx.typed_array(class, e, &buffer, 0, bytes / e.size())).flatten().ok_or_else(|| cx.range_error("Invalid typed array length"))
 }
 
+/// `typed_array` of bytes that fit a typed array's cell (`host::typed_array_copy`), with no `Cx`:
+/// `None` for more, or no whole number of elements. In the current context.
+#[inline]
+pub fn typed_array_small(kind: TypedArrayKind, bytes: &[u8]) -> Option<Handle> {
+    let (e, class) = elem(kind);
+    host::typed_array_copy(class, e, bytes)
+}
+
 /// A new typed array of `kind` over a copy of `bytes` (a whole number of elements): a small one
 /// with its bytes in its own cell (one allocation, as `new T(n)` makes it), a larger one over a
 /// buffer.
@@ -414,4 +422,21 @@ pub fn define_accessor(cx: &mut Cx, obj: &Handle, key: &Handle, get: Option<&Han
 pub fn define_value(cx: &mut Cx, obj: &Handle, key: &Handle, value: &Handle, enumerable: bool) -> Result<bool, Throw> {
     let d = Descriptor { value: Some(value.clone()), writable: Some(true), enumerable: Some(enumerable), configurable: Some(true), ..Descriptor::default() };
     cx.define_property(obj, key, &d, true)
+}
+
+/// Queues a job of the host's (`Context::enqueue_job`, `tsun_enqueue_job`): `job[0]` called with
+/// the rest, `this` undefined, after the jobs waiting now. A TypeError (the VM's message for a
+/// call of it), nothing queued, when `job[0]` cannot be called.
+pub fn enqueue_job(cx: &mut Cx, job: Vec<Handle>) -> Result<(), Throw> {
+    if !job[0].is_callable() {
+        return Err(cx.type_error(&format!("{} is not a function", job[0].describe())));
+    }
+    cx.enqueue_job(host_job, job);
+    Ok(())
+}
+
+/// The native a host's job runs (`enqueue_job`).
+fn host_job(cx: &mut Cx, _this: &Handle, args: tsundere_core::native::Args) -> Result<Handle, Throw> {
+    let all = args.as_slice();
+    cx.call(&all[0], &Handle::undefined(), &all[1..])
 }

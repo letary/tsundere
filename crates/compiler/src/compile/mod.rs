@@ -54,6 +54,7 @@ mod class;
 mod cond;
 mod convert;
 mod counter;
+mod enums;
 mod expr;
 mod fresh;
 mod generators;
@@ -489,6 +490,9 @@ impl Compiler {
     /// `compile_with`'s compile.
     fn module(&mut self, module: &swc_ecma_ast::Module, globals: &[&str], names: Option<&RealNames>, imports: Option<&HashMap<String, Signature>>) -> R<Option<Module>> {
         let c = self;
+        // TypeScript's enums, as the statements `tsc` emits for them (`enums`).
+        let lowered = enums::lower(module).map_err(|(span, what)| c.err(span, &what))?;
+        let module = lowered.as_ref().unwrap_or(module);
         // The early errors of private names first: JS reports them whatever else the module has.
         if let Some((span, what)) = private::Early::of(module) {
             return Err(c.err(span, &what));

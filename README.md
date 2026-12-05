@@ -254,7 +254,7 @@ has why and what to do instead.
   `structuredClone`, `FinalizationRegistry`, `RegExp.$1`; `debugger`; a function's source text.
 - **Host APIs** (`setTimeout`, `queueMicrotask`, `TextEncoder`, `fetch`, `URL`, `process`): not the
   engine's; the host provides them as native functions. `Date` is in UTC; `Math.random` has a fixed
-  seed (replace it); `console` prints objects as `[object Object]`.
+  seed (replace it).
 - **Forms the engine cannot represent** throw an error that says so (`... is not supported by
   this engine`), which the program may catch: an accessor or a non-default attribute on an array
   element, an array's `length` made read-only alone (TypeError), more than 2^24 holes added at

@@ -270,6 +270,23 @@ pub fn quiet(op: Op) -> bool {
     )
 }
 
+/// The word of an instruction in its generic form: a `CallH` as the `Call` or `CallM` the
+/// interpreter made it from (`interp/calls.rs`), and those two with C 0 (the interpreter's mark,
+/// `CALL_POLY`, cleared); any other word as it is. What a reader that plans from the code (the
+/// JIT) decodes, whatever the interpreter made of a site meanwhile.
+#[inline]
+pub fn generic(i: u32) -> u32 {
+    let op = i as u8;
+    if op == Op::CallH as u8 {
+        let op = if c(i) as u32 & crate::interp::CALLH_M != 0 { Op::CallM } else { Op::Call };
+        return op as u32 | (i & 0x00ff_ff00);
+    }
+    if op == Op::Call as u8 || op == Op::CallM as u8 {
+        return i & 0x00ff_ffff;
+    }
+    i
+}
+
 /// The opcode of a word, if its low byte names one (a reader of bytecode that must not trust
 /// it: the verifier).
 #[inline]

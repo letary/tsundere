@@ -190,6 +190,9 @@ changed bytecode). The same seed gives the same change in any process.
 
 The fuzzer found one hole: a `new` whose new target had been changed to a number, which a native
 constructor read as an object. Bytecode cannot say that a register is a copy of another, so
-`construct` tests the new target (one compare when it is the callee). A fuzzer finds what a rule's
+`construct` tests the new target (one compare when it is the callee). It found a second when
+internal errors became panics: a global's slot made typed, which loading refused with an
+assertion. The verifier proves the globals' slots untyped against the realm of the VM that
+exists (the fuzzer verifies with one), and loading refuses such a module with the reason. A fuzzer finds what a rule's
 absence lets through, not everything: the contract above is the argument, the fuzzer a check of
 it.

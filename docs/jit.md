@@ -27,7 +27,9 @@ takes the code reachable from pc 0 and compiles the function when:
   a `NewStruct`, a `GetNumsF` / `GetElems` run count as the reads they stand for), or
 - it is a struct class's constructor, whatever its instructions, or
 - it is a typed function (`Proto::sig`) of at most 24 instructions: its callers are typed code,
-  which calls it directly once both are compiled.
+  which calls it directly once both are compiled;
+- it makes a struct (`NewStruct`) in at most 24 instructions, whatever its parameters say (a
+  vector's `sub(a: Vec3, b: Vec3)`): for the same reason.
 
 Untyped code runs about as fast compiled as interpreted (its instructions become calls of the
 handlers) and costs compile time and code memory; `TSUN_DERE_ALL=1` compiles every function
@@ -131,8 +133,11 @@ functions continues interpreted.
 callee has compiled code the site can enter enters it from compiled code, with no call of the VM.
 
 - **The frame is built above the caller's registers**, at `base + nregs`, not on the window the
-  bytecode has. Every slot there holds a value that needs no release (the frame rules), so the
-  callee, `this` and the arguments take plain stores. An argument the caller's frame holds moves
+  bytecode has. A slot there may still hold a dead register of an interpreted frame further out
+  (the frame rules let an outer frame's dead registers lie above the frames inside it), so the
+  slots the call writes are tested first, all in one test, and a heap value found there is
+  released from a cold block (`codegen::clear_above`, `vmj::clear_slots`); then the callee,
+  `this` and the arguments take plain stores, and a host function's lent arguments likewise. An argument the caller's frame holds moves
   there (its slot left `undefined`; the callee releases its parameters at its return). The callee
   slot holds the callee without a count of its own: R[A] holds one for the whole call (for
   `CallT` the module slot does, and R[A] is not written). **The links are not written**: nothing
@@ -173,12 +178,16 @@ frame's slots hold (`calls::release_window`).
 
 ## Typed native functions
 
-Not built: a direct call from compiled code of a host's typed function. What it would use is
-there: a typed function carries its `host::Signature`, and when all its parameters and its result
-are numbers or booleans, `Signature::raw`, an `extern "C" fn(data, status, a1, ..., an) -> r` with
-the closure inlined, which sets `status` to 1 when the function threw and 2 when it panicked. A
-leaf function (`FunctionOptions::leaf`) promises not to enter the engine, and the engine holds it
-to that, so a caller would need to sync nothing. Today every such call goes through the VM.
+A `Call` or `CallM` that enters no JS function directly tests its callee for a host function with a
+fast entry (`host::FastCall`: a typed function whose parameters are all numbers, booleans, views of
+typed arrays, `Option`s of these and `&Context`) and calls the entry from the site, with the arguments stored above the frame and no
+call through the VM. The callee's own descriptor is the guard, so the site learns nothing; a callee
+that fails it makes the site call through the VM from then on. [native-calls.md](native-calls.md)
+has the entry, the interpreter's `CallH` and the costs.
+
+Not built: a call of `Signature::raw` (the `extern "C" fn(data, status, a1, ..., an) -> r` of an
+all-number signature) with the numbers unboxed in machine registers, and a fast entry for
+parameters that are strings, values, structs, host types or callbacks.
 
 ## Cranelift's own stack
 

@@ -52,6 +52,19 @@ pub const ITERATOR_PROTOTYPE: Methods =
 /// A set's native data.
 pub(crate) struct SetData(pub Table);
 
+/// The values of `v`, when it is a set, in their order: what an inspector shows (`inspect`), read
+/// without running JS.
+pub(crate) fn values_of(cx: &mut Cx, v: &Handle) -> Option<Vec<Handle>> {
+    cx.with_data(v, |s: &mut SetData| {
+        let at = core::cell::Cell::new(0);
+        let mut out = Vec::with_capacity(s.0.len());
+        while let Some((k, _)) = s.0.next(&at) {
+            out.push(k.clone());
+        }
+        out
+    })
+}
+
 /// A set iterator's native data, as a map iterator's (`map.rs`).
 struct SetIterator {
     set: Option<Handle>,

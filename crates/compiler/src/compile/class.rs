@@ -406,18 +406,22 @@ impl Compiler {
                 ParamOrTsParamProp::TsParamProp(p) => return Err(self.err(p.span, "parameter properties are not supported yet")),
             }
         }
+        // `new` passes anything: its typed parameters are gates at its entry, as a method's are
+        // (`objects::gated`), after the new target is taken (`ctor_entry`).
         let sig = self.sig_of(&params, None, k.span.lo);
-        if sig.typed() {
-            // Compiled untyped when the compile goes on (`table`).
-            self.type_note(k.span, "a constructor cannot have typed parameters", sig.keys())?;
-        }
+        let sig = self.gated(sig, false, k.span)?;
         let body = k.body.as_ref().unwrap();
-        self.function(name, FnKind::Ctor, &params, Body::Block(&body.stmts), k.span, None)
+        self.function(name, FnKind::Ctor, &params, Body::Block(&body.stmts), k.span, sig.as_ref())
     }
 
-    /// What a class constructor does before its body (`fn_prologue`): its kind of function, the
-    /// new target (a call without `new` throws), a base class's fields.
-    pub(super) fn ctor_prologue(&mut self, span: Span) -> R<()> {
+    /// The first instructions of a class constructor: its kind of function and the new target (a
+    /// call without `new` throws). The new target is the VM's until the constructor's first
+    /// instruction takes it (`NewTarget`), so nothing that can run JS (a parameter's gate) comes
+    /// before. Taken once: from `params` when gates follow, else from `ctor_prologue`.
+    pub(super) fn ctor_entry(&mut self, span: Span) -> R<()> {
+        if self.f().scopes[0].iter().any(|l| l.name == "%nt") {
+            return Ok(());
+        }
         let info = self.f().class.as_ref().and_then(|c| c.ctor).expect("a constructor's class");
         let mut flags = CTOR | CLASS | NEW_TARGET;
         if info.derived {
@@ -427,7 +431,14 @@ impl Compiler {
             }
         }
         self.f().flags = flags;
-        self.take_new_target(true, span)?;
+        self.take_new_target(true, span)
+    }
+
+    /// What a class constructor does before its body (`fn_prologue`): `ctor_entry`, then a base
+    /// class's fields.
+    pub(super) fn ctor_prologue(&mut self, span: Span) -> R<()> {
+        self.ctor_entry(span)?;
+        let info = self.f().class.as_ref().and_then(|c| c.ctor).expect("a constructor's class");
         if !info.derived && info.has_init {
             self.call_init(span)?;
         }

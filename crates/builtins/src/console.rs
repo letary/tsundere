@@ -1,17 +1,17 @@
 //! `console`: `log`, `info` and `debug` write a line to stdout, `error` and `warn` to stderr.
 //!
-//! The line is node's `util.format` of the arguments for everything but objects: a first string
-//! argument with more arguments after it has its `%s %d %i %f %c %j %%` substituted, then the
-//! rest follow, joined by a space; a string prints as it is, a number as ToString except -0
-//! ("-0"), a symbol as `Symbol(description)` (NaN for `%d %i %f`). `%j` is node's: the
-//! argument's `JSON.stringify` (`undefined` when it has none, `[Circular]` for a cycle).
-//! An object prints as ToString gives it ("[object Object]", an array's join), not as node's
-//! inspector does (a deliberate limit, README). So `%o` and `%O`, which exist to inspect, print
-//! their argument as it prints outside a format string: the same as node's for a number, a
-//! boolean, undefined, null, a symbol and a BigInt, where node quotes a string and inspects an
-//! object.
+//! The line is node's `util.format` of the arguments: a first string argument with more
+//! arguments after it has its `%s %d %i %f %c %o %O %j %%` substituted, then the rest follow,
+//! joined by a space. A string prints as it is; anything else as node's inspector shows it
+//! (`inspect`: `{ a: 1 }`, `[ 1, 2, 3 ]`, `Map(1) { 'a' => 1 }`, a number as ToString except -0).
+//! `%s` prints a number, a BigInt, a symbol and an object with a `toString` of its own class as
+//! `String(v)` would, and any other object inspected one level deep; `%d %i %f` convert (NaN
+//! for a symbol); `%O` inspects as a plain argument, `%o` four levels deep with the hidden keys;
+//! `%j` is the argument's `JSON.stringify` (`undefined` when it has none, `[Circular]` for a
+//! cycle).
 
 use crate::global::{parse_float_units, parse_int_units};
+use crate::inspect::{Options, has_builtin_to_string, inspect};
 use crate::string::{part, units};
 use tsundere_core::native::{Args, Cx, Handle, StrBuf, Table, Throw};
 use std::io::Write;
@@ -46,10 +46,39 @@ fn push_number(cx: &mut Cx, b: &mut StrBuf, x: f64) -> Result<(), Throw> {
     cx.append_string(b, &Handle::number(x))
 }
 
-/// A value outside the format string: a string as it is, a number by `push_number`, a symbol as
+/// A value outside the format string: a string as it is, an object as node's inspector shows it
+/// (`inspect`), a primitive as `push_primitive`.
+fn push_value(cx: &mut Cx, b: &mut StrBuf, v: &Handle) -> Result<(), Throw> {
+    push_inspected(cx, b, v, Options::DEFAULT)
+}
+
+/// `v` inspected with `opts`; a string as it is.
+fn push_inspected(cx: &mut Cx, b: &mut StrBuf, v: &Handle, opts: Options) -> Result<(), Throw> {
+    if !v.is_object() {
+        return push_primitive(cx, b, v);
+    }
+    let s = inspect(cx, v, opts)?;
+    b.push_str(&s);
+    Ok(())
+}
+
+/// `%s` (node's `formatWithOptions`): a primitive as `push_primitive`, a function and an object
+/// whose `toString` is its class's own as ToString gives it, any other object inspected one
+/// level deep.
+fn push_s(cx: &mut Cx, b: &mut StrBuf, v: &Handle) -> Result<(), Throw> {
+    if !v.is_object() {
+        return push_primitive(cx, b, v);
+    }
+    if v.is_callable() || !has_builtin_to_string(cx, v)? {
+        return cx.append_string(b, v);
+    }
+    push_inspected(cx, b, v, Options { depth: 0, show_hidden: false })
+}
+
+/// A primitive: a string as it is, a number by `push_number`, a symbol as
 /// `Symbol(description)`, a BigInt as its digits and `n` (node's inspector), anything else by
 /// ToString.
-fn push_value(cx: &mut Cx, b: &mut StrBuf, v: &Handle) -> Result<(), Throw> {
+fn push_primitive(cx: &mut Cx, b: &mut StrBuf, v: &Handle) -> Result<(), Throw> {
     if v.is_symbol() {
         let s = cx.symbol_string(v);
         return cx.append_string(b, &s);
@@ -106,7 +135,7 @@ fn format(cx: &mut Cx, args: Args) -> Result<String, Throw> {
                     match next {
                         0x73 /* s */ => {
                             a += 1;
-                            push_value(cx, &mut item, args.get(a))?;
+                            push_s(cx, &mut item, args.get(a))?;
                         }
                         // A symbol has no number: node prints NaN for it rather than throw.
                         0x64 | 0x69 | 0x66 /* d i f */ if args.get(a + 1).is_symbol() => {
@@ -116,7 +145,7 @@ fn format(cx: &mut Cx, args: Args) -> Result<String, Throw> {
                         // A BigInt as `%s` gives it (`%f` parses its text, below).
                         0x64 | 0x69 /* d i */ if args.get(a + 1).is_bigint() => {
                             a += 1;
-                            push_value(cx, &mut item, args.get(a))?;
+                            push_primitive(cx, &mut item, args.get(a))?;
                         }
                         0x64 /* d */ => {
                             a += 1;
@@ -138,9 +167,13 @@ fn format(cx: &mut Cx, args: Args) -> Result<String, Throw> {
                             a += 1;
                             push_json(cx, &mut item, args.get(a))?;
                         }
-                        0x6f | 0x4f /* o O */ => {
+                        0x4f /* O */ => {
                             a += 1;
                             push_value(cx, &mut item, args.get(a))?;
+                        }
+                        0x6f /* o */ => {
+                            a += 1;
+                            push_inspected(cx, &mut item, args.get(a), Options { depth: 4, show_hidden: true })?;
                         }
                         0x25 /* % */ => {
                             b.push_units(part(u, last, i));

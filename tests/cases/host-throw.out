@@ -1,0 +1,17 @@
+4
+RangeError sqrt of -1 true | root < outer
+RangeError sqrt of -2 true | root < outer
+3 30
+-2 caught Error neg -2 | handler
+7 70
+500 caught Error neg -500 | handler
+0.5 5
+-0.5 caught Error neg -0.5 | handler
+4
+-1
+1.4142135623730951
+bottom at 6 | handler
+bottom at 6 | handler
+RangeError
+RangeError
+1.5 5

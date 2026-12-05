@@ -55,6 +55,18 @@ pub use cx::Cx;
 pub use name::{Key, KeyRef, Name};
 pub use register::{Class, Global, Intrinsic, Method, Realm, Table, WellKnown};
 
+/// What kind of function a value is (`Handle::function_kind`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FunctionKind {
+    /// A function, an arrow, a method, a native or a bound function.
+    Plain,
+    /// A class constructor.
+    Class,
+    Generator,
+    Async,
+    AsyncGenerator,
+}
+
 use crate::interp;
 use crate::object::{Array, Header, KIND_ARRAY, KIND_OBJECT, decref, incref};
 use crate::string;
@@ -111,6 +123,14 @@ impl Drop for Handle {
         if v.is_heap() {
             unsafe { decref(v) };
         }
+    }
+}
+
+/// Undefined: what a place no value was put in reads as.
+impl Default for Handle {
+    #[inline(always)]
+    fn default() -> Handle {
+        Handle::undefined()
     }
 }
 
@@ -259,6 +279,46 @@ impl Handle {
         self.raw().is_object().then(|| unsafe { (*self.raw().ptr::<Header>()).kind })
     }
 
+    /// What kind of function this is, as an inspector names it (node's `[class A]`,
+    /// `[AsyncFunction: f]`, `console.log`): `None` for anything that is not callable. A native,
+    /// a bound function and a callable proxy are `Plain`.
+    pub fn function_kind(&self) -> Option<FunctionKind> {
+        if !self.is_callable() {
+            return None;
+        }
+        if self.kind() != Some(crate::object::KIND_CLOSURE) {
+            return Some(FunctionKind::Plain);
+        }
+        let flags = unsafe { crate::func::flags(self.raw().ptr::<crate::object::Obj>()) };
+        let (generator, asynk) = (flags & crate::func::GENERATOR != 0, flags & crate::func::ASYNC != 0);
+        Some(match (generator, asynk) {
+            (true, true) => FunctionKind::AsyncGenerator,
+            (true, false) => FunctionKind::Generator,
+            (false, true) => FunctionKind::Async,
+            _ if flags & crate::func::CLASS != 0 => FunctionKind::Class,
+            _ => FunctionKind::Plain,
+        })
+    }
+
+    /// When this is a proxy: the object it stands for (its target's target, to the end), and
+    /// whether a proxy on the way was revoked. Reading it runs no trap: what an inspector shows
+    /// of a proxy (node's `console.log`).
+    pub fn proxy_target(&self) -> Option<(Handle, bool)> {
+        unsafe {
+            let mut v = self.raw();
+            if !crate::proxy::is_proxy(v) {
+                return None;
+            }
+            let mut revoked = false;
+            while crate::proxy::is_proxy(v) {
+                revoked |= (*v.ptr::<Header>()).b != 0;
+                v = (*v.ptr::<crate::object::Proxy>()).target;
+            }
+            incref(v);
+            Some((Handle::from_raw(v), revoked))
+        }
+    }
+
     /// The array, when this is one (`Cx` reads and changes it; it never leaves this module).
     #[inline(always)]
     pub(crate) fn array(&self) -> Option<*mut Array> {
@@ -281,6 +341,13 @@ impl Handle {
     #[inline(always)]
     pub fn as_f64(&self) -> Option<f64> {
         self.raw().to_f64()
+    }
+
+    /// The number, when this is a number held as an int32 (`Value::int`); `None` for a double, an
+    /// integral one too. The first test of a path that reads numbers fast (a host's fast entry).
+    #[inline(always)]
+    pub fn as_int_held(&self) -> Option<i32> {
+        self.raw().is_int().then(|| self.raw().as_int())
     }
 
     /// The number, when this is a number whose value is an int32 (-0 is not).

@@ -44,13 +44,17 @@ pub(super) fn valid_element(v: Value) -> bool {
 /// The opcodes no function's code may hold: `Halt` and the two accessor returns belong to the
 /// VM's own code (a pseudo-frame's, `ACCESSOR_RET`), and the cached forms of a property
 /// instruction are made by the interpreter from the generic one, whose cache it fills: at load
-/// a cache must be empty, since the cached forms trust it.
+/// a cache must be empty, since the cached forms trust it. `CallH` is the interpreter's form of a
+/// `Call` or `CallM` site that calls host functions (`interp/calls.rs`); it trusts nothing, but
+/// what the site was is the interpreter's to say (and C of those two is 0 at load: `CALL_POLY`
+/// is the interpreter's mark, a `No` field here).
 fn not_at_load(op: Op) -> bool {
     use Op::*;
     matches!(
         op,
         Halt | GetterEnd
             | SetterEnd
+            | CallH
             | GetPropOwn
             | GetPropProto
             | GetPropExtra

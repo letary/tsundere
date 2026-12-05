@@ -75,6 +75,14 @@ impl tsundere_core::native::Trace for WeakMapData {
 
 impl tsundere_core::native::Trace for WeakSetData {}
 
+/// "WeakMap" or "WeakSet" when `v` is one: what an inspector names (`inspect`).
+pub(crate) fn weak_class(cx: &mut Cx, v: &Handle) -> Option<&'static str> {
+    if cx.with_data(v, |_: &mut WeakMapData| ()).is_some() {
+        return Some("WeakMap");
+    }
+    cx.with_data(v, |_: &mut WeakSetData| ()).map(|_| "WeakSet")
+}
+
 /// `new WeakMap(iterable)`: entries added through the new map's `set`.
 pub fn weak_map(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
     if !cx.is_construct() {

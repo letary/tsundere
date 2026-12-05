@@ -92,6 +92,13 @@ pub mod layout {
     /// A closure's first captured cell.
     pub const UPVALUES: i32 = crate::object::CLOSURE_HEAD as i32;
     pub const NATIVE_F: i32 = offset_of!(Native, f) as i32;
+    /// What a call of a host function's fast entry reads (`host::FastCall`): a native's `HostFn`
+    /// (null for a builtin), the entry (null for none: `Option` of a function pointer) and its
+    /// `data`.
+    pub const NATIVE_HOST: i32 = offset_of!(Native, host) as i32;
+    pub const HOSTFN_FAST: i32 = offset_of!(crate::host::HostFn, fast) as i32;
+    pub const HOSTFN_DATA: i32 = offset_of!(crate::host::HostFn, data) as i32;
+    const _: () = assert!(size_of::<Option<crate::host::FastCall>>() == 8);
     /// `Vm::new_target`: what `New` hands the constructor's first instruction (`NewTarget`).
     pub const VM_NEW_TARGET: i32 = offset_of!(crate::vm::Vm, new_target) as i32;
     /// What `new` inline reads (`func::new_this`'s fast path): a closure's proto, the proto's
@@ -584,9 +591,10 @@ fn native_stack_low() -> bool {
     rt::stack_position() < unsafe { (*rt::rt()).stack_limit } + NATIVE_RESERVE
 }
 
-/// `Call A B` / `CallM A B` / `CallT A Bx` at `pc`, the window at R[A] stored by compiled code (but
-/// `CallT`'s callee, which this reads from its slot): the result lands in R[A] (`CALL_DONE`), or
-/// the exception is pending (`CALL_THREW`), or nothing happened (`CALL_LEAVE`).
+/// `Call A B` / `CallM A B` / `CallT A Bx` at `pc` (or the `CallH` the interpreter made of a `Call`
+/// or a `CallM`), the window at R[A] stored by compiled code (but `CallT`'s callee, which this
+/// reads from its slot): the result lands in R[A] (`CALL_DONE`), or the exception is pending
+/// (`CALL_THREW`), or nothing happened (`CALL_LEAVE`).
 pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
     unsafe {
         if native_stack_low() {
@@ -599,7 +607,8 @@ pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> 
             let cl = (*base.sub(3)).ptr::<Closure>();
             super::calls::callt_window((*cl).k, fp, i)
         } else {
-            if op == Op::Call as u8 {
+            // A `Call`, or the `CallH` the interpreter made of one (`opcode::generic`).
+            if op == Op::Call as u8 || (op == Op::CallH as u8 && c(i) as u32 & super::CALLH_M == 0) {
                 set(fp.add(3), Value::UNDEFINED);
             }
             b(i)
@@ -621,6 +630,27 @@ pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> 
         set(fp, r);
         CALL_DONE
     }
+}
+
+/// What compiled code calls before a host function's fast entry it calls itself (`codegen.rs`,
+/// "Calls of host functions"), in the builds that count or stress (`profile`, `stats`): what
+/// `call_native` and the interpreter's `CallH` do first. `None` in any other build.
+pub fn native_hook() -> Option<unsafe extern "C" fn(*mut Vm)> {
+    #[cfg(any(feature = "profile", feature = "stats"))]
+    {
+        unsafe extern "C" fn hook(vm: *mut Vm) {
+            let _ = vm;
+            #[cfg(feature = "profile")]
+            crate::profile::count(&crate::profile::NATIVE);
+            #[cfg(feature = "stats")]
+            unsafe {
+                crate::gc::stress(vm)
+            };
+        }
+        Some(hook)
+    }
+    #[cfg(not(any(feature = "profile", feature = "stats")))]
+    None
 }
 
 /// `New A B C` / `NewSelf A B C` at `pc`: as `call`, the result in R[A] (and the object made for a
@@ -783,13 +813,22 @@ pub struct Site {
     pub nargs: usize,
 }
 
-/// `Site::seen` before the site's first call: no entry's address (code is aligned), and not 0,
-/// which a closure without compiled code has.
-pub const SITE_EMPTY: usize = 1;
+/// `Site::seen` before the site's first call: no entry's address (code is aligned), not 0, which
+/// a closure without compiled code has, and not below `SITE_OFF`.
+pub const SITE_EMPTY: usize = 9;
 /// `Site::seen` once the site's first callee was one no direct call enters (a native function, a
 /// function without compiled code, one whose parameters are not the call's arguments), or for a
-/// site whose callee is known: the site goes to the VM without looking at its callee again.
+/// site whose callee is known: the site goes to the VM, or to a host function's fast entry
+/// (`codegen.rs`, `host_call`), without looking at its callee for an entry again.
 pub const SITE_NEVER: usize = 3;
+/// `Site::seen` of a `SITE_NEVER` site whose callee then was no host function with a fast entry
+/// (a builtin, a host function of no `host::FastCall`, a JS function): it goes to the VM's call
+/// with no look at its callee at all.
+pub const SITE_VM: usize = 7;
+/// What the direct guard compares `Site::seen` with: below it are `SITE_NEVER` and `SITE_VM`,
+/// and no entry's address or `SITE_EMPTY`.
+pub const SITE_OFF: usize = 8;
+const _: () = assert!(SITE_NEVER < SITE_OFF && SITE_VM < SITE_OFF && SITE_EMPTY >= SITE_OFF && SITE_EMPTY % 2 == 1);
 
 /// The cache of `site` (`Site`) after its guard missed on the callee `f`: `f`'s entry when a direct
 /// call can enter it (`direct_entry`), `SITE_NEVER` when the site's first callee is one it cannot
@@ -839,9 +878,10 @@ pub unsafe fn direct_entry(f: Value, nargs: usize) -> Option<usize> {
 pub unsafe extern "C" fn finish_up(vm: *mut Vm, base: *mut Value, up: *mut Value, r: u32) -> u32 {
     unsafe {
         incref_if_heap(*up);
-        // Above the caller's registers: the slots hold nothing to release.
-        *up.add(1) = Value::raw_ptr(&raw const super::base::JIT_RET[0]);
-        *up.add(2) = Value::raw_ptr(base);
+        // The links, which the direct call did not write: a dead register of an interpreted frame
+        // further out may lie there (`clear_slots`), released as `set` releases what it replaces.
+        set(up.add(1), Value::raw_ptr(&raw const super::base::JIT_RET[0]));
+        set(up.add(2), Value::raw_ptr(base));
         entered(vm, up, r)
     }
 }
@@ -1027,4 +1067,27 @@ pub unsafe extern "C" fn release_list(base: *mut Value, regs: *const u8, n: usiz
 /// `v` is a heap value whose count the caller owns.
 pub unsafe extern "C" fn release(v: u64) {
     unsafe { crate::object::decref(Value(v)) }
+}
+
+/// Makes the `n` slots from `p` hold nothing to release: each heap value there is released and
+/// the slot left undefined. Compiled code calls it, from a cold block, before it writes a frame
+/// above its registers with plain stores (a direct call's, a host function's lent arguments) and
+/// one of the slots it writes holds a heap value: a dead register of an interpreted frame
+/// further out, which the frame rules let lie above the frames inside it (docs/interpreter.md,
+/// "Frames"). It is dead, so releasing it now is what the owner's next `set` there or its
+/// return would do.
+///
+/// # Safety
+///
+/// `p..p + n` is on the register stack, above every live register.
+pub unsafe extern "C" fn clear_slots(p: *mut Value, n: u64) {
+    unsafe {
+        for j in 0..n as usize {
+            let x = *p.add(j);
+            if x.is_heap() {
+                *p.add(j) = Value::UNDEFINED;
+                crate::object::decref(x);
+            }
+        }
+    }
 }

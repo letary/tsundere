@@ -53,7 +53,7 @@ pub(crate) fn unbar(by: u64) {
     let _ = BARRED.try_with(|b| b.set(b.get() - by));
 }
 
-fn barred() -> u64 {
+pub(crate) fn barred() -> u64 {
     BARRED.try_with(Cell::get).unwrap_or(0)
 }
 
@@ -176,8 +176,9 @@ pub(crate) struct Inner {
     /// between builds, and the literals of the names objects were built with.
     pub(crate) building: RefCell<crate::build::Parts>,
     /// The struct classes the host named (`Context::struct_class`): a context, the Rust type, its
-    /// constructor. A context's go when it is freed.
-    pub(crate) structs: RefCell<Vec<(u32, core::any::TypeId, Handle)>>,
+    /// constructor, and the maker of its instances once one was made (`host::StructMaker`, good
+    /// while the constructor is held here). A context's go when it is freed.
+    pub(crate) structs: RefCell<Vec<(u32, core::any::TypeId, Handle, Cell<Option<host::StructMaker>>)>>,
     /// The shapes of the plain objects a struct type's results are in a context (`host::Literal`,
     /// good while the context is), found once each. A context's go when it is freed.
     pub(crate) literals: RefCell<Vec<(u32, core::any::TypeId, host::Literal)>>,
@@ -518,7 +519,7 @@ impl Inner {
             if structs.is_empty() {
                 return;
             }
-            let (gone, kept) = core::mem::take(&mut *structs).into_iter().partition(|(c, _, _)| *c == id);
+            let (gone, kept) = core::mem::take(&mut *structs).into_iter().partition(|(c, ..)| *c == id);
             *structs = kept;
             gone
         };
@@ -744,6 +745,21 @@ impl<'e> Context<'e> {
         self.inner.enter(self.id, js, f)
     }
 
+    /// Runs `f`, which makes values of the current context with no JS run and no `Cx`
+    /// (`host::new_struct`, `host::object_in`), in this context: at once inside a native
+    /// function's call when this context is the current one and nothing bars an entry (what
+    /// `enter` would do there is switch to it and back, and keep the flags of a host's call),
+    /// else through `enter`.
+    #[inline]
+    pub(crate) fn made<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: the VM lives as long as `self`; only its state is read.
+        let vm = unsafe { &*self.inner.vm() };
+        if vm.is_running() && vm.current_context() == self.id && barred() == 0 {
+            return f();
+        }
+        self.enter(false, |_| f())
+    }
+
     /// Runs `f` in this context: what it throws, caught.
     pub(crate) fn attempt<R>(&self, js: bool, f: impl FnOnce(&mut Cx) -> Result<R, Throw>) -> Result<R, Exception<'e>> {
         let r = self.enter(js, |cx| {
@@ -852,6 +868,77 @@ impl<'e> Context<'e> {
     pub fn run_jobs(&self) -> Result<(), Exception<'e>> {
         while self.run_job()? {}
         Ok(())
+    }
+
+    /// Queues a job, as `queueMicrotask` does in a browser: `f` is called with `args` (and `this`
+    /// undefined) when the host runs jobs ([`run_job`](Context::run_job)), after every job
+    /// queued before it, promise reactions included, in one order. `f` is any function: a JS
+    /// one, or the host's ([`function`](Context::function),
+    /// [`function_untyped`](Context::function_untyped); [`enqueue_closure`](Context::enqueue_closure)
+    /// queues a Rust closure). The job runs in this context, and is dropped with it. What `f`
+    /// throws is what `run_job` returns for it (a reaction's job never throws: it settles its
+    /// promise); the jobs after it wait for the next call. A TypeError, nothing queued, when `f`
+    /// cannot be called. May be called from inside a native function: the job runs after the
+    /// host's call into the engine is over.
+    ///
+    /// ```
+    /// # use tsundere_vm::Engine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// ctx.eval("globalThis.log = []; Promise.resolve().then(() => log.push('reaction'));", "app.js")?;
+    /// let note = ctx.function_untyped("note", 1, |ctx, _, args| {
+    ///     let log = ctx.global().get(ctx, "log").map_err(|e| e.into_value())?;
+    ///     log.get(ctx, "push").map_err(|e| e.into_value())?.call(ctx, &log, args).map_err(|e| e.into_value())
+    /// });
+    /// ctx.enqueue_job(&note, &[ctx.string("host")?])?;
+    /// ctx.run_jobs()?;
+    /// let log = ctx.global().get(&ctx, "log")?;
+    /// assert_eq!(log.get(&ctx, "join")?.call(&ctx, &log, &[])?.to_string(&ctx)?, "reaction,host");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn enqueue_job(&self, f: &Value<'e>, args: &[Value<'e>]) -> Result<(), Exception<'e>> {
+        let job: Vec<Handle> = core::iter::once(f.handle()).chain(Value::handles(args)).cloned().collect();
+        self.attempt(false, |cx| shared::enqueue_job(cx, job))
+    }
+
+    /// Queues a Rust closure as a job ([`enqueue_job`](Context::enqueue_job) of a function made
+    /// of it): run once, with the context, when the host runs jobs, in order with the others;
+    /// its `Err` is thrown as a JS function's throw would be.
+    ///
+    /// ```
+    /// # use tsundere_vm::Engine;
+    /// # use std::{cell::Cell, rc::Rc};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// let ran = Rc::new(Cell::new(false));
+    /// let r = ran.clone();
+    /// ctx.enqueue_closure(move |_ctx| {
+    ///     r.set(true);
+    ///     Ok(())
+    /// });
+    /// assert!(!ran.get());
+    /// ctx.run_jobs()?;
+    /// assert!(ran.get());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn enqueue_closure<F>(&self, f: F)
+    where
+        F: for<'a> FnOnce(&Context<'a>) -> Result<(), Value<'a>> + 'static,
+    {
+        let once = RefCell::new(Some(f));
+        let job = self.function_untyped("job", 0, move |ctx, _, _| {
+            let f = once.borrow_mut().take();
+            match f {
+                Some(f) => f(ctx).map(|()| Value::undefined()),
+                None => Ok(Value::undefined()),
+            }
+        });
+        // A function can be called: nothing to refuse.
+        let _ = self.enqueue_job(&job, &[]);
     }
 
     // --- making values
@@ -1047,6 +1134,7 @@ impl<'e> Context<'e> {
             magic: self.id as i32,
             finalizer: Some(drop_native),
             signature: core::ptr::null(),
+            fast: None,
         };
         // A function's shape is its context's (`Function.prototype`).
         Value::new(self.enter(false, |_| host::function(name, length, host)))
@@ -1069,10 +1157,13 @@ impl<'e> Context<'e> {
         let id = core::any::TypeId::of::<T>();
         let old = {
             let mut structs = self.inner.structs.borrow_mut();
-            match structs.iter_mut().find(|(c, t, _)| *c == self.id && *t == id) {
-                Some(entry) => Some(core::mem::replace(&mut entry.2, ctor.handle().clone())),
+            match structs.iter_mut().find(|(c, t, ..)| *c == self.id && *t == id) {
+                Some(entry) => {
+                    entry.3.set(None);
+                    Some(core::mem::replace(&mut entry.2, ctor.handle().clone()))
+                }
                 None => {
-                    structs.push((self.id, id, ctor.handle().clone()));
+                    structs.push((self.id, id, ctor.handle().clone(), Cell::new(None)));
                     None
                 }
             }
@@ -1081,14 +1172,30 @@ impl<'e> Context<'e> {
         Ok(())
     }
 
-    /// The constructor of the struct class `T` named in this context.
-    pub(crate) fn struct_ctor<T: 'static>(&self) -> Option<Handle> {
+    /// The maker of the instances of the struct class `T` named in this context, for `n` number
+    /// fields (`host::struct_maker`): found when the first is made, kept with the constructor.
+    /// `None` when no class is named, or its instances are not made so (`host::new_struct`).
+    pub(crate) fn struct_maker<T: 'static>(&self, n: usize) -> Option<host::StructMaker> {
         let id = core::any::TypeId::of::<T>();
+        let ctor = {
+            let structs = self.inner.structs.borrow();
+            if structs.is_empty() {
+                return None;
+            }
+            let (_, _, ctor, maker) = structs.iter().find(|(c, t, ..)| *c == self.id && *t == id)?;
+            if let Some(m) = maker.get() {
+                return Some(m);
+            }
+            ctor.clone()
+        };
+        // Not borrowed meanwhile: an entry's end may free a context, which takes its classes out.
+        let m = self.made(|| host::struct_maker(&ctor, n))?;
         let structs = self.inner.structs.borrow();
-        if structs.is_empty() {
-            return None;
+        let same = |h: &Handle| host::bits(h) == host::bits(&ctor);
+        if let Some((.., maker)) = structs.iter().find(|(c, t, h, _)| *c == self.id && *t == id && same(h)) {
+            maker.set(Some(m));
         }
-        structs.iter().find(|(c, t, _)| *c == self.id && *t == id).map(|(_, _, h)| h.clone())
+        Some(m)
     }
 
     /// The shape of the plain objects of `names` in this context, for the struct type `T`'s

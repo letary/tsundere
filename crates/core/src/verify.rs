@@ -136,9 +136,10 @@
 //! - `main` is a function of the module, with no captured variables (`eval_module` makes its
 //!   closure with no frame) and no generator or class flags. Proved.
 //! - A slot type `Fn(f)` names a typed function of the module; typed slots start as a zero of
-//!   their type (`Vm::eval_module`) and return to it when their context is freed. The globals'
-//!   slots are untyped: `eval_module` refuses a module whose global slot is typed (it does not
-//!   know the realm's names, the VM does). Proved / tested.
+//!   their type (`Vm::eval_module`) and return to it when their context is freed. The first
+//!   slots are the realm's globals, by name, and untyped (`realm::check_globals`): proved when a
+//!   VM exists (the realm says which they are); a module verified with none (a file written with
+//!   no VM) is checked when it is loaded (`eval_module` refuses it with the reason).
 //!
 //! # Tested at run time (the information is not in the bytecode)
 //!
@@ -244,6 +245,10 @@ pub fn verify(module: &Module) -> Result<(), VerifyError> {
     }
     if module.slot_types().len() != module.slots().len() {
         return Err(module_err("a slot without a type".into()));
+    }
+    // The globals' slots, when a VM exists to say which they are.
+    if let Some(realm) = crate::realm::current() {
+        crate::realm::check_globals(realm, module.slots(), module.slot_types()).map_err(module_err)?;
     }
     let info = ModuleInfo { protos, slots: module.slots().len(), slot_types: module.slot_types(), atoms: crate::rt::atom_count() };
     for (s, t) in module.slot_types().iter().enumerate() {

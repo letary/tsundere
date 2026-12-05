@@ -259,6 +259,20 @@ pub(crate) unsafe fn alloc_host(shape: *mut Shape, data: HostData) -> Value {
     }
 }
 
+/// Where the native data of the host object `v` is, as the `T` it is known to be (no test: a
+/// typed array's buffer, whose data is the `Buffer` it was made with for as long as it lives).
+///
+/// # Safety
+///
+/// `v` is a live host object whose data is a `T`.
+#[inline(always)]
+pub(crate) unsafe fn host_data_as<T>(v: Value) -> *mut T {
+    unsafe {
+        let data: *mut HostData = *host_slot(v.ptr::<Object>());
+        (&raw mut **data) as *mut T
+    }
+}
+
 /// The native data of `v`, when it is a host object. The reference is to the data itself, which
 /// lives as long as the object: the caller keeps the object alive and lets no other reference to
 /// the data exist while it uses this one.

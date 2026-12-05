@@ -1,0 +1,6 @@
+239200 0
+copy: argument 2 views a buffer another argument views, and one of the two is written 170 3,4,30,40
+18.66197836957872 30 -2,1;4,3;6,-5;8,7;10,-9;12,11;13,0.5;14,0.25;16,-15;18,17
+2,NaN,2,1+2,null,2,TypeError,2,NaN,1,2+8,null,2,TypeError,2,NaN,2,1+14,null,2,TypeError,2,1
+ok getMatrix: argument 2 is a Float getMatrix: argument 2 is an arra getMatrix: argument 2 is null, n getMatrix: argument 2 is an Arra ok ok getMatrix: argument 2 is a Float getMatrix: argument 2 is an arra getMatrix: argument 2 is null, n getMatrix: argument 2 is an Arra ok 
+43235

@@ -98,6 +98,11 @@ pub(crate) fn is_date(cx: &mut Cx, v: &Handle) -> bool {
     cx.with_data(v, |_: &mut DateValue| ()).is_some()
 }
 
+/// The time value of `v`, when it is a date (NaN for an invalid one).
+pub(crate) fn time_value(cx: &mut Cx, v: &Handle) -> Option<f64> {
+    cx.with_data(v, |d: &mut DateValue| d.0)
+}
+
 /// The current time value: whole milliseconds since the epoch, from the system's clock.
 fn now_ms() -> f64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {

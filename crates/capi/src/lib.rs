@@ -235,6 +235,16 @@ pub unsafe extern "C" fn tsun_run_job(ctx: *mut Context) -> c_int {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_enqueue_job(ctx: *mut Context, f: tsun_value, argc: c_int, argv: *const tsun_value) -> c_int {
+    unsafe {
+        enter(ctx, |cx| {
+            let job: Vec<Handle> = core::iter::once(borrow(&f)).chain(args(argc, argv)).cloned().collect();
+            status(shared::enqueue_job(cx, job))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_collect(ctx: *mut Context, cells: *mut usize) -> usize {
     unsafe {
         let c = (*(*ctx).vm).collect();
@@ -584,7 +594,7 @@ pub unsafe extern "C" fn tsun_function(
     unsafe {
         let name = c_text(name);
         // A function's shape is its context's (`Function.prototype`).
-        enter(ctx, |_| into_bits(host::function(&name, length.clamp(0, 255) as u8, HostFn { context: ctx as *mut c_void, call, data, magic, finalizer, signature: core::ptr::null() })))
+        enter(ctx, |_| into_bits(host::function(&name, length.clamp(0, 255) as u8, HostFn { context: ctx as *mut c_void, call, data, magic, finalizer, signature: core::ptr::null(), fast: None })))
     }
 }
 

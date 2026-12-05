@@ -1,0 +1,26 @@
+TypeError: bad thing
+    at thrower (app.js:9:22)
+    at app.js:10:7
+{
+  t: TypeError: bad thing
+      at thrower (app.js:9:22)
+      at app.js:10:7
+}
+[
+  TypeError: bad thing
+      at thrower (app.js:9:22)
+      at app.js:10:7,
+  1
+]
+Error: v8
+    at f (app.js:1:1)
+[Error: never thrown] [RangeError: r] { [cause]: { why: 1 } }
+MyError: mine
+    at app.js:13:7 {
+  code: 7
+}
+MyError: named
+    at app.js:14:1 {
+  code: 7
+}
+[AggregateError: agg] { [errors]: [ [Error: a] ] }

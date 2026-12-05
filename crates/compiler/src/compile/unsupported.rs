@@ -1,8 +1,9 @@
-//! The forms of the language the engine does not have yet, rejected before anything is compiled
-//! with a message that names them: generators and async functions (a body that never yields or
-//! awaits would otherwise compile as an ordinary function, silently not returning an iterator or
-//! a promise), `await` and `yield` anywhere, and `with`. Each is a compile
-//! error, never a different result.
+//! The forms of the language rejected before anything is compiled, with a message that names
+//! them, wherever they are in the module: `with` (sloppy-mode only, and every program is strict).
+//! Each is a compile error, never a different result. What the compiler meets later and cannot
+//! compile is refused where it meets it (decorators in `class`, parameter properties, a
+//! `namespace` in `stmt`, `import` / `export` in `Compiler::module`); a TypeScript `enum` is
+//! lowered before this runs (`enums`).
 
 use swc_common::Span;
 use swc_ecma_ast::*;

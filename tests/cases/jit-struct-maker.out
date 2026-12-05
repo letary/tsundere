@@ -1,0 +1,18 @@
+130000
+NaN
+9,18,27 2,4,6
+9,18,27 2,4,6
+9,18,27 2,4,6
+6,15,24 8,10,12
+3,12,21 14,16,18
+9,19,29 2,2,2
+7,16,NaN 6,8,NaN
+9,NaN,27 2,NaN,6
+9,18,27 2,4,6
+8,18,28 4,4,4
+3,0,-1 true
+RangeError: no x
+TypeError: Cannot mix BigInt and other types, use explicit conversions
+TypeError: Cannot read properties of null (reading 'x')
+230 3,-80,21
+130000

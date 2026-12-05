@@ -8,8 +8,12 @@
 //! right after it is evaluated, as JS iterates a spread argument before it evaluates the next one.
 //!
 //! A typed function is never called with a spread: it trusts its arguments to be exactly its
-//! parameters (`stmt`). Holes in an array literal are not supported (the VM's arrays have none).
+//! parameters (`stmt`). A hole in an array literal with a spread (`[a, , ...xs, , b]`) is a place
+//! deleted once the array is made when it comes before the first spread (as a literal without
+//! one has it), and a `length` one longer after it (ArrayAccumulation's elision: the next
+//! element goes one index further, a trailing hole sets `length`).
 
+use tsundere_core::build::intern;
 use tsundere_core::opcode::{Op, enc_abc};
 use swc_common::{Span, Spanned};
 use swc_ecma_ast::*;
@@ -28,24 +32,50 @@ pub(super) fn arg_slots(args: &[ExprOrSpread]) -> usize {
 }
 
 impl Compiler {
-    /// The elements into a new array in `dst`, which no named local is (it is written first).
-    pub(super) fn spread_array(&mut self, elems: &[&ExprOrSpread], dst: usize, span: Span) -> R<()> {
+    /// The elements into a new array in `dst`, which no named local is (it is written first). A
+    /// `None` is a hole (see the module comment).
+    pub(super) fn spread_array(&mut self, elems: &[Option<&ExprOrSpread>], dst: usize, span: Span) -> R<()> {
         let m = self.mark();
-        let k = elems.iter().position(|e| e.spread.is_some()).unwrap_or(elems.len());
+        let k = elems.iter().position(|e| e.is_some_and(|e| e.spread.is_some())).unwrap_or(elems.len());
         if k > 250 {
             return Err(self.err(span, "more than 250 elements before a spread"));
         }
         let first = self.alloc(k.max(1), span)?;
         for (i, el) in elems[..k].iter().enumerate() {
-            self.expr_to(&el.expr, first + i)?;
+            match el {
+                Some(el) => self.expr_to(&el.expr, first + i)?,
+                None => _ = self.emit(enc_abc(Op::LoadPrim, (first + i) as u32, 0, 0)),
+            }
         }
         self.emit(enc_abc(Op::NewArr, dst as u32, first as u32, k as u32));
         self.release(m);
+        // The holes before the first spread: deleted now, before anything else is appended.
+        for (i, el) in elems[..k].iter().enumerate() {
+            if el.is_none() {
+                let h = self.mark();
+                let ix = self.alloc(2, span)?;
+                self.load_num(ix, i as f64)?;
+                self.emit(enc_abc(Op::DelElem, (ix + 1) as u32, dst as u32, ix as u32));
+                self.release(h);
+            }
+        }
         for el in &elems[k..] {
             let h = self.mark();
-            let r = self.expr_any(&el.expr)?;
-            let op = if el.spread.is_some() { Op::ArrSpread } else { Op::ArrPush };
-            self.emit(enc_abc(op, dst as u32, r as u32, 0));
+            match el {
+                Some(el) => {
+                    let r = self.expr_any(&el.expr)?;
+                    let op = if el.spread.is_some() { Op::ArrSpread } else { Op::ArrPush };
+                    self.emit(enc_abc(op, dst as u32, r as u32, 0));
+                }
+                // A hole after a spread: the array one longer.
+                None => {
+                    let t = self.alloc(1, span)?;
+                    let length = intern("length");
+                    self.get_prop(t, dst, length);
+                    self.incr(Op::AddI, t, t);
+                    self.set_prop(dst, length, t);
+                }
+            }
             self.release(h);
         }
         Ok(())
@@ -53,13 +83,7 @@ impl Compiler {
 
     /// An array literal with a spread in it.
     pub(super) fn spread_literal(&mut self, arr: &ArrayLit, dst: usize) -> R<()> {
-        let mut elems = Vec::new();
-        for el in &arr.elems {
-            match el {
-                Some(el) => elems.push(el),
-                None => return Err(self.err(arr.span, "holes in an array literal are not supported yet")),
-            }
-        }
+        let elems: Vec<Option<&ExprOrSpread>> = arr.elems.iter().map(Option::as_ref).collect();
         let m = self.mark();
         let t = if self.is_local_reg(dst) { self.alloc(1, arr.span)? } else { dst };
         self.spread_array(&elems, t, arr.span)?;
@@ -72,7 +96,7 @@ impl Compiler {
     /// `Call` / `CallM` (`method`: `this` is in `w + 3`), or `CallSpread` with a spread.
     pub(super) fn call_args(&mut self, args: &[ExprOrSpread], w: usize, method: bool, span: Span) -> R<()> {
         if has_spread(args) {
-            let elems: Vec<&ExprOrSpread> = args.iter().collect();
+            let elems: Vec<Option<&ExprOrSpread>> = args.iter().map(Some).collect();
             self.spread_array(&elems, w + 4, span)?;
             self.emit(enc_abc(Op::CallSpread, w as u32, method as u32, 0));
         } else {
@@ -140,7 +164,7 @@ impl Compiler {
 
     /// The arguments of a call with a spread, as one array in the window's first argument slot.
     pub(super) fn spread_args(&mut self, args: &[ExprOrSpread], w: usize, span: Span) -> R<()> {
-        let elems: Vec<&ExprOrSpread> = args.iter().collect();
+        let elems: Vec<Option<&ExprOrSpread>> = args.iter().map(Some).collect();
         self.spread_array(&elems, w + 4, span)
     }
 }

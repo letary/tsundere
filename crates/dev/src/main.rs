@@ -17,7 +17,9 @@
 //! bundler's is (`tsundere_vm::bundler::bytecode_tree`); `TSUN_VERIFY=1` verifies every module
 //! before it runs (a module the verifier rejects is not run: an uncaught Error with the reason);
 //! `TSUN_DERE=0` leaves the JIT out (the plain interpreter, same binary); the JIT's own switches
-//! (`TSUN_DERE_LOG`, `TSUN_DERE_CLIF`, `TSUN_DERE_FUEL`) are listed in crates/jit.
+//! (`TSUN_DERE_LOG`, `TSUN_DERE_CLIF`, `TSUN_DERE_FUEL`) are listed in crates/jit. `TSUN_HOST=1`
+//! puts typed host functions on `globalThis.host` before the script runs (`host`), for the cases
+//! that test calls of a host's functions.
 
 use tsundere_builtins::REALM;
 
@@ -87,6 +89,9 @@ fn run(path: &str, stats: bool) -> ! {
     let bytes = std::fs::read(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
     let engine = tsundere_vm::Engine::new().unwrap_or_else(|e| die(&e.to_string()));
     let ctx = engine.context();
+    if std::env::var("TSUN_HOST").as_deref() == Ok("1") {
+        host::install(&ctx);
+    }
     let mut uncaught = run_in(&ctx, path, bytes);
     if uncaught.is_none() {
         loop {
@@ -186,6 +191,200 @@ fn jit_all(_: tsundere_core::Module) {
     die("--jit needs a build with the `dere` feature");
 }
 
+/// `TSUN_HOST=1`: typed host functions of the kinds a host has (`tsundere_vm`'s typed functions),
+/// on `globalThis.host`, for the cases that test their calls (tests/cases/host-*): numbers of
+/// every width, booleans, no argument, a result that throws, a leaf, one that calls back into
+/// JS, one with `Missing::Empty`, results that are no number, and views of typed arrays.
+mod host {
+    use std::cell::Cell;
+    use tsundere_vm::{Context, FunctionOptions, Missing, Struct, Throw, Value};
+
+    /// A 3-vector result (`Struct`): an object of its fields, or the struct class the script
+    /// names with `host.structClass(C)`.
+    #[derive(Clone, Copy)]
+    struct V3 {
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+
+    impl Struct for V3 {
+        const NAME: &'static str = "V3";
+        const FIELDS: &'static [&'static str] = &["x", "y", "z"];
+        fn from_fields(f: &[f64]) -> V3 {
+            V3 { x: f[0] as f32, y: f[1] as f32, z: f[2] as f32 }
+        }
+        fn to_fields(&self, f: &mut [f64]) {
+            f.copy_from_slice(&[self.x as f64, self.y as f64, self.z as f64]);
+        }
+    }
+
+    pub fn install(ctx: &Context<'_>) {
+        let host = ctx.object();
+        let set = |name: &str, f: Value<'_>| host.set(ctx, name, f).expect("a property of a plain object");
+        // The numbers by width: what each parameter makes of an argument shows in the result.
+        set("sum4", ctx.function("sum4", |id: u32, x: f32, y: f32, z: f32| id as f64 + x as f64 + y as f64 + z as f64));
+        set("ints", ctx.function("ints", |a: i32, b: u32, c: i16, d: u8| format!("{a} {b} {c} {d}")));
+        set("ints2", ctx.function("ints2", |a: i8, b: u16, c: i64, d: u64| format!("{a} {b} {c} {d}")));
+        set("mul", ctx.function("mul", |a: f64, b: f64| a * b));
+        set("f32", ctx.function("f32", |x: f32| x));
+        set("neg", ctx.function("neg", |x: f64| -x));
+        set("half", ctx.function("half", |x: i32| x / 2));
+        set("big", ctx.function("big", |x: u32| x));
+        // Booleans: ToBoolean of anything.
+        set("pick", ctx.function("pick", |c: bool, a: f64, b: f64| if c { a } else { b }));
+        set("not", ctx.function("not", |b: bool| !b));
+        // No argument: a counter.
+        let n = Cell::new(0u32);
+        set("count", ctx.function("count", move || {
+            n.set(n.get() + 1);
+            n.get()
+        }));
+        // A result that throws.
+        set("sqrt", ctx.function("sqrt", |x: f64| if x >= 0.0 { Ok(x.sqrt()) } else { Err(Throw::range_error(format!("sqrt of {x}"))) }));
+        // A leaf.
+        set("leafAdd", ctx.function_with("leafAdd", FunctionOptions::new().leaf(), |a: f64, b: f64| a + b));
+        // Too few arguments answer the empty value.
+        set("twice", ctx.function_with("twice", FunctionOptions::new().missing(Missing::Empty), |x: f64| x * 2.0));
+        // Not a leaf: calls `globalThis.handler(x)` and gives back its number; what it throws is
+        // thrown on.
+        set(
+            "call",
+            ctx.function("call", |ctx: &Context, x: f64| -> Result<f64, Throw> {
+                let f = ctx.global().get(ctx, "handler")?;
+                Ok(f.call(ctx, &Value::undefined(), &[Value::from(x)])?.to_number(ctx)?)
+            }),
+        );
+        // Results that are no number.
+        set("vec", ctx.function("vec", |x: f64| V3 { x: x as f32, y: 2.0, z: -1.5 }));
+        set("arr3", ctx.function("arr3", |x: f64| [x as f32, 0.5, 2.0]));
+        set("text", ctx.function("text", |a: u32, b: bool| format!("{a}:{b}")));
+        set(
+            "structClass",
+            ctx.function("structClass", |ctx: &Context, c: &Value| -> Result<(), Throw> {
+                ctx.struct_class::<V3>(c)?;
+                Ok(())
+            }),
+        );
+        views(ctx, &host);
+        ctx.global().set(ctx, "host", host).expect("a global");
+    }
+
+    /// Typed functions of views of typed arrays (tests/cases/host-view-*): of each element type
+    /// shared (`at_<t>`: an element, or null past the end) and mutable (`rev_<t>`: reversed in
+    /// place, the length); nullable ones; two views (one written); a matrix written; one that
+    /// throws after writing; one that is no leaf (JS called when no view is lent, or after the
+    /// views are given back); a leaf; a text result made while the bytes are lent; `Missing::Empty`.
+    fn views(ctx: &Context<'_>, host: &Value<'_>) {
+        let set = |name: &str, f: Value<'_>| host.set(ctx, name, f).expect("a property of a plain object");
+        macro_rules! each_type {
+            ($($t:ty => $at:literal $rev:literal),* $(,)?) => {$(
+                set($at, ctx.function($at, |xs: &[$t], i: u32| xs.get(i as usize).copied()));
+                set($rev, ctx.function($rev, |xs: &mut [$t]| {
+                    xs.reverse();
+                    xs.len() as u32
+                }));
+            )*};
+        }
+        each_type! {
+            i8 => "at_i8" "rev_i8", u8 => "at_u8" "rev_u8", i16 => "at_i16" "rev_i16", u16 => "at_u16" "rev_u16",
+            i32 => "at_i32" "rev_i32", u32 => "at_u32" "rev_u32", f32 => "at_f32" "rev_f32", f64 => "at_f64" "rev_f64",
+            i64 => "at_i64" "rev_i64", u64 => "at_u64" "rev_u64",
+        }
+        set("optLen", ctx.function("optLen", |xs: Option<&[f32]>| xs.map_or(-1, |x| x.len() as i32)));
+        set(
+            "optFill",
+            ctx.function("optFill", |xs: Option<&mut [f64]>, x: f64| match xs {
+                Some(xs) => {
+                    xs.fill(x);
+                    xs.len() as i32
+                }
+                None => -1,
+            }),
+        );
+        set("optNums", ctx.function("optNums", |x: Option<f64>, y: Option<u32>, b: Option<bool>| (x, y, b)));
+        set(
+            "copy",
+            ctx.function("copy", |dst: &mut [f32], src: &[f32]| {
+                let n = dst.len().min(src.len());
+                dst[..n].copy_from_slice(&src[..n]);
+                n as u32
+            }),
+        );
+        set("dot", ctx.function("dot", |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>()));
+        set(
+            "madd",
+            ctx.function("madd", |k: f32, a: &[f32], out: &mut [f32]| {
+                let n = a.len().min(out.len());
+                for i in 0..n {
+                    out[i] += k * a[i];
+                }
+                n as u32
+            }),
+        );
+        set(
+            "getMatrix",
+            ctx.function("getMatrix", |id: u32, out: &mut [f32]| {
+                for (i, x) in out.iter_mut().take(16).enumerate() {
+                    *x = (id as f64 * 100.0 + i as f64) as f32;
+                }
+            }),
+        );
+        // Writes, then throws when the view is longer than 2.
+        set(
+            "checked",
+            ctx.function("checked", |xs: &mut [f32]| -> Result<u32, Throw> {
+                xs.iter_mut().for_each(|x| *x += 1.0);
+                if xs.len() > 2 { Err(Throw::range_error(format!("too long: {}", xs.len()))) } else { Ok(xs.len() as u32) }
+            }),
+        );
+        // Not a leaf: with a view, writes `x` into it; with none (null), calls
+        // `globalThis.handler(x)`, which may do anything, and gives back its number.
+        set(
+            "viewCall",
+            ctx.function("viewCall", |ctx: &Context, x: f64, xs: Option<&mut [f32]>| -> Result<f64, Throw> {
+                match xs {
+                    Some(xs) => {
+                        if let Some(first) = xs.first_mut() {
+                            *first = x as f32;
+                        }
+                        Ok(x)
+                    }
+                    None => {
+                        let f = ctx.global().get(ctx, "handler")?;
+                        Ok(f.call(ctx, &Value::undefined(), &[Value::from(x)])?.to_number(ctx)?)
+                    }
+                }
+            }),
+        );
+        // Not a leaf: adds 1 to each element, then, the view given back, calls
+        // `globalThis.handler(length)` and answers what it returns (undefined when it throws).
+        set(
+            "viewThen",
+            ctx.function("viewThen", |xs: &mut [f32]| {
+                xs.iter_mut().for_each(|x| *x += 1.0);
+                let n = xs.len() as i32;
+                tsundere_vm::make(move |ctx| {
+                    let Ok(f) = ctx.global().get(ctx, "handler") else { return Value::undefined() };
+                    f.call(ctx, &Value::undefined(), &[Value::from(n)]).unwrap_or_default()
+                })
+            }),
+        );
+        set("leafSum", ctx.function_with("leafSum", FunctionOptions::new().leaf(), |xs: &[f32]| xs.iter().map(|&x| x as f64).sum::<f64>()));
+        fn ascii(b: &[u8]) -> &str {
+            core::str::from_utf8(b).unwrap_or("?")
+        }
+        set("ascii", ctx.function("ascii", ascii));
+        set(
+            "matE",
+            ctx.function_with("matE", FunctionOptions::new().missing(Missing::Empty), |id: u32, out: &mut [f32]| {
+                out.iter_mut().for_each(|x| *x = id as f32);
+                out.len() as u32
+            }),
+        );
+    }
+}
+
 /// Ends the process with a message.
 fn die(what: &str) -> ! {
     eprintln!("tsun: {what}");
@@ -263,6 +462,9 @@ mod fuzz {
         });
         match args {
             [_, cmd, path, first, count] if cmd == "fuzz-scan" => {
+                // A VM exists while the verifier runs, as where a module is loaded: the verifier
+                // checks the globals' slots against its realm.
+                let _vm = Vm::new(&REALM);
                 let mut m = compile(path);
                 let (first, count) = (num(first), num(count));
                 let mut accepted = 0;
@@ -279,6 +481,7 @@ mod fuzz {
                 std::process::exit(0);
             }
             [_, cmd, path, seed] if cmd == "fuzz-run" || cmd == "fuzz-show" => {
+                let mut vm = Vm::new(&REALM);
                 let mut m = compile(path);
                 // SAFETY: the changed module runs only if the verifier accepts it.
                 let change = unsafe { tsundere_core::fuzz::mutate(&mut m, num(seed)) };
@@ -295,7 +498,6 @@ mod fuzz {
                     std::process::exit(0);
                 }
                 change.keep();
-                let mut vm = Vm::new(&REALM);
                 let uncaught = vm.run_module(m).and_then(|()| vm.run_jobs()).err();
                 if let Some(e) = &uncaught {
                     eprintln!("Uncaught {e}");

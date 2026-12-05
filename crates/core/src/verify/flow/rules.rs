@@ -22,7 +22,7 @@ impl Walker<'_> {
         match op {
             // Never in a function's code (`structure::not_at_load`).
             Halt | GetterEnd | SetterEnd | GetPropOwn | GetPropProto | GetPropExtra | GetArrLen | GetPropGetter | GetPropPoly
-            | SetPropOwn | SetPropExtra | SetPropAdd | SetPropSetter | SetPropPoly | SetPropNum => {
+            | SetPropOwn | SetPropExtra | SetPropAdd | SetPropSetter | SetPropPoly | SetPropNum | CallH => {
                 return Err("not allowed in a function's code".into());
             }
 

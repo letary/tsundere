@@ -527,6 +527,12 @@ pub(crate) fn typed_shape(class: &Class, elem: crate::typedarray::Elem) -> *mut 
 /// type's there (null until a typed array of that type was made the VM's way).
 #[cfg(feature = "jit")]
 pub(crate) fn typed_shapes() -> *const *mut Shape {
+    typed_shapes_of()
+}
+
+/// `typed_shapes`, for a host's typed arrays (`host::typed_array_copy`), with or without the JIT.
+#[inline(always)]
+pub(crate) fn typed_shapes_of() -> *const *mut Shape {
     unsafe { (&raw const (*(&raw const STATE)).typed_shapes) as *const *mut Shape }
 }
 
@@ -682,6 +688,27 @@ pub(crate) fn iter_result_shape() -> *mut Shape {
 /// The realm the running VM was made with.
 pub(crate) fn realm() -> &'static Realm {
     unsafe { (*(&raw const STATE)).realm.expect("no VM exists") }
+}
+
+/// The realm of the VM that exists, if one does (the verifier's check of a module's globals).
+pub(crate) fn current() -> Option<&'static Realm> {
+    unsafe { (*(&raw const STATE)).realm }
+}
+
+/// Whether a module's first slots are `realm`'s globals, by name and untyped: what loading it
+/// takes (the slots are filled in the realm's order with whatever the realm or the host put
+/// there, which no typed read may assume), and what the verifier proves when a VM exists. The
+/// compiler never makes another module and the bytecode reader refuses one; a module made by
+/// hand (or the fuzzer's) is refused here with the reason.
+pub(crate) fn check_globals(realm: &Realm, slots: &[String], types: &[crate::vm::SlotTy]) -> Result<(), String> {
+    let names = realm.global_names();
+    if slots.len() < names.len() || !slots.iter().zip(&names).all(|(s, n)| s == n) {
+        return Err("the module was compiled for other globals than this VM's realm".into());
+    }
+    match types[..names.len()].iter().position(|t| *t != crate::vm::SlotTy::Dyn) {
+        Some(s) => Err(format!("slot {s} is the global `{}`, which cannot be typed", names[s])),
+        None => Ok(()),
+    }
 }
 
 /// The values of the global bindings, in the order of `Realm::globals` (the slots the compiler

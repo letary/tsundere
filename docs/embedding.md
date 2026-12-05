@@ -59,7 +59,9 @@ on another compiler with that advice.
   can neither outlive the engine nor leave its thread. Reading what a value is runs no JS; what
   can (`get`, `set`, `call`, `to_string`) takes the context it runs in and returns the
   `Exception` JS threw. `Persistent` keeps a value past its scope.
-- **Jobs**: promise reactions run when the host says (`Context::run_jobs`, `run_job`).
+- **Jobs**: promise reactions run when the host says (`Context::run_jobs`, `run_job`). The host
+  queues its own with them, in one order (`Context::enqueue_job` of a function and its arguments,
+  `enqueue_closure` of a Rust closure: a host's `queueMicrotask`; `tsun_enqueue_job`).
   `Engine::on_rejection` hears unhandled rejections. `Engine::collect` runs the cycle collector,
   `set_auto_collect` tunes when it runs by itself ([values.md](values.md)).
 
@@ -153,8 +155,8 @@ tsundere-capi` (`--features dere` for the JIT, `--no-default-features` without t
 - Native functions with data and a number (`tsun_function`), getters (`tsun_define_getter`),
   classes with an opaque pointer and a finalizer (`tsun_class`, `tsun_host_object`,
   `tsun_opaque`), typed arrays over the host's memory (`tsun_typed_array_external`), source or a
-  bytecode file evaluated by `tsun_eval`, files made with no VM by `tsun_compile`, jobs run one by
-  one (`tsun_run_job`), a rejection hook, `tsun_collect`.
+  bytecode file evaluated by `tsun_eval`, files made with no VM by `tsun_compile`, jobs queued
+  (`tsun_enqueue_job`) and run one by one (`tsun_run_job`), a rejection hook, `tsun_collect`.
 - The value layout is part of the header, so a host tests a type or reads a number inline.
 - A panic never crosses `extern "C"`: an internal error aborts after its message on stderr.
 

@@ -667,15 +667,10 @@ impl Vm {
         }
         // The compiler resolved the globals to the first slots by name; the slots are filled in
         // the realm's order, so the two must be the same list. A global's slot holds whatever the
-        // realm or the host put there: it is no typed slot.
+        // realm or the host put there: it is no typed slot. The verifier proves both when a VM
+        // exists; a module made by hand that was not verified is refused here.
         let names = realm::realm().global_names();
-        assert!(
-            module.slots.len() >= names.len() && module.slots.iter().zip(&names).all(|(s, n)| s == n),
-            "the module was compiled for other globals than this VM's realm"
-        );
-        // The bytecode reader refuses such a file and the compiler never makes one: a module
-        // made by hand.
-        assert!(module.slot_types[..names.len()].iter().all(|t| *t == SlotTy::Dyn), "a module whose global slot is typed");
+        realm::check_globals(realm::realm(), &module.slots, &module.slot_types)?;
         // A typed slot holds a zero of its type from the start, so a typed read finds one
         // whatever runs first.
         let mut slots: Vec<Value> = module.slot_types.iter().map(|t| t.initial()).collect();
@@ -933,7 +928,9 @@ impl Vm {
                 decref(list);
                 return r;
             }
-            self.host_code[0] = enc_abc(Op::CallM, 0, n as u32, 0);
+            // C: the site is never made `CallH` (`interp::CALL_POLY`): it is written anew at each
+            // call, whatever it calls.
+            self.host_code[0] = enc_abc(Op::CallM, 0, n as u32, interp::CALL_POLY);
             let code = self.host_code.as_ptr();
             // The usual call has a few arguments: its window is built on the native stack.
             const SHORT: usize = 6;

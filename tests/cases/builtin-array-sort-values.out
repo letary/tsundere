@@ -1,0 +1,15 @@
+true 2000 2000 0 96 0
+t1,t1,t1,t101 t999,t999,t999 true
+t1/156,t103/181,t105/120 300 300
+520 499 0 undefined true false 500
+Error: enough true
+TypeError: at once
+2000 2000 true
+a3,a3,a5 y99,y99
+true -1,-1,-1 3000
+sorted true 1000 0 249 249 0 true
+reversed true 1000 0 250 250 0 true
+nearly true 1000 1 1000 1000 1 true
+saw true 1000 0 49 49 0 true
+updown true 1000 0 100 100 0 true
+short true 7 0 3 3 0 true

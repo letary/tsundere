@@ -90,8 +90,12 @@ impl Compiler {
                 self.set_pred(id.id.sym.as_str(), pred);
             }
             // A function called as a value converts its typed parameters at its entry, before a
-            // closure's cell takes one (`objects::gated`).
+            // closure's cell takes one (`objects::gated`); a constructor after taking its new
+            // target (`class::ctor_entry`).
             if self.f().gated {
+                if self.f().kind == super::FnKind::Ctor {
+                    self.ctor_entry(span)?;
+                }
                 let typed: Vec<(usize, Ty)> = self.f().scopes[0].iter().filter(|l| l.kind == Kind::Param && l.ty != Ty::Dyn).map(|l| (l.b, l.ty)).filter_map(|(b, t)| match b {
                     super::scope::Binding::Reg(r) | super::scope::Binding::Cell(r) => Some((r, t)),
                     _ => None,

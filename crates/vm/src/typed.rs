@@ -10,7 +10,10 @@
 //! throws is thrown on), then every one *lent* (the views of typed arrays borrowed by buffer,
 //! from here on no JS may run), the closure called, the views given back, its result made into a
 //! value (a `make` may run JS). A result that may borrow what was lent (`IntoJs::BORROWS`: text,
-//! a host's own error type) is made before the views are given back instead.
+//! a host's own error type) is made before the views are given back instead. A function of
+//! numbers, booleans and views also has a fast entry (`fast_entry`, `TypedFn::quick`): the same
+//! call for arguments that convert with nothing run, its views lent by the same rules
+//! (`QuickLent`), the ordinary call for any other.
 //!
 //! The traits are public for their bounds; what they are made of is hidden: a type outside this
 //! crate takes part through [`Struct`](crate::Struct) and [`host_type!`](crate::host_type).
@@ -20,11 +23,11 @@ use std::borrow::Cow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use tsundere_core::host::{HostFn, Signature, TypeDesc, TypeKind};
+use tsundere_core::host::{FastCall, HostFn, Signature, TypeDesc, TypeKind};
 use tsundere_core::native::{Cx, Handle, Throw as Pending};
 
-use crate::engine::{Inner, LEAF, bar, finalize, finish, panicked, unbar};
-use crate::value::{Lending, View};
+use crate::engine::{Inner, LEAF, LENT, bar, barred, finalize, finish, panicked, unbar};
+use crate::value::{Lending, Quick, View};
 use crate::{Class, Context, Error, ErrorKind, Exception, Persistent, Type, TypedArrayKind, Value};
 
 // ---------------------------------------------------------------------------------------------
@@ -238,6 +241,43 @@ pub trait Param {
     /// The parameter of its raw form.
     #[doc(hidden)]
     fn from_raw(raw: Self::Raw) -> Self::Item<'static>;
+    /// Whether `quick` takes some arguments: a function all of whose parameters do has a fast
+    /// entry (`HostFn::fast`).
+    #[doc(hidden)]
+    const QUICK: bool = false;
+    /// `hold` of an argument that converts with nothing run and nothing refused (a number for a
+    /// number's parameter, any value for a boolean's, nothing for the context, a typed array of a
+    /// view's element type, null or undefined for an `Option`), by `hold`'s own rule; `None` for
+    /// any other, which only the ordinary call converts (`fast_entry` then makes that call).
+    #[doc(hidden)]
+    #[inline(always)]
+    fn quick<'e>(call: &Call<'_, 'e>, v: &Value<'e>) -> Option<Self::Hold<'e>> {
+        let _ = (call, v);
+        None
+    }
+    /// `lend` of what `quick` held, for the fast entry: a view's slice with nothing recorded of
+    /// its own (the call's `QuickLent` lends its views together); anything else's `lend`, which
+    /// refuses nothing of a `QUICK` parameter.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn quick_lend<'a, 'e: 'a>(hold: &'a mut Self::Hold<'e>, call: &'a Call<'a, 'e>) -> Option<Self::Item<'a>> {
+        Self::lend(hold, call).ok()
+    }
+    /// How many views what `quick` held lends: one for a view, none for anything else.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn quick_views(hold: &Self::Hold<'_>) -> u64 {
+        let _ = hold;
+        0
+    }
+    /// The view `quick` held of the argument `v`, as `View::push` records it: its buffer's bytes
+    /// and whether it is written; no bytes for anything else.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn quick_span(hold: &Self::Hold<'_>, v: &Value<'_>) -> (usize, usize, bool) {
+        let _ = (hold, v);
+        (0, 0, false)
+    }
 }
 
 /// The raw form of a type that has none: no value.
@@ -262,7 +302,7 @@ fn source<'c, 'e, P: Param>(call: &Call<'c, 'e>, at: &mut usize) -> (&'c Value<'
 }
 
 /// Whether a parameter of type `t` takes an argument.
-const fn is_arg(t: TypeDesc) -> bool {
+pub(crate) const fn is_arg(t: TypeDesc) -> bool {
     !matches!(t.kind, TypeKind::Context | TypeKind::Rest) && t.flags & TypeDesc::THIS == 0
 }
 
@@ -314,9 +354,10 @@ macro_rules! owned_param {
     };
 }
 
-/// A number or a boolean: its raw form is itself.
+/// A number or a boolean: its raw form is itself; `$quick` is `hold`'s rule for an argument it
+/// converts with nothing run (`Param::quick`).
 macro_rules! scalar_param {
-    ($t:ty, $kind:ident, |$ctx:ident, $v:ident| $conv:expr) => {
+    ($t:ty, $kind:ident, |$ctx:ident, $v:ident| $conv:expr, |$q:ident| $quick:expr) => {
         impl Param for $t {
             type Item<'a> = $t;
             type Hold<'e> = $t;
@@ -336,6 +377,11 @@ macro_rules! scalar_param {
             fn from_raw(raw: $t) -> $t {
                 raw
             }
+            const QUICK: bool = true;
+            #[inline(always)]
+            fn quick<'e>(_: &Call<'_, 'e>, $q: &Value<'e>) -> Option<$t> {
+                $quick
+            }
         }
 
         impl<'e> FromJs<'e> for $t {
@@ -347,21 +393,40 @@ macro_rules! scalar_param {
     };
 }
 
-scalar_param!(f64, F64, |ctx, v| number(ctx, v));
-scalar_param!(f32, F32, |ctx, v| number(ctx, v).map(|x| x as f32));
-scalar_param!(i32, I32, |ctx, v| int32(ctx, v));
-scalar_param!(u32, U32, |ctx, v| int32(ctx, v).map(|i| i as u32));
-scalar_param!(i16, I16, |ctx, v| int32(ctx, v).map(|i| i as i16));
-scalar_param!(u16, U16, |ctx, v| int32(ctx, v).map(|i| i as u16));
-scalar_param!(i8, I8, |ctx, v| int32(ctx, v).map(|i| i as i8));
-scalar_param!(u8, U8, |ctx, v| int32(ctx, v).map(|i| i as u8));
+/// `int32`'s rule for a number (`Param::quick`): an int32 as it is, a double within `to_int32`'s
+/// first case (below 2^63) truncated; `None` for anything else (no number, NaN, an infinity, a
+/// double past it), which the ordinary call converts. Nothing here calls out (`trunc`, `fmod`).
+#[inline(always)]
+fn int32_quick(v: &Value<'_>) -> Option<i32> {
+    let h = v.handle();
+    if let Some(i) = h.as_int_held() {
+        return Some(i);
+    }
+    let f = h.as_f64()?;
+    (f.abs() < 9.0e18).then(|| f as i64 as i32)
+}
+
+scalar_param!(f64, F64, |ctx, v| number(ctx, v), |v| v.as_number());
+scalar_param!(f32, F32, |ctx, v| number(ctx, v).map(|x| x as f32), |v| v.as_number().map(|x| x as f32));
+scalar_param!(i32, I32, |ctx, v| int32(ctx, v), |v| int32_quick(v));
+scalar_param!(u32, U32, |ctx, v| int32(ctx, v).map(|i| i as u32), |v| int32_quick(v).map(|i| i as u32));
+scalar_param!(i16, I16, |ctx, v| int32(ctx, v).map(|i| i as i16), |v| int32_quick(v).map(|i| i as i16));
+scalar_param!(u16, U16, |ctx, v| int32(ctx, v).map(|i| i as u16), |v| int32_quick(v).map(|i| i as u16));
+scalar_param!(i8, I8, |ctx, v| int32(ctx, v).map(|i| i as i8), |v| int32_quick(v).map(|i| i as i8));
+scalar_param!(u8, U8, |ctx, v| int32(ctx, v).map(|i| i as u8), |v| int32_quick(v).map(|i| i as u8));
 // Rust's `as`: toward zero, saturating at the type's ends, NaN 0.
-scalar_param!(i64, I64, |ctx, v| number(ctx, v).map(|x| x as i64));
-scalar_param!(u64, U64, |ctx, v| number(ctx, v).map(|x| x as u64));
-scalar_param!(bool, Bool, |ctx, v| {
-    let _ = ctx;
-    Ok(v.to_bool())
-});
+scalar_param!(i64, I64, |ctx, v| number(ctx, v).map(|x| x as i64), |v| v.as_number().map(|x| x as i64));
+scalar_param!(u64, U64, |ctx, v| number(ctx, v).map(|x| x as u64), |v| v.as_number().map(|x| x as u64));
+// ToBoolean runs nothing and refuses nothing: every value is taken.
+scalar_param!(
+    bool,
+    Bool,
+    |ctx, v| {
+        let _ = ctx;
+        Ok(v.to_bool())
+    },
+    |v| Some(v.to_bool())
+);
 
 owned_param!(String, TypeDesc::of(TypeKind::String), |ctx, v| text(ctx, v));
 owned_param!(Persistent, TypeDesc::of(TypeKind::Persistent), |ctx, v| Ok(ctx.persist(v)));
@@ -530,6 +595,11 @@ impl Param for &Context<'_> {
     fn from_raw(raw: NoRaw) -> &'static Context<'static> {
         match raw {}
     }
+    const QUICK: bool = true;
+    #[inline(always)]
+    fn quick<'e>(_: &Call<'_, 'e>, _: &Value<'e>) -> Option<()> {
+        Some(())
+    }
 }
 
 impl<P: Param> Param for Option<P> {
@@ -559,6 +629,33 @@ impl<P: Param> Param for Option<P> {
     }
     fn from_raw(raw: NoRaw) -> Self::Item<'static> {
         match raw {}
+    }
+    const QUICK: bool = P::QUICK;
+    /// `hold`'s rule: null and undefined are `None`, anything else `P`'s quick conversion.
+    #[inline(always)]
+    fn quick<'e>(call: &Call<'_, 'e>, v: &Value<'e>) -> Option<Self::Hold<'e>> {
+        if v.is_undefined() || v.is_null() {
+            return Some(None);
+        }
+        P::quick(call, v).map(Some)
+    }
+    #[inline(always)]
+    fn quick_lend<'a, 'e: 'a>(hold: &'a mut Self::Hold<'e>, call: &'a Call<'a, 'e>) -> Option<Self::Item<'a>> {
+        match hold {
+            Some(h) => P::quick_lend(h, call).map(Some),
+            None => Some(None),
+        }
+    }
+    #[inline(always)]
+    fn quick_views(hold: &Self::Hold<'_>) -> u64 {
+        hold.as_ref().map_or(0, P::quick_views)
+    }
+    #[inline(always)]
+    fn quick_span(hold: &Self::Hold<'_>, v: &Value<'_>) -> (usize, usize, bool) {
+        match hold {
+            Some(h) => P::quick_span(h, v),
+            None => (0, 0, false),
+        }
     }
 }
 
@@ -718,6 +815,142 @@ fn view_lend<'e>(hold: &mut ViewHold, mutable: bool) -> Result<(), Bad<'e>> {
     View::push(hold.start, hold.end, mutable).map_err(|_| Bad::Shared)
 }
 
+// The element types of `TypedArrayKind` are the core's (`Elem`), by the same numbers: a typed
+// array's element byte is compared with `T::KIND` as it is (`view_quick`).
+const _: () = {
+    use tsundere_core::native::Elem as E;
+    let pairs = [
+        (TypedArrayKind::Int8, E::Int8),
+        (TypedArrayKind::Uint8, E::Uint8),
+        (TypedArrayKind::Uint8Clamped, E::Uint8Clamped),
+        (TypedArrayKind::Int16, E::Int16),
+        (TypedArrayKind::Uint16, E::Uint16),
+        (TypedArrayKind::Int32, E::Int32),
+        (TypedArrayKind::Uint32, E::Uint32),
+        (TypedArrayKind::Float32, E::Float32),
+        (TypedArrayKind::Float64, E::Float64),
+        (TypedArrayKind::BigInt64, E::BigInt64),
+        (TypedArrayKind::BigUint64, E::BigUint64),
+    ];
+    let mut i = 0;
+    while i < pairs.len() {
+        assert!(pairs[i].0 as u8 == pairs[i].1 as u8);
+        i += 1;
+    }
+};
+
+/// `view_hold` of an argument it takes with nothing refused (`Param::quick`): a typed array of
+/// `T`'s kind (or what else `T` takes) whose elements are aligned for `T`; `None` for anything
+/// else, which only the ordinary call reads (and refuses). The bytes of its buffer are not read
+/// here: `view_span` finds them when two views could alias, `Quick` when a lending inside the
+/// call asks.
+#[inline(always)]
+fn view_quick<T: Elem>(v: &Value<'_>) -> Option<ViewHold> {
+    let h = v.handle();
+    let also = match T::ALSO {
+        Some(k) => k as u8,
+        None => T::KIND as u8,
+    };
+    let (ptr, len) = match tsundere_core::host::typed_array_of(h, T::KIND as u8, also) {
+        Some(x) => x,
+        None if T::BUFFER => {
+            let (p, bytes) = crate::shared::array_buffer_data(h)?;
+            (p, bytes / size_of::<T>())
+        }
+        None => return None,
+    };
+    let ptr = if len == 0 { core::ptr::NonNull::<T>::dangling().as_ptr() as *mut u8 } else { ptr };
+    if !(ptr as usize).is_multiple_of(align_of::<T>()) {
+        return None;
+    }
+    Some(ViewHold { ptr, len, start: 0, end: 0 })
+}
+
+/// The bytes a view `view_quick` held borrows, as `view_hold`'s `start` and `end` (its buffer's,
+/// all of them), and whether it is written: what `View::push` records.
+#[inline(always)]
+fn view_span(hold: &ViewHold, v: &Value<'_>, mutable: bool) -> (usize, usize, bool) {
+    let (p, n) = tsundere_core::host::buffer_extent(v.handle()).unwrap_or((hold.ptr, 0));
+    (p as usize, p as usize + n, mutable)
+}
+
+/// Whether two of a call's views alias, one of them written (`quick_span` of each parameter, no
+/// bytes for one that lends nothing): what the ordinary call refuses (`Bad::Shared`). Each pair
+/// once, unrolled: the pairs of what lends nothing fold away.
+#[inline(always)]
+fn views_clash<const N: usize>(spans: [(usize, usize, bool); N]) -> bool {
+    let mut i = 1;
+    while i < N {
+        let mut j = 0;
+        while j < i {
+            if crate::value::refuses(&spans[i], &spans[j]) {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The views a fast entry's call lends (`TypedFn::quick`), given back together: the bars the
+/// ordinary call's `Lending` and `LeafBar` put up (`LENT` for each view lent, `LEAF` for a leaf)
+/// in one, and its views made the ones a lending inside the call sees (`Quick::lent`). `end`
+/// gives everything back; its drop does, when it is not ended (a panic of the closure).
+struct QuickLent {
+    /// The bars it put up.
+    by: u64,
+}
+
+impl QuickLent {
+    /// Lends the `n` views of a call of `args` to a function of `signature`, the engine barred
+    /// as the ordinary call bars it; `None`, with nothing done, when anything bars the engine
+    /// already (a view lent: only the ordinary call sees what the views out are, `VIEWS`).
+    #[inline(always)]
+    fn lend(args: &[Value<'_>], signature: &'static Signature, n: u64, leaf: bool) -> Option<QuickLent> {
+        if barred() != 0 {
+            return None;
+        }
+        let by = LENT * n + if leaf { LEAF } else { 0 };
+        bar(by);
+        if n != 0 {
+            Quick::lent(args, signature);
+        }
+        Some(QuickLent { by })
+    }
+
+    /// The leaf's bar taken back (the closure has returned), the views still out.
+    #[inline(always)]
+    fn unleaf(&mut self) {
+        if self.by >= LEAF {
+            unbar(LEAF);
+            self.by -= LEAF;
+        }
+    }
+
+    /// Everything given back.
+    #[inline(always)]
+    fn end(self) {
+        self.give_back();
+        core::mem::forget(self);
+    }
+
+    #[inline(always)]
+    fn give_back(&self) {
+        unbar(self.by);
+        // Views were lent (`LENT`'s part), so `Quick` was set.
+        if self.by & (LEAF - 1) != 0 {
+            Quick::clear();
+        }
+    }
+}
+
+impl Drop for QuickLent {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
 impl<T: Elem> Param for &[T] {
     type Item<'a> = &'a [T];
     type Hold<'e> = ViewHold;
@@ -741,6 +974,24 @@ impl<T: Elem> Param for &[T] {
     fn from_raw(raw: NoRaw) -> &'static [T] {
         match raw {}
     }
+    const QUICK: bool = true;
+    #[inline(always)]
+    fn quick<'e>(_: &Call<'_, 'e>, v: &Value<'e>) -> Option<ViewHold> {
+        view_quick::<T>(v)
+    }
+    #[inline(always)]
+    fn quick_lend<'a, 'e: 'a>(hold: &'a mut ViewHold, _: &'a Call<'a, 'e>) -> Option<&'a [T]> {
+        // SAFETY: as `lend`'s, the buffer borrowed by the call's `QuickLent` (`Quick`).
+        Some(unsafe { core::slice::from_raw_parts(hold.ptr as *const T, hold.len) })
+    }
+    #[inline(always)]
+    fn quick_views(_: &ViewHold) -> u64 {
+        1
+    }
+    #[inline(always)]
+    fn quick_span(hold: &ViewHold, v: &Value<'_>) -> (usize, usize, bool) {
+        view_span(hold, v, false)
+    }
 }
 
 impl<T: Elem> Param for &mut [T] {
@@ -762,6 +1013,25 @@ impl<T: Elem> Param for &mut [T] {
     }
     fn from_raw(raw: NoRaw) -> &'static mut [T] {
         match raw {}
+    }
+    const QUICK: bool = true;
+    #[inline(always)]
+    fn quick<'e>(_: &Call<'_, 'e>, v: &Value<'e>) -> Option<ViewHold> {
+        view_quick::<T>(v)
+    }
+    #[inline(always)]
+    fn quick_lend<'a, 'e: 'a>(hold: &'a mut ViewHold, _: &'a Call<'a, 'e>) -> Option<&'a mut [T]> {
+        // SAFETY: as `lend`'s, the buffer borrowed by the call's `QuickLent`, the call refused
+        // where another of its views aliases this one (`views_clash`).
+        Some(unsafe { core::slice::from_raw_parts_mut(hold.ptr as *mut T, hold.len) })
+    }
+    #[inline(always)]
+    fn quick_views(_: &ViewHold) -> u64 {
+        1
+    }
+    #[inline(always)]
+    fn quick_span(hold: &ViewHold, v: &Value<'_>) -> (usize, usize, bool) {
+        view_span(hold, v, true)
     }
 }
 
@@ -1066,10 +1336,15 @@ impl<'a, T: IntoJs<'a>, E: IntoThrow<'a>> IntoJs<'a> for Result<T, E> {
     }
 }
 
-/// A fresh typed array of `T`'s kind over a copy of these elements.
+/// A fresh typed array of `T`'s kind over a copy of these elements: one that fits a cell made at
+/// once inside a call of this context (`Context::made`), any other through an entry.
+#[inline]
 fn typed_of<'a, T: Elem>(ctx: &Context<'a>, items: &[T]) -> Result<Value<'a>, Value<'a>> {
     // SAFETY: numbers read as their bytes.
     let bytes = unsafe { core::slice::from_raw_parts(items.as_ptr() as *const u8, size_of_val(items)) };
+    if let Some(t) = ctx.made(|| crate::shared::typed_array_small(T::KIND, bytes)) {
+        return Ok(Value::new(t));
+    }
     ctx.typed_array(T::KIND, bytes).map_err(Exception::into_value)
 }
 
@@ -1413,9 +1688,16 @@ pub trait TypedFn<M>: 'static {
     /// The signature: the parameters' types and the result's, the raw entry.
     #[doc(hidden)]
     const SIGNATURE: Signature;
+    /// The fast entry (`HostFn::fast`, `fast_entry`), when every parameter is `Param::QUICK`.
+    #[doc(hidden)]
+    const FAST: Option<FastCall>;
     /// The call: the arguments converted, the closure run, its result made.
     #[doc(hidden)]
     fn invoke<'e>(&self, call: &Call<'_, 'e>) -> Result<Value<'e>, Value<'e>>;
+    /// `invoke` when every argument converts by `Param::quick`; `None`, with nothing done, when
+    /// one does not or there are fewer than the function requires.
+    #[doc(hidden)]
+    fn quick<'e>(&self, call: &Call<'_, 'e>) -> Option<Result<Value<'e>, Value<'e>>>;
 }
 
 /// A typed method of a [`Class`]: a closure or a `fn` of the instance's `&T` and [`Param`]s,
@@ -1435,6 +1717,8 @@ pub(crate) struct Head {
     leaf: bool,
     empty: bool,
     inner: *const Inner,
+    /// The engine's VM (`Inner::vm`), which a fast entry makes enterable first.
+    vm: *mut tsundere_core::Vm,
     context: u32,
 }
 
@@ -1456,7 +1740,7 @@ pub(crate) struct Method<T: 'static, F> {
 pub(crate) fn host_fn<F: TypedFn<M>, M>(ctx: &Context<'_>, name: &str, options: FunctionOptions, f: F) -> (HostFn, u8) {
     let signature = F::SIGNATURE;
     let length = options.length.unwrap_or(signature.required);
-    let host = host_of::<F>(ctx, name, signature, options, f, call_fn::<F, M>);
+    let host = host_of::<F>(ctx, name, signature, options, f, call_fn::<F, M>, F::FAST);
     (host, length)
 }
 
@@ -1464,11 +1748,19 @@ pub(crate) fn host_fn<F: TypedFn<M>, M>(ctx: &Context<'_>, name: &str, options: 
 pub(crate) fn host_method<T: 'static, F: TypedMethod<T, M>, M>(ctx: &Context<'_>, name: &str, class: Class<T>, what: String, f: F) -> (HostFn, u8) {
     let signature = F::SIGNATURE;
     let length = signature.required;
-    let host = host_of::<Method<T, F>>(ctx, name, signature, FunctionOptions::new(), Method { class, what, f }, call_method::<T, F, M>);
+    let host = host_of::<Method<T, F>>(ctx, name, signature, FunctionOptions::new(), Method { class, what, f }, call_method::<T, F, M>, None);
     (host, length)
 }
 
-fn host_of<X: 'static>(ctx: &Context<'_>, name: &str, mut signature: Signature, options: FunctionOptions, x: X, call: tsundere_core::host::HostCall) -> HostFn {
+fn host_of<X: 'static>(
+    ctx: &Context<'_>,
+    name: &str,
+    mut signature: Signature,
+    options: FunctionOptions,
+    x: X,
+    call: tsundere_core::host::HostCall,
+    fast: Option<FastCall>,
+) -> HostFn {
     let empty = options.missing == Missing::Empty;
     if options.leaf {
         signature.flags |= Signature::LEAF;
@@ -1476,7 +1768,7 @@ fn host_of<X: 'static>(ctx: &Context<'_>, name: &str, mut signature: Signature, 
     if empty {
         signature.flags |= Signature::MISSING_EMPTY;
     }
-    let head = Head { signature, name: name.into(), leaf: options.leaf, empty, inner: ctx.inner, context: ctx.id };
+    let head = Head { signature, name: name.into(), leaf: options.leaf, empty, inner: ctx.inner, vm: ctx.inner.vm(), context: ctx.id };
     let p = Rc::into_raw(Rc::new(State { head, x }));
     HostFn {
         context: ctx.inner as *const Inner as *mut c_void,
@@ -1486,6 +1778,7 @@ fn host_of<X: 'static>(ctx: &Context<'_>, name: &str, mut signature: Signature, 
         finalizer: Some(drop_state::<X>),
         // SAFETY: the state lives until its finalizer runs, with the function object.
         signature: unsafe { &raw const (*p).head.signature },
+        fast,
     }
 }
 
@@ -1534,6 +1827,55 @@ unsafe extern "C" fn call_fn<F: TypedFn<M>, M>(context: *mut c_void, data: *mut 
     unsafe { entered::<F>(context, data, magic, this, argc, argv, |f, call| f.invoke(call)) }
 }
 
+/// The fast entry of a typed function every parameter of which is `Param::QUICK`
+/// (`HostFn::fast`): `TypedFn::quick` on the arguments as the VM holds them, in the function's
+/// context, and `finish`'s word, as `call_fn`'s; when `quick` takes none of the call (an argument
+/// it does not convert, too few), `call_fn` itself, the ordinary call. `this` is undefined for
+/// both: no `QUICK` parameter reads it, so the function cannot tell. Unlike `entered`, the quick
+/// call takes no count on the state: the caller holds the function object for the call
+/// (`FastCall`). The VM is made enterable here first (`Vm::native_call_at`), as the VM's own
+/// call of a native does before it calls `HostFn::call`.
+///
+/// # Safety
+///
+/// `data` is the `HostFn::data` of a function `host_fn` made with this `F`; `argv` points at
+/// `argc` live words; the caller keeps the contract of `FastCall`.
+unsafe extern "C" fn fast_entry<F: TypedFn<M>, M>(data: *mut c_void, argv: *const u64, argc: usize) -> u64 {
+    // SAFETY: the state of the function the caller holds; the engine lives while its functions
+    // can be called, and what is made of it here is used only before the call returns.
+    let state = unsafe { &*(data as *const State<F>) };
+    let head = &state.head;
+    let inner: &'static Inner = unsafe { &*head.inner };
+    // SAFETY: the entry's own arguments (`FastCall`): the VM is enterable from here on.
+    unsafe { (*head.vm).native_call_at(argv, argc) };
+    let ctx = Context::view(inner, head.context);
+    // SAFETY: `argc` words alive for the call at `argv`, which is never null (`FastCall`); a
+    // value is its word.
+    let args = unsafe { core::slice::from_raw_parts(argv as *const Value<'static>, argc) };
+    let call = Call { ctx: &ctx, this: UNDEFINED, args, name: &head.name, leaf: head.leaf, empty: head.empty };
+    match catch_unwind(AssertUnwindSafe(|| state.x.quick(&call))) {
+        Ok(Some(r)) => finish(inner, head.context, Ok(r)),
+        Err(p) => finish(inner, head.context, Err(p)),
+        // SAFETY: the ordinary call of this function, as the VM makes it.
+        Ok(None) => unsafe { slow_call::<F, M>(data, argv, argc) },
+    }
+}
+
+/// The ordinary call of a function whose fast entry took none of the call (`fast_entry`), `this`
+/// undefined.
+///
+/// # Safety
+///
+/// As `fast_entry`.
+#[cold]
+#[inline(never)]
+unsafe fn slow_call<F: TypedFn<M>, M>(data: *mut c_void, argv: *const u64, argc: usize) -> u64 {
+    // SAFETY: the state of the function the caller holds.
+    let head = unsafe { &(*(data as *const State<F>)).head };
+    // SAFETY: `HostFn::call` of this function, with its `HostFn::context` and `magic`.
+    unsafe { call_fn::<F, M>(head.inner as *mut c_void, data, head.context as i32, tsundere_core::host::bits(UNDEFINED.handle()), argc as i32, argv) }
+}
+
 /// `HostFn::call` of a typed method.
 unsafe extern "C" fn call_method<T: 'static, F: TypedMethod<T, M>, M>(context: *mut c_void, data: *mut c_void, magic: i32, this: u64, argc: i32, argv: *const u64) -> u64 {
     // SAFETY: the VM calls the `HostFn` `host_method` made.
@@ -1550,9 +1892,11 @@ unsafe extern "C" fn call_method<T: 'static, F: TypedMethod<T, M>, M>(context: *
     }
 }
 
-/// The typed functions and methods of each arity: the raw entry, `TypedFn` and `TypedMethod`.
+/// The typed functions and methods of each arity: the raw entry, `TypedFn` (with the body of its
+/// fast entry, `quick`) and `TypedMethod`.
 macro_rules! typed {
     ($raw:ident; $($p:ident $h:ident $r:ident $v:ident $l:ident,)*) => {
+
         /// The raw entry of a typed function of these parameters (`Signature::raw`): the
         /// arguments in their raw forms, the result in its.
         ///
@@ -1625,6 +1969,59 @@ macro_rules! typed {
                     core::ptr::null()
                 },
             };
+
+            const FAST: Option<FastCall> = if $($p::QUICK &&)* true { Some(fast_entry::<F, fn($($p,)*)> as FastCall) } else { None };
+
+            /// `invoke` with `quick` for `hold`: nothing converts by running JS or refuses, so
+            /// the order of the conversions cannot be seen. The views are lent as `invoke` lends
+            /// them, the engine barred the same way, before the closure and given back after it
+            /// (before its result is made unless the result may borrow them), with their bytes
+            /// found only when two of them could alias or a lending inside the call asks
+            /// (`QuickLent`, `Quick`). `None` before anything is done when an argument does not
+            /// convert so, when two views alias (the ordinary call's refusal), when anything bars
+            /// the engine already, or when the arguments are fewer than required (`Missing` is
+            /// `invoke`'s).
+            #[inline(always)]
+            #[allow(unused_mut, unused_variables)]
+            fn quick<'e>(&self, call: &Call<'_, 'e>) -> Option<Result<Value<'e>, Value<'e>>> {
+                let required = <Self as TypedFn<fn($($p,)*)>>::SIGNATURE.required as usize;
+                if call.args.len() < required {
+                    return None;
+                }
+                let mut at = 0usize;
+                $(
+                    let ($v, $l) = source::<$p>(call, &mut at);
+                    let mut $h = $p::quick(call, $v)?;
+                )*
+                let views = 0 $(+ $p::LENDS as usize)*;
+                if views == 0 {
+                    $(
+                        let $r = $p::quick_lend(&mut $h, call)?;
+                    )*
+                    let leaf = LeafBar::new(call.leaf);
+                    let out = Fn::call(self, ($($r,)*));
+                    drop(leaf);
+                    return Some(rebind(out.into_js(call.ctx)));
+                }
+                if views > 1 && views_clash([$($p::quick_span(&$h, $v)),*]) {
+                    return None;
+                }
+                let n = 0 $(+ $p::quick_views(&$h))*;
+                let mut lent = QuickLent::lend(call.args, const { &<Self as TypedFn<fn($($p,)*)>>::SIGNATURE }, n, call.leaf)?;
+                $(
+                    let $r = $p::quick_lend(&mut $h, call)?;
+                )*
+                let out = Fn::call(self, ($($r,)*));
+                if <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::BORROWS {
+                    lent.unleaf();
+                    let r = rebind(out.into_js(call.ctx));
+                    lent.end();
+                    Some(r)
+                } else {
+                    lent.end();
+                    Some(rebind(out.into_js(call.ctx)))
+                }
+            }
 
             #[inline(always)]
             #[allow(unused_mut, unused_variables)]

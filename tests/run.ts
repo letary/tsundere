@@ -2,7 +2,8 @@
 //
 // Every case in tests/cases (`<topic>.js`, or `<topic>.ts` for declared types) prints its results
 // with `print(...)`. Its expected stdout is `<topic>.out` next to it, produced by the oracle, node,
-// running the case as an ES module (.mjs / .mts: strict, types stripped) after a prelude that
+// running the case as an ES module (.mjs / .mts: strict, TypeScript transformed: types stripped,
+// `enum` lowered, `--experimental-transform-types`) after a prelude that
 // gives the globals their JS meaning (`--bless [filter]` regenerates them; a normal run needs no
 // node). Output is compared line by line, CRLF taken as LF. A case's leading comment lines may
 // hold:
@@ -315,7 +316,9 @@ if (bless) {
       const src = readFileSync(c.file, "utf8");
       const tmpFile = join(tmp, c.name.replace(/\.js$/, ".mjs").replace(/\.ts$/, ".mts"));
       writeFileSync(tmpFile, PRELUDE + src);
-      const r = await exec("node", [tmpFile], c.env);
+      // TypeScript's own run-time forms (`enum`) need node's transform, not only the stripping.
+      const flags = c.name.endsWith(".ts") ? ["--experimental-transform-types", "--no-warnings"] : [];
+      const r = await exec("node", [...flags, tmpFile], c.env);
       // An @uncaught case ends with an exception in node too: exit 1.
       const want = c.uncaught === undefined ? 0 : 1;
       if (r.status !== want) {

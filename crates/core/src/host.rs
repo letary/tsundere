@@ -31,6 +31,21 @@ use core::ffi::c_void;
 /// The host's function: `this` and the arguments are borrowed words, the result is an owned
 /// word, or `EXCEPTION`'s after a throw.
 pub type HostCall = unsafe extern "C" fn(context: *mut c_void, data: *mut c_void, magic: i32, this: u64, argc: i32, argv: *const u64) -> u64;
+
+/// A host function's fast entry (`HostFn::fast`): the function's call with the arguments as the VM
+/// holds them (`argc` borrowed words at `argv`) and no `this` (the function reads none), its
+/// result as an owned word, or `EXCEPTION`'s with what it threw pending: what `HostFn::call` does
+/// for such a call, in every observable way. One shape for every function, whatever its
+/// parameters: the entry is the embedder's, made for the function's signature (`tsundere-vm`'s
+/// typed functions take numbers, booleans and views of typed arrays as they are and call the
+/// ordinary path for anything else), so the VM needs no code of its own per signature.
+///
+/// Its caller keeps the function object and the arguments alive and where they are for the call
+/// (its window does, or the slots compiled code lends them in), and has nothing it needs past the
+/// arguments on the register stack (the frame rules); `argv` is never null, with no argument too.
+/// The entry makes the VM enterable itself, as a native's call is (`Vm::native_call_at`), before
+/// it can enter it: its caller does not touch the VM.
+pub type FastCall = unsafe extern "C" fn(data: *mut c_void, argv: *const u64, argc: usize) -> u64;
 /// Called with the pointer once, when what carried it is freed. It runs no JS.
 pub type Finalizer = unsafe extern "C" fn(data: *mut c_void);
 
@@ -52,6 +67,10 @@ pub struct HostFn {
     /// `tsundere-vm`), null otherwise. It lives as long as `data` (whose owner keeps it), so as
     /// long as the function object: what compiled code reads to call the function directly.
     pub signature: *const Signature,
+    /// The function's fast entry (`FastCall`), or `None`: what the interpreter's `CallH` and
+    /// compiled code call instead of `call` (with no window to read the callee and `this` from).
+    /// Takes `data`.
+    pub fast: Option<FastCall>,
 }
 
 /// What a parameter of a typed host function is, or its result: the declaration an embedder makes
@@ -306,6 +325,53 @@ pub fn new_struct(ctor: &Handle, values: &[f64]) -> Option<Handle> {
     }
 }
 
+/// How a host makes the instances of a struct class fast (`struct_maker`, `new_struct_in`): their
+/// shape, found once. It is good while the constructor it was found for lives, in the context it
+/// was found in: the shape's prototype is the class's `prototype`, which a class cannot replace,
+/// and a context's shapes go only once it is freed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StructMaker(*const crate::shape::Shape);
+
+/// The maker of the instances `new_struct(ctor, values)` makes for `n` values, found by making one
+/// (and freeing it); `None` where `new_struct` makes none. Of the current context. No JS runs.
+pub fn struct_maker(ctor: &Handle, n: usize) -> Option<StructMaker> {
+    let zeros = [0.0; crate::structs::MAX_FIELDS];
+    let made = new_struct(ctor, zeros.get(..n)?)?;
+    // SAFETY: an object `new_struct` made, alive while `made` is.
+    Some(StructMaker(unsafe { (*made.raw().ptr::<crate::object::Obj>()).shape }))
+}
+
+/// A new instance as `new_struct` makes one, of the class `maker` was found for: its first
+/// fields these numbers (each as its slot holds one), any other at its zero. No JS runs.
+///
+/// # Safety
+///
+/// `maker` is good (`StructMaker`) in the current context, and was found for at least as many
+/// values.
+#[inline]
+pub unsafe fn new_struct_in(maker: StructMaker, values: &[f64]) -> Handle {
+    use crate::object::{KIND_OBJECT, OBJECT_HEAD, Obj, Object, incref, inline_slots};
+    unsafe {
+        let shape = maker.0;
+        let cap = (*shape).inline_cap as usize;
+        let o = rt::alloc_cell(OBJECT_HEAD + 8 * cap) as *mut Object;
+        o.write(Object { obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: 0, c: 0 }, shape }, extra: core::ptr::null_mut() });
+        if let Some(kinds) = (*shape).kinds.as_deref() {
+            let slots = inline_slots(o);
+            for (i, k) in kinds.iter().enumerate() {
+                *slots.add(i) = match values.get(i) {
+                    Some(x) => crate::structs::of_kind(*k, *x),
+                    None => crate::structs::zero(*k),
+                };
+            }
+        }
+        if (*shape).counted {
+            incref(Value::object((*shape).proto as *const Header));
+        }
+        Handle::from_raw(Value::object(o as *const Header))
+    }
+}
+
 impl Drop for HostFn {
     fn drop(&mut self) {
         if let Some(f) = self.finalizer {
@@ -468,6 +534,18 @@ impl Vm {
     /// `EXCEPTION`.
     pub fn set_pending(&mut self, v: Handle) {
         self.throw(v.into_raw());
+    }
+
+    /// What a fast entry does first (`FastCall`): the native call JS waits on is one of `argc`
+    /// arguments at `argv`, past which nothing of the caller's is on the register stack, where an
+    /// entry into the VM from the call puts its frames (as `call_native` records it).
+    ///
+    /// # Safety
+    ///
+    /// `argv` and `argc` are a fast entry's, called by the VM or compiled code.
+    #[inline(always)]
+    pub unsafe fn native_call_at(&mut self, argv: *const u64, argc: usize) {
+        self.native.top = unsafe { argv.add(argc) } as *mut Value;
     }
 }
 
@@ -684,8 +762,16 @@ pub fn array_take(items: &mut Vec<Handle>, from: usize) -> Option<Handle> {
 
 /// The bytes of a typed array: its element type, where they are, and how many elements. The
 /// pointer is good while the array lives (its buffer is never moved or resized).
+#[inline]
 pub fn typed_array_data(v: &Handle) -> Option<(crate::native::Elem, *mut u8, usize)> {
     unsafe { typedarray::data(v.raw()) }
+}
+
+/// `typed_array_data` of a typed array whose element type is `elem` or `also` (`Elem`'s numbers,
+/// the same twice for one), its kind and type tested in one compare; `None` for any other value.
+#[inline(always)]
+pub fn typed_array_of(v: &Handle, elem: u8, also: u8) -> Option<(*mut u8, usize)> {
+    unsafe { typedarray::data_of(v.raw(), elem, also) }
 }
 
 /// A new typed array of `class` (one of the realm's typed arrays' constructors, of elements
@@ -693,19 +779,17 @@ pub fn typed_array_data(v: &Handle) -> Option<(crate::native::Elem, *mut u8, usi
 /// allocation, its `ArrayBuffer` made when the program asks for it): what a host's small result
 /// is. `None` when the bytes are no whole number of elements or more than a cell takes
 /// (`typedarray::OWN_MAX`): the caller makes a buffer and a view of it. No JS runs.
+#[inline]
 pub fn typed_array_copy(class: &'static Class, elem: crate::native::Elem, bytes: &[u8]) -> Option<Handle> {
     if !bytes.len().is_multiple_of(elem.size()) {
         return None;
     }
     unsafe {
-        let shape = crate::realm::typed_shape(class, elem);
-        let t = Handle::from_raw(typedarray::new_own(shape, elem, bytes.len() / elem.size())?);
-        if let Some((_, data, _)) = typed_array_data(&t)
-            && !bytes.is_empty()
-        {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
-        }
-        Some(t)
+        // `class` is `elem`'s own: once a typed array of `elem` was made the realm's way, its
+        // shape is where compiled code reads it too (`realm::typed_shapes`).
+        let known = *crate::realm::typed_shapes_of().add(elem as usize);
+        let shape = if known.is_null() { crate::realm::typed_shape(class, elem) } else { known };
+        Some(Handle::from_raw(typedarray::new_own_copy(shape, elem, bytes)?))
     }
 }
 
@@ -716,6 +800,7 @@ pub fn array_buffer_data(v: &Handle) -> Option<(*mut u8, usize)> {
 
 /// All the bytes of the buffer an ArrayBuffer is or a typed array views (not only the view's):
 /// what two views of one buffer share, whichever parts of it they cover.
+#[inline]
 pub fn buffer_extent(v: &Handle) -> Option<(*mut u8, usize)> {
     unsafe { typedarray::extent(v.raw()) }
 }

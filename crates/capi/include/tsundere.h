@@ -166,6 +166,12 @@ void tsun_bytes_free(uint8_t* bytes);
  *  the context of the code that queued it, whichever `ctx` is given; one of a context freed since
  *  is dropped, nothing of it runs (1). */
 int tsun_run_job(tsun_context* ctx);
+/** Queues a job, as `queueMicrotask` does: `f` (BORROWED, any function) called with `argv`
+ *  (BORROWED; the job keeps its own references) and `this` undefined, after every job waiting now,
+ *  promise reactions included. It runs in `ctx` when the host runs jobs (`tsun_run_job`, which
+ *  returns -1 with what it threw pending), and is dropped if `ctx` is freed first. 0, or -1 with a
+ *  TypeError pending (nothing queued) when `f` cannot be called. */
+int tsun_enqueue_job(tsun_context* ctx, tsun_value f, int argc, const tsun_value* argv);
 /** The listener for promise rejections: called when a promise is rejected while nothing handles
  *  it (`handled` 0), and again with the same promise when a handler is added to it later
  *  (`handled` 1). `ctx` is the context that is current: the one of the code that rejected or

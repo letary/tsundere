@@ -285,6 +285,19 @@ int main(void) {
   CHECK(ran >= 2);
   CHECK(num(tsun_get_index(vm, later, 0)) == 5);
   CHECK(num(tsun_get_index(vm, later, 1)) == 110);
+  /* A job of the host's: `later.push(7, 8)` after the jobs waiting, then one that cannot be called. */
+  tsun_value push = get(later, "push"), bind = get(push, "bind");
+  tsun_value bound = tsun_call(vm, bind, push, 1, &later);
+  tsun_release(bind);
+  tsun_value job_args[2] = {tsun_number(7), tsun_number(8)};
+  CHECK(tsun_enqueue_job(vm, bound, 2, job_args) == 0);
+  CHECK(num(get(later, "length")) == 2);
+  CHECK(tsun_run_job(vm) == 1 && tsun_run_job(vm) == 0);
+  CHECK(num(get(later, "length")) == 4 && num(tsun_get_index(vm, later, 3)) == 8);
+  CHECK(tsun_enqueue_job(vm, tsun_number(5), 0, NULL) == -1);
+  tsun_release(tsun_take_exception(vm));
+  tsun_release(bound);
+  tsun_release(push);
   tsun_release(later);
 
   /* Calls from the host; a throw comes back as the exception value, pending until taken. */

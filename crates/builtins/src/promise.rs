@@ -194,6 +194,12 @@ fn is_promise(cx: &mut Cx, v: &Handle) -> bool {
     cx.with_data(v, |_: &mut PromiseData| ()).is_some()
 }
 
+/// The state of `v`, when it is a promise, and its value or reason once settled: what an
+/// inspector shows (`inspect`).
+pub(crate) fn state_of(cx: &mut Cx, v: &Handle) -> Option<(State, Handle)> {
+    cx.with_data(v, |d: &mut PromiseData| (d.state, d.value.clone()))
+}
+
 /// The job of one reaction to a promise settled as `state` with `value`.
 fn enqueue(cx: &mut Cx, reaction: Reaction, state: State, value: &Handle) {
     let rejected = Handle::bool(state == State::Rejected);

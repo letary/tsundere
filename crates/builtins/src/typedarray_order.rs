@@ -4,11 +4,10 @@
 //! reading one runs no JS; the callbacks, the conversions of the arguments and of what a callback
 //! returns do.
 
-use crate::array_sort::{comparator, merge_sort};
+use crate::array_sort::{comparator, sort_by_comparator};
 use crate::message_text;
-use crate::typedarray::{of_values, relative, species_create, this_typed, this_typed_for, to_element};
-use core::cmp::Ordering;
-use tsundere_core::native::{Args, Cx, Elem, Handle, Throw};
+use crate::typedarray::{fresh, of_values, relative, species_create, this_typed, this_typed_for, to_element};
+use tsundere_core::native::{Args, Cx, Handle, Throw};
 
 /// A callback argument: a TypeError unless it is callable (V8's message for the typed arrays'
 /// methods: "1 is not a function").
@@ -20,9 +19,12 @@ fn callback<'a>(cx: &mut Cx, f: &'a Handle) -> Result<&'a Handle, Throw> {
     Err(cx.type_error(&format!("{text} is not a function")))
 }
 
-/// The elements of a typed array of `len` elements, in order.
+/// The elements of a typed array of `len` elements, in order, read at once.
 fn elements(cx: &mut Cx, t: &Handle, len: usize) -> Result<Vec<Handle>, Throw> {
-    (0..len as u64).map(|k| cx.get_index(t, k)).collect()
+    match cx.typed_elements(t) {
+        Some(values) => Ok(values),
+        None => (0..len as u64).map(|k| cx.get_index(t, k)).collect(),
+    }
 }
 
 /// `map(callbackfn, thisArg)`: a typed array of the same type and length holding
@@ -58,60 +60,57 @@ pub fn filter(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     Ok(out)
 }
 
-/// The numeric order of the default sort: ascending, -0 before +0, NaN last.
-fn numeric(a: f64, b: f64) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        _ => a.total_cmp(&b),
+/// Writes `values` (of the array's content type: read from a typed array of its type) to the
+/// typed array `t` from element 0, at once when it can.
+fn write_back(cx: &mut Cx, t: &Handle, values: &[Handle]) -> Result<(), Throw> {
+    if cx.store_numbers(t, 0, values) {
+        return Ok(());
     }
+    for (k, v) in values.iter().enumerate() {
+        cx.set_index(t, k as u64, v)?;
+    }
+    Ok(())
 }
 
-/// The elements of a typed array of `elem` in TypedArray's SortCompare order: numeric (a BigInt's
-/// by its value), or by the comparator (its result through ToNumber, NaN as 0), stable.
-fn sorted(cx: &mut Cx, elem: Elem, values: Vec<Handle>, cmp: Option<&Handle>) -> Result<Vec<Handle>, Throw> {
-    let order = match cmp {
-        Some(f) => {
-            let this = Handle::undefined();
-            merge_sort(values.len(), |a, b| {
-                let r = cx.call(f, &this, &[values[a].clone(), values[b].clone()])?;
-                Ok(cx.to_number(&r)? < 0.0)
-            })?
-        }
-        // An element of the BigInts' types is its word, whose order as a `u64` is the values' (each
-        // was read from one), an `i64`'s with its sign bit flipped.
-        None if elem.is_bigint() => {
-            let flip = if elem == Elem::BigInt64 { 1 << 63 } else { 0 };
-            let n: Vec<u64> = values.iter().map(|v| cx.bigint_word(v) ^ flip).collect();
-            merge_sort(values.len(), |a, b| Ok(n[a] < n[b]))?
-        }
-        None => {
-            let n: Vec<f64> = values.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect();
-            merge_sort(values.len(), |a, b| Ok(numeric(n[a], n[b]) == Ordering::Less))?
-        }
-    };
-    Ok(order.into_iter().map(|i| values[i].clone()).collect())
-}
-
-/// `sort(comparefn)`: the elements sorted in place; `this`.
+/// `sort(comparefn)`: the elements sorted in place, in TypedArray's SortCompare order; `this`.
+/// Without a comparator the order is numeric (`Cx::sort_typed`: a sort of the elements' bits,
+/// with no value made); with one, the values are read first, sorted by its calls (stable), and
+/// written back, whatever it did to the array meanwhile.
 pub fn sort(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     let cmp = comparator(cx, args.get(0))?;
-    let (elem, len) = this_typed_for(cx, this, "sort")?;
-    let values = elements(cx, this, len)?;
-    for (k, v) in sorted(cx, elem, values, cmp)?.iter().enumerate() {
-        cx.set_index(this, k as u64, v)?;
+    let (_, len) = this_typed_for(cx, this, "sort")?;
+    match cmp {
+        None => {
+            cx.sort_typed(this);
+        }
+        Some(f) => {
+            let values = elements(cx, this, len)?;
+            let values = sort_by_comparator(cx, values, f)?;
+            write_back(cx, this, &values)?;
+        }
     }
     Ok(this.clone())
 }
 
-/// `toSorted(comparefn)`: a sorted copy.
+/// `toSorted(comparefn)`: a sorted copy, a new array of the same type made first.
 pub fn to_sorted(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     let cmp = comparator(cx, args.get(0))?;
     let (elem, len) = this_typed_for(cx, this, "toSorted")?;
-    let values = elements(cx, this, len)?;
-    let values = sorted(cx, elem, values, cmp)?;
-    of_values(cx, elem, &values)
+    let out = fresh(cx, elem, len)?;
+    match cmp {
+        None => {
+            // The bytes copied, then sorted where they are (a NaN of any bits becomes the
+            // canonical one, as reading and writing it gives).
+            cx.copy_typed_bytes(this, 0, &out, 0, len * elem.size());
+            cx.sort_typed(&out);
+        }
+        Some(f) => {
+            let values = elements(cx, this, len)?;
+            let values = sort_by_comparator(cx, values, f)?;
+            write_back(cx, &out, &values)?;
+        }
+    }
+    Ok(out)
 }
 
 /// `toReversed()`: a copy in the reverse order.

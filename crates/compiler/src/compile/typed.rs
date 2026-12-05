@@ -792,8 +792,9 @@ impl Compiler {
                         self.emit(enc_abc(o, r as u32, r as u32, t as u32));
                     }
                 } else {
-                    // An inferred variable's operand may be a converting tree (`infer`).
-                    let conv = inferred && self.ety(&a.right) == ETy::Dyn;
+                    // The operand may be a converting tree (`convert`), as the right side of the
+                    // expanded `x = x op e` may (`texpr_to`); an inferred variable's always.
+                    let conv = self.ety(&a.right) == ETy::Dyn && (inferred || self.may_convert());
                     let was = self.conv_view;
                     self.conv_view |= conv;
                     let rt = self.ety(&a.right);

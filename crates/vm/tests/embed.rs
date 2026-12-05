@@ -594,6 +594,73 @@ fn jobs_run_in_order_when_the_host_says() {
 }
 
 #[test]
+fn the_host_queues_jobs_in_order_with_promise_reactions() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval("globalThis.log = []; Promise.resolve().then(() => log.push('r1'));", "jobs.js").unwrap();
+        ctx.eval("globalThis.push = (a, b) => log.push(a + ':' + b);", "push.js").unwrap();
+        let push = ctx.global().get(&ctx, "push").unwrap();
+        ctx.enqueue_job(&push, &[ctx.string("js").unwrap(), Value::from(2)]).unwrap();
+        // A closure, queued from the host; its context is the one it is given.
+        let ran = Rc::new(Cell::new(0));
+        let r = ran.clone();
+        ctx.enqueue_closure(move |ctx| {
+            r.set(r.get() + 1);
+            ctx.eval("log.push('closure'); Promise.resolve().then(() => log.push('r2'));", "inner.js").map(drop).map_err(|e| e.into_value(ctx))
+        });
+        // A job queued from inside a native function runs after the call is over.
+        let later = ctx.function_untyped("later", 1, |ctx, _, args| {
+            ctx.enqueue_job(&args[0], &[]).map_err(|e| e.into_value())?;
+            Ok(Value::undefined())
+        });
+        ctx.global().set(&ctx, "later", later).unwrap();
+        ctx.eval("later(() => log.push('from native')); log.push('sync');", "later.js").unwrap();
+        fn log(ctx: &tsundere_vm::Context) -> String {
+            let log = ctx.global().get(ctx, "log").unwrap();
+            log.get(ctx, "join").unwrap().call(ctx, &log, &[]).unwrap().to_string(ctx).unwrap()
+        }
+        assert_eq!(log(&ctx), "sync", "nothing ran before the host asked");
+        ctx.run_jobs().unwrap();
+        assert_eq!(log(&ctx), "sync,r1,js:2,closure,from native,r2");
+        assert_eq!(ran.get(), 1);
+        assert!(!ctx.run_job().unwrap());
+
+        // What a queued function throws comes back from the run; the jobs after it wait.
+        ctx.eval("globalThis.boom = () => { throw new RangeError('queued boom'); };", "boom.js").unwrap();
+        let boom = ctx.global().get(&ctx, "boom").unwrap();
+        ctx.enqueue_job(&boom, &[]).unwrap();
+        ctx.enqueue_closure(|ctx| ctx.throw(ErrorKind::Type, "closure boom"));
+        ctx.enqueue_job(&push, &[ctx.string("after").unwrap(), Value::from(true)]).unwrap();
+        let e = thrown(ctx.run_jobs());
+        assert_eq!(e.message(), "queued boom");
+        let e = thrown(ctx.run_jobs());
+        assert_eq!(e.message(), "closure boom");
+        ctx.run_jobs().unwrap();
+        assert!(log(&ctx).ends_with(",after:true"));
+
+        // Something that cannot be called is refused at once.
+        let e = thrown(ctx.enqueue_job(&Value::from(5), &[]));
+        assert_eq!(e.message(), "5 is not a function");
+
+        // A context dropped with its job waiting: the job is dropped, nothing of it runs.
+        let other = engine.context();
+        let mark = Rc::new(Cell::new(false));
+        let m = mark.clone();
+        other.enqueue_closure(move |_| {
+            m.set(true);
+            Ok(())
+        });
+        drop(other);
+        ctx.run_jobs().unwrap();
+        assert!(!mark.get());
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
 fn the_rejection_listener_hears_unhandled_rejections_and_late_handlers() {
     let _t = turn();
     let heard: Rc<RefCell<Vec<(usize, String, bool)>>> = Rc::default();

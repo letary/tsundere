@@ -613,6 +613,7 @@ impl Compiler {
             Stmt::Continue(c) => self.continue_stmt(c)?,
             Stmt::Throw(t) => self.throw_stmt(t)?,
             Stmt::Try(t) => self.try_stmt(t)?,
+            Stmt::Decl(Decl::TsModule(m)) => return Err(self.err(m.span, "a TypeScript `namespace` is not supported: use an object, or a bundler's module")),
             other => return Err(self.err(other.span(), "statement is not supported yet")),
         }
         Ok(())

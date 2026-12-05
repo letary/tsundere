@@ -35,7 +35,7 @@ Globals the engine adds to JavaScript's: `print` (writes its arguments to stdout
 freed). Everything a browser or Node adds (`setTimeout`, `queueMicrotask`, `TextEncoder`,
 `fetch`, `URL`, `process`, ...) is absent; the host defines what its programs need as native
 functions ([embedding.md](embedding.md)). `console` has `log`, `error`, `warn`, `info` and
-`debug`.
+`debug`, which print objects as Node's inspector does (`crates/builtins/src/inspect.rs`).
 
 ## What runs
 
@@ -50,9 +50,11 @@ iterators and the iterator helpers, the typed arrays (the BigInt ones included),
 that scope is in the [README](../README.md#conformance).
 
 TypeScript: type annotations, interfaces, type aliases, generics, overloads, abstract classes,
-`as`, `satisfies`, `!` and every `declare` form are erased. Compile errors: `enum` and
-`namespace` (unless `declare`d), decorators, parameter properties, `accessor` fields; `using`
-does not parse.
+`as`, `satisfies`, `!` and every `declare` form are erased. An `enum` is the object `tsc` makes
+of it (`compile/enums.rs`: numeric members with their reverse mapping, string members, constant
+initialisers folded, computed ones run where the enum is); a `const enum` is the same object, not
+inlined at its uses. Compile errors: `namespace` (unless `declare`d), decorators, parameter
+properties, `accessor` fields; `using` does not parse.
 
 ## Where it differs
 
@@ -64,19 +66,17 @@ Each of these is in `limits.rs` with what to do instead, except where a source f
 | `debugger` | a compile error |
 | a function's source text | `String(f)` is `function () { [native code] }` |
 | `Object.prototype.__proto__` | reads and sets the prototype, but is no own property (no descriptor, not listed) |
-| `console.log` of an object | its ToString (`[object Object]`), not Node's inspector |
 | `Date` | local time is UTC; `Date.parse` takes the ISO format and what `toString` / `toUTCString` write |
 | `Math.random` | a fixed seed (replace it from the host or JS) |
 | a recursion through native frames (an own accessor, a conversion's `valueOf`, `call` / `apply` / `bind`, a builtin's callback) | a RangeError after about 350 levels with the default native stack budget; plain calls recurse past 100,000 |
 | an accessor or non-default attributes on an array element, a `length` made read-only alone | a TypeError, "... is not supported by this engine" |
 | more than 2^24 holes added at once, an array of 2^31 - 2^16 elements, an `i32` counter stepped past 2^31 - 1, more than 2^31 symbols | a RangeError, "... is not supported by this engine" |
-| a function that reads a `let` / `const` of the module or of an enclosing function before its declaration ran | `undefined`, not a ReferenceError (a read in the binding's own function throws; `compile/scope.rs`) |
+| a function that reads or writes a `let` / `const` of the module or of an enclosing function before its declaration ran | reads `undefined` and writes the binding, no ReferenceError (a use in the binding's own function throws; `compile/scope.rs`) |
 | a `let` / `const` declared directly in a `case` clause that a jump skipped | `undefined` when read, not a ReferenceError (`compile/switch.rs`) |
 | `this` at a script's top level | `undefined` (use `globalThis`) |
 | `new String("ab")[0]` | `undefined`: a `String` wrapper has no index properties |
 | a proxy | only the `get`, `set`, `has`, `deleteProperty`, `apply` and `construct` traps are called; listing keys, prototypes, attributes and closing are the target's (`crates/core/src/proxy.rs`); the invariants on trap results are not checked |
 | a `WeakRef`'s target | gone as soon as its last strong reference is, not at the end of the job (`crates/core/src/weak.rs`) |
-| an array literal with both a spread and a hole (`[...a, , b]`) | a compile error (`compile/spread.rs`) |
 | an error's message | names the value (`5 is not a function`) where V8 names the expression |
 
 A size the system refuses (a buffer, an array's elements, a string) is the RangeError other
@@ -123,10 +123,13 @@ cannot break the representation the typed instructions read.
 ## Functions called as values
 
 A method, an arrow, a function expression or a nested function may also declare `f64` / `i32`
-parameters and results (`compile/objects.rs`, `gated`). No call of one can be checked, so each
-typed parameter is a gate at its entry (`ToF64` / `ToI32`), and the result is held to its type.
-The deviation this accepts: a value that is no number is converted at the entry, earlier than
-the untyped text would (`tests/cases/typed-methods-gates.ts` prints each case).
+parameters and results, and a class constructor parameters (`compile/objects.rs`, `gated`). No
+call of one can be checked, so each typed parameter is a gate at its entry (`ToF64` / `ToI32`;
+a constructor's right after it takes its new target, before its fields are defined), and the
+result is held to its type. The deviation this accepts: a value that is no number is converted at
+the entry, earlier than the untyped text would (`tests/cases/typed-methods-gates.ts` and
+`typed-ctor-gates.ts` print each case). A `new` made without its call (`NewStruct`, below) is
+made so only where the gates would change nothing (`compile/fresh.rs`).
 
 ## Struct classes
 

@@ -567,6 +567,18 @@ fn structs_in_and_out() {
         let cb: Callback<(), Vec3> = Callback::new(&ctx, &eval(&ctx, "() => new Vec3(1, 2, 3)")).unwrap();
         assert_eq!(cb.call(&ctx, ()).ok(), Some(Vec3 { x: 1.0, y: 2.0, z: 3.0 }));
         drop(cb);
+        // As a callback's argument, made by the host outside any call: an instance too.
+        let check: Callback<(Vec3,), String> = Callback::new(&ctx, &eval(&ctx, "(v) => (v instanceof Vec3) + ' ' + v.sum()")).unwrap();
+        assert_eq!(check.call(&ctx, (Vec3 { x: 1.0, y: 2.0, z: 4.0 },)).ok().as_deref(), Some("true 7"));
+        drop(check);
+        // Made many times from one site (the function's fast entry), and after the class is named
+        // anew: instances of the class named last.
+        assert_eq!(text(&ctx, "(() => { let s = 0; for (let i = 0; i < 50; i++) { const v = up([i, 0, 1]); s += v instanceof Vec3 ? v.sum() : -1000 } return s })()"), "1325");
+        ctx.eval("class V2 implements Struct {\n  x: f64; y: f64; z: f64;\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n}\nglobalThis.V2 = V2;", "v2.ts").unwrap();
+        ctx.struct_class::<Vec3>(&ctx.global().get(&ctx, "V2").unwrap()).unwrap();
+        assert_eq!(text(&ctx, "(() => { const f = () => up([1, 2, 3]); const a = f(), b = f(); return [a instanceof V2, b instanceof V2, b instanceof Vec3, JSON.stringify(b)].join(' ') })()"), r#"true true false {"x":1,"y":3,"z":3}"#);
+        ctx.struct_class::<Vec3>(&class).unwrap();
+        assert_eq!(text(&ctx, "up([0, 0, 0]) instanceof Vec3"), "true");
         // The signature says it.
         let up = ctx.global().get(&ctx, "up").unwrap();
         let sig = up.signature().unwrap();
@@ -897,6 +909,165 @@ fn what_a_lent_view_still_refuses() {
         let proxy = eval(&ctx, "new Proxy({}, {})");
         proxy.define(&ctx, "p", 1).unwrap();
         assert_eq!(proxy.get(&ctx, "p").unwrap().as_number(), Some(1.0));
+    }
+    drop(engine);
+    balanced();
+}
+
+/// What a site makes of `expr` the first time (the generic call) and the second (the call's fast
+/// entry, a function of views taking one), each a value's text or what it threw: one text when
+/// the two agree, both apart when they do not.
+fn twice(ctx: &Context<'_>, expr: &str) -> String {
+    text(ctx, &format!("(() => {{ const f = () => {{ try {{ return String({expr}) }} catch (e) {{ return e.name + ': ' + e.message }} }}; const a = f(), b = f(); return a === b ? b : a + ' | ' + b }})()"))
+}
+
+#[test]
+fn views_by_the_fast_entry() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        let calls = Rc::new(Cell::new(0));
+        def(&ctx, "sum", |xs: &[f32]| xs.iter().sum::<f32>());
+        def(&ctx, "len", |xs: &[u8]| xs.len() as u32);
+        def(&ctx, "scale", |k: f32, xs: &mut [f32]| xs.iter_mut().for_each(|x| *x *= k));
+        def(&ctx, "dot", |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>());
+        let c = calls.clone();
+        def(&ctx, "copy", move |dst: &mut [f32], src: &[f32]| {
+            c.set(c.get() + 1);
+            let n = dst.len().min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        });
+        def(&ctx, "fill", |a: &mut [i16], b: &mut [u16]| {
+            a.fill(-1);
+            b.fill(2)
+        });
+        def(&ctx, "maybe", |xs: Option<&mut [f32]>, x: Option<f64>| xs.map_or(-1.0, |v| {
+            v.fill(x.unwrap_or(7.0) as f32);
+            v.len() as f32
+        }));
+        def(&ctx, "top", |xs: &mut [u64]| xs.fill(u64::MAX));
+        assert_eq!(twice(&ctx, "sum(new Float32Array([1, 2, 3]))"), "6");
+        assert_eq!(twice(&ctx, "sum(new Float32Array([1, 2, 3, 4]).subarray(1, 3))"), "5");
+        assert_eq!(twice(&ctx, "sum(new Float32Array(0)) + sum(new Float32Array(new ArrayBuffer(8), 8))"), "0");
+        assert_eq!(twice(&ctx, "[len(new Uint8Array(3)), len(new Uint8ClampedArray(4)), len(new ArrayBuffer(5))].join()"), "3,4,5");
+        assert_eq!(twice(&ctx, "(t => (top(t), String(t[0])))(new BigUint64Array(1))"), "18446744073709551615");
+        // Refused by the ordinary call, with its messages: the fast entry takes none of them.
+        assert_eq!(twice(&ctx, "len(new Int8Array(2))"), "TypeError: len: argument 1 is an Int8Array, not a Uint8Array (or a Uint8ClampedArray, an ArrayBuffer)");
+        assert_eq!(twice(&ctx, "sum(new Float64Array(2))"), "TypeError: sum: argument 1 is a Float64Array, not a Float32Array");
+        assert_eq!(twice(&ctx, "sum([1, 2])"), "TypeError: sum: argument 1 is an array, not a Float32Array");
+        assert_eq!(twice(&ctx, "sum(new DataView(new ArrayBuffer(8)))"), "TypeError: sum: argument 1 is an object, not a Float32Array");
+        assert_eq!(twice(&ctx, "sum(new ArrayBuffer(8))"), "TypeError: sum: argument 1 is an ArrayBuffer, not a Float32Array");
+        assert_eq!(twice(&ctx, "sum(null)"), "TypeError: sum: argument 1 is null, not a Float32Array");
+        assert_eq!(twice(&ctx, "sum()"), "TypeError: sum: 1 argument required, 0 passed");
+        assert_eq!(twice(&ctx, "top(new BigInt64Array(1))"), "TypeError: top: argument 1 is a BigInt64Array, not a BigUint64Array");
+        // Optional views and numbers: null and undefined lend nothing.
+        assert_eq!(twice(&ctx, "[maybe(), maybe(null), maybe(undefined, 2)].join()"), "-1,-1,-1");
+        assert_eq!(twice(&ctx, "(v => [maybe(v, 3), maybe(v, null), v.join()].join(' '))(new Float32Array(2))"), "2 2 7,7");
+        assert_eq!(twice(&ctx, "maybe(new Float64Array(1), 1)"), "TypeError: maybe: argument 1 is a Float64Array, not a Float32Array");
+        // Written in place; converting a later argument may run JS, before anything is lent.
+        assert_eq!(twice(&ctx, "(v => (scale(3, v), v.join()))(new Float32Array([1, 2]))"), "3,6");
+        assert_eq!(twice(&ctx, "(v => (scale({ valueOf() { v[0] = 10; return 2 } }, v), v[0]))(new Float32Array([1]))"), "20");
+        // Two buffers, one read while the other is written; one buffer read twice.
+        assert_eq!(twice(&ctx, "(a => (copy(a, new Float32Array([5, 6])), a.join()))(new Float32Array(2))"), "5,6");
+        assert_eq!(twice(&ctx, "(a => dot(a, a))(new Float64Array([1, 2]))"), "5");
+        assert_eq!(calls.get(), 2);
+        // The same buffer written and read, through one array or two: refused, not called.
+        let shared = "TypeError: copy: argument 2 views a buffer another argument views, and one of the two is written";
+        assert_eq!(twice(&ctx, "(a => copy(a, a))(new Float32Array(2))"), shared);
+        assert_eq!(twice(&ctx, "(b => copy(new Float32Array(b, 0, 2), new Float32Array(b, 8, 2)))(new ArrayBuffer(16))"), shared);
+        assert_eq!(twice(&ctx, "(a => copy(a.subarray(0, 1), a.subarray(1)))(new Float32Array(2))"), shared);
+        assert_eq!(twice(&ctx, "(a => copy(new Float32Array(a.buffer), a))(new Float32Array(2))"), shared);
+        assert_eq!(twice(&ctx, "(b => fill(new Int16Array(b), new Uint16Array(b)))(new ArrayBuffer(8))"), "TypeError: fill: argument 2 views a buffer another argument views, and one of the two is written");
+        assert_eq!(calls.get(), 2, "a refused call is not made");
+        // An empty buffer shares no byte: two views of it are not refused.
+        assert_eq!(twice(&ctx, "(b => copy(new Float32Array(b), new Float32Array(b)))(new ArrayBuffer(0))"), "undefined");
+        assert_eq!(calls.get(), 4);
+        // JS run while a view is lent: a panic, carried through JS and resumed at the host's call.
+        def(&ctx, "peek", |ctx: &Context, _xs: &[f32]| {
+            let _ = ctx.global().get(ctx, "x");
+        });
+        let r = catch_unwind(AssertUnwindSafe(|| ctx.eval("globalThis.seen = []; const f = () => { try { peek(new Float32Array(1)) } catch (e) { seen.push(e.message) } }; f(); f();", "test.js")));
+        let p = r.expect_err("the panic resumed");
+        let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+        assert!(what.contains(BARRED), "{what}");
+        let seen = text(&ctx, "seen.join(' | ')");
+        assert_eq!(seen.matches("a native function panicked: JS cannot run").count(), 2, "{seen}");
+        // An optional view given null lends nothing: JS may run.
+        def(&ctx, "peekMaybe", |ctx: &Context, xs: Option<&[f32]>| -> Result<f64, Throw> {
+            match xs {
+                Some(xs) => Ok(xs.len() as f64),
+                None => Ok(ctx.global().get(ctx, "x")?.to_number(ctx)?),
+            }
+        });
+        ctx.eval("globalThis.x = 4;", "test.js").unwrap();
+        assert_eq!(twice(&ctx, "peekMaybe(null) + peekMaybe(new Float32Array(3))"), "7");
+        // A lending inside the call sees the call's views (`with_bytes` of the same buffer).
+        let kept = ctx.persist(&eval(&ctx, "globalThis.shared = new Float32Array(2)"));
+        let other = ctx.persist(&eval(&ctx, "new Float32Array(2)"));
+        let k = ctx.persist(&ctx.global().get(&ctx, "shared").unwrap());
+        def(&ctx, "readOwn", move |ctx: &Context, _xs: &[f32]| kept.get(ctx).with_bytes(|b| b.len()).unwrap_or(0) as u32);
+        def(&ctx, "writeOwn", move |ctx: &Context, _xs: &[f32]| k.get(ctx).with_bytes_mut(|b| b.len()).unwrap_or(0) as u32);
+        def(&ctx, "readOther", move |ctx: &Context, _xs: &mut [f32]| other.get(ctx).with_bytes_mut(|b| b.len()).unwrap_or(0) as u32);
+        assert_eq!(twice(&ctx, "readOwn(shared)"), "8", "shared views nest");
+        assert_eq!(twice(&ctx, "readOther(shared)"), "8", "another buffer is another borrow");
+        assert!(panicked(&ctx, "const g = () => { try { writeOwn(shared) } catch (e) {} }; g(); g();").contains("borrowed already"));
+        def(&ctx, "lendTwice", {
+            let again = ctx.persist(&ctx.global().get(&ctx, "shared").unwrap());
+            move |ctx: &Context, _xs: &mut [f32]| again.get(ctx).with_bytes(|b| b.len()).unwrap_or(0) as u32
+        });
+        assert!(panicked(&ctx, "const h = () => { try { lendTwice(shared) } catch (e) {} }; h(); h();").contains("borrowed mutably"));
+        // A leaf lent a view: its arguments convert outside its promise; an entry panics.
+        let leaf = FunctionOptions::new().leaf();
+        ctx.global().set(&ctx, "leafSum", ctx.function_with("leafSum", leaf, |xs: &[f32]| xs.iter().sum::<f32>())).unwrap();
+        ctx.global().set(&ctx, "leafPeek", ctx.function_with("leafPeek", leaf, |ctx: &Context, _xs: &[f32]| drop(ctx.global()))).unwrap();
+        assert_eq!(twice(&ctx, "leafSum(new Float32Array([1, 2]))"), "3");
+        assert!(panicked(&ctx, "const l = () => { try { leafPeek(new Float32Array(1)) } catch (e) {} }; l(); l();").contains("entered from a leaf function"));
+        // Results: one that may borrow the bytes is made while they are lent (and may not run
+        // JS); any other once they are given back (and may).
+        fn ascii<'a>(b: &'a [u8]) -> &'a str {
+            core::str::from_utf8(b).unwrap_or("?")
+        }
+        def(&ctx, "ascii", ascii);
+        assert_eq!(twice(&ctx, "ascii(new Uint8Array([104, 105]))"), "hi");
+        ctx.eval("globalThis.describe = (n) => ({ n, kind: 'pixels' });", "test.js").unwrap();
+        def(&ctx, "described", |px: &mut [u8]| {
+            px.fill(1);
+            let n = px.len() as i32;
+            make(move |ctx| {
+                let f = ctx.global().get(ctx, "describe").unwrap();
+                f.call(ctx, &Value::undefined(), &[n.into()]).unwrap()
+            })
+        });
+        assert_eq!(twice(&ctx, "JSON.stringify(described(new Uint8Array(3)))"), r#"{"n":3,"kind":"pixels"}"#);
+        def(&ctx, "both", |_px: &[u8]| {
+            (
+                "tag",
+                make(|ctx| {
+                    let _ = ctx.global().get(ctx, "describe");
+                    Value::undefined()
+                }),
+            )
+        });
+        assert!(panicked(&ctx, "const m = () => { try { both(new Uint8Array(1)) } catch (e) {} }; m(); m();").contains(BARRED));
+        // A host function that throws, with a view lent: given back all the same.
+        def(&ctx, "fails", |xs: &mut [f32]| -> Result<(), Throw> {
+            xs.fill(9.0);
+            Err(Throw::range_error("no"))
+        });
+        assert_eq!(twice(&ctx, "fails(shared)"), "RangeError: no");
+        // Elements not aligned for the host's type: the ordinary call's refusal.
+        let bytes: &'static mut [u8] = Box::leak(vec![0u8; 9].into_boxed_slice());
+        // SAFETY: the bytes are leaked: valid for good, touched only through the engine.
+        let odd = unsafe { ctx.typed_array_external(TypedArrayKind::Float32, bytes.as_mut_ptr().add(1), 8, || {}) }.unwrap();
+        ctx.global().set(&ctx, "odd", odd).unwrap();
+        assert_eq!(twice(&ctx, "sum(odd)"), "TypeError: sum: the elements of argument 1 are not aligned in memory for the host's type");
+        // Every bar and view was given back, after the panics too.
+        assert_eq!(text(&ctx, "shared.join()"), "9,9");
+        assert_eq!(twice(&ctx, "(v => (scale(2, v), v[0]))(new Float32Array([9]))"), "18");
+        let t = ctx.global().get(&ctx, "shared").unwrap();
+        assert_eq!(t.with_bytes_mut(|b| b.len()), Some(8));
+        assert_eq!(text(&ctx, "(() => { const v = new Float32Array(1); for (let i = 0; i < 100; i++) scale(2, v); return v[0] })()"), "0");
     }
     drop(engine);
     balanced();

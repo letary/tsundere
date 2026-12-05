@@ -23,13 +23,14 @@
 //!   so an untyped one compiles to `throw new ReferenceError(...)` (`in_tdz`, `throw_tdz`), as
 //!   JS does, at no cost to correct code; a typed one is a compile error (`check_use`).
 //!   Textual order is exact only because every construct runs its parts in source order or
-//!   re-runs a whole block. A `switch` could break it, since a `case` can jump past a declaration
-//!   in the same block to a later reference (JS still throws there): a declaration directly in a
-//!   `case` clause is rejected (`switch`). A `var` has no dead zone (`vars`).
+//!   re-runs a whole block. A `switch` breaks it, since a `case` can jump past a declaration in
+//!   the same block to a later reference: the clauses' bindings are made before the jump, and a
+//!   read of one whose declaration was jumped over reads `undefined` where JS throws; a typed one
+//!   directly in a `case` clause is rejected (`switch`). A `var` has no dead zone (`vars`).
 //! - An inner function reaches a local only through a cell, created at the start of the local's
 //!   block (`declare`) holding `undefined` (a typed one: a zero of its type), so it reads that
-//!   where JS would throw (a known difference, `exc-tdz.js`). A module-level function reads a
-//!   module slot, which starts as `undefined` the same way.
+//!   where JS would throw, and writes it (a known difference, `exc-tdz.js`; `limits.rs`). A
+//!   module-level function reads a module slot, which starts as `undefined` the same way.
 //!
 //! `check_use` also rejects any use of a function with a typed signature other than a direct call
 //! (see `stmt`). Redeclaring a name in one scope is rejected as JS rejects it (`declare`), and

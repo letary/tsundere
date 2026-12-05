@@ -221,7 +221,7 @@ mod typed;
 
 pub(crate) use base::truthy;
 pub use base::{CELL_DYN, CELL_F64, CELL_I32};
-pub use calls::{NEW_STRUCT_FIELDS, NEW_STRUCT_NONE};
+pub use calls::{CALL_POLY, CALLH_M, NEW_STRUCT_FIELDS, NEW_STRUCT_NONE};
 pub(crate) use elems::{get_elem_slow, set_elem_slow};
 pub use classes::SUPER_KEY_REG;
 pub use define::{DEF_GETTER, DEF_HIDDEN, DEF_NAME, DEF_PROTO, DEF_SETTER};
@@ -479,6 +479,7 @@ macro_rules! for_each_op {
             Incr(1, abc(Reg, Reg, Imm)) => numbers::op_incr,
             ToNumeric(1, abc(Reg, Reg, No)) => coerce::op_tonumeric,
             CallT(1, abx(Reg, Slot)) => calls::op_callt,
+            CallH(1, abc(Reg, Count, Mode)) => calls::op_callh,
         }
     };
 }

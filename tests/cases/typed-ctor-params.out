@@ -1,0 +1,7 @@
+9911.283757225807
+0 0.5 1 1.5 2 2.5 7.75
+{"k":30,"m":3} true
+{"a":-1.5,"b":1.5} {"a":2,"b":-2}
+1.5 3 6
+true false
+TypeError Class constructor V cannot be invoked without 'new'

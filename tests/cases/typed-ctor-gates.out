@@ -1,0 +1,8 @@
+{"x":3,"y":4,"n":1}
+4
+valueOf, field, body 7 7
+2
+2
+NaN NaN 0
+Class constructor V cannot be invoked without 'new'
+true

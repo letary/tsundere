@@ -249,6 +249,27 @@ impl Cx {
         }
     }
 
+    /// The elements of the typed array `t` in order, each as reading it gives it (a number, or a
+    /// BigInt for a `BigInt64Array` / `BigUint64Array`), at once: what a method that reads every
+    /// element before anything else (`sort`, `toSorted`) reads. `None` when `t` is no typed array.
+    pub fn typed_elements(&mut self, t: &Handle) -> Option<Vec<Handle>> {
+        unsafe {
+            let ta = crate::typedarray::as_typed(t.raw())?;
+            Some((0..(*ta).len as usize).map(|i| Handle::from_raw(crate::typedarray::load_value(ta, i))).collect())
+        }
+    }
+
+    /// Sorts the typed array `t` in place in the order of `sort` without a comparator (numeric, -0
+    /// before +0, NaN last; for the BigInts' types by value), at once (`typedarray::sort_default`):
+    /// no code runs. `false`, with nothing done, when `t` is no typed array.
+    pub fn sort_typed(&mut self, t: &Handle) -> bool {
+        unsafe {
+            let Some(ta) = crate::typedarray::as_typed(t.raw()) else { return false };
+            crate::typedarray::sort_default(ta);
+            true
+        }
+    }
+
     /// The numbers of the array `a`, when it is an array without holes whose every element is a
     /// number: what `set` and `from` read of a dense array (or of any array of numbers) at once.
     pub fn array_numbers(&mut self, a: &Handle) -> Option<Vec<Handle>> {

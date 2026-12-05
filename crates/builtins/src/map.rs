@@ -59,6 +59,19 @@ pub const ITERATOR_PROTOTYPE: Methods =
 /// A map's native data.
 pub(crate) struct MapData(pub Table);
 
+/// The entries of `v`, when it is a map, in their order: what an inspector shows (`inspect`),
+/// read without running JS.
+pub(crate) fn entries_of(cx: &mut Cx, v: &Handle) -> Option<Vec<(Handle, Handle)>> {
+    cx.with_data(v, |m: &mut MapData| {
+        let at = core::cell::Cell::new(0);
+        let mut out = Vec::with_capacity(m.0.len());
+        while let Some((k, v)) = m.0.next(&at) {
+            out.push((k.clone(), v.clone()));
+        }
+        out
+    })
+}
+
 /// A map iterator's native data: the map, `None` once the walk is done (it stays done), and the
 /// walk's position in its table.
 struct MapIterator {

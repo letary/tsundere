@@ -1,20 +1,27 @@
 //! Struct classes (docs/objects.md, "Struct instances"): the instances of a class whose constructor
 //! lists its fields (`Proto::struct_fields`) have one closed shape for life (`shape::struct_shape`)
 //! whose slots each hold a number of one kind, a double (`F64`) or an int32 (`I32`), from the
-//! `new` that makes the object (`func::new_this`: every slot a zero of its kind) to its end.
+//! moment the object is made to its end. Three things make one: `new` (`func::new_this`: every
+//! slot a zero of its kind, then the constructor runs), `NewStruct`, a `new` made without its call
+//! (`interp::calls::new_struct`: each number field given its argument, which must already be a
+//! number, as its kind holds it), and a host's struct value (`host::new_struct`: the host's
+//! numbers as their slots hold them, the other fields zeros).
 //!
 //! That invariant is what the typed field instructions read by (`interp/fields.rs`: a slot of a
 //! shape the guard matched is read as a raw double or int32), so every store into such a slot,
 //! from any code, converts first, as a `Float64Array` element's does: `+x` for an `F64` slot, `x |
-//! 0` for an `I32` one (`store`). The stores, and where each converts:
+//! 0` for an `I32` one (`value_of_kind` for a number, `of_kind` after a conversion). The stores,
+//! and where each converts:
 //!
 //! - a generic write (`props::set_prop_slow`, `named::set_named`: the interpreter's uncached path,
 //!   the builtins' and the C API's `set`, `Object.assign`, `Reflect.set` through `define_own`):
 //!   ToNumber first (it can run the program's `valueOf`), then the write again with the number;
-//! - the cached form of an untyped write (`SetPropNum`): a number converted in place, anything
-//!   else to the generic path; no site of the shared cache (`poly.rs`) is ever filled for such a
-//!   slot, so such a site looks the write up each time;
+//! - the cached form of an untyped write (`SetPropNum`, in the interpreter and in compiled code,
+//!   `interp/jit.rs`): a number converted in place, anything else to the generic path; no site of
+//!   the shared cache (`poly.rs`) is ever filled for such a slot, so such a site looks the write
+//!   up each time;
 //! - `Object.defineProperty` of a field's value (`descriptor::define_own`): converted the same;
+//!   a builtin's definition (`property::define`) converts with no code run (NaN for an object);
 //! - the typed instructions (`SetFieldF` / `SetFieldW`): a value of the slot's kind already.
 //!
 //! What cannot keep it is refused or moves the object to an ordinary shape: a field is `FIXED`, so

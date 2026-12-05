@@ -186,7 +186,13 @@ fn store_paths(stmts: &[Stmt], k: &[&[Stmt]], params: &[Option<String>], fields:
 /// field's initialiser, a private member), or its constructor takes anything but plain parameters
 /// or names `arguments` or `eval`. A class without a constructor has the one path that stores
 /// nothing.
-fn class_store_paths(c: &Class, fields: &[String]) -> Vec<StorePath> {
+///
+/// A constructor's typed parameter is a gate at its entry (`objects::gated`), which `NewStruct`
+/// does not run, so a path is kept only where the gates change nothing: each typed parameter is
+/// stored into a number field (whose argument `NewStruct` requires to be a number, and `+x` of a
+/// number is itself), an `i32` one into an `i32` field (which stores `x | 0` as its gate would)
+/// and tested by no `if` (`x | 0` can change its truthiness).
+fn class_store_paths(c: &Class, fields: &[(String, Option<Ty>)], param_ty: ParamTy) -> Vec<StorePath> {
     if c.super_class.is_some() {
         return Vec::new();
     }
@@ -208,9 +214,13 @@ fn class_store_paths(c: &Class, fields: &[String]) -> Vec<StorePath> {
         return vec![StorePath { conds: Vec::new(), stores: Vec::new() }];
     };
     let mut params = Vec::new();
+    let mut typed = Vec::new();
     for p in &ctor.params {
         match p {
-            ParamOrTsParamProp::Param(Param { pat: Pat::Ident(id), .. }) => params.push(Some(id.id.sym.to_string())),
+            ParamOrTsParamProp::Param(Param { pat: Pat::Ident(id), .. }) => {
+                params.push(Some(id.id.sym.to_string()));
+                typed.push(param_ty(id));
+            }
             _ => return Vec::new(),
         }
     }
@@ -218,14 +228,30 @@ fn class_store_paths(c: &Class, fields: &[String]) -> Vec<StorePath> {
     if mentions(&body.stmts, "\0") {
         return Vec::new();
     }
+    let names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
     let mut out = Vec::new();
     let mut budget = 256;
-    store_paths(&body.stmts, &[], &params, fields, StorePath { conds: Vec::new(), stores: Vec::new() }, &mut out, &mut budget);
+    store_paths(&body.stmts, &[], &params, &names, StorePath { conds: Vec::new(), stores: Vec::new() }, &mut out, &mut budget);
     if budget == 0 {
         return Vec::new();
     }
+    // The gates (see above).
+    out.retain(|path| {
+        typed.iter().enumerate().filter(|(_, t)| **t != Ty::Dyn).all(|(p, t)| {
+            let field = path.stores.iter().find(|(_, q)| *q == p).map(|(f, _)| fields[*f].1);
+            match (t, field) {
+                (Ty::F64, Some(Some(Ty::F64 | Ty::I32))) => true,
+                (Ty::I32, Some(Some(Ty::I32))) => path.conds.iter().all(|(q, _)| *q != p),
+                _ => false,
+            }
+        })
+    });
     out
 }
+
+/// The declared type of a parameter (its annotation, or the bundler's table): what `dense_callees`
+/// needs of a constructor's typed parameters, which are gates.
+pub(super) type ParamTy<'a> = &'a dyn Fn(&BindingIdent) -> Ty;
 
 /// Whether `node` names `name`, `arguments` or `eval` (any identifier of those, at any depth).
 fn mentions<N: VisitWith<Mentions>>(node: &N, name: &str) -> bool {
@@ -475,8 +501,9 @@ fn fn_pats(f: &Function) -> Vec<&Pat> {
 }
 
 /// The constructor of the class `c` (`name`) as a candidate: a class that extends nothing, with a
-/// constructor of plain parameters.
-fn class_candidate<'a>(name: &str, c: &'a Class, s: &Structs) -> Option<Candidate<'a>> {
+/// constructor of plain parameters, none of them typed (a typed one is a gate, which converts the
+/// argument and changes what a test of it sees).
+fn class_candidate<'a>(name: &str, c: &'a Class, s: &Structs, param_ty: ParamTy) -> Option<Candidate<'a>> {
     if c.super_class.is_some() {
         return None;
     }
@@ -487,6 +514,7 @@ fn class_candidate<'a>(name: &str, c: &'a Class, s: &Structs) -> Option<Candidat
     let mut params = Vec::new();
     for p in &ctor.params {
         match p {
+            ParamOrTsParamProp::Param(Param { pat: Pat::Ident(id), .. }) if param_ty(id) != Ty::Dyn => return None,
             ParamOrTsParamProp::Param(p) => params.push(&p.pat),
             ParamOrTsParamProp::TsParamProp(_) => return None,
         }
@@ -497,7 +525,7 @@ fn class_candidate<'a>(name: &str, c: &'a Class, s: &Structs) -> Option<Candidat
 
 /// The module-level functions and classes whose parameters take arrays made dense (see the module
 /// comment), from the module's statements and what `structs` knows of its classes.
-pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs) -> DenseCallees {
+pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs, param_ty: ParamTy) -> DenseCallees {
     let mut cands: Vec<Candidate> = Vec::new();
     // The module's classes by name, for `NewStruct` (the same rules as `cands`, below).
     let mut class_at: Vec<(String, BytePos)> = Vec::new();
@@ -522,7 +550,7 @@ pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs) -> DenseCallees {
                 let stmts = f.function.body.as_ref().map(|b| &b.stmts[..]);
                 cands.push(Candidate { name: f.ident.sym.to_string(), ctor: None, params: fn_pats(&f.function), stmts, expr: None, fields: Vec::new() });
             }
-            Stmt::Decl(Decl::Class(c)) => cands.extend(class_candidate(c.ident.sym.as_str(), &c.class, s)),
+            Stmt::Decl(Decl::Class(c)) => cands.extend(class_candidate(c.ident.sym.as_str(), &c.class, s, param_ty)),
             Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => {
                 for d in &v.decls {
                     let (Pat::Ident(id), Some(init)) = (&d.name, &d.init) else { continue };
@@ -539,7 +567,7 @@ pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs) -> DenseCallees {
                             let stmts = f.function.body.as_ref().map(|b| &b.stmts[..]);
                             cands.push(Candidate { name, ctor: None, params: fn_pats(&f.function), stmts, expr: None, fields: Vec::new() });
                         }
-                        Expr::Class(c) => cands.extend(class_candidate(&name, &c.class, s)),
+                        Expr::Class(c) => cands.extend(class_candidate(&name, &c.class, s, param_ty)),
                         _ => {}
                     }
                 }
@@ -582,7 +610,7 @@ pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs) -> DenseCallees {
     }
     // Every class of the module, at any depth, by its node: what its own name calls (a constant
     // bound inside it to the class itself), given the callees found.
-    let mut all = AllClasses { s, known: &known, out: HashMap::new(), stores: HashMap::new() };
+    let mut all = AllClasses { s, known: &known, param_ty, out: HashMap::new(), stores: HashMap::new() };
     stmts.visit_with(&mut all);
     let (classes, stores) = (all.out, all.stores);
     known.classes = classes;
@@ -596,21 +624,21 @@ pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs) -> DenseCallees {
 struct AllClasses<'a> {
     s: &'a Structs,
     known: &'a DenseCallees,
+    param_ty: ParamTy<'a>,
     out: HashMap<BytePos, Vec<DenseParam>>,
     stores: HashMap<BytePos, Vec<StorePath>>,
 }
 
 impl Visit for AllClasses<'_> {
     fn visit_class(&mut self, c: &Class) {
-        if let Some(cand) = class_candidate("", c, self.s) {
+        if let Some(cand) = class_candidate("", c, self.s, self.param_ty) {
             let found = cand.dense_params(self.known);
             if !found.is_empty() {
                 self.out.insert(c.span.lo, found);
             }
         }
         if let Some(id) = self.s.at.get(&c.span.lo) {
-            let fields: Vec<String> = self.s.list[*id].fields.iter().map(|(n, _)| n.clone()).collect();
-            let paths = class_store_paths(c, &fields);
+            let paths = class_store_paths(c, &self.s.list[*id].fields, self.param_ty);
             if !paths.is_empty() {
                 self.stores.insert(c.span.lo, paths);
             }

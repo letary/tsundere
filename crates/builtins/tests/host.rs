@@ -130,12 +130,14 @@ fn one_vm_at_a_time() {
     let _b = Vm::new(&TEST_REALM);
 }
 
+/// A module compiled for another realm's globals is refused with the reason when it is loaded
+/// (`realm::check_globals`), an ordinary error: nothing of it runs.
 #[test]
-#[should_panic(expected = "compiled for other globals")]
 fn a_module_for_another_realm() {
     let mut vm = Vm::new(&TEST_REALM);
     let m = compile(&tsundere_builtins::REALM, "print(1);");
-    let _ = vm.run_module(m);
+    let e = vm.run_module(m).expect_err("refused");
+    assert!(e.contains("compiled for other globals"), "{e}");
 }
 
 #[test]

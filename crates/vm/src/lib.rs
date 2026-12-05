@@ -148,6 +148,12 @@
 //!   ([`Value::array_len`], `as_number`, `with_str`, an array's element that is there) and define
 //!   their properties ([`Value::define`]); what can run JS (`set`, `call`, a `get` by name, a
 //!   conversion of an object) panics, as for [`Value::with_bytes`].
+//! - **Cost.** A function whose parameters are all numbers, booleans and `&Context` has a fast
+//!   entry: the interpreter and compiled code call it with the arguments as they are, no window
+//!   read and no trampoline, and it converts them by the rules above, taking an argument of
+//!   another kind (an object, a string) to the ordinary call, so the answers are the same either
+//!   way. Its result may be of any type. Any other function is called the ordinary way
+//!   (the repository's docs/native-calls.md).
 //!
 //! | Result | Is |
 //! |---|---|
@@ -823,9 +829,9 @@
 //! [`Struct`] (its impl is written by hand), conversions of the host's own parameter types (a
 //! newtype is converted in the closure, or is a [`Struct`]), a [`List`] of structs or of lent
 //! text, a `List` or a `Vec` as a [`Callback`]'s result, a read of a property by name while a
-//! view is lent (a `get` may run a getter), and compiled code's direct call of a typed function
-//! (its signature is there for it: the repository's docs/jit.md, "Typed native
-//! functions").
+//! view is lent (a `get` may run a getter), and compiled code's call of a typed function's raw
+//! entry with its numbers unboxed in registers (it calls the fast entry, with the arguments as
+//! the VM holds them: the repository's docs/native-calls.md).
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // A typed function's closure is bound by the form of its arguments as a tuple (`Fn<Args>`), with

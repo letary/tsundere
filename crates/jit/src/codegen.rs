@@ -34,6 +34,14 @@
 //! A `Call`, `CallM` or `CallT` enters its callee's compiled code from here when the site's guard
 //! holds, on a frame built above this function's registers (`call_up`, `direct`), and calls
 //! through the VM otherwise. docs/jit.md, "Calls", has the protocol.
+//!
+//! # Calls of host functions
+//!
+//! A `Call` or `CallM` whose callee is a host function with a fast entry (`host::FastCall`: the
+//! arguments as the VM holds them, one shape for every signature) calls the entry from here, on
+//! the window the bytecode has (`host_call`), where it would call through the VM: the callee's
+//! own `HostFn` is the guard (two loads past the kind test), so no site learns anything.
+//! docs/native-calls.md has the protocol.
 
 use crate::plan::{self, AOp, Cc, Class, Direct, Effects, FOp, Ins, Intrinsic, Jcc, Kind, MathFn, NativeCall, Plan, Rep, Rhs, State, WOp};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -490,6 +498,38 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(rel);
         self.call_fn(vmj::release as *const () as usize, &[I64], None, &[v]);
         self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+
+    /// Before plain stores into the slots at `at + offs`, above this function's registers: when
+    /// one of them holds a heap value, the `count` slots from `at` are made to hold nothing to
+    /// release (`vmj::clear_slots`, from a cold block) and the call goes to `generic` (the VM's
+    /// call, nothing done yet), whose values are live across a call already: the next pass finds
+    /// the slots clear. Such a value is a dead register of an interpreted frame further out,
+    /// which the frame rules let lie above the frames inside it; a plain store over it would lose
+    /// its count. One test on the way.
+    fn clear_above(&mut self, at: ir::Value, offs: &[i32], count: usize, generic: Block) {
+        // `is_heap` of each, as one compare: the least of their distances above the first heap
+        // tag.
+        let mut least = None;
+        for &off in offs {
+            let v = self.b.ins().load(I64, mem(), at, off);
+            let first = self.k64(HEAP_FIRST);
+            let t = self.b.ins().isub(v, first);
+            least = Some(match least {
+                None => t,
+                Some(l) => self.b.ins().umin(l, t),
+            });
+        }
+        let Some(least) = least else { return };
+        let any = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, least, HEAP_SPAN as i64);
+        let (clear, cont) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(clear);
+        self.b.ins().brif(any, clear, &[], cont, &[]);
+        self.b.switch_to_block(clear);
+        let n = self.k64(count as u64);
+        self.call_fn(vmj::clear_slots as *const () as usize, &[I64, I64], None, &[at, n]);
+        self.b.ins().jump(generic, &[]);
         self.b.switch_to_block(cont);
     }
 
@@ -1407,59 +1447,73 @@ impl<'a> Gen<'a> {
     /// `GetProp*`: an own inline slot, an own slot of the overflow array and a slot up the chain
     /// inline (the cached forms `GetPropOwn`, `GetPropExtra`, `GetPropProto`), anything else
     /// through `vmj::get_prop`.
+    ///
+    /// Each test is its own branch (the shape, then the form): a compare joined to another by
+    /// `band` is a flag made into a byte first, three instructions more on every read.
     fn get_prop(&mut self, i: &Ins) {
         let x = self.bits(i.b());
         let pcp = self.code_at(i.pc);
         let (w, op) = self.word_at(pcp);
-        let (objb, own, chain, slow, join) =
-            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (objb, sameb, own, chain, slow, hit, join) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let got = self.b.append_block_param(hit, I64);
         let v = self.b.append_block_param(join, I64);
         let obj = self.is_object(x);
         let obj = self.guard(obj);
         self.b.ins().brif(obj, objb, &[], slow, &[]);
 
+        // Every cached form this reads inline is proved by the receiver's shape.
         self.b.switch_to_block(objb);
         let xp = self.ptr(x);
         let same = self.same_shape(xp, pcp, 2);
+        self.b.ins().brif(same, sameb, &[], slow, &[]);
+        self.b.switch_to_block(sameb);
         let is_own = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropOwn as i64);
-        let hit = self.b.ins().band(same, is_own);
         let next = self.b.create_block();
-        self.b.ins().brif(hit, own, &[], next, &[]);
+        self.b.ins().brif(is_own, own, &[], next, &[]);
         self.b.switch_to_block(next);
         let is_proto = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropProto as i64);
-        let hit = self.b.ins().band(same, is_proto);
+        let (protob, next2) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(is_proto, protob, &[], next2, &[]);
+        self.b.switch_to_block(protob);
         let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::GetProp) as i32 - 1));
         let now = self.k64(vmj::proto_epoch() as u64);
         let now = self.b.ins().load(I32, mem(), now, 0);
         let fresh = self.b.ins().icmp(IntCC::Equal, epoch, now);
-        let hit = self.b.ins().band(hit, fresh);
-        let next2 = self.b.create_block();
-        self.b.ins().brif(hit, chain, &[], next2, &[]);
+        self.b.ins().brif(fresh, chain, &[], slow, &[]);
         // An own property past the inline slots (a function's, a class's static method:
         // `Mat4.compose`), after the commoner forms.
         self.b.switch_to_block(next2);
         let is_extra = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropExtra as i64);
-        let hit = self.b.ins().band(same, is_extra);
         let extrab = self.b.create_block();
-        self.b.ins().brif(hit, extrab, &[], slow, &[]);
+        self.b.ins().brif(is_extra, extrab, &[], slow, &[]);
         self.b.switch_to_block(extrab);
         let extra = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
         let at = self.slot_c(extra, w, 0);
         let r = self.b.ins().load(I64, mem(), at, 0);
-        self.incref_if_heap(r);
-        self.b.ins().jump(join, &[r.into()]);
+        self.b.ins().jump(hit, &[r.into()]);
 
         self.b.switch_to_block(own);
         let at = self.slot_c(xp, w, layout::INLINE);
         let r = self.b.ins().load(I64, mem(), at, 0);
-        self.incref_if_heap(r);
-        self.b.ins().jump(join, &[r.into()]);
+        self.b.ins().jump(hit, &[r.into()]);
 
         self.b.switch_to_block(chain);
         let at = self.b.ins().load(I64, raw(), pcp, 16);
         let r = self.b.ins().load(I64, mem(), at, 0);
-        self.incref_if_heap(r);
-        self.b.ins().jump(join, &[r.into()]);
+        self.b.ins().jump(hit, &[r.into()]);
+
+        // A value read inline gets its count here; the VM's comes with one.
+        self.b.switch_to_block(hit);
+        self.incref_if_heap(got);
+        self.b.ins().jump(join, &[got.into()]);
 
         self.b.switch_to_block(slow);
         let (vm, base) = (self.vm, self.base);
@@ -1480,18 +1534,20 @@ impl<'a> Gen<'a> {
         let v = self.bits(i.b());
         let pcp = self.code_at(i.pc);
         let (w, op) = self.word_at(pcp);
-        let (objb, own, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (objb, sameb, own, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let obj = self.is_object(x);
         let obj = self.guard(obj);
         self.b.ins().brif(obj, objb, &[], slow, &[]);
 
+        // Both forms written inline are proved by the receiver's shape; each test its own branch.
         self.b.switch_to_block(objb);
         let xp = self.ptr(x);
         let same = self.same_shape(xp, pcp, 2);
+        self.b.ins().brif(same, sameb, &[], slow, &[]);
+        self.b.switch_to_block(sameb);
         let is_own = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::SetPropOwn as i64);
-        let hit = self.b.ins().band(same, is_own);
         let numb = self.b.create_block();
-        self.b.ins().brif(hit, own, &[], numb, &[]);
+        self.b.ins().brif(is_own, own, &[], numb, &[]);
 
         self.b.switch_to_block(own);
         self.incref_if_heap(v);
@@ -1504,10 +1560,9 @@ impl<'a> Gen<'a> {
         // anything but a number through the VM.
         self.b.switch_to_block(numb);
         let is_num = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::SetPropNum as i64);
-        let hit = self.b.ins().band(same, is_num);
         let (numhit, f64slot, i32slot, store) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let stored = self.b.append_block_param(store, I64);
-        self.b.ins().brif(hit, numhit, &[], slow, &[]);
+        self.b.ins().brif(is_num, numhit, &[], slow, &[]);
         self.b.switch_to_block(numhit);
         let kind = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::SetProp) as i32 - 1));
         let is_i32 = self.b.ins().icmp_imm_u(IntCC::NotEqual, kind, 0);
@@ -4127,9 +4182,16 @@ impl<'a> Gen<'a> {
             self.b.append_block_param(done, if t == Ty::F64 { F64 } else { I32 });
         }
         let before = self.reps.clone();
-        self.direct(i, d, generic, done);
+        // A host function's fast entry, called from here (`host_call`), at a site that enters no
+        // callee directly; else the VM's call, on the window where the bytecode has it.
+        let host = (typed.is_none() && i.op() != Op::CallT && a + 4 + n <= nregs).then(|| self.b.create_block());
+        self.direct(i, d, generic, done, host);
+        if let Some(hb) = host {
+            self.reps = before.clone();
+            self.b.switch_to_block(hb);
+            self.host_call(i, a, n, done, generic);
+        }
         self.reps = before.clone();
-        // The VM's call, on the window where the bytecode has it.
         self.b.switch_to_block(generic);
         for r in a..(a + 4 + n).min(nregs) {
             self.spill(r);
@@ -4168,6 +4230,109 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A call of a host function by its fast entry (`host::FastCall`, "Calls of host functions" in
+    /// the crate's docs), made here: when R[A] is a native whose `HostFn` has a fast entry, the
+    /// entry is called with the B arguments as they are (it converts them itself, and calls the
+    /// ordinary path for what it does not take; it makes the VM enterable itself, so this code
+    /// does not touch the VM: one value fewer for the function's registers): the function may call
+    /// back into JS, make values, throw. The result replaces the callee in R[A], whose count on it
+    /// goes (R[A] holds one for the whole call), and on to `done`; an exception leaves with
+    /// `JIT_THROW` at the call, R[A] still the callee's, as after the VM's call. Anything else goes
+    /// on to `generic`, the VM's call, with nothing done; it makes the site `SITE_VM`, which the
+    /// direct guard sends there at once from then on (every third pass in the fuel mode goes there
+    /// too, and marks nothing). Only a `SITE_NEVER` site comes here (`direct`): one that has
+    /// entered a callee directly keeps that entry.
+    ///
+    /// The arguments are lent, not moved: their bits are stored above this function's registers
+    /// (as a direct call's frame is, with plain stores, once the slots hold nothing to release:
+    /// `clear_above`), not in the window, which is dead after the call (nothing above R[A] is
+    /// read before it is written) and so is not stored at all. A slot there that got a value which
+    /// may be a heap value (a register the frame holds) is given undefined back after the call. Room for them on the register stack, and on
+    /// the native stack, is the function's entry's test: a call in `Plan::direct` is made in a
+    /// function that tests both for its direct calls.
+    fn host_call(&mut self, i: &Ins, a: usize, n: usize, done: Block, generic: Block) {
+        let nregs = self.reps.len();
+        // Every way to the VM's call but the fuel's marks the site `SITE_VM` (`no_fast`).
+        let no_fast = self.b.create_block();
+        self.b.set_cold_block(no_fast);
+        let next = |s: &mut Self, ok: ir::Value, to: Block| {
+            let b = s.b.create_block();
+            s.b.ins().brif(ok, b, &[], to, &[]);
+            s.b.switch_to_block(b);
+        };
+        let f = self.bits(a);
+        let obj = self.is_object(f);
+        next(self, obj, no_fast);
+        let p = self.ptr(f);
+        let kind = self.b.ins().uload8(I32, mem(), p, layout::KIND);
+        let native = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::NATIVE as i64);
+        next(self, native, no_fast);
+        let host = self.b.ins().load(I64, mem(), p, layout::NATIVE_HOST);
+        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, host, 0);
+        next(self, some, no_fast);
+        let fast = self.b.ins().load(I64, mem(), host, layout::HOSTFN_FAST);
+        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, fast, 0);
+        next(self, some, no_fast);
+        let forced = self.guard_forced();
+        next(self, forced, generic);
+        self.count("host function's fast entry", i.pc);
+        if let Some(hook) = vmj::native_hook() {
+            let vm = self.vm;
+            self.call_fn(hook as usize, &[I64], None, &[vm]);
+        }
+        let data = self.b.ins().load(I64, mem(), host, layout::HOSTFN_DATA);
+        // The arguments above the registers, lent. What reading them does to the representations
+        // (a register loaded from the frame) is this branch's: the VM's call starts from before.
+        let before = self.reps.clone();
+        let argv = self.b.ins().iadd_imm_s(self.base, 8 * nregs as i64);
+        let offs: Vec<i32> = (0..n).map(|j| (8 * j) as i32).collect();
+        self.clear_above(argv, &offs, n, generic);
+        let mut lent = Vec::new();
+        for j in 0..n {
+            let r = a + 4 + j;
+            let heap = !matches!(self.reps[r], Rep::Int | Rep::Float | Rep::Boxed);
+            let v = self.bits(r);
+            self.b.ins().store(mem(), v, argv, (8 * j) as i32);
+            if heap {
+                lent.push(j);
+            }
+        }
+        let argc = self.k64(n as u64);
+        let mut sig = Signature::new(self.call_conv);
+        sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I64)]);
+        sig.returns.push(AbiParam::new(I64));
+        let sig = self.b.import_signature(sig);
+        let call = self.b.ins().call_indirect(sig, fast, &[data, argv, argc]);
+        let r = self.b.inst_results(call)[0];
+        // What the call needs after it is made again from the frame's base (R[A] still holds the
+        // callee): fewer values live across it, more registers for the rest of the function.
+        let argv = self.b.ins().iadd_imm_s(self.base, 8 * nregs as i64);
+        for j in lent {
+            self.store_undef(argv, (8 * j) as i32);
+        }
+        let f = self.load_slot(a);
+        // An exception: what the frame holds above R[A] is the VM's, as after its call.
+        let saved = self.reps.clone();
+        for reg in a + 1..nregs {
+            self.reps[reg] = Rep::Frame;
+        }
+        let threw = self.b.ins().icmp_imm_u(IntCC::Equal, r, Value::EXCEPTION.bits() as i64);
+        self.exit_if(threw, i.pc, true);
+        self.reps = saved;
+        // The result to R[A], whose count on the callee goes (an object: no test).
+        self.b.ins().store(mem(), r, self.base, (8 * a) as i32);
+        self.decref_inline(f);
+        self.b.ins().jump(done, &[]);
+        self.reps = before;
+        // Another callee: the site goes to the VM's call from now on (`SITE_VM`).
+        self.b.switch_to_block(no_fast);
+        let site = self.sites[&i.pc];
+        let at = self.k64(site as u64);
+        let vm_seen = self.k64(vmj::SITE_VM as u64);
+        self.b.ins().store(mem(), vm_seen, at, core::mem::offset_of!(vmj::Site, seen) as i32);
+        self.b.ins().jump(generic, &[]);
+    }
+
     /// A direct call ("Calls", in the crate's docs): the callee's compiled code entered from here,
     /// on a frame built above this function's registers, and its return taken from there; on to
     /// `done` with the call made as the VM's call leaves it (R[A] the result in the frame, or a
@@ -4183,8 +4348,9 @@ impl<'a> Gen<'a> {
     /// decides where the stack-overflow RangeError comes, as without compiled code). In the fuel
     /// mode every third pass takes the VM's call.
     ///
-    /// The frame is built above this function's registers, where every slot holds a value that
-    /// needs no release (the frame rules), with plain stores: the callee without a count of its
+    /// The frame is built above this function's registers with plain stores, once the slots it
+    /// writes hold nothing to release (`clear_above`: a dead register of an interpreted frame
+    /// further out may lie there, which the frame rules allow): the callee without a count of its
     /// own (R[A] holds one throughout the call, or the typed function's slot, and nothing the
     /// callee runs can write this frame's registers), `this` and the arguments moved there (a
     /// value the frame held leaves an undefined behind it: the callee releases its parameters, as
@@ -4193,7 +4359,7 @@ impl<'a> Gen<'a> {
     /// it writes), and when it leaves to the VM the frame becomes one the interpreter runs
     /// (`vmj::finish_up`). The callee's return leaves the result in its callee slot, which moves
     /// to R[A]; the slot is left undefined.
-    fn direct(&mut self, i: &Ins, d: Direct, generic: Block, done: Block) {
+    fn direct(&mut self, i: &Ins, d: Direct, generic: Block, done: Block, host: Option<Block>) {
         let (a, n) = (i.a(), plan::call_args(i.w, self.p));
         let nregs = self.reps.len();
         let callt = i.op() == Op::CallT;
@@ -4224,10 +4390,23 @@ impl<'a> Gen<'a> {
                 // records it when it can be entered, or that the site never will.
                 let at = self.k64(site as u64);
                 let seen = self.b.ins().load(I64, mem(), at, core::mem::offset_of!(vmj::Site, seen) as i32);
-                let never = self.b.ins().icmp_imm_u(IntCC::Equal, seen, vmj::SITE_NEVER as i64);
+                // `SITE_NEVER` or `SITE_VM`, the two below `SITE_OFF`. A `SITE_NEVER` site may
+                // call a host function's fast entry (`host`); a `SITE_VM` one does not.
+                let never = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, seen, vmj::SITE_OFF as i64);
                 let (fill, go) = (self.b.create_block(), self.b.create_block());
                 self.b.set_cold_block(fill);
-                self.b.ins().brif(never, generic, &[], go, &[]);
+                match host {
+                    Some(hb) => {
+                        let off = self.b.create_block();
+                        self.b.ins().brif(never, off, &[], go, &[]);
+                        self.b.switch_to_block(off);
+                        let vm = self.b.ins().icmp_imm_u(IntCC::Equal, seen, vmj::SITE_VM as i64);
+                        self.b.ins().brif(vm, generic, &[], hb, &[]);
+                    }
+                    None => {
+                        self.b.ins().brif(never, generic, &[], go, &[]);
+                    }
+                }
                 self.b.switch_to_block(go);
                 let to_fill = |s: &mut Self, ok: ir::Value| {
                     let b = s.b.create_block();
@@ -4253,6 +4432,11 @@ impl<'a> Gen<'a> {
                 Ok(entry)
             }
         };
+        // The slots the frame takes must hold nothing to release (`clear_above`).
+        let up = self.b.ins().iadd_imm_s(self.base, 8 * nregs as i64);
+        let writes_this = i.op() == Op::CallM || d.callee.is_none_or(|q| plan::reads_this(unsafe { &*q }));
+        let offs: Vec<i32> = core::iter::once(0).chain(writes_this.then_some(24)).chain((0..n).map(|j| 32 + 8 * j as i32)).collect();
+        self.clear_above(up, &offs, 4 + n, generic);
         if let Some(counters) = vmj::profile_counters() {
             for c in counters {
                 let at = self.k64(c as u64);
@@ -4262,7 +4446,6 @@ impl<'a> Gen<'a> {
             }
         }
         // The frame: the callee, `this`, the arguments.
-        let up = self.b.ins().iadd_imm_s(self.base, 8 * nregs as i64);
         self.b.ins().store(mem(), f, up, 0);
         // A typed function's parameter of a number type holds a number: nothing to move.
         // SAFETY: a function of the module.

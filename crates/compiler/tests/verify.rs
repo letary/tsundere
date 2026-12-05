@@ -448,3 +448,30 @@ fn a_new_target_that_is_no_constructor_is_a_type_error() {
     let mut vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
     assert_eq!(vm.run_module(m), Err("TypeError: 5 is not a constructor".to_string()));
 }
+
+/// A global's slot made typed (the fuzzer's `slot type` change of one of the realm's first slots):
+/// the slot holds the realm's value, which no typed read may assume. With a VM the verifier knows
+/// the realm and refuses it; a module not verified is refused when it is loaded, with the same
+/// reason, where the VM used to stop on an internal error. So is a module compiled for other
+/// globals.
+#[test]
+fn a_typed_global_slot_is_refused() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let typed = |m: &mut Module| unsafe { m.slot_types_mut()[0] = SlotTy::F64 };
+    let mut m = compile("print(1);");
+    typed(&mut m);
+    // No VM: the verifier cannot tell the globals' slots from the others.
+    verify(&m).expect("no realm to check the globals against");
+    let mut vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
+    let e = verify(&m).expect_err("a VM's realm names the globals").to_string();
+    assert!(e.contains("slot 0 is the global `print`, which cannot be typed"), "{e}");
+    let e = vm.run_module(m).expect_err("loading refuses it too");
+    assert!(e.contains("slot 0 is the global `print`, which cannot be typed"), "{e}");
+    let (protos, main, mut slots, types) = compile("print(2);").into_parts();
+    slots.swap(0, 1);
+    let m = unsafe { Module::new(protos, main, slots, types) };
+    let e = verify(&m).expect_err("other globals").to_string();
+    assert!(e.contains("compiled for other globals"), "{e}");
+    let e = vm.run_module(m).expect_err("loading refuses it too");
+    assert!(e.contains("compiled for other globals"), "{e}");
+}

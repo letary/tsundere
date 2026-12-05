@@ -1,6 +1,6 @@
 //! A JS value as the host holds it: [`Value`].
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::marker::PhantomData;
 use tsundere_core::host;
 use tsundere_core::native::{Handle, Throw};
@@ -1097,17 +1097,96 @@ impl View {
     /// `try_lend` with no guard: the view is given back by the `Lending` it was lent under.
     pub(crate) fn push(start: usize, end: usize, mutable: bool) -> Result<(), bool> {
         let this = (start, end, mutable);
+        // The views of a fast entry's call first: they were lent before any of `VIEWS` (none was
+        // out then, `Quick`).
+        if let Some(other) = Quick::refuses(this) {
+            return Err(other);
+        }
         VIEWS.with(|views| {
             let mut views = views.borrow_mut();
-            // An empty buffer shares no byte with any.
-            let overlaps = |&(start, end, _): &(usize, usize, bool)| this.0 < this.1 && start < end && start < this.1 && this.0 < end;
-            if let Some(&(_, _, other)) = views.iter().find(|w| overlaps(w) && (mutable || w.2)) {
+            if let Some(&(_, _, other)) = views.iter().find(|w| refuses(&this, w)) {
                 return Err(other);
             }
             views.push(this);
             crate::engine::bar(crate::engine::LENT);
             Ok(())
         })
+    }
+}
+
+/// Whether the view `this` may not be lent while `other` is: they share a byte (an empty buffer
+/// shares none with any) and one of the two is mutable.
+#[inline(always)]
+pub(crate) fn refuses(this: &(usize, usize, bool), other: &(usize, usize, bool)) -> bool {
+    let overlaps = this.0 < this.1 && other.0 < other.1 && other.0 < this.1 && this.0 < other.1;
+    overlaps && (this.2 || other.2)
+}
+
+thread_local! {
+    /// The views a fast entry's call lends while its closure runs (`typed::QuickLent`): its
+    /// arguments (null when no call lends any), how many, and its function's signature, which says
+    /// which of them are lent and how (a parameter of kind `View`, `MUTABLE` or not; an optional
+    /// one given null or undefined, or no argument, lends nothing). Their bytes are found only when
+    /// a lending inside the call asks (`View::push`). A call's views are set only when nothing is
+    /// lent already (`engine::barred` is 0: every view of `VIEWS` bars `LENT`), and while they are
+    /// out JS cannot run, so no other fast entry's call can begin: one call's at a time.
+    static QUICK: Quick = const { Quick { args: Cell::new(core::ptr::null()), argc: Cell::new(0), signature: Cell::new(core::ptr::null()) } };
+}
+
+/// What `QUICK` holds.
+pub(crate) struct Quick {
+    args: Cell<*const Handle>,
+    argc: Cell<usize>,
+    signature: Cell<*const tsundere_core::host::Signature>,
+}
+
+impl Quick {
+    /// The views of a call of `args` to a function of `signature` are the ones a lending inside
+    /// the call sees, until `clear`. The arguments stay where they are meanwhile.
+    #[inline(always)]
+    pub(crate) fn lent(args: &[Value<'_>], signature: &'static tsundere_core::host::Signature) {
+        let _ = QUICK.try_with(|q| {
+            q.args.set(args.as_ptr() as *const Handle);
+            q.argc.set(args.len());
+            q.signature.set(signature);
+        });
+    }
+
+    /// The call's views are given back.
+    #[inline(always)]
+    pub(crate) fn clear() {
+        let _ = QUICK.try_with(|q| q.args.set(core::ptr::null()));
+    }
+
+    /// Whether the view `this` may not be lent while a fast entry's call lends its views: the
+    /// first of them it aliases, mutable or not (`View::push`'s answer).
+    fn refuses(this: (usize, usize, bool)) -> Option<bool> {
+        use tsundere_core::host::{TypeDesc, TypeKind};
+        let (args, argc, signature) = QUICK.try_with(|q| (q.args.get(), q.argc.get(), q.signature.get())).ok()?;
+        if args.is_null() {
+            return None;
+        }
+        // SAFETY: a call's arguments and its function's signature, alive while `args` is set
+        // (`lent`, `clear`).
+        let (args, params) = unsafe { (core::slice::from_raw_parts(args, argc), (*signature).params) };
+        let mut at = 0;
+        for t in params {
+            if !crate::typed::is_arg(*t) {
+                continue;
+            }
+            at += 1;
+            if t.kind != TypeKind::View {
+                continue;
+            }
+            // A typed array or an ArrayBuffer (what `quick` took); null, undefined or no
+            // argument lends nothing.
+            let Some((p, n)) = args.get(at - 1).and_then(tsundere_core::host::buffer_extent) else { continue };
+            let w = (p as usize, p as usize + n, t.flags & TypeDesc::MUTABLE != 0);
+            if refuses(&this, &w) {
+                return Some(w.2);
+            }
+        }
+        None
     }
 }
 

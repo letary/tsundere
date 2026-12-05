@@ -34,7 +34,7 @@ The programs:
 |---|---|
 | `fib` | recursive calls, frames, int32 arithmetic, dispatch |
 | `mandelbrot` | doubles in nested loops, nothing on the heap |
-| `nbody` | plain objects `{x, y, z}`: property access, short-lived allocations and their release |
+| `nbody` | plain objects `{x, y, z}`: property access, short-lived allocations and their release (typed: struct classes, a vector made per operation as well) |
 | `array` | a number array built with `push`, indexed, summed through callbacks that capture a variable |
 | `intloop` | integer loops with no calls and no heap: counters, bit operations, an array by index |
 | `classes` | classes with methods and getters, `super`, polymorphic calls, short-lived instances |
@@ -58,14 +58,15 @@ builds the engines with the NDK and pushes them with the programs, and `adb shel
 
 A desktop x64 on Windows. The untyped columns are from 2026-12-01 (`qjs` is QuickJS 2026-06-04).
 The typed columns are the newest measurements of the typed programs on the same machine, December 2026
-(the `tsun-jit` cells of `fib` and `intloop` on 2026-12-05, after the JIT's direct calls). A
+(the `tsun-jit` cells of `fib` and `intloop` on 2026-12-05, after the JIT's direct calls; `nbody`'s
+typed cells on 2026-12-05, its typed program then new). A
 blank cell was not measured in these runs; `collections` and `regexp` were not part of them.
 
 | | tsun | tsun-loop | tsun-noic | tsun-typed | tsun-jit | qjs | v8-nojit | jsc-nojit |
 |---|---|---|---|---|---|---|---|---|
 | fib | 268 | 257 | 265 | | 63.2 | 538 | 379 | 363 |
 | mandelbrot | 153 | 154 | 153 | 85.2 | 13.8 | 359 | 251 | 160 |
-| nbody | 188 | 187 | 256 | | | 679 | 352 | 256 |
+| nbody | 188 | 187 | 256 | 239 | 143 | 679 | 352 | 256 |
 | array | 92 | 93 | 103 | | | 232 | 144 | 106 |
 | intloop | 117 | | | 113.5 | 21.5 | 244 | | |
 | classes | 193 | | | | | 524 | 232 | 324 |
@@ -74,7 +75,8 @@ blank cell was not measured in these runs; `collections` and `regexp` were not p
 | concat | 11 | | | | | 33 | 11 | 17 |
 | table | 96 | | | | | 130 | 164 | 156 |
 
-For scale: node with its JIT runs the same Mandelbrot in 13.5 ms and intloop in 13.8 ms.
+For scale: node with its JIT runs the same Mandelbrot in 13.5 ms, intloop in 13.8 ms and nbody in
+about 30 ms.
 
 ## arm64
 

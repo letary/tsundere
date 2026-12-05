@@ -103,6 +103,12 @@ impl tsundere_core::native::Trace for View {
     }
 }
 
+/// The buffer of `v`, when it is a DataView, its offset and its length: what an inspector shows
+/// (`inspect`).
+pub(crate) fn view_of(cx: &mut Cx, v: &Handle) -> Option<(Handle, usize, usize)> {
+    cx.with_data(v, |d: &mut View| (d.buffer.clone(), d.offset, d.len))
+}
+
 /// The types a DataView reads and writes: eight of numbers, two of BigInts.
 #[derive(Clone, Copy, PartialEq)]
 enum Num {

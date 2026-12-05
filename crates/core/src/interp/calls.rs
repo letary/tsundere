@@ -25,17 +25,122 @@ use crate::vm::{Ty, Vm};
 
 /// `Call A B`: callee in R[A], `this` in R[A+3], B arguments from R[A+4]; the result replaces
 /// the callee. `Call` passes `undefined` as `this`; `CallM` keeps what the compiler put there.
+/// C is 0 in a function's code; the interpreter sets it to `CALL_POLY` (below).
 #[inline(always)]
 pub(super) unsafe fn op_call(s: &mut St, i: u32) -> Ctl {
     unsafe {
         set(reg(s, a(i) + 3), Value::UNDEFINED);
-        op_callm(s, i)
+        site_call(s, i)
     }
 }
 
 #[inline(always)]
 pub(super) unsafe fn op_callm(s: &mut St, i: u32) -> Ctl {
-    unsafe { call(s, reg(s, a(i)), b(i)) }
+    unsafe { site_call(s, i) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sites that call native functions (`CallH`)
+
+/// `CallH`'s C: the site was a `CallM` (`this` is the window's); 0 a `Call`.
+pub const CALLH_M: u32 = 1;
+/// `Call`'s and `CallM`'s C once the site, made `CallH`, met a callee that is no native function:
+/// the site stays the generic form.
+pub const CALL_POLY: u32 = 1;
+
+/// `Call` / `CallM` at `s.pc` (the word `i`): the generic call, whose native branch makes the site
+/// `CallH` (`quicken_native`), the form whose handler has no other kind of callee to make room
+/// for. A site that has had both kinds (`CALL_POLY` in C) stays the generic form.
+#[inline(always)]
+unsafe fn site_call(s: &mut St, i: u32) -> Ctl {
+    unsafe { call_at::<true>(s, reg(s, a(i)), b(i), i) }
+}
+
+/// The `Call` or `CallM` site at `pc`, whose callee is a native function: `CallH` (the call at
+/// hand is still the generic one). Every closure of the function shares its code, so the site is
+/// the function's.
+#[cold]
+#[inline(never)]
+unsafe fn quicken_native(pc: *mut u32) {
+    unsafe {
+        // `no-ic` keeps every site generic: the A/B that prices the quickened forms.
+        if cfg!(feature = "no-ic") {
+            return;
+        }
+        let i = *pc;
+        let m = if (i & 0xff) as u8 == crate::opcode::Op::CallM as u8 { CALLH_M } else { 0 };
+        *pc = crate::opcode::enc_abc(crate::opcode::Op::CallH, a(i) as u32, b(i) as u32, m);
+    }
+}
+
+/// `CallH A B C`: a `Call` (C 0) or a `CallM` (C `CALLH_M`) whose site called a native function:
+/// the form the interpreter gives such a site (`site_call`), never in a function's code at load.
+/// When R[A] is a host function with a fast entry, that entry is the call (`host::FastCall`: the B
+/// arguments of the window as they are; `this` is neither read nor written, as the function reads
+/// none); any other native function is called as `Call` / `CallM` calls one (`callh_native`). A
+/// callee that is no native function turns the site back into its generic form for good
+/// (`CALL_POLY`), which then runs in its place.
+///
+/// The VM is made enterable as for any native's call (`Vm::native`'s top past the arguments; the
+/// fast entry does it itself, `Vm::native_call_at`): a function that is no leaf may call back
+/// into JS, make values, throw; the frame stays the caller's, `pc` is the call's, as with `Call`.
+/// An exception unwinds from here.
+#[inline(always)]
+pub(super) unsafe fn op_callh(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let fp = reg(s, a(i));
+        let f = *fp;
+        if !f.is_object() || (*f.ptr::<Header>()).kind != KIND_NATIVE {
+            unquicken(s.pc as *mut u32);
+            return Ctl::Next;
+        }
+        let n = f.ptr::<Native>();
+        let host = (*n).host;
+        let r = if !host.is_null()
+            && let Some(fast) = (*host).fast
+        {
+            let nargs = b(i);
+            let args = fp.add(4);
+            #[cfg(feature = "profile")]
+            crate::profile::count(&crate::profile::NATIVE);
+            #[cfg(feature = "stats")]
+            crate::gc::stress(s.vm);
+            // SAFETY: the entry of the function R[A] holds for the call (`FastCall`).
+            Value(fast((*host).data, args as *const u64, nargs))
+        } else {
+            callh_native(s.vm, n, fp, i)
+        };
+        let r = check!(s, r);
+        // R[A] still holds the function (nothing the call runs writes the caller's registers):
+        // an object, whose count goes with no test.
+        *fp = r;
+        decref(f);
+        next(s)
+    }
+}
+
+/// `CallH`'s call of the native `n` in the window at `fp` that has no fast entry: `Call`'s (`this`
+/// undefined) or `CallM`'s, by C of the instruction `i`.
+#[inline(never)]
+unsafe fn callh_native(vm: *mut Vm, n: *const Native, fp: *mut Value, i: u32) -> Value {
+    unsafe {
+        if c(i) as u32 & CALLH_M == 0 {
+            set(fp.add(3), Value::UNDEFINED);
+        }
+        call_native(vm, (*n).f, fp.add(3), b(i))
+    }
+}
+
+/// A `CallH` whose callee is no native function: the site's generic form, for good
+/// (`CALL_POLY`); the instruction runs again as that.
+#[cold]
+#[inline(never)]
+unsafe fn unquicken(pc: *mut u32) {
+    unsafe {
+        let i = *pc;
+        let op = if c(i) as u32 & CALLH_M != 0 { crate::opcode::Op::CallM } else { crate::opcode::Op::Call };
+        *pc = crate::opcode::enc_abc(op, a(i) as u32, b(i) as u32, CALL_POLY);
+    }
 }
 
 /// `CallT A Bx`: the call of the typed function module slot Bx holds (`SlotTy::Fn`), with
@@ -70,6 +175,13 @@ pub(super) unsafe fn callt_window(k: *const Value, fp: *mut Value, i: u32) -> us
 /// `CallSpread` enters once it has put the arguments in.
 #[inline(always)]
 pub(super) unsafe fn call(s: &mut St, fp: *mut Value, nargs: usize) -> Ctl {
+    unsafe { call_at::<false>(s, fp, nargs, 0) }
+}
+
+/// `call`, of the `Call` or `CallM` `i` when `SITE`: a native callee may quicken the site
+/// (`quicken_native`).
+#[inline(always)]
+unsafe fn call_at<const SITE: bool>(s: &mut St, fp: *mut Value, nargs: usize, i: u32) -> Ctl {
     unsafe {
         let f = *fp;
         if !f.is_object() {
@@ -81,6 +193,9 @@ pub(super) unsafe fn call(s: &mut St, fp: *mut Value, nargs: usize) -> Ctl {
         if (*h).kind == KIND_CLOSURE {
             enter(s, fp, nargs, s.pc.add(1))
         } else if (*h).kind == KIND_NATIVE {
+            if SITE && c(i) == 0 {
+                quicken_native(s.pc as *mut u32);
+            }
             let r = check!(s, call_native(s.vm, (*(h as *const Native)).f, nb, nargs));
             set(fp, r);
             next(s)
@@ -153,8 +268,8 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
 /// `nparams` and `nregs`, the call's `nargs`, the caller's frame at `caller`): the rest of what
 /// `op_ret` would release. Its slots past its parameters that are the caller's registers (dead
 /// after a call), and its arguments past its parameters wherever they are (an accessor's frame
-/// lies above the caller's registers); every other slot holds what it held at the entry, which is
-/// nothing to release (`JIT_DONE`). Out of line in the interpreter's call (inlined in every call
+/// lies above the caller's registers); every other slot holds what it held at the entry, nothing
+/// of the callee's (`JIT_DONE`): at most a dead register of a frame further out, that frame's. Out of line in the interpreter's call (inlined in every call
 /// opcode's body); `release_window_inline` is the same, for the VM's calls from compiled code.
 #[inline(never)]
 pub(crate) unsafe fn release_window(nb: *mut Value, nparams: usize, nregs: usize, nargs: usize, caller: *mut Value) {

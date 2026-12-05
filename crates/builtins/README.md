@@ -255,11 +255,11 @@ inputs before trusting it (`number_format.rs` and `fdlibm.rs` were), and keep a 
 
 Deliberate limits, each with a skip-marked case where node's answer can be shown:
 
-- `console` prints an object as ToString gives it (`[object Object]`, an array's join), not as
-  node's inspector does, so an object's symbol keys are not shown either; `%o` and `%O`, which
-  exist to inspect, print their argument so too, and a string unquoted
-  (`builtin-console-objects`). Primitives print as node prints them (`-0` and symbols included),
-  and `%j` is node's (`builtin-console-format-json`).
+- `console` prints a value as node's inspector does (`inspect.rs`, `builtin-console-inspect`),
+  except for what that file's header leaves out: `[util.inspect.custom]`, the previews of
+  iterators (`[Map Entries]`), `%o`'s hidden entries of functions and typed arrays, and a wide
+  character's width. A thrown error's `stack` is frames only in this engine, so the inspector
+  puts its `name: message` first (`builtin-console-errors`).
 - There is no locale data, as in an engine without `Intl` (QuickJS): `toLocaleLowerCase` and
   `toLocaleUpperCase` are the plain case mappings, `Number.prototype.toLocaleString` gives
   `toString`'s text (node groups digits by the machine's locale:

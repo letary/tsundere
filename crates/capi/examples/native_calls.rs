@@ -1,7 +1,8 @@
 //! What a native function's call from JS costs, by the way it is declared: an untyped one that
 //! decodes its arguments by hand (the generated bridges of a host this API grew from), the typed
 //! forms of the same, a view of a typed array and a copy of one, a plain array in and out, a
-//! 3-vector in each shape a typed function returns one, an object built while a view is lent, a
+//! 3-vector in each shape a typed function returns one, a matrix written into a view (plain,
+//! nullable, with a second view read), an object built while a view is lent, a
 //! kept callback called by the host, and the C API's function as the control.
 //!
 //! `cargo run --release -p tsundere-capi --example native_calls` prints ns per call (the best of
@@ -24,8 +25,20 @@ function loop_set4(n: i32): void { const f = set4; for (let i: i32 = 0; i < n; i
 function loop_view(n: i32): void { const f = sumv; const v = new Float32Array([1, 2, 3, 4]); for (let i: i32 = 0; i < n; i++) f(v); }
 function loop_vec(n: i32): void { const f = vec3; for (let i: i32 = 0; i < n; i++) f(i); }
 function loop_into(n: i32): void { const f = into3; const out = new Float32Array(3); for (let i: i32 = 0; i < n; i++) f(i, out); }
+// A node's transform read into a matrix the script keeps (a 3D host's every property read), its
+// nullable form, and a function of two views (one read, one written).
+function loop_matrix(n: i32): void { const f = getMatrix; const m = new Float32Array(16); for (let i: i32 = 0; i < n; i++) f(i, m); }
+function loop_mat2(n: i32): void { const f = mulMatrix; const a = new Float32Array(16); const m = new Float32Array(16); for (let i: i32 = 0; i < n; i++) f(i, a, m); }
 function loop_list(n: i32): void { const f = suml; const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]; for (let i: i32 = 0; i < n; i++) f(a); }
 function loop_stats(n: i32): void { const f = stats3; const v = new Float32Array([1, 2, 3]); for (let i: i32 = 0; i < n; i++) f(v); }
+// Typed natives of 0, 1 and 2 numbers and of a boolean, through a local; the 4-number one by its
+// global name each time and as a property of a global object, as a host's scripts reach them.
+function loop_nat0(n: i32): void { const f = nat0; for (let i: i32 = 0; i < n; i++) f(); }
+function loop_nat1(n: i32): void { const f = nat1; for (let i: i32 = 0; i < n; i++) f(i); }
+function loop_nat2(n: i32): void { const f = nat2; for (let i: i32 = 0; i < n; i++) f(i, 1.5); }
+function loop_natb(n: i32): void { const f = natb; for (let i: i32 = 0; i < n; i++) f(i, true); }
+function loop_set4g(n: i32): void { for (let i: i32 = 0; i < n; i++) set4(i, 1.5, 2.5, 3.5); }
+function loop_set4p(n: i32): void { for (let i: i32 = 0; i < n; i++) api4.set4(i, 1.5, 2.5, 3.5); }
 class Vec3 implements Struct {
   x: f64; y: f64; z: f64;
   constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }
@@ -67,8 +80,16 @@ globalThis.loop_set4 = (n) => loop_set4(i32(n));
 globalThis.loop_view = (n) => loop_view(i32(n));
 globalThis.loop_vec = (n) => loop_vec(i32(n));
 globalThis.loop_into = (n) => loop_into(i32(n));
+globalThis.loop_matrix = (n) => loop_matrix(i32(n));
+globalThis.loop_mat2 = (n) => loop_mat2(i32(n));
 globalThis.loop_list = (n) => loop_list(i32(n));
 globalThis.loop_stats = (n) => loop_stats(i32(n));
+globalThis.loop_nat0 = (n) => loop_nat0(i32(n));
+globalThis.loop_nat1 = (n) => loop_nat1(i32(n));
+globalThis.loop_nat2 = (n) => loop_nat2(i32(n));
+globalThis.loop_natb = (n) => loop_natb(i32(n));
+globalThis.loop_set4g = (n) => loop_set4g(i32(n));
+globalThis.loop_set4p = (n) => loop_set4p(i32(n));
 globalThis.loop_u0 = (n) => loop_u0(i32(n));
 globalThis.loop_u2 = (n) => loop_u2(i32(n));
 globalThis.loop_u4 = (n) => loop_u4(i32(n));
@@ -143,6 +164,47 @@ fn engine_get(id: u32) -> [f32; 3] {
     black_box([id as f32, 2.0, 3.0])
 }
 
+/// The nodes' matrices of the host's scene, which the matrix kinds read.
+static MATRICES: [[f32; 16]; 4] = {
+    let mut m = [[0.0; 16]; 4];
+    let mut i = 0;
+    while i < 4 {
+        m[i] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, i as f32, 0.0, 0.0, 1.0];
+        i += 1;
+    }
+    m
+};
+
+/// What every matrix kind writes: node `id`'s 16 floats, copied from the scene.
+#[inline(never)]
+fn engine_matrix(id: u32, out: &mut [f32]) {
+    let m = &black_box(&MATRICES)[id as usize & 3];
+    if let Some(out) = out.get_mut(..16) {
+        out.copy_from_slice(m);
+    }
+}
+
+/// The engine functions of the natives of fewer numbers and of a boolean.
+#[inline(never)]
+fn engine_tick() -> u32 {
+    black_box(7)
+}
+
+#[inline(never)]
+fn engine_one(id: u32) {
+    black_box(id);
+}
+
+#[inline(never)]
+fn engine_two(x: f64, y: f64) -> f64 {
+    black_box(x + y)
+}
+
+#[inline(never)]
+fn engine_show(id: u32, on: bool) {
+    black_box((id, on));
+}
+
 /// The names of a 3-vector's object, interned once.
 fn xyz(ctx: &Context<'_>) -> [Name; 3] {
     static NAMES: OnceLock<[Name; 3]> = OnceLock::new();
@@ -173,6 +235,12 @@ const KINDS: &[(&str, &str)] = &[
     ("untyped4", "loop_set4"),
     ("typed4", "loop_set4"),
     ("typed4-leaf", "loop_set4"),
+    ("typed4-global", "loop_set4g"),
+    ("typed4-prop", "loop_set4p"),
+    ("typed0", "loop_nat0"),
+    ("typed1", "loop_nat1"),
+    ("typed2", "loop_nat2"),
+    ("typed-bool", "loop_natb"),
     ("view", "loop_view"),
     ("vec-in", "loop_view"),
     ("list-in", "loop_list"),
@@ -183,6 +251,9 @@ const KINDS: &[(&str, &str)] = &[
     ("out-struct", "loop_vec"),
     ("list-out", "loop_vec"),
     ("into", "loop_into"),
+    ("matrix", "loop_matrix"),
+    ("matrix-opt", "loop_matrix"),
+    ("matrix2", "loop_mat2"),
     ("define-lent", "loop_stats"),
     ("objectof-lent", "loop_stats"),
     ("u0", "loop_u0"),
@@ -213,7 +284,16 @@ fn install(ctx: &Context<'_>, kind: &str) {
                 Ok(Value::undefined())
             }),
         ),
-        "typed4" => set("set4", ctx.function("set4", |id: u32, x: f32, y: f32, z: f32| engine_set(id, x, y, z))),
+        "typed4" | "typed4-global" => set("set4", ctx.function("set4", |id: u32, x: f32, y: f32, z: f32| engine_set(id, x, y, z))),
+        "typed4-prop" => {
+            let api = ctx.object();
+            api.set(ctx, "set4", ctx.function("set4", |id: u32, x: f32, y: f32, z: f32| engine_set(id, x, y, z))).unwrap();
+            set("api4", api);
+        }
+        "typed0" => set("nat0", ctx.function("nat0", engine_tick)),
+        "typed1" => set("nat1", ctx.function("nat1", engine_one)),
+        "typed2" => set("nat2", ctx.function("nat2", engine_two)),
+        "typed-bool" => set("natb", ctx.function("natb", engine_show)),
         "typed4-leaf" => set("set4", ctx.function_with("set4", FunctionOptions::new().leaf(), |id: u32, x: f32, y: f32, z: f32| engine_set(id, x, y, z))),
         "view" => set("sumv", ctx.function("sumv", |v: &[f32]| v.iter().sum::<f32>())),
         "vec-in" => set("sumv", ctx.function("sumv", |v: Vec<f32>| v.iter().sum::<f32>())),
@@ -259,6 +339,24 @@ fn install(ctx: &Context<'_>, kind: &str) {
                 let v = engine_get(id);
                 let n = out.len().min(3);
                 out[..n].copy_from_slice(&v[..n]);
+            }),
+        ),
+        "matrix" => set("getMatrix", ctx.function("getMatrix", |id: u32, out: &mut [f32]| engine_matrix(id, out))),
+        "matrix-opt" => set(
+            "getMatrix",
+            ctx.function("getMatrix", |id: u32, out: Option<&mut [f32]>| {
+                if let Some(out) = out {
+                    engine_matrix(id, out);
+                }
+            }),
+        ),
+        "matrix2" => set(
+            "mulMatrix",
+            ctx.function("mulMatrix", |id: u32, a: &[f32], out: &mut [f32]| {
+                engine_matrix(id, out);
+                if let (Some(x), Some(y)) = (a.first(), out.first_mut()) {
+                    *y += *x;
+                }
             }),
         ),
         _ => {}

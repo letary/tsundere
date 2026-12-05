@@ -781,7 +781,7 @@ pub fn typed_in(p: &Proto) -> usize {
     let mut n = 0;
     let mut pc = 0;
     while pc < p.code.len() {
-        let w = p.code[pc];
+        let w = opcode::generic(p.code[pc]);
         n += classify(w, p).typed() as usize;
         pc += opcode::len(opcode::op_of(w));
     }
@@ -803,6 +803,8 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
             continue;
         }
         let Some(&w) = code.get(pc) else { return Err(format!("control reaches pc {pc}, past the end")) };
+        // A site the interpreter quickened is planned as its generic form (`opcode::generic`).
+        let w = opcode::generic(w);
         let op = opcode::op_of(w);
         let class = classify(w, p);
         let mut target = None;
@@ -845,8 +847,11 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     // So is a small typed function (`Proto::sig`): its callers are typed code, which calls it
     // directly when both are compiled (codegen.rs, "Direct calls"), where a call into an
     // interpreted callee is a nested run of the interpreter (`return 1.5` of an `f64` function:
-    // 220 instructions a call from a compiled loop, against 30 or so).
-    let small_typed = p.sig.as_ref().is_some_and(|s| s.typed()) && ins.len() <= SMALL_TYPED;
+    // 220 instructions a call from a compiled loop, against 30 or so). So is a small function that
+    // makes a struct (a `NewStruct`), whatever its parameters say: a vector's `sub(a: Vec3, b:
+    // Vec3)` is called from typed code too, which then enters it directly (bench/typed/nbody.ts:
+    // its two calls per pair of bodies through the VM, 173 ms; compiled, 152).
+    let small_typed = (p.sig.as_ref().is_some_and(|s| s.typed()) || news > 0) && ins.len() <= SMALL_TYPED;
     if std::env::var_os("TSUN_DERE_ALL").is_none() && p.struct_fields.is_empty() && !small_typed {
         if typed == 0 {
             return Err("no typed opcode".to_string());
@@ -1494,7 +1499,7 @@ pub fn liveness(p: &Proto) -> Result<HashMap<usize, Regs>, String> {
     let info: Vec<(UseDef, Option<usize>, Option<usize>)> = pcs
         .iter()
         .map(|&pc| {
-            let w = code[pc];
+            let w = opcode::generic(code[pc]);
             let op = opcode::op_of(w);
             let ud = use_def(w, p, nregs);
             let class = classify(w, p);
@@ -1547,7 +1552,7 @@ pub fn reads_this(p: &Proto) -> bool {
     let nregs = p.nregs as usize;
     let mut pc = 0;
     while pc < p.code.len() {
-        let w = p.code[pc];
+        let w = opcode::generic(p.code[pc]);
         if use_def(w, p, nregs).uses.has(0) {
             return true;
         }

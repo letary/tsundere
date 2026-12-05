@@ -64,10 +64,12 @@
 //!   the process's stdout and stderr. Promise reactions run when the host says
 //!   ([`Context::run_jobs`](crate::Context::run_jobs)). *Instead*: the host defines what its
 //!   programs need as native functions ([`Context::function`](crate::Context::function)); a timer
-//!   is the host's loop calling a [`Callback`](crate::Callback).
-//! - **`console` and objects**: an object prints as its ToString (`[object Object]`, an array's
-//!   join), not as Node's inspector shows it, and so do `%o` and `%O` (a string unquoted);
-//!   `%j` is Node's (`JSON.stringify`, `[Circular]` for a cycle). *Instead*: `JSON.stringify`.
+//!   is the host's loop calling a [`Callback`](crate::Callback); `queueMicrotask` a native function
+//!   that calls [`Context::enqueue_job`](crate::Context::enqueue_job).
+//! - **`console` and objects**: an object prints as Node's inspector shows it (`{ a: 1 }`,
+//!   `Map(1) { 'a' => 1 }`, `[Circular *1]`, depth 2), as do `%o` and `%O`; what is left out is
+//!   `[util.inspect.custom]`, iterator previews (`[Map Entries]`) and `%o`'s hidden entries of
+//!   functions and typed arrays.
 //! - **`Date`**: local time is UTC (no host supplies a time zone yet), and `Date.parse` takes the
 //!   ISO format and what `toString` / `toUTCString` write, NaN for anything else.
 //! - **`Math.random`** starts from a fixed seed: every run draws the same sequence (a reproducible
@@ -91,8 +93,12 @@
 //!   `preventExtensions` of a whole array work; holes work. `Array.prototype` is a plain object
 //!   (`Array.isArray(Array.prototype)` is false).
 //! - **The temporal dead zone across functions**: a function that runs before the declaration of
-//!   a module-level `let` / `const` it reads gets `undefined`, not a ReferenceError (a read in the
-//!   binding's own function throws).
+//!   a `let` / `const` it reads from outside, of the module or of an enclosing function, gets
+//!   `undefined` (a typed one: its zero), not a ReferenceError, and a write goes to the binding,
+//!   which its declaration then initialises over (JS throws for both). A read or
+//!   write in the binding's own function throws, as in JS. The binding is a module slot or a
+//!   cell made at the start of its block, which a check on every read from another function
+//!   would cost (`compile/scope.rs`, "The temporal dead zone").
 //! - **The global object as `this`**: `this` at a script's top level is `undefined`, where JS
 //!   gives the global object. *Instead*: `globalThis`.
 //! - **A `String` wrapper** (`new String("ab")`) has no index properties: `[0]` is `undefined`.

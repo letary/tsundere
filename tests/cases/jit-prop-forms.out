@@ -1,0 +1,7 @@
+1/2/undefined// 1//function// 3/20/undefined// //undefined/9/ g/5/undefined// pg//undefined// //undefined//3 //undefined// //undefined//3 fk//undefined/fz/0 1/2/undefined// 
+1/2/undefined// 1/2/undefined//  3/20/undefined// 3/20/undefined// 
+TypeError: Cannot read properties of null (reading 'k') TypeError: Cannot read properties of undefined (reading 'k')
+2.5/2 2.5/2 2.5/2 2.5/ /2 2.5/2  0x0.51x1.52x2.5
+1.5/1 1.5/1 1.5/1  n,x
+1.5/1  TypeError: Cannot assign to read only property 'x' of object '#<Object>' 0.5 0
+TypeError: Cannot add property n, object is not extensible TypeError: Cannot add property x, object is not extensible

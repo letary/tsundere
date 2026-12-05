@@ -668,7 +668,12 @@ impl Compiler {
         }
         if s.any() {
             s.helpers = helpers(stmts);
-            s.dense_callees = super::fresh::dense_callees(stmts, &s);
+            // A parameter's declared type, by its annotation or the table (`table::binding_ty`).
+            let param_ty = |id: &BindingIdent| match super::typed::ann_ty(id.type_ann.as_deref()) {
+                Ty::Dyn => self.table_ty(id.id.span.lo),
+                t => t,
+            };
+            s.dense_callees = super::fresh::dense_callees(stmts, &s, &param_ty);
         }
         // The methods' declared results: the table's, else the annotations'.
         for c in &classes.0 {

@@ -2,7 +2,7 @@
 //! functions.
 
 use std::any::TypeId;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -81,6 +81,11 @@ pub trait Struct: Sized + 'static {
 thread_local! {
     /// The interned names of each struct type's fields (names are the process's: kept for good).
     static NAMES: RefCell<HashMap<TypeId, &'static [Name], BuildHasherDefault<TypeHasher>>> = RefCell::new(HashMap::default());
+    /// The names last asked for, by the address and the length of the `FIELDS` they are of: a
+    /// host that makes one struct type's values in a loop finds them with no hash. Fields of the
+    /// same text have the same names, so two types whose `FIELDS` the compiler merged share them
+    /// rightly.
+    static LAST: Cell<(usize, usize, &'static [Name])> = const { Cell::new((0, 0, &[])) };
 }
 
 /// A `TypeId` is a hash already: its own word is the table's.
@@ -106,13 +111,23 @@ impl Hasher for TypeHasher {
 
 /// The names of `T`'s fields, interned once.
 pub(crate) fn names<T: Struct>(ctx: &Context<'_>) -> &'static [Name] {
-    let id = TypeId::of::<T>();
-    if let Some(names) = NAMES.with(|n| n.borrow().get(&id).copied()) {
+    let key = (T::FIELDS.as_ptr() as usize, T::FIELDS.len());
+    if let Ok((at, len, names)) = LAST.try_with(Cell::get)
+        && (at, len) == key
+    {
         return names;
     }
-    assert!(T::FIELDS.len() <= MAX_FIELDS, "a struct of more than {MAX_FIELDS} fields: {}", T::NAME);
-    let names: &'static [Name] = T::FIELDS.iter().map(|f| ctx.name(f)).collect::<Vec<_>>().leak();
-    NAMES.with(|n| n.borrow_mut().insert(id, names));
+    let id = TypeId::of::<T>();
+    let names = match NAMES.with(|n| n.borrow().get(&id).copied()) {
+        Some(names) => names,
+        None => {
+            assert!(T::FIELDS.len() <= MAX_FIELDS, "a struct of more than {MAX_FIELDS} fields: {}", T::NAME);
+            let names: &'static [Name] = T::FIELDS.iter().map(|f| ctx.name(f)).collect::<Vec<_>>().leak();
+            NAMES.with(|n| n.borrow_mut().insert(id, names));
+            names
+        }
+    };
+    let _ = LAST.try_with(|l| l.set((key.0, key.1, names)));
     names
 }
 
@@ -149,19 +164,28 @@ pub(crate) fn read<'e, T: Struct>(ctx: &Context<'e>, v: &Value<'e>) -> Result<T,
 }
 
 /// Makes a struct result (the rules of `Struct`).
+#[inline]
 pub(crate) fn make<'e, T: Struct>(ctx: &Context<'e>, t: &T) -> Result<Value<'e>, Value<'e>> {
-    let names = names::<T>(ctx);
-    let mut buf = [0.0; MAX_FIELDS];
-    let fields = &mut buf[..names.len()];
+    // The fields of a vector or a matrix in a buffer of their size.
+    let mut small = [0.0; 16];
+    let mut big;
+    let n = T::FIELDS.len();
+    let fields: &mut [f64] = if n <= small.len() {
+        &mut small[..n]
+    } else {
+        big = [0.0; MAX_FIELDS];
+        assert!(n <= MAX_FIELDS, "a struct of more than {MAX_FIELDS} fields: {}", T::NAME);
+        &mut big[..n]
+    };
     t.to_fields(fields);
-    if let Some(ctor) = ctx.struct_ctor::<T>()
-        && let Some(made) = ctx.enter(false, |_| host::new_struct(&ctor, fields))
-    {
-        return Ok(Value::new(made));
+    if let Some(maker) = ctx.struct_maker::<T>(n) {
+        // SAFETY: the maker of this context's class, found for these fields (`struct_maker`).
+        return Ok(Value::new(ctx.made(|| unsafe { host::new_struct_in(maker, fields) })));
     }
+    let names = names::<T>(ctx);
     if let Some(literal) = ctx.struct_literal::<T>(core_names(names)) {
         // SAFETY: the literal of this context, made while it lives (`struct_literal`).
-        return Ok(Value::new(ctx.enter(false, |_| unsafe { host::object_in(literal, fields.iter().map(|x| tsundere_core::native::Handle::number(*x))) })));
+        return Ok(Value::new(ctx.made(|| unsafe { host::object_in(literal, fields.iter().map(|x| tsundere_core::native::Handle::number(*x))) })));
     }
     ctx.object_of(names.iter().zip(fields.iter()).map(|(k, x)| (*k, Value::from(*x)))).map_err(Exception::into_value)
 }

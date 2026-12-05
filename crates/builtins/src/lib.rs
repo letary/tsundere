@@ -33,6 +33,7 @@ pub mod error;
 pub mod function;
 mod fdlibm;
 pub mod global;
+mod inspect;
 pub mod iterator;
 mod iterator_helpers;
 pub mod json;

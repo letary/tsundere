@@ -284,11 +284,18 @@ pub(crate) unsafe fn buffer_bytes(v: Value) -> Option<(*mut u8, usize)> {
 /// The bytes of the buffer `v` is or views: an ArrayBuffer's own, a typed array's buffer's (all of
 /// them, not only the view's), as `buffer_bytes`. Those of an array whose bytes are its own are
 /// the ones its buffer has, made or not.
+#[inline]
 pub(crate) unsafe fn extent(v: Value) -> Option<(*mut u8, usize)> {
     unsafe {
         match as_typed(v) {
             Some(t) if (*t).buffer == Value::UNDEFINED => Some(((*t).data, own_bytes(t))),
-            Some(t) => buffer_bytes((*t).buffer),
+            Some(t) => {
+                // A typed array's buffer is an ArrayBuffer (`new` takes no other, `fresh` and
+                // `buffer_of` make one), whose data is a `Buffer` while it lives: read with no
+                // test of its type.
+                let b = crate::object::host_data_as::<Buffer>((*t).buffer);
+                Some(((*b).data, (*b).len))
+            }
             None => buffer_bytes(v),
         }
     }
@@ -346,6 +353,28 @@ pub(crate) unsafe fn new_own(shape: *mut Shape, elem: Elem, len: usize) -> Optio
             buffer: Value::UNDEFINED,
         });
         core::ptr::write_bytes(data, 0, bytes);
+        Some(Value::object(t as *const Header))
+    }
+}
+
+/// `new_own` of the elements `bytes` (a whole number of them) in place of zeros.
+#[inline(always)]
+pub(crate) unsafe fn new_own_copy(shape: *mut Shape, elem: Elem, bytes: &[u8]) -> Option<Value> {
+    unsafe {
+        if bytes.len() > OWN_MAX {
+            return None;
+        }
+        let t = rt::alloc(TYPED_HEAD + bytes.len()) as *mut Typed;
+        let data = (t as *mut u8).add(TYPED_HEAD);
+        t.write(Typed {
+            obj: Obj { hdr: Header { rc: 1, kind: KIND_TYPED, a: elem as u8, b: OWN_BYTES, c: 0 }, shape },
+            extra: core::ptr::null_mut(),
+            data,
+            len: (bytes.len() / elem.size()) as u32,
+            offset: 0,
+            buffer: Value::UNDEFINED,
+        });
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
         Some(Value::object(t as *const Header))
     }
 }
@@ -479,8 +508,25 @@ pub(crate) unsafe fn elem_of(t: *const Typed) -> Elem {
 }
 
 /// The element type of the typed array `v`, where its elements are and how many.
+#[inline]
 pub(crate) unsafe fn data(v: Value) -> Option<(Elem, *mut u8, usize)> {
     unsafe { as_typed(v).map(|t| (Elem::of((*t).obj.hdr.a), (*t).data, (*t).len as usize)) }
+}
+
+/// Where the elements of `v` are and how many, when it is a typed array whose element type is
+/// `elem` or `also` (`Elem`'s numbers): the cell's kind and type read as one half-word.
+#[inline(always)]
+pub(crate) unsafe fn data_of(v: Value, elem: u8, also: u8) -> Option<(*mut u8, usize)> {
+    unsafe {
+        if !v.is_object() {
+            return None;
+        }
+        let t = v.ptr::<Typed>();
+        // `Header`'s `kind` and `a`, one after the other (`repr(C)`).
+        let kind = ((&raw const (*t).obj.hdr.kind) as *const u16).read();
+        let want = |e: u8| u16::from_ne_bytes([KIND_TYPED, e]);
+        (kind == want(elem) || kind == want(also)).then(|| ((*t).data, (*t).len as usize))
+    }
 }
 
 /// The element type and the length of the typed array `v`.
@@ -808,6 +854,122 @@ pub(crate) unsafe fn store_source(t: *mut Typed, at: usize, src: Source) -> bool
                 }
             }
         }
+    }
+}
+
+/// Sorts the elements of `t` in place in the order TypedArray's SortCompare gives without a
+/// comparator: numeric, -0 before +0, NaN last; for the BigInts' types by the value of the word.
+/// Runs no code.
+///
+/// Each element becomes an unsigned key of its width whose order is that order (a signed
+/// integer's sign bit flipped; a float's every bit flipped when it is negative, its sign bit set
+/// otherwise, a NaN the largest key), the keys are sorted, and each is written back as its
+/// element. Elements that compare equal have the same bits (a NaN is written back as the canonical
+/// one, what reading it as a value and writing that back stores, as the spec's sort does), so the
+/// order among them cannot be seen and the sort need not be stable.
+pub(crate) unsafe fn sort_default(t: *mut Typed) {
+    unsafe {
+        let (p, n) = ((*t).data, (*t).len as usize);
+        match elem_of(t) {
+            Elem::Int8 => sort_words::<u8>(p, n, |w| w ^ 0x80, |k| k ^ 0x80),
+            Elem::Uint8 | Elem::Uint8Clamped => sort_words::<u8>(p, n, |w| w, |k| k),
+            Elem::Int16 => sort_words::<u16>(p, n, |w| w ^ 0x8000, |k| k ^ 0x8000),
+            Elem::Uint16 => sort_words::<u16>(p, n, |w| w, |k| k),
+            Elem::Int32 => sort_words::<u32>(p, n, |w| w ^ 1 << 31, |k| k ^ 1 << 31),
+            Elem::Uint32 => sort_words::<u32>(p, n, |w| w, |k| k),
+            Elem::Float32 => sort_words::<u32>(
+                p,
+                n,
+                |w| if f32::from_bits(w).is_nan() { u32::MAX } else if w >> 31 == 1 { !w } else { w | 1 << 31 },
+                |k| if k == u32::MAX { (f64::NAN as f32).to_bits() } else if k >> 31 == 1 { k & !(1 << 31) } else { !k },
+            ),
+            Elem::Float64 => sort_words::<u64>(
+                p,
+                n,
+                |w| if f64::from_bits(w).is_nan() { u64::MAX } else if w >> 63 == 1 { !w } else { w | 1 << 63 },
+                |k| if k == u64::MAX { f64::NAN.to_bits() } else if k >> 63 == 1 { k & !(1 << 63) } else { !k },
+            ),
+            Elem::BigInt64 => sort_words::<u64>(p, n, |w| w ^ 1 << 63, |k| k ^ 1 << 63),
+            Elem::BigUint64 => sort_words::<u64>(p, n, |w| w, |k| k),
+        }
+    }
+}
+
+/// An element's bits as `sort_default` sorts them.
+trait Word: Copy + Ord + Default {
+    const BYTES: usize;
+    /// Byte `i` (0 the least significant), as an index.
+    fn byte(self, i: usize) -> usize;
+    unsafe fn read(p: *const u8) -> Self;
+    unsafe fn write(self, p: *mut u8);
+}
+
+macro_rules! word {
+    ($($t:ty),*) => {$(
+        impl Word for $t {
+            const BYTES: usize = size_of::<$t>();
+            #[inline(always)]
+            fn byte(self, i: usize) -> usize {
+                (self >> (8 * i)) as u8 as usize
+            }
+            #[inline(always)]
+            unsafe fn read(p: *const u8) -> $t {
+                unsafe { (p as *const $t).read_unaligned() }
+            }
+            #[inline(always)]
+            unsafe fn write(self, p: *mut u8) {
+                unsafe { (p as *mut $t).write_unaligned(self) }
+            }
+        }
+    )*};
+}
+word!(u8, u16, u32, u64);
+
+/// The `n` elements at `p` (unaligned, a view's bytes may be anywhere) sorted by their keys:
+/// `key` of each element's bits, sorted, written back through `back`.
+unsafe fn sort_words<W: Word>(p: *mut u8, n: usize, key: impl Fn(W) -> W, back: impl Fn(W) -> W) {
+    unsafe {
+        let mut keys: Vec<W> = (0..n).map(|i| key(W::read(p.add(i * W::BYTES)))).collect();
+        radix_sort(&mut keys);
+        for (i, k) in keys.iter().enumerate() {
+            back(*k).write(p.add(i * W::BYTES));
+        }
+    }
+}
+
+/// Sorts `keys` ascending: a least-significant-digit radix sort on bytes, each pass stable (a pass
+/// on a byte every key has the same is skipped: an `Int32Array` of small numbers takes one or two),
+/// or `sort_unstable` when there are few.
+fn radix_sort<W: Word>(keys: &mut Vec<W>) {
+    let n = keys.len();
+    if n < 256 {
+        keys.sort_unstable();
+        return;
+    }
+    // Every byte's digits counted in one pass over the keys.
+    let mut counts = vec![[0usize; 256]; W::BYTES];
+    for &k in keys.iter() {
+        for (b, c) in counts.iter_mut().enumerate() {
+            c[k.byte(b)] += 1;
+        }
+    }
+    let mut out = vec![W::default(); n];
+    for (b, c) in counts.iter().enumerate() {
+        if c.contains(&n) {
+            continue;
+        }
+        let mut at = [0usize; 256];
+        let mut sum = 0;
+        for (d, &count) in c.iter().enumerate() {
+            at[d] = sum;
+            sum += count;
+        }
+        for &k in keys.iter() {
+            let d = k.byte(b);
+            out[at[d]] = k;
+            at[d] += 1;
+        }
+        core::mem::swap(keys, &mut out);
     }
 }
 
