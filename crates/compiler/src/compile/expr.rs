@@ -756,6 +756,11 @@ impl Compiler {
         if has_spread(&c.args) {
             return self.spread_call(c, dst);
         }
+        // A host's function the module imports with a typed signature, called with its typed
+        // arguments (`host`).
+        if let Some((slot, args, result)) = self.host_typed_call(c) {
+            return self.host_call(c, slot, args, result, dst);
+        }
         // A typed function trusts its arguments: exactly its parameters, each of its type.
         let typed = self.typed_callee(c).map(|(slot, sig)| (slot, sig.clone()));
         let fname = match unparen(callee) {

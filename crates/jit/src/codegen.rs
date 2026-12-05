@@ -1069,6 +1069,7 @@ impl<'a> Gen<'a> {
             Class::ToDense => self.to_dense(i),
             Class::Cmp(j) => self.cmp(i, j),
             Class::Call | Class::New => self.call(i),
+            Class::CallI { n, rep } => self.call_import(i, n as usize, rep),
             Class::NewStruct => self.new_struct(i, edges),
             Class::Step => self.step(i, edges),
             Class::Ret | Class::RetUndef if self.plan.own_ret => self.ret_done(i),
@@ -4182,14 +4183,34 @@ impl<'a> Gen<'a> {
             self.b.append_block_param(done, if t == Ty::F64 { F64 } else { I32 });
         }
         let before = self.reps.clone();
-        // A host function's fast entry, called from here (`host_call`), at a site that enters no
-        // callee directly; else the VM's call, on the window where the bytecode has it.
-        let host = (typed.is_none() && i.op() != Op::CallT && a + 4 + n <= nregs).then(|| self.b.create_block());
-        self.direct(i, d, generic, done, host);
-        if let Some(hb) = host {
-            self.reps = before.clone();
+        if let Some(t) = d.host
+            && let Some(fast) = t.fast
+            && a + 4 + n <= nregs
+        {
+            // A host function the module imports, read from its slot in this block (`plan::Direct`):
+            // what R[A] holds once it holds an object, so one test and its fast entry.
+            let f = self.bits(a);
+            let obj = self.is_object(f);
+            let obj = self.guard(obj);
+            let hb = self.b.create_block();
+            self.b.ins().brif(obj, hb, &[], generic, &[]);
             self.b.switch_to_block(hb);
-            self.host_call(i, a, n, done, generic);
+            let r = self.host_fast(i, a, n, fast as usize, t.data, generic);
+            // The result to R[A], whose count on the callee goes (an object: no test).
+            let f = self.load_slot(a);
+            self.b.ins().store(mem(), r, self.base, (8 * a) as i32);
+            self.decref_inline(f);
+            self.b.ins().jump(done, &[]);
+        } else {
+            // A host function's fast entry, called from here (`host_call`), at a site that enters
+            // no callee directly; else the VM's call, on the window where the bytecode has it.
+            let host = (typed.is_none() && i.op() != Op::CallT && a + 4 + n <= nregs).then(|| self.b.create_block());
+            self.direct(i, d, generic, done, host);
+            if let Some(hb) = host {
+                self.reps = before.clone();
+                self.b.switch_to_block(hb);
+                self.host_call(i, a, n, done, generic);
+            }
         }
         self.reps = before.clone();
         self.b.switch_to_block(generic);
@@ -4331,6 +4352,334 @@ impl<'a> Gen<'a> {
         let vm_seen = self.k64(vmj::SITE_VM as u64);
         self.b.ins().store(mem(), vm_seen, at, core::mem::offset_of!(vmj::Site, seen) as i32);
         self.b.ins().jump(generic, &[]);
+    }
+
+    /// The call of a host function's fast entry (`fast`, with its `data`) known when this function
+    /// is compiled, on the `n` arguments of the window at R[A] lent above this function's registers
+    /// (as `host_call` lends them: `clear_above` first, which may go to `generic` with nothing
+    /// done): the result's bits (owned). An exception leaves with `JIT_THROW` at the call, what
+    /// the frame holds above R[A] the VM's. `stats` and `profile` builds call the VM's hook first.
+    fn host_fast(&mut self, i: &Ins, a: usize, n: usize, fast: usize, data: usize, generic: Block) -> ir::Value {
+        let nregs = self.reps.len();
+        self.count("host import's fast entry", i.pc);
+        if let Some(hook) = vmj::native_hook() {
+            let vm = self.vm;
+            self.call_fn(hook as usize, &[I64], None, &[vm]);
+        }
+        let argv = self.b.ins().iadd_imm_s(self.base, 8 * nregs as i64);
+        let offs: Vec<i32> = (0..n).map(|j| (8 * j) as i32).collect();
+        self.clear_above(argv, &offs, n, generic);
+        let mut lent = Vec::new();
+        for j in 0..n {
+            let r = a + 4 + j;
+            let heap = !matches!(self.reps[r], Rep::Int | Rep::Float | Rep::Boxed);
+            let v = self.bits(r);
+            self.b.ins().store(mem(), v, argv, (8 * j) as i32);
+            if heap {
+                lent.push(j);
+            }
+        }
+        let (data, argc) = (self.k64(data as u64), self.k64(n as u64));
+        let r = self.call_fn(fast, &[I64, I64, I64], Some(I64), &[data, argv, argc]).unwrap();
+        let argv = self.b.ins().iadd_imm_s(self.base, 8 * nregs as i64);
+        for j in lent {
+            self.store_undef(argv, (8 * j) as i32);
+        }
+        let saved = self.reps.clone();
+        for reg in a + 1..nregs {
+            self.reps[reg] = Rep::Frame;
+        }
+        let threw = self.b.ins().icmp_imm_u(IntCC::Equal, r, Value::EXCEPTION.bits() as i64);
+        self.exit_if(threw, i.pc, true);
+        self.reps = saved;
+        r
+    }
+
+    /// `CallI` (docs/host-imports.md, "Calls"): a host function the module imports, called with
+    /// its arguments in their representations. The function its slot holds is known now
+    /// (`vmj::import_target`): the slot holds it from the link on, or undefined once its context
+    /// is freed, so the one test of the slot for an object is the guard, and its fast entry and
+    /// data are constants (`host_fast`; a typed register's bits are the number the entry takes).
+    /// The result is held as `rep` says (a double, an int32: a number of the other form is
+    /// converted inline, anything else is `vmj::calli_result`'s TypeError; a value goes to the
+    /// frame). Anything else (no function now, one with no fast entry, the fuel's every third
+    /// pass) runs the instruction's handler, a step, with the arguments stored.
+    fn call_import(&mut self, i: &Ins, n: usize, rep: u8) {
+        let a = i.a();
+        let nregs = self.reps.len();
+        let (done, generic) = (self.b.create_block(), self.b.create_block());
+        let ty = match rep {
+            1 => Some(F64),
+            2 => Some(I32),
+            _ => None,
+        };
+        if let Some(t) = ty {
+            self.b.append_block_param(done, t);
+        }
+        let before = self.reps.clone();
+        let target = vmj::import_target(self.p, opcode::bx(i.w));
+        // SAFETY: a host function's signature lives as long as the function, which the slot holds
+        // whenever it holds an object.
+        let raw = target.and_then(|t| (!t.signature.is_null()).then(|| unsafe { &*t.signature })).filter(|s| !s.raw.is_null() && !raw_off());
+        let fast = target.and_then(|t| t.fast).filter(|_| a + 4 + n <= nregs);
+        if let Some(tg) = target
+            && (raw.is_some() || fast.is_some())
+        {
+            let at = self.k64(unsafe { self.slots.add(opcode::bx(i.w)) } as u64);
+            let f = self.b.ins().load(I64, mem(), at, 0);
+            let obj = self.is_object(f);
+            let obj = self.guard(obj);
+            let hb = self.b.create_block();
+            self.b.ins().brif(obj, hb, &[], generic, &[]);
+            self.b.switch_to_block(hb);
+            // The raw entry, its numbers unboxed; else the fast entry on the boxed window.
+            let unboxed = match raw {
+                Some(sig) => self.raw_import(i, n, rep, sig, tg.data),
+                None => None,
+            };
+            match (unboxed, ty) {
+                (Some(x), Some(_)) => {
+                    self.b.ins().jump(done, &[x.into()]);
+                }
+                (Some(v), None) => {
+                    self.set_frame(a, v);
+                    self.b.ins().jump(done, &[]);
+                }
+                (None, _) if fast.is_none() => {
+                    self.b.ins().jump(generic, &[]);
+                }
+                (None, None) => {
+                    let r = self.host_fast(i, a, n, fast.unwrap() as usize, tg.data, generic);
+                    self.set_frame(a, r);
+                    self.b.ins().jump(done, &[]);
+                }
+                (None, Some(t)) => {
+                    let r = self.host_fast(i, a, n, fast.unwrap() as usize, tg.data, generic);
+                    let x = self.typed_result(i, r, rep, t);
+                    self.b.ins().jump(done, &[x.into()]);
+                }
+            }
+        } else {
+            self.b.ins().jump(generic, &[]);
+        }
+        // The handler, on the arguments stored: it writes R[A] (the callee, then the result in
+        // its representation) and R[A + 3]; nothing above R[A] is read after it.
+        self.reps = before;
+        self.b.switch_to_block(generic);
+        for r in a + 4..a + 4 + n {
+            self.spill(r);
+        }
+        self.count("step", i.pc);
+        let f = vmj::STEPS[Op::CallI as usize].expect("CallI's step") as usize;
+        let pc = self.code_at(i.pc);
+        let (base, vm) = (self.base, self.vm);
+        let st = self.call_fn(f, &[I64, I64, I64], Some(I32), &[pc, base, vm]).unwrap();
+        let saved = self.reps.clone();
+        for r in a + 1..nregs {
+            self.reps[r] = Rep::Frame;
+        }
+        let threw = self.b.ins().icmp_imm_u(IntCC::Equal, st, JIT_THROW as i64);
+        self.exit_if(threw, i.pc, true);
+        self.reps = saved;
+        match ty {
+            None => {
+                self.b.ins().jump(done, &[]);
+            }
+            Some(t) => {
+                let v = self.load_slot(a);
+                let x = if t == F64 { self.b.ins().bitcast(F64, MemFlagsData::new(), v) } else { self.b.ins().ireduce(I32, v) };
+                self.b.ins().jump(done, &[x.into()]);
+            }
+        }
+        self.b.switch_to_block(done);
+        for r in a..nregs {
+            self.reps[r] = Rep::Frame;
+        }
+        match ty {
+            Some(t) => {
+                let x = self.b.block_params(done)[0];
+                self.set(a, if t == F64 { Rep::Float } else { Rep::Int }, x);
+            }
+            None => self.reps[a] = Rep::Frame,
+        }
+    }
+
+    /// The raw entry of the host function a `CallI` calls (`Signature::raw`, docs/host-imports.md,
+    /// "The unboxed call"): `r raw(data, status, a1, ..., an)`, each argument in the machine
+    /// register of its C type, made from its typed register as the host's own conversion makes it
+    /// (a double cut to a single, an int32 to its width, a double to a 64-bit integer saturating,
+    /// a value to its truthiness), the result taken back the same way. No window, no boxing, no
+    /// fast entry. The VM is made enterable first (`Vm::native.top` past this frame's registers,
+    /// as a native's call makes it), for every function: one that calls back into JS, makes a
+    /// value or throws enters the VM, and so does a leaf's panic (made an error). Nothing else is
+    /// synced: a heap value is never only in a machine register (the frame holds it), and what
+    /// the callee runs cannot read this frame's typed registers. `status` (a stack slot, 0 before)
+    /// says it threw (1) or panicked (2): either way the exception is pending, and compiled code
+    /// leaves with `JIT_THROW` at the call, where the interpreter unwinds.
+    fn raw_import(&mut self, i: &Ins, n: usize, rep: u8, sig: &tsundere_core::host::Signature, data: usize) -> Option<ir::Value> {
+        use tsundere_core::host::TypeKind as K;
+        let a = i.a();
+        let nregs = self.reps.len();
+        let params: Vec<_> = sig.params.iter().copied().filter(|t| t.kind != K::Context && t.flags & tsundere_core::host::TypeDesc::THIS == 0).collect();
+        if params.len() != n {
+            return None;
+        }
+        self.count("host import's raw entry", i.pc);
+        if let Some(hook) = vmj::native_hook() {
+            let vm = self.vm;
+            self.call_fn(hook as usize, &[I64], None, &[vm]);
+        }
+        // The VM ready for the function as for any native's call: past this frame's registers. A
+        // leaf that cannot throw needs it too: its panic is made an error, which enters the VM.
+        let top = self.b.ins().iadd_imm_s(self.base, 8 * nregs as i64);
+        let vm = self.vm;
+        self.b.ins().store(mem(), top, vm, layout::VM_NATIVE_TOP);
+        let status = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 4, 2));
+        let zero = self.k32(0);
+        self.b.ins().stack_store(I64, zero, status, 0);
+        let status_at = self.b.ins().stack_addr(I64, status, 0);
+        let mut csig = Signature::new(self.call_conv);
+        csig.params.push(AbiParam::new(I64));
+        csig.params.push(AbiParam::new(I64));
+        let mut args = vec![self.k64(data as u64), status_at];
+        for (j, t) in params.iter().enumerate() {
+            let r = a + 4 + j;
+            let (param, v) = match t.kind {
+                K::F64 => (AbiParam::new(F64), self.f(r)),
+                K::F32 => {
+                    let x = self.f(r);
+                    (AbiParam::new(F32), self.b.ins().fdemote(F32, x))
+                }
+                K::I64 => {
+                    let x = self.f(r);
+                    (AbiParam::new(I64), self.b.ins().fcvt_to_sint_sat(I64, x))
+                }
+                K::U64 => {
+                    let x = self.f(r);
+                    (AbiParam::new(I64), self.b.ins().fcvt_to_uint_sat(I64, x))
+                }
+                K::I32 | K::U32 => (AbiParam::new(I32), self.w(r)),
+                K::I16 => {
+                    let x = self.w(r);
+                    (AbiParam::new(I16).sext(), self.b.ins().ireduce(I16, x))
+                }
+                K::U16 => {
+                    let x = self.w(r);
+                    (AbiParam::new(I16).uext(), self.b.ins().ireduce(I16, x))
+                }
+                K::I8 => {
+                    let x = self.w(r);
+                    (AbiParam::new(I8).sext(), self.b.ins().ireduce(I8, x))
+                }
+                K::U8 => {
+                    let x = self.w(r);
+                    (AbiParam::new(I8).uext(), self.b.ins().ireduce(I8, x))
+                }
+                K::Bool => (AbiParam::new(I8).uext(), self.truthy(r)),
+                _ => return None,
+            };
+            csig.params.push(param);
+            args.push(v);
+        }
+        let ret = match sig.result.kind {
+            K::F64 => Some(AbiParam::new(F64)),
+            K::F32 => Some(AbiParam::new(F32)),
+            K::I32 | K::U32 => Some(AbiParam::new(I32)),
+            K::I16 => Some(AbiParam::new(I16).sext()),
+            K::U16 => Some(AbiParam::new(I16).uext()),
+            K::I8 => Some(AbiParam::new(I8).sext()),
+            K::U8 | K::Bool => Some(AbiParam::new(I8).uext()),
+            K::I64 | K::U64 => Some(AbiParam::new(I64)),
+            K::Undefined => None,
+            _ => return None,
+        };
+        csig.returns.extend(ret);
+        let sref = self.b.import_signature(csig);
+        let callee = self.k64(sig.raw as u64);
+        let call = self.b.ins().call_indirect(sref, callee, &args);
+        let r = self.b.inst_results(call).first().copied();
+        let st = self.b.ins().stack_load(I64, I32, status, 0);
+        let threw = self.b.ins().icmp_imm_u(IntCC::NotEqual, st, 0);
+        let saved = self.reps.clone();
+        for reg in a + 1..nregs {
+            self.reps[reg] = Rep::Frame;
+        }
+        self.exit_if(threw, i.pc, true);
+        self.reps = saved;
+        // The result as the number it is (a double, or an int32 for the narrower integers), as
+        // `finish` would make the value; a NaN made the one pattern (`Value::number`).
+        let num = match (sig.result.kind, r) {
+            (K::F64, Some(x)) => Some(self.canonical(x)),
+            (K::F32, Some(x)) => {
+                let d = self.b.ins().fpromote(F64, x);
+                Some(self.canonical(d))
+            }
+            (K::U32, Some(x)) => Some(self.b.ins().fcvt_from_uint(F64, x)),
+            (K::I64, Some(x)) => Some(self.b.ins().fcvt_from_sint(F64, x)),
+            (K::U64, Some(x)) => Some(self.b.ins().fcvt_from_uint(F64, x)),
+            (K::I32, Some(x)) => Some(x),
+            (K::I16 | K::I8, Some(x)) => Some(self.b.ins().sextend(I32, x)),
+            (K::U16 | K::U8, Some(x)) => Some(self.b.ins().uextend(I32, x)),
+            _ => None,
+        };
+        // In the representation the mode says: a double, an int32, or a value (the bits of the
+        // number, a boolean, undefined: a result the program drops, or one of no number).
+        Some(match (rep, num) {
+            (1 | 2, Some(x)) => x,
+            (_, Some(x)) if self.b.func.dfg.value_type(x) == F64 => self.b.ins().bitcast(I64, MemFlagsData::new(), x),
+            (_, Some(x)) => self.box_int(x),
+            (_, None) if sig.result.kind == K::Bool => {
+                let x = r.expect("a boolean result");
+                let (t, f) = (self.k64(Value::TRUE.bits()), self.k64(Value::FALSE.bits()));
+                let on = self.b.ins().icmp_imm_u(IntCC::NotEqual, x, 0);
+                self.b.ins().select(on, t, f)
+            }
+            (_, None) => self.k64(Value::UNDEFINED.bits()),
+        })
+    }
+
+    /// A `CallI` result's bits `r` (owned) as its representation (`rep` 1: a double, 2: an int32;
+    /// `t` the type of either): a number of that form as it is, an int32 made a double, anything
+    /// else through `vmj::calli_result` (an int32 a C host gave as a double; else the TypeError,
+    /// which leaves).
+    fn typed_result(&mut self, i: &Ins, r: ir::Value, rep: u8, t: ir::Type) -> ir::Value {
+        let (fast, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        self.b.append_block_param(done, t);
+        if t == F64 {
+            let dbl = self.is_double(r);
+            let (d, other) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(dbl, d, &[], other, &[]);
+            self.b.switch_to_block(d);
+            let x = self.b.ins().bitcast(F64, MemFlagsData::new(), r);
+            self.b.ins().jump(done, &[x.into()]);
+            self.b.switch_to_block(other);
+            let int = self.is_int(r);
+            self.b.ins().brif(int, fast, &[], slow, &[]);
+            self.b.switch_to_block(fast);
+            let w = self.b.ins().ireduce(I32, r);
+            let x = self.b.ins().fcvt_from_sint(F64, w);
+            self.b.ins().jump(done, &[x.into()]);
+        } else {
+            let int = self.is_int(r);
+            self.b.ins().brif(int, fast, &[], slow, &[]);
+            self.b.switch_to_block(fast);
+            let x = self.b.ins().ireduce(I32, r);
+            self.b.ins().jump(done, &[x.into()]);
+        }
+        self.b.switch_to_block(slow);
+        let (vm, k) = (self.vm, self.k32(rep as i64));
+        let v = self.call_fn(vmj::calli_result as *const () as usize, &[I64, I64, I32], Some(I64), &[vm, r, k]).unwrap();
+        let saved = self.reps.clone();
+        for reg in i.a() + 1..self.reps.len() {
+            self.reps[reg] = Rep::Frame;
+        }
+        self.throw_if_exception(v, i.pc);
+        self.reps = saved;
+        let x = if t == F64 { self.b.ins().bitcast(F64, MemFlagsData::new(), v) } else { self.b.ins().ireduce(I32, v) };
+        self.b.ins().jump(done, &[x.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
     }
 
     /// A direct call ("Calls", in the crate's docs): the callee's compiled code entered from here,
@@ -4573,6 +4922,13 @@ impl<'a> Gen<'a> {
             self.goto(taken);
         }
     }
+}
+
+/// `TSUN_DERE_RAW=0`: a host function a module imports is called by its fast entry even when it has
+/// a raw entry (the boxed call, for a comparison). Read once.
+fn raw_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("TSUN_DERE_RAW").as_deref() == Ok("0"))
 }
 
 /// How a direct call enters a typed function whose code is known when its caller is compiled: the

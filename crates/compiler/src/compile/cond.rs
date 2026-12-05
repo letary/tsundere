@@ -109,7 +109,10 @@ impl Compiler {
 
     fn compare(&mut self, b: &BinExpr, when: bool) -> R<Vec<Patch>> {
         use BinaryOp::*;
-        if let Some((x, t)) = typeof_cmp(b) {
+        // Only the equalities: `typeof x > "u"` (a minifier's `=== "undefined"`) compares the strings.
+        if matches!(b.op, EqEqEq | NotEqEq)
+            && let Some((x, t)) = typeof_cmp(b)
+        {
             return self.typeof_test(x, t, (b.op == EqEqEq) == when);
         }
         // An int32 against a predicted array's `length` (`i < a.length`): an int32 compare, the

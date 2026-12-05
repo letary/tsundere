@@ -19,7 +19,8 @@
 //! `TSUN_DERE=0` leaves the JIT out (the plain interpreter, same binary); the JIT's own switches
 //! (`TSUN_DERE_LOG`, `TSUN_DERE_CLIF`, `TSUN_DERE_FUEL`) are listed in crates/jit. `TSUN_HOST=1`
 //! puts typed host functions on `globalThis.host` before the script runs (`host`), for the cases
-//! that test calls of a host's functions.
+//! that test calls of a host's functions; `TSUN_HOST=bench` the functions of the host-call
+//! benchmark (`bench/hostcalls`) on `globalThis.api` and in the bridge `bench`.
 
 use tsundere_builtins::REALM;
 
@@ -89,8 +90,10 @@ fn run(path: &str, stats: bool) -> ! {
     let bytes = std::fs::read(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
     let engine = tsundere_vm::Engine::new().unwrap_or_else(|e| die(&e.to_string()));
     let ctx = engine.context();
-    if std::env::var("TSUN_HOST").as_deref() == Ok("1") {
-        host::install(&ctx);
+    match std::env::var("TSUN_HOST").as_deref() {
+        Ok("1") => host::install(&ctx),
+        Ok("bench") => host::bench(&ctx),
+        _ => {}
     }
     let mut uncaught = run_in(&ctx, path, bytes);
     if uncaught.is_none() {
@@ -137,6 +140,9 @@ fn run_in(ctx: &tsundere_vm::Context, path: &str, bytes: Vec<u8>) -> Option<Stri
             match ctx.eval(&src, path) {
                 Ok(v) => Ok(v),
                 Err(tsundere_vm::Error::Thrown(e)) => Err(e),
+                // A program that does not link: nothing ran; reported as `run` reports it, its
+                // Error's text, and the engine dropped as after any run (`--stats`).
+                Err(tsundere_vm::Error::Link(e)) => return Some(format!("Error: {e}")),
                 Err(e) => die(&e.to_string()),
             }
         }
@@ -267,7 +273,83 @@ mod host {
             }),
         );
         views(ctx, &host);
+        // The same functions, and more, in the bridge `test` at level 2, for the cases that import
+        // them (`import { sum4 } from "host:test"`, tests/cases/host-import-*).
+        let test = ctx.bridge("test").level(2);
+        for name in ["sum4", "ints", "ints2", "mul", "f32", "neg", "half", "big", "pick", "not", "count", "sqrt", "leafAdd", "twice", "call", "vec", "arr3", "text", "structClass"] {
+            let f = host.get(ctx, name).expect("a property of a plain object");
+            test.insert(name, &f).expect("a native function");
+        }
+        // `set4` keeps what it was given, `last4` tells it (an array): a function of no result,
+        // and its leaf.
+        let last = std::rc::Rc::new(Cell::new((0u32, 0f32, 0f32, 0f32)));
+        let keep = last.clone();
+        test.function("set4", move |id: u32, x: f32, y: f32, z: f32| keep.set((id, x, y, z)));
+        let keep = last.clone();
+        test.function_with("set4Leaf", FunctionOptions::new().leaf(), move |id: u32, x: f32, y: f32, z: f32| keep.set((id, x, y, z)));
+        test.function("last4", move || last.get());
+        // Results of each number type, and a boolean.
+        test.function("idU32", |x: u32| x);
+        test.function("idI16", |x: i16| x);
+        test.function("idU8", |x: u8| x);
+        test.function("idI64", |x: i64| x);
+        test.function("idU64", |x: u64| x);
+        test.function("idF32", |x: f32| x);
+        test.function("flag", |x: bool| x);
+        // A NaN with a payload: what a value of it is, the engine's one NaN.
+        test.function("oddNaN", || f64::from_bits(0xFFF8_0000_0000_0001));
+        // Text, views, a callback, an optional parameter, a function of no signature.
+        test.function("len", |s: &str| s.chars().count() as u32);
+        test.function("upper", |s: String| s.to_uppercase());
+        test.function("sumf", |xs: &[f32]| xs.iter().map(|x| *x as f64).sum::<f64>());
+        test.function("fill", |xs: &mut [f32], v: f32| xs.iter_mut().for_each(|x| *x = v));
+        test.function("apply", |ctx: &Context, f: tsundere_vm::Callback<(f64,), f64>, x: f64| -> Result<f64, Throw> {
+            f.call(ctx, (x,)).map_err(|e| match e {
+                tsundere_vm::CallError::Threw(e) => Throw::from(e),
+                tsundere_vm::CallError::ContextGone => Throw::error("gone"),
+            })
+        });
+        test.function("orZero", |x: Option<f64>| x.unwrap_or(0.0));
+        test.function_untyped("loose", 1, |_, _, args| Ok(Value::from(args.len() as f64)));
+        // Untyped too, for the cases that declare signatures for them: the first argument as it
+        // came, and a string whatever the call.
+        test.function_untyped("echo", 1, |_, _, args| Ok(args.first().cloned().unwrap_or_else(Value::undefined)));
+        test.function_untyped("word", 0, |ctx, _, _| ctx.string("word").map_err(|e| e.into_value()));
+        // Throws a value of its own, from a typed signature.
+        test.function("fail", |x: f64| -> Result<f64, Throw> { if x < 0.0 { Err(Throw::type_error(format!("fail {x}"))) } else { Ok(x + 1.0) } });
         ctx.global().set(ctx, "host", host).expect("a global");
+    }
+
+    /// `TSUN_HOST=bench`: the functions of the host-call benchmark (bench/hostcalls,
+    /// docs/benchmarks.md), the same as the QuickJS host's (bench/qjs_host.c), the node addon's
+    /// (bench/napi/hostcalls.c) and bench/native's: `set4(id, x, y, z)` stores three floats in a
+    /// table of 1024 positions, `getMatrix(id, out)` copies one of 64 matrices into `out`, and
+    /// `sum()` adds up the table (the program's checksum). On the global object `api` and in the
+    /// bridge `bench`.
+    pub fn bench(ctx: &Context<'_>) {
+        let pos: std::rc::Rc<[Cell<[f32; 3]>]> = (0..1024).map(|_| Cell::new([0.0; 3])).collect();
+        let mats: Vec<[f32; 16]> = (0..64).map(|k| std::array::from_fn(|j| (k * 16 + j) as f32 * 0.5)).collect();
+        let bench = ctx.bridge("bench");
+        let keep = pos.clone();
+        let set4 = bench.function("set4", move |id: u32, x: f32, y: f32, z: f32| keep[(id & 1023) as usize].set([x, y, z]));
+        let get_matrix = bench.function("getMatrix", move |id: u32, out: &mut [f32]| {
+            if let Some(out) = out.get_mut(..16) {
+                out.copy_from_slice(&mats[(id & 63) as usize]);
+            }
+        });
+        let sum = bench.function("sum", move || {
+            pos.iter()
+                .map(|p| {
+                    let [x, y, z] = p.get();
+                    x as f64 + y as f64 + z as f64
+                })
+                .sum::<f64>()
+        });
+        let api = ctx.object();
+        for (name, f) in [("set4", set4), ("getMatrix", get_matrix), ("sum", sum)] {
+            api.set(ctx, name, f).expect("a property of a plain object");
+        }
+        ctx.global().set(ctx, "api", api).expect("a global");
     }
 
     /// Typed functions of views of typed arrays (tests/cases/host-view-*): of each element type
@@ -481,8 +563,17 @@ mod fuzz {
                 std::process::exit(0);
             }
             [_, cmd, path, seed] if cmd == "fuzz-run" || cmd == "fuzz-show" => {
-                let mut vm = Vm::new(&REALM);
+                // An engine with tsun-dev's host functions, on `host` and in the bridge `test`
+                // (`TSUN_HOST=1`), so that a changed module's imports link and its calls of them run.
+                let engine = tsundere_vm::Engine::new().unwrap_or_else(|e| {
+                    eprintln!("tsun: {e}");
+                    std::process::exit(2);
+                });
+                // Compiled before the host's names are interned, as `fuzz-scan` compiles it: the
+                // same atoms, so the same seed changes the same module.
                 let mut m = compile(path);
+                let ctx = engine.context();
+                super::host::install(&ctx);
                 // SAFETY: the changed module runs only if the verifier accepts it.
                 let change = unsafe { tsundere_core::fuzz::mutate(&mut m, num(seed)) };
                 eprintln!("change: {}", change.what);
@@ -498,11 +589,12 @@ mod fuzz {
                     std::process::exit(0);
                 }
                 change.keep();
-                let uncaught = vm.run_module(m).and_then(|()| vm.run_jobs()).err();
+                let uncaught = tsundere_vm::shared::run_module(&ctx, m).err();
                 if let Some(e) = &uncaught {
                     eprintln!("Uncaught {e}");
                 }
-                drop(vm);
+                drop(ctx);
+                drop(engine);
                 std::process::exit(if uncaught.is_some() { 1 } else { 0 });
             }
             _ => {

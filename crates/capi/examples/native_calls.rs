@@ -3,7 +3,9 @@
 //! forms of the same, a view of a typed array and a copy of one, a plain array in and out, a
 //! 3-vector in each shape a typed function returns one, a matrix written into a view (plain,
 //! nullable, with a second view read), an object built while a view is lent, a
-//! kept callback called by the host, and the C API's function as the control.
+//! kept callback called by the host, the typed functions imported from a bridge (`import { set4 }
+//! from "host:b"`: a typed call, and a plain one where nothing is declared), and the C API's
+//! function as the control.
 //!
 //! `cargo run --release -p tsundere-capi --example native_calls` prints ns per call (the best of
 //! rounds that run every kind in turn); with `--features dere` the JS loops are compiled. With
@@ -228,6 +230,30 @@ fn stats_object_of<'e>(ctx: &Context<'e>, v: &[f32]) -> Result<Value<'e>, Except
     ctx.object_of([(x, v[0] as f64), (y, v[1] as f64), (z, v[2] as f64)])
 }
 
+/// The loops of the imported functions (docs/host-imports.md): the bridge `b`, declared here, whose
+/// calls are typed (`CallI`), and the bridge `bd`, declared nowhere, whose calls are plain calls of
+/// the import's slot. Loaded after the host has made the bridges (`install`): the imports link then.
+const IMPORT_LOOPS: &str = "
+declare module \"host:b\" {
+  function set4(id: u32, x: f32, y: f32, z: f32): void;
+  function nat0(): u32;
+  function nat1(id: u32): void;
+  function nat2(x: f64, y: f64): f64;
+}
+import { set4, nat0, nat1, nat2 } from \"host:b\";
+import { set4 as set4d } from \"host:bd\";
+function loop_imp4(n: i32): void { for (let i: i32 = 0; i < n; i++) set4(i, 1.5, 2.5, 3.5); }
+function loop_imp0(n: i32): void { for (let i: i32 = 0; i < n; i++) nat0(); }
+function loop_imp1(n: i32): void { for (let i: i32 = 0; i < n; i++) nat1(i); }
+function loop_imp2(n: i32): void { for (let i: i32 = 0; i < n; i++) nat2(f64(i), 1.5); }
+function loop_imp4d(n: i32): void { for (let i: i32 = 0; i < n; i++) set4d(i, 1.5, 2.5, 3.5); }
+globalThis.loop_imp4 = (n) => loop_imp4(i32(n));
+globalThis.loop_imp0 = (n) => loop_imp0(i32(n));
+globalThis.loop_imp1 = (n) => loop_imp1(i32(n));
+globalThis.loop_imp2 = (n) => loop_imp2(i32(n));
+globalThis.loop_imp4d = (n) => loop_imp4d(i32(n));
+";
+
 /// The kinds of the Rust API: the global function each loop calls, and the loop.
 const KINDS: &[(&str, &str)] = &[
     ("loop", "loop_none"),
@@ -237,6 +263,12 @@ const KINDS: &[(&str, &str)] = &[
     ("typed4-leaf", "loop_set4"),
     ("typed4-global", "loop_set4g"),
     ("typed4-prop", "loop_set4p"),
+    ("import4", "loop_imp4"),
+    ("import4-leaf", "loop_imp4"),
+    ("import4-dyn", "loop_imp4d"),
+    ("import0", "loop_imp0"),
+    ("import1", "loop_imp1"),
+    ("import2", "loop_imp2"),
     ("typed0", "loop_nat0"),
     ("typed1", "loop_nat1"),
     ("typed2", "loop_nat2"),
@@ -269,10 +301,22 @@ const KINDS: &[(&str, &str)] = &[
     ("fibu", "loop_fibu"),
 ];
 
-/// Puts the kind's functions on the global object.
+/// Puts the kind's functions on the global object, or in the bridges `b` and `bd` (then loads the
+/// loops that import them).
 fn install(ctx: &Context<'_>, kind: &str) {
     let g = ctx.global();
     let set = |name: &str, f: Value<'_>| g.set(ctx, name, f).unwrap();
+    if kind.starts_with("import") {
+        let b = ctx.bridge("b");
+        let options = if kind == "import4-leaf" { FunctionOptions::new().leaf() } else { FunctionOptions::new() };
+        b.function_with("set4", options, |id: u32, x: f32, y: f32, z: f32| engine_set(id, x, y, z));
+        b.function("nat0", engine_tick);
+        b.function("nat1", engine_one);
+        b.function("nat2", engine_two);
+        ctx.bridge("bd").function("set4", |id: u32, x: f32, y: f32, z: f32| engine_set(id, x, y, z));
+        ctx.eval(IMPORT_LOOPS, "imports.ts").unwrap();
+        return;
+    }
     match kind {
         "untyped4" => set(
             "set4",

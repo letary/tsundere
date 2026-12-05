@@ -20,10 +20,12 @@
 //! # Left out of the language on purpose
 //!
 //! - **Modules**: `import`, `export`, `import()`, `import.meta` and top-level `await` are compile
-//!   errors (`import / export is not supported yet`). A program is one script; linking is a
-//!   bundler's job (it also shakes the tree, which an engine cannot). *Instead*: bundle to one
-//!   script (esbuild `--bundle --format=iife`, Rollup's `iife`), or hand a bundler's SWC tree
-//!   over with the `bundler` feature; wrap top-level `await` in an async function.
+//!   errors (`import / export is not supported yet`), but for the named imports of a host's
+//!   functions (`import { f } from "host:gl"`, [`Bridge`](crate::Bridge)). A program is one
+//!   script; linking is a bundler's job (it also shakes the tree, which an engine cannot).
+//!   *Instead*: bundle to one script (esbuild `--bundle --format=iife`, Rollup's `iife`), or hand a
+//!   bundler's SWC tree over with the `bundler` feature; wrap top-level `await` in an async
+//!   function.
 //! - **Code from text at run time**: `eval(text)`, `Function(text)` and `new Function(...)` throw
 //!   (`eval(): running code from source text at run time is not supported`). The engine runs
 //!   what a compiler made ahead, and a build without the `compiler` feature has no compiler.

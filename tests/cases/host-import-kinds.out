@@ -1,0 +1,10 @@
+5 0 ABC TypeError: len: argument 1 is a symbol, not a string 5 OBJ
+2.75 TypeError: sumf: argument 1 is an array, not a Float32Array TypeError: sumf: argument 1 is a Float64Array, not a Float32Array
+0.10000000149011612,0.10000000149011612,0.10000000149011612 0
+6 TypeError: apply: argument 1 is a number, not a function Error: cb
+0 0 0 4.5 2
+7:true 4294967295:false 3:true
+{"x":1.100000023841858,"y":2,"z":-1.5} [0.10000000149011612,0.5,2] Float32Array
+{"x":3,"y":2,"z":-1.5} true
+1 2 3 4 true
+0 3 function

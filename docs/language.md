@@ -14,7 +14,10 @@ summarises it; where the two disagree, `limits.rs` is right and this page is a b
   JavaScript (SWC; `crates/compiler/src/compile/mod.rs`). There are no modules: `import`,
   `export`, `import()`, `import.meta` and top-level `await` are compile errors. A bundler links
   the program first (an IIFE bundle, or its SWC tree through the `bundler` feature: "Types from a
-  bundler" below). A bundle that is one function called on the spot, `(() => { ... })()`, is
+  bundler" below). The one import is of a host's functions, `import { f } from "host:gl"`: no
+  file, a constant module slot the engine links to the host's function when the program is
+  loaded, typed calls where the program declares the function's signature
+  ([host-imports.md](host-imports.md)). A bundle that is one function called on the spot, `(() => { ... })()`, is
   compiled as the top level (`compile/wrapper.rs`), so its names are module slots and not
   registers.
 - **Always strict.** `with`, legacy octal literals and duplicate parameter names are compile

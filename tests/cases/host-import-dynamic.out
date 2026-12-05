@@ -1,0 +1,28 @@
+2.75 2 false
+2.75 2 false
+4294967292.25 -5 false
+4294967292.25 -5 false
+6.75 6 false
+6.75 6 false
+NaN NaN false
+NaN NaN false
+0.75 0 true
+0.75 0 true
+NaN NaN true
+NaN NaN true
+2.75 2 false
+2.75 2 false
+8.75 8 false
+8.75 8 false
+10.75 10 false
+10.75 10 false
+TypeError: sum4: argument 1 is a symbol, not a number TypeError: mul: argument 1 is a symbol, not a number false
+TypeError: sum4: argument 1 is a symbol, not a number TypeError: mul: argument 1 is a symbol, not a number false
+TypeError: sum4: argument 1 is a BigInt, not a number TypeError: mul: argument 1 is a BigInt, not a number false
+TypeError: sum4: argument 1 is a BigInt, not a number TypeError: mul: argument 1 is a BigInt, not a number false
+10 aaaaaapqrs
+Error: no valueOf p
+TypeError: mul: 2 arguments required, 1 passed TypeError: mul: 2 arguments required, 0 passed 0 6
+4 10 12 30 16 27 110
+function sum4 4 true true
+900 2

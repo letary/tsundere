@@ -131,3 +131,13 @@ fn engine_new_fails_once_the_shared_engine_exists() {
     assert!(matches!(Engine::new(), Err(tsundere_vm::Error::EngineExists)));
     assert!(std::thread::spawn(|| matches!(Engine::new(), Err(tsundere_vm::Error::EngineExists))).join().unwrap());
 }
+
+#[test]
+fn a_file_is_read_outside_a_turn() {
+    let file = tsundere_vm::compile("globalThis.read = 7;", "read.js").unwrap().to_bytes();
+    Engine::shared(|engine| drop(engine.context())).unwrap();
+    // Outside any turn, the shared engine made: the read takes a turn of its own and ends in it.
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(tsundere_vm::Program::from_bytes(&file).is_ok()));
+    assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "the read returned");
+}

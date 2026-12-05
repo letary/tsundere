@@ -12,6 +12,15 @@ pub fn module(m: &Module) -> String {
     // The names of properties are atoms (rt.rs).
     let _rt = crate::rt::lock();
     let mut out = String::new();
+    // What it imports from its host (`imports.rs`).
+    let t = m.imports();
+    for b in &t.bridges {
+        let _ = writeln!(out, "bridge {} (level {})", b.name, b.level);
+    }
+    for (i, f) in t.functions.iter().enumerate() {
+        let sig = f.sig.as_ref().map(|s| format!(" {:?} -> {:?}", s.params.iter().map(|p| (p.kind, p.elem, p.flags)).collect::<Vec<_>>(), (s.result.kind, s.result.elem, s.result.flags))).unwrap_or_default();
+        let _ = writeln!(out, "import #{i} {}{}{sig}", t.bridges.get(f.bridge as usize).map_or("?", |b| b.name.as_str()).to_string() + "." + &f.name, if f.optional { " (optional)" } else { "" });
+    }
     for (i, p) in m.protos().iter().enumerate() {
         proto(&mut out, i, p, m);
     }

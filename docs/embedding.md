@@ -82,8 +82,13 @@ its entries only.
 **Dropping a context** frees what the VM holds of it by count (its globals, its modules'
 top-level values); its prototypes, code and shapes go at the next collection that finds nothing
 of it left. Its functions become late callbacks: the host's call of one is refused
-(`Exception::context_freed`; `Value::context_id` with `Context::is_live` tells beforehand), its
-jobs are dropped, and called from JS it reads no globals.
+(`Value::context_id` with `Context::is_live` tells beforehand), its jobs are dropped, and called
+from JS it reads no globals. The refusal is told without its text, to drop a late timer quietly:
+`Exception::context_freed()` on the error of `Value::call` / `construct`,
+`CallError::ContextGone` from `Callback::call`, `tsun_refusal(ctx) == TSUN_REFUSED_FREED` after
+`tsun_call` / `tsun_construct` (`tsun_function_context` with `tsun_context_live` beforehand). Only
+the refused call is marked: a refusal a native function throws on is an exception of the call that
+ran it.
 
 ## Native functions
 
@@ -100,6 +105,12 @@ jobs are dropped, and called from JS it reads no globals.
 - **Untyped** (`Context::function_untyped`): the context, `this` and the arguments as they are.
 - **`Callback<A, R>`**: a JS function kept for later, called with typed arguments and result; it
   answers distinctly when its context is gone.
+- **Bridges** (`Context::bridge`): the host's functions a program imports by name (`import {
+  setPosition } from "host:gl"`), each linked into a module slot when the program is loaded, with
+  its declared signature checked against the function's and the bridge's level against the one the
+  program needs; a typed call of one has no lookup and, from compiled code, no guard but the slot's
+  presence ([host-imports.md](host-imports.md)). `Program::imports` and `file::imports` list what a
+  program needs before it is loaded.
 - **`Struct`**: a Rust type that is the value of a struct class ([language.md](language.md)): a
   parameter reads its fields, a result makes an instance. Implemented by hand.
 - **Host classes** (`Context::class::<T>`): JS objects that own a Rust `T`, dropped exactly once
@@ -123,6 +134,7 @@ signature) in the callee slot of its call window (`crates/core/src/host.rs`).
 |---|---|
 | a script does not compile | `Error::Compile`, `<file>:<line>:<column>: <what>`; nothing ran |
 | a file of another version, damaged or refused by the verifier | `Error::Load` with the reason; nothing ran |
+| a program's host imports do not link (a function, a level, a typed function's other signature) | nothing ran: `Error::Link` from `eval` and `Context::link`, an `Exception` whose `link_error()` is `Some` from `run`, `TSUN_REFUSED_LINK` from `tsun_refusal` after `tsun_eval`; every problem listed (kind, bridge, function, line: `LinkError`, `tsun_link_problems`) and in the text |
 | JS throws and nothing catches | `Error::Thrown(Exception)`, with its message and `stack` |
 | a form the engine cannot represent | a TypeError or RangeError the program may catch |
 | a size the program chose that the system refuses (a buffer, an array, a string) | the RangeError JS engines raise, the operation undone |
@@ -149,10 +161,16 @@ tsundere-capi` (`--features dere` for the JIT, `--no-default-features` without t
 - A value is a 64-bit word (`tsun_value`) with **QuickJS's ownership rules**: a returned value is
   owned by the caller (`tsun_release`), an argument is borrowed unless it says it consumes.
 - A throw returns `TSUN_EXCEPTION` with the value pending until `tsun_take_exception`; a function
-  returning `int` returns -1.
+  returning `int` returns -1. Where nothing ran, `tsun_refusal(ctx)` says why without the text:
+  after `tsun_eval`, `TSUN_REFUSED_LOAD` (source that does not compile, a file refused) or
+  `TSUN_REFUSED_LINK` (the host imports do not link; `tsun_link_problems` lists them); after
+  `tsun_call` / `tsun_construct`, `TSUN_REFUSED_FREED` (a late callback); else `TSUN_RAN`.
 - Everything takes a context. `tsun_new` makes the VM and gives its first context (NULL while
   another VM lives), `tsun_context_new` / `tsun_context_free` more of them, `tsun_free` the end.
-- Native functions with data and a number (`tsun_function`), getters (`tsun_define_getter`),
+- Native functions with data and a number (`tsun_function`), with a declared signature
+  (`tsun_function_typed`: what an import is checked against, and a fast entry when its parameters
+  are numbers and booleans and it reads no `this`), bridges (`tsun_bridge_set`,
+  `tsun_bridge_level`) and a file's imports (`tsun_bytecode_imports`), getters (`tsun_define_getter`),
   classes with an opaque pointer and a finalizer (`tsun_class`, `tsun_host_object`,
   `tsun_opaque`), typed arrays over the host's memory (`tsun_typed_array_external`), source or a
   bytecode file evaluated by `tsun_eval`, files made with no VM by `tsun_compile`, jobs queued

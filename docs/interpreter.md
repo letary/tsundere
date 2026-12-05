@@ -65,6 +65,9 @@ A dead temporary keeps its reference until its register is overwritten or the fr
 - `CallM` keeps the `this` the compiler put in the window; `Call` passes `undefined`.
 - `CallT A Bx` calls the typed function module slot Bx holds, with exactly its parameters: a
   `GetMod` and a `Call` in one instruction, which the verifier proves ([bytecode.md](bytecode.md)).
+- `CallI A Bx` calls the host function an import's slot holds, with its declared arguments in
+  typed registers, its result in its own representation: its fast entry on the window as it is
+  ([host-imports.md](host-imports.md)).
 - A function with a rest parameter has `REST` (255) as its parameter count, so every call of it
   takes the cold path that gathers the arguments (`spread.rs`, `pack_rest`); the hot path is
   unchanged. A call with a spread builds its arguments as one array and `CallSpread` moves them

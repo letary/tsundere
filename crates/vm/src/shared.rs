@@ -57,6 +57,12 @@ pub fn new_vm() -> Option<Box<Vm>> {
 pub struct CContext {
     pub vm: *mut Vm,
     pub id: u32,
+    /// Why the last `tsun_eval`, `tsun_call` or `tsun_construct` through this handle ran nothing
+    /// (`tsun_refusal`: 0 when it ran), written as each returns.
+    pub refusal: core::ffi::c_int,
+    /// The problems of the last `tsun_eval` through this handle that did not link
+    /// (`tsun_link_problems`, while `refusal` says so).
+    pub link: Option<Box<tsundere_core::imports::LinkError>>,
 }
 
 /// The handles of the live VM's contexts, by number. Each is made once, when first asked for
@@ -90,7 +96,7 @@ pub unsafe fn c_handle(vm: *mut Vm, id: u32) -> *mut CContext {
             h.list.resize(i + 1, core::ptr::null_mut());
         }
         if h.list[i].is_null() {
-            h.list[i] = Box::into_raw(Box::new(CContext { vm, id }));
+            h.list[i] = Box::into_raw(Box::new(CContext { vm, id, refusal: 0, link: None }));
         }
         h.list[i]
     }
@@ -193,6 +199,53 @@ fn install_jit() {
 /// The module of a bytecode file, verified, or why there is none.
 pub fn read(bytes: &[u8]) -> Result<Module, String> {
     tsundere_core::bytecode::read(bytes, &globals()).map_err(|e| e.to_string())
+}
+
+/// What a bytecode file imports from its host (its host section alone: `bytecode::imports`).
+pub fn imports(bytes: &[u8]) -> Result<tsundere_core::imports::Imports, String> {
+    tsundere_core::bytecode::imports(bytes).map_err(|e| e.to_string())
+}
+
+/// Puts the native function `f` into the bridge `bridge` of context `context` as `name`
+/// (`Vm::bridge_set`): the text of why not.
+///
+/// # Safety
+///
+/// `vm` is the live VM and `context` one of its contexts; called on the thread that runs it.
+pub unsafe fn bridge_set(vm: *mut Vm, context: u32, bridge: &str, name: &str, f: &Handle) -> Result<(), String> {
+    // SAFETY: the caller's promise; `f` is alive (borrowed), and the bridge takes a count.
+    unsafe { (*vm).bridge_set(context, bridge, name, tsundere_core::Value::from_bits(host::bits(f))) }.map_err(|e| e.to_string())
+}
+
+/// The function `name` of the bridge `bridge` of context `context`, a count of its own.
+///
+/// # Safety
+///
+/// As `bridge_set`.
+pub unsafe fn bridge_get(vm: *mut Vm, context: u32, bridge: &str, name: &str) -> Option<Handle> {
+    // SAFETY: the caller's promise; the bridge holds the value, which gets a count for the handle.
+    unsafe {
+        let v = (*vm).bridge_get(context, bridge, name)?;
+        let bits = v.bits();
+        Some(host::borrow(&bits).clone())
+    }
+}
+
+/// Whether a module of these imports links to the bridges of `context` (`Vm::link`): every
+/// problem.
+///
+/// # Safety
+///
+/// As `bridge_set`.
+pub unsafe fn link_check(vm: *mut Vm, context: u32, imports: &tsundere_core::imports::Imports) -> Result<(), tsundere_core::imports::LinkError> {
+    // SAFETY: the caller's promise; what the link counts is released at once.
+    unsafe {
+        let values = (*vm).link_values(imports, context)?;
+        for v in values {
+            host::release(v);
+        }
+    }
+    Ok(())
 }
 
 /// The module of a file `read` accepted before (`Program`'s), not verified again.
@@ -439,4 +492,11 @@ pub fn enqueue_job(cx: &mut Cx, job: Vec<Handle>) -> Result<(), Throw> {
 fn host_job(cx: &mut Cx, _this: &Handle, args: tsundere_core::native::Args) -> Result<Handle, Throw> {
     let all = args.as_slice();
     cx.call(&all[0], &Handle::undefined(), &all[1..])
+}
+
+/// Runs a module made elsewhere in `ctx` (the verifier's fuzzer runs a changed one with the host's
+/// bridges of tsun-dev), then the jobs it left: the text of what it threw.
+pub fn run_module(ctx: &crate::Context<'_>, module: Module) -> Result<(), String> {
+    ctx.eval_module(module).map_err(|e| e.to_string())?;
+    ctx.run_jobs().map_err(|e| e.to_string())
 }

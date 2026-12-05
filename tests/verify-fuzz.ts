@@ -1,21 +1,27 @@
 // The bytecode verifier's mutation fuzzer:
 //
 //   bun tests/verify-fuzz.ts [filter] [--seeds 1000] [--first 0] [--jobs 4] [--timeout 3000]
-//                            [--max-mb 512] [--out <file>]
+//                            [--max-mb 512] [--sample 1] [--out <file>]
 //
 // The engine is the fuzz build (`cargo build -j 4 --release -p tsun-dev --features mem-limit,fuzz
-// --target-dir target/fuzz`). For each case of tests/cases (not an @error one), `tsun-dev fuzz-scan`
+// --target-dir target/fuzz`; with TSUN_CARGO_PROFILE=<name>, that cargo profile's build of it in
+// the same directory). For each case of tests/cases (not an @error one), `tsun-dev fuzz-scan`
 // compiles it once and applies `--seeds` changes to its bytecode one at a time (`tsundere_core::fuzz`:
 // an operand, an opcode, an AUX word, a jump, two instructions swapped, the code cut, the
 // header's numbers, a handler, a captured variable's descriptor, a constant's kind, an array
-// template's value, a slot's type, a signature), verifying each; every change the verifier accepts is then run in a process
-// of its own (`tsun-dev fuzz-run`), under the time limit and `TSUN_MAX_MB`, at most `--jobs` at a time.
+// template's value, a slot's type, a signature, the import table), verifying each; every change the verifier accepts is then run in a process
+// of its own (`tsun-dev fuzz-run`, an engine with tsun-dev's host functions and its bridge `test`), under the time limit and `TSUN_MAX_MB`, at most `--jobs` at a time.
 //
 // A run that ends is fine whatever it computed: exit 0, an uncaught exception (1), the tool's own
 // exit (1, "tsun: error: ...": the engine out of memory), the memory limit (3), the time limit.
 // Anything else (an access violation, an abort, a Rust panic: an internal error, a stack overflow)
 // is a crash: a hole in the verifier, listed with the case, the seed and the change (`tsun-dev
 // fuzz-show <case> <seed>` prints the changed bytecode).
+//
+// `--sample N` runs every Nth of the changes the verifier accepted, of each case (its first, its
+// N+1th, ..., by seed): the same ones on every run. The scan still verifies every change; what is
+// not run is the other N-1 of N accepted ones, so a hole that only a few changes reach is missed
+// with a chance of about (1 - 1/N) for each of them.
 
 import { readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -34,9 +40,14 @@ const first = Number(opt("--first", "0"));
 const jobs = Number(opt("--jobs", "4"));
 const timeout = Number(opt("--timeout", "3000"));
 const maxMb = opt("--max-mb", "512");
+const sample = Number(opt("--sample", "1"));
 const out = opt("--out", "");
-const exe = join(root, "target/fuzz/release", process.platform === "win32" ? "tsun-dev.exe" : "tsun-dev");
-if (!existsSync(exe)) throw new Error(`no ${exe}: cargo build -j 4 --release -p tsun-dev --features mem-limit,fuzz --target-dir target/fuzz`);
+const profile = process.env.TSUN_CARGO_PROFILE || "release";
+const exe = join(root, "target/fuzz", profile, process.platform === "win32" ? "tsun-dev.exe" : "tsun-dev");
+if (!existsSync(exe)) {
+  const flag = profile === "release" ? "--release" : `--profile ${profile}`;
+  throw new Error(`no ${exe}: cargo build -j 4 ${flag} -p tsun-dev --features mem-limit,fuzz --target-dir target/fuzz`);
+}
 
 type Result = { status: number | null; signal: string | null; stdout: string; stderr: string; timedOut: boolean };
 
@@ -123,8 +134,17 @@ await pool(cases, jobs, async (name) => {
 console.log(`scanned ${tally.scanned} mutants of ${cases.length - uncompiled.length} cases: ${tally.rejected} rejected, ${tally.accepted} accepted (${((performance.now() - t0) / 1000).toFixed(1)} s)`);
 if (uncompiled.length) console.log(`  not compiled (no bytecode to change): ${uncompiled.join(", ")}`);
 
+// The sample: every `sample`th accepted change of each case, in the order of the seeds.
+let runs = accepted;
+if (sample > 1) {
+  accepted.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.seed - b.seed));
+  let n = 0;
+  runs = accepted.filter((m, i) => (n = i > 0 && accepted[i - 1].file === m.file ? n + 1 : 0) % sample === 0);
+  console.log(`  the sample: every ${sample}th of each case, ${runs.length} of ${accepted.length}`);
+}
+
 let done = 0;
-await pool(accepted, jobs, async ({ file, seed, what }) => {
+await pool(runs, jobs, async ({ file, seed, what }) => {
   const r = await exec(["fuzz-run", file, String(seed)], timeout);
   const kind = classify(r);
   outcomes.set(kind.startsWith("crash") ? "crash" : kind, (outcomes.get(kind.startsWith("crash") ? "crash" : kind) ?? 0) + 1);
@@ -132,14 +152,14 @@ await pool(accepted, jobs, async ({ file, seed, what }) => {
     const msg = r.stderr.trim().split(/\r?\n/).filter((l) => !l.startsWith("change:")).slice(0, 2).join(" / ");
     crashes.push(`${file.slice(casesDir.length + 1)} seed ${seed} [${what}]: ${kind}${msg ? `: ${msg}` : ""}`);
   }
-  if (++done % 2000 === 0) console.log(`  ran ${done} of ${accepted.length}`);
+  if (++done % 2000 === 0) console.log(`  ran ${done} of ${runs.length}`);
 });
 
-console.log(`ran ${accepted.length} accepted mutants (${((performance.now() - t0) / 1000).toFixed(1)} s):`);
+console.log(`ran ${runs.length} accepted mutants (${((performance.now() - t0) / 1000).toFixed(1)} s):`);
 for (const [k, n] of [...outcomes].sort((a, b) => b[1] - a[1])) console.log(`  ${k.padEnd(16)} ${n}`);
 if (crashes.length) {
   console.log(`\n${crashes.length} CRASHES (holes in the verifier):`);
   for (const c of crashes.sort()) console.log(`  ${c}`);
 }
-if (out) writeFileSync(out, JSON.stringify({ tally, outcomes: Object.fromEntries(outcomes), crashes }, null, 2));
+if (out) writeFileSync(out, JSON.stringify({ tally, ...(sample > 1 ? { sample, ran: runs.length } : {}), outcomes: Object.fromEntries(outcomes), crashes }, null, 2));
 process.exit(crashes.length ? 1 : 0);

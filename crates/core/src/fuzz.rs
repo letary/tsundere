@@ -1,7 +1,7 @@
 //! One random change to a compiled module's bytecode (an operand, an opcode, an AUX word, a jump,
 //! two instructions swapped, the code cut, the header's numbers, a handler, a captured
-//! variable's descriptor, a constant, an array template's value, a slot's type, a signature),
-//! chosen by a seed, and its undo: what the
+//! variable's descriptor, a constant, an array template's value, a slot's type, a signature, the
+//! import table), chosen by a seed, and its undo: what the
 //! verifier's mutation fuzzer (`tests/verify-fuzz.ts`, through `tsun-dev fuzz-scan` / `fuzz-run`)
 //! applies, one at a time, to see whether the verifier accepts anything the interpreter cannot
 //! run safely. Built only with the `fuzz` feature.
@@ -54,6 +54,7 @@ enum Undo {
     Array { f: usize, t: usize, j: usize, old: Value },
     Slot { s: usize, old: SlotTy },
     Sig { f: usize, old: Option<crate::vm::Sig> },
+    Imports { old: crate::imports::Imports },
     Nothing,
 }
 
@@ -86,6 +87,7 @@ pub unsafe fn mutate(m: &mut Module, seed: u64) -> Mutation {
     r.next();
     let nslots = m.slots().len();
     let nprotos = m.protos().len();
+    let nimports = m.imports().functions.len();
     // A function, more likely the larger it is.
     let total: usize = m.protos().iter().map(|p| p.code.len()).sum();
     let mut at = r.below(total.max(1));
@@ -339,11 +341,12 @@ pub unsafe fn mutate(m: &mut Module, seed: u64) -> Mutation {
             let s = r.below(nslots);
             let types = unsafe { m.slot_types_mut() };
             let old = types[s];
-            types[s] = match r.below(4) {
+            types[s] = match r.below(5) {
                 0 => SlotTy::Dyn,
                 1 => SlotTy::F64,
                 2 => SlotTy::I32,
-                _ => SlotTy::Fn(r.below(nprotos) as u16),
+                3 => SlotTy::Fn(r.below(nprotos) as u16),
+                _ => SlotTy::Host(r.below(nimports + 1) as u16),
             };
             (format!("slot {s} type = {:?}", types[s]), Undo::Slot { s, old })
         }
@@ -367,6 +370,63 @@ pub unsafe fn mutate(m: &mut Module, seed: u64) -> Mutation {
             }
             (format!("fn#{f} sig = {:?}", p.sig), Undo::Sig { f, old })
         }
+        // The import table: a declared type, a flag, a signature dropped or made, a bridge, a
+        // level, two imports swapped.
+        99 if nimports > 0 => {
+            let t = unsafe { m.imports_mut() };
+            let old = t.clone();
+            let i = r.below(nimports);
+            let kinds = crate::imports::DECLARED;
+            let ty = |r: &mut Rng| crate::host::TypeDesc { kind: kinds[r.below(kinds.len())], elem: r.below(12) as u8 * (r.below(3) == 0) as u8, flags: (r.below(4) == 0) as u8 };
+            let what = match r.below(7) {
+                0 => {
+                    if let Some(s) = &mut t.functions[i].sig
+                        && !s.params.is_empty()
+                    {
+                        let k = r.below(s.params.len());
+                        s.params[k] = ty(&mut r);
+                    }
+                    format!("import {i} a parameter's type")
+                }
+                1 => {
+                    if let Some(s) = &mut t.functions[i].sig {
+                        s.result = ty(&mut r);
+                    }
+                    format!("import {i} its result's type")
+                }
+                2 => {
+                    t.functions[i].optional = !t.functions[i].optional;
+                    format!("import {i} optional = {}", t.functions[i].optional)
+                }
+                3 => {
+                    t.functions[i].sig = match t.functions[i].sig.take() {
+                        Some(_) => None,
+                        None => Some(crate::imports::ImportSig { params: (0..r.below(5)).map(|_| ty(&mut r)).collect(), result: ty(&mut r) }),
+                    };
+                    format!("import {i} signature = {:?}", t.functions[i].sig)
+                }
+                4 => {
+                    t.functions[i].bridge = r.below(t.bridges.len() + 1) as u32;
+                    format!("import {i} bridge = {}", t.functions[i].bridge)
+                }
+                5 => {
+                    let j = r.below(nimports);
+                    t.functions.swap(i, j);
+                    format!("imports {i} <-> {j}")
+                }
+                _ => {
+                    if let Some(s) = &mut t.functions[i].sig {
+                        if !s.params.is_empty() && r.chance(50) {
+                            s.params.pop();
+                        } else {
+                            s.params.push(ty(&mut r));
+                        }
+                    }
+                    format!("import {i} a parameter more or fewer")
+                }
+            };
+            (what, Undo::Imports { old })
+        }
         _ => ("nothing".to_string(), Undo::Nothing),
     };
     Mutation { what, undo }
@@ -381,6 +441,7 @@ pub unsafe fn undo(m: &mut Module, mutation: Mutation) {
     unsafe {
         match mutation.undo {
             Undo::Slot { s, old } => m.slot_types_mut()[s] = old,
+            Undo::Imports { old } => *m.imports_mut() = old,
             other => {
                 let protos = m.protos_mut();
                 match other {
@@ -411,7 +472,7 @@ pub unsafe fn undo(m: &mut Module, mutation: Mutation) {
                         }
                     }
                     Undo::Sig { f, old } => protos[f].sig = old,
-                    Undo::Slot { .. } | Undo::Nothing => {}
+                    Undo::Slot { .. } | Undo::Imports { .. } | Undo::Nothing => {}
                 }
             }
         }

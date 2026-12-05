@@ -291,6 +291,11 @@ fn aux(m: &ModuleInfo, p: &Proto, op: Op, w: &[u32]) -> Result<(), String> {
                 Ok(())
             }
         }
+        // `CallI`: the arguments and the result's representation (`imports::calli_mode`), which
+        // the flow's rule holds to its import's signature (an unreachable one is never read).
+        Aux::Mode if op == Op::CallI => {
+            if w[1] >> 8 <= 2 { Ok(()) } else { Err(format!("the mode {:#x} names no representation", w[1])) }
+        }
         // `DefPriv`: a field (0) or a class's brand (1).
         Aux::Mode => {
             if w[1] <= crate::interp::PRIV_BRAND { Ok(()) } else { Err(format!("mode {} is neither a field nor a brand", w[1])) }

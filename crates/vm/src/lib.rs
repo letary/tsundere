@@ -103,6 +103,12 @@
 //! # }
 //! ```
 //!
+//! Or put it in a bridge ([`Context::bridge`]): a program imports it by name (`import { sqrt }
+//! from "host:math"`), the engine links the import when the program is loaded (a function the
+//! host lacks, a declared signature that does not match: the program does not run, and the error
+//! says each), and a call of it looks nothing up ([`Bridge`] has an example; the repository's
+//! docs/host-imports.md).
+//!
 //! # Typed functions
 //!
 //! A typed function's parameters say what each argument is converted into, once, by the rules
@@ -829,9 +835,10 @@
 //! [`Struct`] (its impl is written by hand), conversions of the host's own parameter types (a
 //! newtype is converted in the closure, or is a [`Struct`]), a [`List`] of structs or of lent
 //! text, a `List` or a `Vec` as a [`Callback`]'s result, a read of a property by name while a
-//! view is lent (a `get` may run a getter), and compiled code's call of a typed function's raw
-//! entry with its numbers unboxed in registers (it calls the fast entry, with the arguments as
-//! the VM holds them: the repository's docs/native-calls.md).
+//! view is lent (a `get` may run a getter), and compiled code's call of the raw entry of a typed
+//! function it reaches as a value (`api.set4(...)`: it calls the fast entry, with the arguments as
+//! the VM holds them; a function a program imports from a bridge it calls unboxed: the
+//! repository's docs/native-calls.md and docs/host-imports.md).
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // A typed function's closure is bound by the form of its arguments as a tuple (`Fn<Args>`), with
@@ -839,6 +846,7 @@
 #![feature(unboxed_closures, fn_traits)]
 #![warn(missing_docs)]
 
+mod bridge;
 mod build;
 mod callback;
 mod class;
@@ -857,6 +865,7 @@ mod structs;
 mod typed;
 mod value;
 
+pub use bridge::{Bridge, BridgeNeed, Import, ImportSig, Imports, LinkError, LinkProblem, ProblemKind};
 pub use build::{BuildError, BuildFailed, Builder};
 pub use callback::{CallArgs, CallError, Callback};
 pub use class::Class;
@@ -961,6 +970,25 @@ pub mod file {
         crate::shared_engine::with_runtime(|| crate::shared::read(bytes).map(drop)).map_err(Error::Load)
     }
 
+    /// What a file of this version imports from its host ([`Imports`](crate::Imports)): read from
+    /// the file's host section alone, with no engine and nothing verified, so a host knows which
+    /// of its engines a program needs before it starts any. [`Error::Load`] for bytes that are no
+    /// file of this version, or a malformed section.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let src = "declare module \"host:gl\" { type Level = 2; function draw(id: u32): void; }\nimport { draw } from \"host:gl\";\ndraw(1);";
+    /// let file = tsundere_vm::compile(src, "app.ts")?.to_bytes();
+    /// let imports = tsundere_vm::file::imports(&file)?;
+    /// assert_eq!((imports.bridges[0].name.as_str(), imports.bridges[0].level), ("gl", 2));
+    /// assert_eq!(imports.functions[0].name, "draw");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn imports(bytes: &[u8]) -> Result<crate::Imports, Error<'static>> {
+        crate::shared::imports(bytes).map_err(Error::Load)
+    }
+
     /// The file's functions and their instructions as text (what `tsun-dev dis` prints), once it
     /// is loaded and verified. The listing is for a person and changes with the engine.
     pub fn disassemble(bytes: &[u8]) -> Result<String, Error<'static>> {
@@ -1014,21 +1042,26 @@ pub mod bundler {
     pub use swc_common;
     pub use swc_ecma_ast;
     #[doc(inline)]
-    pub use tsundere_compiler::{Hint, NumType, RealNames, Signature, TableReport, TypeTable, TypedArray};
+    pub use tsundere_compiler::{Hint, HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType, NumType, RealNames, Signature, TableReport, TypeTable, TypedArray};
 
     /// How [`bytecode_tree`] writes a file.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     pub struct Options {
         /// With the debug section: each function's positions in the program's source files and
         /// its real name, which an error's `stack` reads. Without it the file is smaller, and a
         /// stack names a function by its place in the file, `#<function>+<instruction>`, which the
         /// section the file was cut from decodes.
         pub debug: bool,
+        /// What the bundler declares of the host's functions the program imports (`import {
+        /// setPosition } from "host:gl"`, which the tree keeps): each one's signature and whether
+        /// it is optional, and the least level of each bridge. An import not declared here is
+        /// required and declares no signature. The repository's docs/host-imports.md.
+        pub host: HostImports,
     }
 
     impl Default for Options {
         fn default() -> Options {
-            Options { debug: true }
+            Options { debug: true, host: HostImports::default() }
         }
     }
 
@@ -1058,7 +1091,7 @@ pub mod bundler {
         crate::shared_engine::with_runtime(|| {
             let _one = one_compile();
             let globals = crate::shared::globals();
-            tsundere_compiler::bytecode_tree(module, cm, &globals, names, types, options.debug).map_err(Error::Compile)
+            tsundere_compiler::bytecode_tree(module, cm, &globals, names, types, &options.host, options.debug).map_err(Error::Compile)
         })
     }
 
@@ -1074,10 +1107,22 @@ pub mod bundler {
         types: &TypeTable,
         imports: &HashMap<String, Signature>,
     ) -> Vec<String> {
+        check_with(module, cm, types, imports, &HostImports::default())
+    }
+
+    /// [`check`] with what the bundler declares of the host's functions (`host`, as
+    /// [`Options::host`]): a typed host function's result is typed in the module as in the file.
+    pub fn check_with(
+        module: &swc_ecma_ast::Module,
+        cm: &swc_common::sync::Lrc<swc_common::SourceMap>,
+        types: &TypeTable,
+        imports: &HashMap<String, Signature>,
+        host: &HostImports,
+    ) -> Vec<String> {
         crate::shared_engine::with_runtime(|| {
             let _one = one_compile();
             let globals = crate::shared::globals();
-            tsundere_compiler::check(module, cm, &globals, types, imports)
+            tsundere_compiler::check(module, cm, &globals, types, imports, host)
         })
     }
 }

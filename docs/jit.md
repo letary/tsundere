@@ -185,9 +185,17 @@ call through the VM. The callee's own descriptor is the guard, so the site learn
 that fails it makes the site call through the VM from then on. [native-calls.md](native-calls.md)
 has the entry, the interpreter's `CallH` and the costs.
 
-Not built: a call of `Signature::raw` (the `extern "C" fn(data, status, a1, ..., an) -> r` of an
-all-number signature) with the numbers unboxed in machine registers, and a fast entry for
-parameters that are strings, values, structs, host types or callbacks.
+A host function a module imports (`CallI`, or a `Call` whose callee the block read from an
+import's slot) is known when the caller is compiled: the import's slot holds it or undefined, so
+the guard is one test of the slot, and its entries and data are constants. A typed call
+(`CallI`) of a function that has a raw entry (`Signature::raw`, the `extern "C" fn(data, status,
+a1, ..., an) -> r` of an all-number signature) calls that, the numbers unboxed in machine
+registers ([host-imports.md](host-imports.md), "The unboxed call"); `TSUN_DERE_RAW=0` calls the
+fast entry instead.
+
+Not built: the raw call of a function reached as a value (`api.set4(...)`: its signature is not
+known when the caller is compiled), and a fast entry for parameters that are strings, values,
+structs, host types or callbacks.
 
 ## Cranelift's own stack
 
@@ -221,6 +229,7 @@ instruction cache coherent).
 | `TSUN_DERE_CLIF=1` | also print the optimised IR and the machine code |
 | `TSUN_DERE_COUNT=1` | count, at each site, the steps, calls, slow paths and exits, and print the busiest at exit |
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
+| `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |
 | `TSUN_DERE_PERFMAP=1` | name compiled code in `perf-<pid>.map` in the temporary directory (Linux `perf`) |
 | `TSUN_DERE_FUEL=n` | test mode: compiled code counts instruction boundaries process-wide and exits at every nth; every third guard takes its slow path, and every third direct call goes through the VM |
 

@@ -156,7 +156,7 @@ fn real_names_and_sources_read_back() {
             _ => {}
         }
     }
-    let (m, _) = tsundere_compiler::compile_tree(&tree, &cm, &globals(), &names, &Default::default()).unwrap_or_else(|e| panic!("{e}"));
+    let (m, _) = tsundere_compiler::compile_tree(&tree, &cm, &globals(), &names, &Default::default(), &Default::default()).unwrap_or_else(|e| panic!("{e}"));
     let real: Vec<(&str, Option<&str>)> = m.protos().iter().map(|p| (p.name.as_str(), p.debug().2)).collect();
     for want in [("get norm", Some("get Point.norm")), ("has", Some("Point.has")), ("Point", Some("Point.constructor")), ("area", Some("areaReal"))] {
         assert!(real.contains(&want), "{want:?} in {real:?}");

@@ -101,7 +101,8 @@ tsun_context* tsun_context_new(tsun_context* ctx);
  *  declarations of what was evaluated in it are dropped, and with them what only they held.
  *  Not from inside a call that context's code made. Values of it the host still owns stay good.
  *  A JS function of it is a late callback from then on: `tsun_call` and `tsun_construct` do not
- *  run it (`TSUN_EXCEPTION`, an Error pending whose message says so), its jobs are dropped, and
+ *  run it (`TSUN_EXCEPTION`, an Error pending whose message says so, and `tsun_refusal` is
+ *  `TSUN_REFUSED_FREED`), its jobs are dropped, and
  *  called from JS it runs in the caller's context with no globals of its own (a bare global name
  *  is not defined, its top-level names read as undefined). The handle stays valid (a native
  *  function made in the context is still given it). */
@@ -139,8 +140,40 @@ void tsun_adopt_thread(tsun_context* ctx);
  *  Bytes that are a bytecode file (`tsun_compile`'s, `tsun-dev compile`'s: they start with a 0 byte,
  *  as no source does) are loaded in place of compiling: checked in full before anything of them
  *  runs, and refused with a SyntaxError when they are damaged or of another version of the
- *  engine (the host then evaluates the source, and writes the file again). */
+ *  engine (the host then evaluates the source, and writes the file again). A program whose host
+ *  imports do not link to `ctx`'s bridges does not start: an Error pending whose message lists
+ *  every problem. `tsun_refusal` tells these apart from what a program threw. */
 tsun_value tsun_eval(tsun_context* ctx, const char* source, size_t len, const char* filename);
+/** Why the last `tsun_eval`, `tsun_call` or `tsun_construct` through `ctx` ran nothing: read after
+ *  it returns `TSUN_EXCEPTION`, before another of the three through `ctx` (each writes it as it
+ *  returns, so a nested one, from a native function the JS called, does not stand for the outer
+ *  one, and a refusal a native function passed on as its own throw is an outer call that ran): */
+enum {
+  TSUN_RAN = 0,           /* it ran (or returned no `TSUN_EXCEPTION`): what is pending is what JS threw */
+  TSUN_REFUSED_LOAD = 1,  /* `tsun_eval`: source that does not compile, a bytecode file refused (a
+                             SyntaxError pending): nothing ran */
+  TSUN_REFUSED_LINK = 2,  /* `tsun_eval`: the program's host imports do not link to the context's
+                             bridges (an Error pending): nothing ran; `tsun_link_problems` lists why */
+  TSUN_REFUSED_FREED = 3  /* `tsun_call`, `tsun_construct`: a JS function of a context the host has
+                             freed, a late callback (an Error pending): not run */
+};
+/** Runs no JS. The pending exception is the same plain Error either way, with no property added:
+ *  this, not its text, is the mark. */
+int tsun_refusal(tsun_context* ctx);
+/** The kind of a problem of a link (`tsun_link_problems`). */
+enum {
+  TSUN_LINK_LEVEL = 1,     /* a bridge below the level the program needs (or none, `function` NULL) */
+  TSUN_LINK_MISSING = 2,   /* a function the program requires, which the bridge lacks */
+  TSUN_LINK_SIGNATURE = 3  /* a function whose declared signature is another than the program's */
+};
+typedef void (*tsun_link_problem)(void* user, int kind, const char* bridge, const char* function, const char* message);
+/** The problems of the link that kept the last `tsun_eval` through `ctx` from starting, while
+ *  `tsun_refusal(ctx)` is `TSUN_REFUSED_LINK`: `problem` (may be NULL) is called with each, in
+ *  the order of the error's lines: its kind (`TSUN_LINK_...`), its bridge, its function (NULL for a
+ *  bridge's level) and its line (`gl.rotate: the host has no such function`), NUL-terminated and
+ *  borrowed for the call. Returns how many there are; 0 while `tsun_refusal(ctx)` says another
+ *  thing. Runs no JS. */
+int tsun_link_problems(tsun_context* ctx, tsun_link_problem problem, void* user);
 /** The bytecode file of `len` bytes of source, `*out_len` bytes for `tsun_eval` in any context of
  *  any VM of this version of the engine; or, for source that does not compile, the message
  *  (UTF-8, `*out_len` bytes): `tsun_compiled` tells which. Needs no VM. Freed with
@@ -298,7 +331,8 @@ int tsun_define_getter(tsun_context* ctx, tsun_value obj, const char* name, size
 /** `f.call(this_, ...argv)`: OWNED, or `TSUN_EXCEPTION`. A JS function runs in the context it was
  *  made in (`tsun_function_context`), whichever `ctx` is given; one of a freed context is not run:
  *  `TSUN_EXCEPTION`, with an Error pending ("the function's context has been freed: the call was
- *  not run"). */
+ *  not run"), and `tsun_refusal(ctx)` is then `TSUN_REFUSED_FREED` (a late callback to drop
+ *  quietly; `tsun_function_context` with `tsun_context_live` tells it beforehand). */
 tsun_value tsun_call(tsun_context* ctx, tsun_value f, tsun_value this_, int argc, const tsun_value* argv);
 /** `new ctor(...argv)`, in the constructor's context, as `tsun_call`. */
 tsun_value tsun_construct(tsun_context* ctx, tsun_value ctor, int argc, const tsun_value* argv);
@@ -312,6 +346,75 @@ typedef tsun_value (*tsun_native)(tsun_context* ctx, void* data, int32_t magic, 
 typedef void (*tsun_finalizer)(void* data);
 /** A function value named `name` (NUL-terminated) with `length`; `finalizer` may be NULL. */
 tsun_value tsun_function(tsun_context* ctx, const char* name, int length, tsun_native fn, void* data, int32_t magic, tsun_finalizer finalizer);
+
+/* ---- typed functions and bridges (the repository's docs/host-imports.md) ------------------- */
+
+/** `tsun_typedesc`: the type of a parameter or a result in a `tsun_signature`: what the program's declaration of
+ *  the function names (`f64`, `u32`, `boolean`, `Float32Array`, ...). The C function converts its
+ *  arguments itself as before; the signature is what a program's import is checked against when
+ *  it is linked, and what a typed call of it takes. */
+enum {
+  TSUN_TY_F64 = 0, TSUN_TY_F32 = 1, TSUN_TY_I32 = 2, TSUN_TY_U32 = 3, TSUN_TY_I16 = 4, TSUN_TY_U16 = 5,
+  TSUN_TY_I8 = 6, TSUN_TY_U8 = 7, TSUN_TY_I64 = 8, TSUN_TY_U64 = 9, TSUN_TY_BOOL = 10,
+  TSUN_TY_STRING = 11,
+  TSUN_TY_VIEW = 12,     /* a typed array: `elem` is its element kind (`TSUN_I8` ...) */
+  TSUN_TY_CALLBACK = 13, /* a function */
+  TSUN_TY_VALUE = 14,    /* any other value (an object, a host object) */
+  TSUN_TY_REST = 15,     /* the arguments from here on: the last parameter only */
+  TSUN_TY_VOID = 16      /* a result only: undefined */
+};
+typedef struct tsun_typedesc {
+  uint8_t kind;      /* `TSUN_TY_...` */
+  uint8_t elem;      /* a view's element kind, else 0 */
+  uint8_t optional;  /* 1: a parameter that may be missing, undefined or null; a result that may be null */
+} tsun_typedesc;
+enum {
+  TSUN_SIG_LEAF = 1,     /* it never enters the VM (no value made, nothing called) */
+  TSUN_SIG_FALLIBLE = 2, /* it can throw */
+  TSUN_SIG_NO_THIS = 8   /* it reads no `this`: it is called with `this` undefined through its fast
+                            entry when its parameters are all numbers and booleans (no trampoline,
+                            no window read); without the flag it has no fast entry */
+};
+typedef struct tsun_signature {
+  const tsun_typedesc* params;  /* the arguments a call passes, in order (`nparams` of them) */
+  int nparams;
+  tsun_typedesc result;
+  int required;             /* the arguments required; -1: up to the last parameter not optional */
+  int flags;                /* `TSUN_SIG_...` */
+  /* NULL, or the function as compiled code calls it with its numbers unboxed (a signature of
+   * numbers and booleans only, none optional, the result a number, a boolean or void):
+   * `r raw(void* data, uint32_t* status, a1, ..., an)`, each argument and the result in its C type
+   * (double, float, int32_t, uint32_t, int16_t, uint16_t, int8_t, uint8_t, int64_t, uint64_t, a
+   * bool as uint8_t 0 or 1, void). `data` is the function's cell: `*(void**)data` is the `data` it
+   * was made with. Its result is that of the same call of `fn`; when it throws (`tsun_throw`, after
+   * which it returns any value) it sets `*status` to 1, else it leaves `*status` alone. A function
+   * that may enter the VM is called with the VM ready for it. */
+  void* raw;
+} tsun_signature;
+/** `tsun_function` of a function that declares its signature (`sig`, copied): a program that
+ *  imports it from a bridge with a declared signature is linked only when the two match, and calls
+ *  it with typed arguments where it can. (A function made by `tsun_function` declares none and
+ *  links to any declaration: it converts its arguments itself, and a typed call checks its result,
+ *  a TypeError where it is no number and the program declares one.) `TSUN_EXCEPTION`, a TypeError
+ *  pending, for a signature no program can declare (a kind past `TSUN_TY_VOID`, a view of an
+ *  unknown element, a rest that is not the last, ...). */
+tsun_value tsun_function_typed(tsun_context* ctx, const char* name, int length, tsun_native fn, void* data, int32_t magic, tsun_finalizer finalizer, const tsun_signature* sig);
+/** Puts the native function `fn` (BORROWED; the bridge keeps its own reference) into the host's
+ *  bridge `bridge` of `ctx` as `name` (both NUL-terminated UTF-8, 1 to 255 bytes), in place of
+ *  what had that name: what a program's `import { name } from "host:bridge"` links to when it is
+ *  loaded. The bridge is made at level 0 when `ctx` has none of that name. 0, or -1 (a value that
+ *  is no native function, a bad name: nothing pending). */
+int tsun_bridge_set(tsun_context* ctx, const char* bridge, const char* name, tsun_value fn);
+/** Sets the level of the host's bridge `bridge` of `ctx` (made when it has none): a program that
+ *  needs a higher one does not link. 0, or -1 for a bad name. */
+int tsun_bridge_level(tsun_context* ctx, const char* bridge, uint32_t level);
+/** What a bytecode file of this version imports from its host, read from its host section alone
+ *  (no VM, nothing verified): `bridge` is called with each bridge the program needs and its least
+ *  level, `function` with each function it imports (its bridge's name, its own, 1 when it is
+ *  optional); both may be NULL; the names are NUL-terminated and borrowed for the call. 0, or -1
+ *  when the bytes are no bytecode file of this version (nothing called). */
+int tsun_bytecode_imports(const uint8_t* bytes, size_t len, void (*bridge)(void* user, const char* name, uint32_t level),
+                          void (*function)(void* user, const char* bridge, const char* name, int optional), void* user);
 
 /* ---- objects that carry a host pointer ---------------------------------------------------- */
 

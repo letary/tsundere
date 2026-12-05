@@ -234,6 +234,10 @@ pub struct Intrinsic {
 pub struct Direct {
     pub callee: Option<*mut Proto>,
     pub ret: Ty,
+    /// The host function a `Call`'s callee is when the block read it last from an import's slot
+    /// (`SlotTy::Host`): the slot holds it or undefined, so its fast entry is called with one
+    /// test (codegen.rs, `call_up`).
+    pub host: Option<tsundere_core::interp::jit::HostTarget>,
 }
 
 /// A call of a typed array's builtin compiled code makes in a form of its own (`Plan::natives`):
@@ -368,6 +372,10 @@ pub enum Class {
     /// `NewStruct`: the instance made and its fields stored inline (the VM when its cache is
     /// empty); the miss a jump.
     NewStruct,
+    /// `CallI`: a host function the module imports, called with its `n` arguments in their
+    /// representations, its result in `rep`'s (`imports::Rep`'s number): the function's fast entry
+    /// from compiled code (codegen.rs, `call_import`).
+    CallI { n: u8, rep: u8 },
     /// Any other instruction whose handler stays on its frame: run through it.
     Step,
     /// Anything else: compiled code leaves before it.
@@ -397,6 +405,7 @@ impl Class {
                 | Class::GetNums
                 | Class::GetFieldNum { .. }
                 | Class::SetNum { .. }
+                | Class::CallI { .. }
         )
     }
 }
@@ -559,6 +568,11 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::Call | Op::CallM | Op::CallT => Call,
         Op::New | Op::NewSelf => New,
         Op::NewStruct => NewStruct,
+        // An import whose signature is a typed call's, which the verifier holds the call to.
+        Op::CallI => match p.import_of(opcode::bx(w)).and_then(|f| f.sig.as_ref()).and_then(|s| s.typed()) {
+            Some((args, rep)) => CallI { n: args.len() as u8, rep: rep as u8 },
+            None => Exit,
+        },
         op if steppable(op) => Step,
         _ => Exit,
     }
@@ -628,6 +642,8 @@ pub fn call_args(w: u32, p: &Proto) -> usize {
     if opcode::op_of(w) == Op::CallT {
         // SAFETY: a function of the module, which lives as long as `p`.
         tsundere_core::interp::jit::slot_function(p, opcode::bx(w)).map_or(0, |f| unsafe { (*f).nparams as usize })
+    } else if let Class::CallI { n, .. } = classify(w, p) {
+        n as usize
     } else {
         opcode::b(w)
     }
@@ -744,7 +760,7 @@ impl Plan {
                 Class::Ret | Class::RetUndef | Class::Exit => "",
                 Class::W(WOp::AddChecked | WOp::SubChecked, _) => " on overflow",
                 // Each also leaves when the native stack is low.
-                Class::Call | Class::New => {
+                Class::Call | Class::New | Class::CallI { .. } => {
                     calls += 1;
                     continue;
                 }
@@ -806,7 +822,11 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         // A site the interpreter quickened is planned as its generic form (`opcode::generic`).
         let w = opcode::generic(w);
         let op = opcode::op_of(w);
-        let class = classify(w, p);
+        let class = match classify(w, p) {
+            // The result's representation is the mode word's (its signature's, or any value).
+            Class::CallI { n, .. } => Class::CallI { n, rep: (code.get(pc + 1).copied().unwrap_or(0) >> 8) as u8 },
+            c => c,
+        };
         let mut target = None;
         if !matches!(class, Class::Exit | Class::Ret | Class::RetUndef) {
             target = jump_target(code, pc, op)?;
@@ -996,7 +1016,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
 fn heap_regs(heap: &mut Regs, i: &Ins, after: &State, p: &Proto) {
     let nregs = after.rep.len();
     match i.class {
-        Class::Call => heap.add(i.a()),
+        Class::Call | Class::CallI { .. } => heap.add(i.a()),
         Class::New => {
             heap.add(i.a());
             heap.add(i.c());
@@ -1319,6 +1339,26 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             write(st, c, Rep::Loaded)?;
             return Ok(Some(miss));
         }
+        Class::CallI { n, rep } => {
+            // The arguments, each as the verifier proved it (a double, an int32, a value).
+            let a = reg(i.a())?;
+            reg(a + 3 + n as usize)?;
+            for r in a + 4..a + 4 + n as usize {
+                read(st, r, Want::Any)?;
+            }
+            // Everything above R[A] is dead after it, as after a call.
+            for r in a + 1..nregs {
+                st.rep[r] = Rep::Frame;
+                st.init[r] = false;
+                st.some[r] = false;
+            }
+            let rep = match rep {
+                1 => Rep::Float,
+                2 => Rep::Int,
+                _ => Rep::Frame,
+            };
+            write(st, a, rep)?;
+        }
         Class::Call | Class::New => {
             // The window: the callee, the links, `this`, the arguments.
             let a = reg(i.a())?;
@@ -1452,6 +1492,7 @@ fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::Cmp(j) => both(&if j.k { vec![a] } else { vec![a, b] }, &[]),
         // `CallT` writes its callee and `this` itself.
         Class::Call if opcode::op_of(w) == Op::CallT => both(&(a + 4..a + 4 + call_args(w, p)).collect::<Vec<_>>(), &[a]),
+        Class::CallI { n, .. } => both(&(a + 4..a + 4 + n as usize).collect::<Vec<_>>(), &[a]),
         Class::Call => both(&window(b), &[a]),
         Class::New => both(&window(b), &[a, c]),
         Class::NewStruct => {
@@ -1577,7 +1618,7 @@ fn invariant_receivers(plan: &Plan, p: &Proto) -> Vec<usize> {
     for i in &plan.ins {
         match i.class {
             Class::Exit | Class::Ret | Class::RetUndef => continue,
-            Class::Call | Class::New | Class::NewStruct => (i.a()..nregs).for_each(|r| written.add(r)),
+            Class::Call | Class::New | Class::NewStruct | Class::CallI { .. } => (i.a()..nregs).for_each(|r| written.add(r)),
             Class::Step if effects(i.w).all => return Vec::new(),
             Class::GetTyped(_) | Class::GetNum { .. } | Class::GetElem { .. } => recv.add(i.b()),
             Class::SetTyped(_) | Class::SetNum { .. } | Class::SetElem => recv.add(i.a()),
@@ -1654,13 +1695,13 @@ fn direct_calls(plan: &Plan, p: &Proto) -> HashMap<usize, Direct> {
             if i.class != Class::Call || plan.intrinsics.contains_key(&i.pc) || plan.natives.contains_key(&i.pc) {
                 continue;
             }
-            let mut d = Direct { callee: None, ret: Ty::Dyn };
+            let mut d = Direct { callee: None, ret: Ty::Dyn, host: None };
             // SAFETY (both): a function of the module, which lives as long as `p`.
             if i.op() == Op::CallT
                 && let Some(f) = tsundere_core::interp::jit::slot_function(p, opcode::bx(i.w))
                 && let Some(sig) = unsafe { (*f).sig.as_ref() }
             {
-                d = Direct { callee: Some(f), ret: sig.ret };
+                d = Direct { callee: Some(f), ret: sig.ret, host: None };
             } else if i.op() == Op::Call
                 && let Some(def) = def_before(plan, p, r.clone(), n, i.a())
                 && def.class == Class::GetMod
@@ -1669,7 +1710,14 @@ fn direct_calls(plan: &Plan, p: &Proto) -> HashMap<usize, Direct> {
                 && let Some(sig) = unsafe { (*f).sig.as_ref() }
                 && sig.params.len() == i.b()
             {
-                d = Direct { callee: Some(f), ret: sig.ret };
+                d = Direct { callee: Some(f), ret: sig.ret, host: None };
+            } else if i.op() == Op::Call
+                && let Some(def) = def_before(plan, p, r.clone(), n, i.a())
+                && def.class == Class::GetMod
+                && def.a() == i.a()
+                && let Some(t) = tsundere_core::interp::jit::import_target(p, opcode::bx(def.w))
+            {
+                d.host = Some(t);
             }
             out.insert(i.pc, d);
         }

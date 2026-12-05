@@ -35,3 +35,15 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# The profile of tests/check.sh's quick and accept levels: the release profile's settings
+# (opt-level 3, `panic = "abort"`, no debug assertions, no overflow checks) without its
+# whole-program LTO, in 16 codegen units, built incrementally; only less is inlined across crates.
+# All six builds of the net and the bench at once, after a one-line edit of crates/core: 5 to 40 s
+# (the release profile: about 8 minutes one after another). The net runs on them as fast as on the
+# release builds, with the same results. The release level and the benchmarks keep `release`.
+[profile.check-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

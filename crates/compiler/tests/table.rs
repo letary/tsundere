@@ -65,7 +65,7 @@ fn trees(src: &str) -> (Module, Module, TypeTable, Lrc<SourceMap>) {
 }
 
 fn compile(tree: &Module, cm: &Lrc<SourceMap>, types: &TypeTable) -> Result<(String, TableReport), String> {
-    let (m, used) = tsundere_compiler::compile_tree(tree, cm, &globals(), &HashMap::new(), types)?;
+    let (m, used) = tsundere_compiler::compile_tree(tree, cm, &globals(), &HashMap::new(), types, &Default::default())?;
     Ok((tsundere_core::dis::module(&m), used))
 }
 
@@ -128,7 +128,7 @@ fn what_the_tree_does_not_bear_out_is_dropped() {
         assert_eq!(used.kept, entries(&types) - dropped, "{src}");
         assert!(used.dropped.iter().any(|(_, w)| w.contains(why)), "{src}\n{:?}", used.dropped);
         // Strict, the same tree is the error.
-        let e = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new());
+        let e = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
         assert!(!e.is_empty(), "{src}");
     }
     // What stays typed: the counter, the sum and the result, not the one fed a dynamic value.
@@ -191,7 +191,7 @@ fn the_gates_of_a_table() {
 
 /// What a module leaves uncaught (its last statement throws its results as a string).
 fn run(tree: &Module, cm: &Lrc<SourceMap>, types: &TypeTable) -> String {
-    let (m, _) = tsundere_compiler::compile_tree(tree, cm, &globals(), &HashMap::new(), types).unwrap_or_else(|e| panic!("{e}"));
+    let (m, _) = tsundere_compiler::compile_tree(tree, cm, &globals(), &HashMap::new(), types, &Default::default()).unwrap_or_else(|e| panic!("{e}"));
     let mut vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
     vm.run_module(m).unwrap_err()
 }
@@ -243,7 +243,7 @@ fn a_typed_tree_runs_as_its_untyped_text() {
             }
         }
     }
-    let (_, used) = tsundere_compiler::compile_tree(&stripped, &cm, &globals(), &HashMap::new(), &types).unwrap();
+    let (_, used) = tsundere_compiler::compile_tree(&stripped, &cm, &globals(), &HashMap::new(), &types, &Default::default()).unwrap();
     assert_eq!((used.kept, used.gates, used.dropped.len()), (entries(&types), 2, 0));
     let typed = run(&stripped, &cm, &types);
     assert_eq!(typed, run(&stripped, &cm, &TypeTable::default()));
@@ -268,22 +268,22 @@ fn the_check_reports_what_the_rules_reject() {
     let (_, stripped, types, cm) = trees(src);
     let mut imports = HashMap::new();
     imports.insert("mandel".to_string(), Signature { params: vec![Some(NumType::F64)], result: Some(NumType::F64) });
-    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &imports);
+    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &imports, &Default::default());
     assert_eq!(errors.len(), 3, "{errors:#?}");
     assert!(errors[0].starts_with("/app.ts:3:25: `bad` is f64, but this value is dynamic"), "{errors:#?}");
     assert!(errors[1].starts_with("/app.ts:5:8: argument 1 of `mandel` is f64"), "{errors:#?}");
     assert!(errors[2].starts_with("/app.ts:6:11: `mandel` has typed parameters or a typed result"), "{errors:#?}");
     // Without the import's signature, its result is dynamic.
-    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new());
+    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
     assert!(errors.iter().any(|e| e.starts_with("/app.ts:4:15: `ok` is f64, but this value is dynamic")), "{errors:#?}");
     // A module that keeps the rules has no errors; one the compiler cannot compile for another
     // reason reports none of that.
     for src in ["export function f(a: i32): f64 { return a / 2; }\nlet x: f64 = f(3);\n", "label: { break label; }\nexport class A { static { this.x = 1; } }\n"] {
         let (_, stripped, types, cm) = trees(src);
-        assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new()), Vec::<String>::new(), "{src}");
+        assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()), Vec::<String>::new(), "{src}");
     }
     let (_, stripped, types, cm) = trees("function dec(c) { return c; }\n@dec class A {}\nlet x: f64 = o;\n");
-    assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new()), Vec::<String>::new());
+    assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()), Vec::<String>::new());
 }
 
 /// What a bundler does with struct classes before it links (chisel's `structs.rs`, for one
@@ -424,7 +424,7 @@ fn a_struct_tree_runs_as_its_untyped_text() {
     // A field the table types as neither: the class stays ordinary.
     let at = *types.structs.keys().next().unwrap();
     types.structs.get_mut(&at).unwrap()[2].1 = None;
-    let (m, used) = tsundere_compiler::compile_tree(&tree, &cm, &globals(), &HashMap::new(), &types).unwrap_or_else(|e| panic!("{e}"));
+    let (m, used) = tsundere_compiler::compile_tree(&tree, &cm, &globals(), &HashMap::new(), &types, &Default::default()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((used.structs, used.dropped.len()), (0, 1), "{used:?}");
     assert!(used.dropped[0].1.contains("the field `n` of a struct class is declared f64 or i32"), "{:?}", used.dropped);
     let mut vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);

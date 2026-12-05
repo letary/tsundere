@@ -1,0 +1,9 @@
+2 -3 2147483647
+TypeError a host function returned number 1.5, where the program declares an integer of 32 bits
+TypeError a host function returned number 2147483648, where the program declares an integer of 32 bits
+TypeError a host function returned number NaN, where the program declares an integer of 32 bits
+TypeError a host function returned number -Infinity, where the program declares an integer of 32 bits
+TypeError a host function returned string "word", where the program declares a number
+sum 45 | caught at sum 21: a host function returned number 0.5, where the program declares an integer of 32 bits | sum 45 | caught at sum 6: a host function returned string "word", where the program declares a number
+sum 45 | caught at sum 21: a host function returned number 0.5, where the program declares an integer of 32 bits | sum 45 | caught at sum 6: a host function returned string "word", where the program declares a number
+sum 45 | caught at sum 21: a host function returned number 0.5, where the program declares an integer of 32 bits | sum 45 | caught at sum 6: a host function returned string "word", where the program declares a number

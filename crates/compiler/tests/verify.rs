@@ -475,3 +475,78 @@ fn a_typed_global_slot_is_refused() {
     let e = vm.run_module(m).expect_err("loading refuses it too");
     assert!(e.contains("compiled for other globals"), "{e}");
 }
+
+/// Host imports (docs/host-imports.md): a table no compiler makes, an import's slot written or
+/// shared, a typed call (`CallI`) whose slot, mode or arguments are not its import's.
+#[test]
+fn rejects_imports_misused() {
+    let src = "declare module \"host:gl\" { function sum4(id: u32, x: f32, y: f32, z: f32): f64; function name(id: u32): string; }\n\
+               import { sum4, name } from \"host:gl\";\nlet s: f64 = sum4(1, 0.5, 0.5, 0.5);\nprint(s, name(1));";
+    let calli = |m: &Module| find(m, "<main>", Op::CallI, 0);
+    let slot_of = |m: &Module, name: &str| m.slots().iter().position(|s| s == name).unwrap();
+    // The table: a bridge named twice, an import past its bridges, one imported twice, a type no
+    // program declares.
+    rejects(src, "named twice", |m| unsafe {
+        let b = m.imports().bridges[0].clone();
+        m.imports_mut().bridges.push(b);
+    });
+    rejects(src, "past the bridges", |m| unsafe { m.imports_mut().functions[0].bridge = 7 });
+    rejects(src, "imported twice", |m| unsafe { m.imports_mut().functions[1].name = "sum4".into() });
+    rejects(src, "no declared parameter", |m| unsafe { m.imports_mut().functions[0].sig.as_mut().unwrap().params[0].kind = tsundere_core::host::TypeKind::Context });
+    // An import is one slot's type: a second slot of it, or none.
+    rejects(src, "is the type of 2 slots", |m| unsafe {
+        let s = slot_of(m, "s");
+        m.slot_types_mut()[s] = SlotTy::Host(0);
+    });
+    rejects(src, "is the type of 0 slots", |m| unsafe {
+        let s = slot_of(m, "sum4");
+        m.slot_types_mut()[s] = SlotTy::Dyn;
+    });
+    rejects(src, "past the module's 2 imports", |m| unsafe {
+        let s = slot_of(m, "s");
+        m.slot_types_mut()[s] = SlotTy::Host(5);
+    });
+    // Nothing writes an import's slot.
+    rejects(src, "import 0's", |m| {
+        let at = find(m, "<main>", Op::GetMod, 0);
+        let w = word(m, at);
+        set(m, at, enc_abx(Op::SetMod, opcode::a(w) as u32, slot_of(m, "sum4") as u32));
+    });
+    // `CallI`: of another slot, of an import whose signature is no typed call's, with a mode that
+    // is not its signature's, with an argument not of its representation.
+    rejects(src, "holds no import", |m| {
+        let at = calli(m);
+        let w = word(m, at);
+        set(m, at, enc_abx(Op::CallI, opcode::a(w) as u32, slot_of(m, "s") as u32));
+    });
+    rejects(src, "no typed call's", |m| {
+        let at = calli(m);
+        let w = word(m, at);
+        set(m, at, enc_abx(Op::CallI, opcode::a(w) as u32, slot_of(m, "name") as u32));
+    });
+    rejects(src, "not its signature's", |m| {
+        let (f, pc) = calli(m);
+        set(m, (f, pc + 1), tsundere_core::imports::calli_mode(4, tsundere_core::imports::Rep::I32));
+    });
+    rejects(src, "names no representation", |m| {
+        let (f, pc) = calli(m);
+        set(m, (f, pc + 1), 4 | 7 << 8);
+    });
+    rejects(src, "should hold an i32", |m| {
+        // The first argument (`id: u32`, an int32) loaded as a double.
+        let (f, pc) = calli(m);
+        let a = opcode::a(word(m, (f, pc))) as u32;
+        let load = (0..pc).rev().find(|&p| opcode::a(word(m, (f, p))) == a as usize + 4 && opcode::op_of(word(m, (f, p))) == Op::LoadI).expect("the id's load");
+        let k = m.protos()[f].k.iter().position(|v| v.is_double()).expect("a double constant") as u32;
+        set(m, (f, load), enc_abx(Op::LoadK, a + 4, k));
+    });
+    rejects(src, "should hold", |m| {
+        // `x: f32`, a double, given an int32.
+        let (f, pc) = calli(m);
+        let a = opcode::a(word(m, (f, pc))) as u32;
+        let _ = (f, pc);
+        let w = enc_abx(Op::LoadI, a + 5, 1);
+        let load = (0..pc).rev().find(|&p| opcode::op_of(word(m, (f, p))) == Op::LoadK && opcode::a(word(m, (f, p))) == a as usize + 5).expect("x's load");
+        set(m, (f, load), w);
+    });
+}

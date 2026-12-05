@@ -157,6 +157,124 @@ pub(super) unsafe fn op_callt(s: &mut St, i: u32) -> Ctl {
     }
 }
 
+/// `CallI A Bx` + its mode word (`imports::calli_mode`: the arguments, the result's
+/// representation: its type's, or any value for a result the program drops): the call of the
+/// host function import slot Bx holds (`SlotTy::Host(i)`, whose
+/// declared signature is a typed call's: `imports::ImportSig::typed`), with exactly its
+/// arguments from R[A+4], each in its representation (a double, an int32, a value: the verifier
+/// proves them), its result in R[A] in its own. A typed register holds a number as a value
+/// does, so the window is the call's as it is: the function's fast entry takes it (any native
+/// without one is called as `Call` calls one, with the callee in R[A] and `this` undefined). The
+/// slot holds the function from the link on, or undefined (an optional import the host lacks, a
+/// freed context): a call of that is the TypeError of any call of undefined. The result is held
+/// as the representation says, and checked: a number of the declared type, which the link
+/// proved a function with a signature gives (`imports::matches`), and whatever a function of no
+/// signature gives, which the link takes for any declaration. A result that is no number where
+/// one is due (an untyped function's string, a C function that breaks its signature) is a
+/// TypeError: no typed register ever holds it.
+///
+/// A function of no signature converts its arguments itself, so it gets them as the declaration
+/// made them, as numbers (`untyped_args`): a `u32` as its value, not as the negative int32 its
+/// register holds past 2^31.
+#[inline(always)]
+pub(super) unsafe fn op_calli(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let fp = reg(s, a(i));
+        let mode = *s.pc.add(1);
+        let f = *super::base::module_slots(s.k).add(crate::opcode::bx(i));
+        if !f.is_object() || (*f.ptr::<Header>()).kind != KIND_NATIVE {
+            not_callable(s.vm, f);
+            return throw(s);
+        }
+        // R[A] holds the function for the call, as a window's callee slot does (the trampoline of
+        // a native without a fast entry finds it there).
+        crate::object::incref(f);
+        set(fp, f);
+        let n = f.ptr::<Native>();
+        let host = (*n).host;
+        let nargs = (mode & 0xff) as usize;
+        let r = if !host.is_null()
+            && let Some(fast) = (*host).fast
+        {
+            #[cfg(feature = "profile")]
+            crate::profile::count(&crate::profile::NATIVE);
+            #[cfg(feature = "stats")]
+            crate::gc::stress(s.vm);
+            // SAFETY: the entry of the function R[A] holds for the call (`FastCall`).
+            Value(fast((*host).data, fp.add(4) as *const u64, nargs))
+        } else {
+            if host.is_null() || (*host).signature.is_null() {
+                untyped_args(s, fp, i);
+            }
+            set(fp.add(3), Value::UNDEFINED);
+            call_native(s.vm, (*n).f, fp.add(3), nargs)
+        };
+        let r = check!(s, r);
+        let r = check!(s, calli_result(s.vm, r, mode >> 8));
+        *fp = r;
+        decref(f);
+        s.pc = s.pc.add(2);
+        Ctl::Next
+    }
+}
+
+/// The arguments of a `CallI` window at `fp` for a function of no signature (`op_calli`): each
+/// declared `u32` made the number it is. Its register holds it as an int32 (the bits ToUint32
+/// reads), which a function that converts its arguments itself would take for a negative
+/// number. The other kinds are already the numbers the declaration makes: a double; an int32
+/// cut by ToInt32, from which a narrower integer's conversion gives what it gives of the value;
+/// a boolean's value as the program passed it.
+#[inline(never)]
+unsafe fn untyped_args(s: &St, fp: *mut Value, i: u32) {
+    unsafe {
+        // The running function's: the frame's callee slot holds its closure.
+        let p = (*(*s.base.sub(3)).ptr::<Closure>()).proto;
+        let Some(sig) = (*p).import_of(crate::opcode::bx(i)).and_then(|f| f.sig.as_ref()) else { return };
+        for (j, t) in sig.params.iter().enumerate() {
+            let v = *fp.add(4 + j);
+            if t.kind == crate::host::TypeKind::U32 && v.is_int() && v.as_int() < 0 {
+                // A number: nothing to release.
+                *fp.add(4 + j) = Value::double(v.as_int() as u32 as f64);
+            }
+        }
+    }
+}
+
+/// A `CallI` result (owned) in the representation `rep` says (`imports::Rep`): a number as a
+/// double or an int32; any value as it is. `EXCEPTION` (the result released) for a value of no
+/// number where one is due.
+#[inline(always)]
+pub(crate) unsafe fn calli_result(vm: *mut Vm, r: Value, rep: u32) -> Value {
+    unsafe {
+        match rep {
+            1 if r.is_double() => r,
+            1 if r.is_int() => Value::double(r.as_int() as f64),
+            2 if r.is_int() => r,
+            0 => r,
+            _ => calli_bad_result(vm, r, rep),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn calli_bad_result(vm: *mut Vm, r: Value, rep: u32) -> Value {
+    unsafe {
+        // An int32 the host gave as a double: the int32 it is.
+        if rep == 2
+            && let Some(x) = r.to_f64()
+            && x == (x as i32) as f64
+            && !(x == 0.0 && x.is_sign_negative())
+        {
+            return Value::int(x as i32);
+        }
+        let what = error::describe_typed(r);
+        decref_if_heap(r);
+        let due = if rep == 2 { "an integer of 32 bits" } else { "a number" };
+        (*vm).throw_type_error(&format!("a host function returned {what}, where the program declares {due}"))
+    }
+}
+
 /// `CallT`'s window at `fp` made a call's: the callee read from its slot, `this` undefined; the
 /// number of arguments, the function's parameters (none when the slot holds no closure, which the
 /// call raises at).

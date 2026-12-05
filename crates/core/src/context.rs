@@ -156,6 +156,7 @@ impl Vm {
         assert!(!(self.running() && context == self.current), "a context freed while its code runs");
         self.contexts[w].live = false;
         self.release_context_slots(context);
+        self.bridges.release(Some(context));
         if context == self.current {
             unsafe { (*realm::state()).release_globals() };
         } else {

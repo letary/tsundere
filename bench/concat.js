@@ -21,7 +21,7 @@ function buildLine(k) {
 
 function main() {
   let checksum = 0;
-  for (let round = 0; round < 10; round++) {
+  for (let round = 0; round < 60; round++) {
     const s = buildLong(20000, round + 1);
     checksum += s.length + s.charCodeAt(s.length >> 1);
     const lines = [];

@@ -262,7 +262,12 @@ fn a_late_call_is_told_and_not_run() {
         assert!(e.value().is_error());
         assert!(made.construct(&active, &[]).unwrap_err().context_freed());
         assert_eq!(og.get(&active, "calls").unwrap().as_number(), Some(1.0), "the late call ran");
-        drop((og, counted, made, fail, e));
+        // A refusal a native function throws on is an exception of the call that ran it.
+        let pass = active.function_untyped("pass", 1, |ctx, _, args| args[0].call(ctx, &Value::undefined(), &[]).map_err(|e| e.into_value()));
+        let outer = pass.call(&active, &Value::undefined(), std::slice::from_ref(&counted)).unwrap_err();
+        assert!(!outer.context_freed());
+        assert_eq!(outer.message(), "the function's context has been freed: the call was not run");
+        drop((og, counted, made, fail, e, pass, outer));
     }
     drop(engine);
     balanced();

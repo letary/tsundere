@@ -1,7 +1,7 @@
 // test262, the conformance suite of ECMAScript, against this engine:
 //
-//   bun tests/test262.ts <test262 checkout> [--filter <text in the path>] [--jobs 8]
-//                        [--timeout 5000] [--out <file>] [--by 2]
+//   bun tests/test262.ts <test262 checkout> [--filter <text in the path>] [--only <file>]
+//                        [--jobs 8] [--timeout 5000] [--out <file>] [--by 2]
 //
 // Each test of `test/language` and `test/built-ins` is run as its own process: the harness files
 // it asks for, then the test, as INTERPRETING.md says (a negative test must fail the way it
@@ -16,8 +16,13 @@
 // what a compiler made ahead). `outside` is the one place that decides.
 //
 // The engine is the `mem-limit` build (`cargo build -j 8 --release -p tsun-dev --features mem-limit
-// --target-dir target/limit`), run with `TSUN_MAX_MB`: these are programs nobody vetted, many at a
-// time, and one that allocates without bound must end, not take the machine with it.
+// --target-dir target/limit`; with TSUN_CARGO_PROFILE=<name>, that cargo profile's build of it in
+// the same directory), run with `TSUN_MAX_MB`: these are programs nobody vetted, many at a time,
+// and one that allocates without bound must end, not take the machine with it.
+//
+// `bun tests/test262-diff.ts <before> <after>` compares two `--out` files test for test.
+// `--only <file>` runs the tests the file lists, a path (as `--out` writes it) per line, or an
+// `--out` file's (tests/check.sh runs again, alone, the tests whose outcome changed under load).
 //
 // What comes out: a table by folder (`--by`: how many path parts make a row), and with `--out`
 // one line per test, `<outcome>\t<path>\t<first line of what it said>`. An outcome is `pass`,
@@ -35,14 +40,19 @@ const opt = (name: string, fallback: string) => {
   return at >= 0 ? args[at + 1] : fallback;
 };
 const suite = args.find((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1].startsWith("--")));
-if (!suite) throw new Error("usage: bun tests/test262.ts <test262 checkout> [--filter text] [--jobs n] [--timeout ms] [--out file] [--by n]");
+if (!suite) throw new Error("usage: bun tests/test262.ts <test262 checkout> [--filter text] [--only file] [--jobs n] [--timeout ms] [--out file] [--by n]");
 const filter = opt("--filter", "");
+const only = opt("--only", "");
 const jobs = Number(opt("--jobs", "8"));
 const timeout = Number(opt("--timeout", "5000"));
 const out = opt("--out", "");
 const by = Number(opt("--by", "2"));
-const exe = join(root, "target/limit/release", process.platform === "win32" ? "tsun-dev.exe" : "tsun-dev");
-if (!existsSync(exe)) throw new Error(`no ${exe}: cargo build -j 8 --release -p tsun-dev --features mem-limit --target-dir target/limit`);
+const profile = process.env.TSUN_CARGO_PROFILE || "release";
+const exe = join(root, "target/limit", profile, process.platform === "win32" ? "tsun-dev.exe" : "tsun-dev");
+if (!existsSync(exe)) {
+  const flag = profile === "release" ? "--release" : `--profile ${profile}`;
+  throw new Error(`no ${exe}: cargo build -j 8 ${flag} -p tsun-dev --features mem-limit --target-dir target/limit`);
+}
 
 const harness = (name: string) => readFileSync(join(suite, "harness", name), "utf8");
 const cache = new Map<string, string>();
@@ -167,7 +177,13 @@ async function run(path: string, slot: number): Promise<[Outcome, string]> {
 
 const all: string[] = [];
 for (const top of ["language", "built-ins"]) files(join(suite, "test", top), all);
-const tests = all.map((p) => relative(join(suite, "test"), p).replaceAll("\\", "/")).filter((p) => p.includes(filter)).sort();
+const listed = only
+  ? new Set(readFileSync(only, "utf8").split("\n").map((l) => (l.includes("\t") ? l.split("\t")[1] : l).trim()).filter(Boolean))
+  : undefined;
+const tests = all
+  .map((p) => relative(join(suite, "test"), p).replaceAll("\\", "/"))
+  .filter((p) => p.includes(filter) && (!listed || listed.has(p)))
+  .sort();
 console.log(`${tests.length} tests, ${jobs} at a time`);
 
 const results: [string, Outcome, string][] = new Array(tests.length);

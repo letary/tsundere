@@ -86,6 +86,9 @@ pub struct Proto {
     /// Its module's slot types (`Module::slot_types`), from when the module is loaded: what the JIT
     /// reads to know the typed function a call through a typed slot calls. Empty before.
     pub(crate) slot_types: *const [SlotTy],
+    /// Its module's imports (`Module::imports`' functions), from when the module is loaded: what
+    /// a `CallI` of a slot calls (`import_of`). Empty before.
+    pub(crate) imports: *const [crate::imports::Import],
     /// The declared types of a typed function (docs/language.md, "Declared types"): what its typed
     /// parameters hold on entry and what it returns. None for any other function. Its closures
     /// are called only directly, through the module slot that holds it (`SlotTy::Fn`), with
@@ -124,14 +127,17 @@ impl Sig {
 }
 
 /// What a module slot holds, for the verifier: any value, a typed value (the slot starts as a
-/// zero of its type: `Vm::eval_module`), or a typed function of the module (`Proto::sig`; the
-/// slot holds its closure or, until the declaration runs, undefined).
+/// zero of its type: `Vm::eval_module`), a typed function of the module (`Proto::sig`; the
+/// slot holds its closure or, until the declaration runs, undefined), or a host function the
+/// module imports (`imports.rs`: import `i` of its table; the slot holds the function the link
+/// put there, or undefined, and nothing writes it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotTy {
     Dyn,
     F64,
     I32,
     Fn(u16),
+    Host(u16),
 }
 
 impl SlotTy {
@@ -140,7 +146,7 @@ impl SlotTy {
         match self {
             SlotTy::F64 => Value::number(0.0),
             SlotTy::I32 => Value::int(0),
-            SlotTy::Dyn | SlotTy::Fn(_) => Value::UNDEFINED,
+            SlotTy::Dyn | SlotTy::Fn(_) | SlotTy::Host(_) => Value::UNDEFINED,
         }
     }
 }
@@ -208,6 +214,7 @@ impl Proto {
             real_name: None,
             index: 0,
             slot_types: &[],
+            imports: &[],
             sig: None,
             struct_fields: Box::new([]),
         }
@@ -300,6 +307,15 @@ impl Proto {
         unsafe { (&(*self.slot_types)).get(slot).copied() }
     }
 
+    /// The import of slot `slot` of its module (`SlotTy::Host`), once the module is loaded.
+    pub fn import_of(&self, slot: usize) -> Option<&crate::imports::Import> {
+        match self.slot_type(slot)? {
+            // SAFETY: the module's imports live as long as its functions (`Vm::load`).
+            SlotTy::Host(i) => unsafe { (&(*self.imports)).get(i as usize) },
+            _ => None,
+        }
+    }
+
     /// What a closure's `k` points at: the constants, after the module's words.
     fn frame_constants(&self) -> *const Value {
         debug_assert!(!self.frame_k.is_empty(), "a closure of a module that was not loaded");
@@ -334,6 +350,27 @@ impl Drop for Proto {
     }
 }
 
+/// Why a module was not run (`Vm::eval_module`, `host::Vm::eval_in`): nothing of it ran and
+/// nothing of it is kept. Beside the Error made of its text, so that a host tells it from what a
+/// program threw without the text.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum NotRun {
+    /// The verifier (`TSUN_VERIFY=1`) or the realm refused it: the reason.
+    Refused(String),
+    /// Its imports do not link to the bridges of the context it was loaded in: every problem.
+    Link(crate::imports::LinkError),
+}
+
+impl core::fmt::Display for NotRun {
+    /// The text of the Error it is made: the reason, or the link's lines.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            NotRun::Refused(why) => f.write_str(why),
+            NotRun::Link(e) => e.fmt(f),
+        }
+    }
+}
+
 /// The JIT, when one is linked in: asked once per function, the first time a closure of it is
 /// created. The VM knows nothing else about it (see `JitEntry`).
 pub static mut JIT_COMPILE: Option<unsafe fn(*mut Proto) -> Option<JitEntry>> = None;
@@ -349,6 +386,8 @@ pub struct Module {
     slots: Vec<String>,
     /// What each slot holds (`SlotTy`), one per slot.
     slot_types: Vec<SlotTy>,
+    /// The host functions it imports (`imports.rs`), each the `SlotTy::Host` of one slot.
+    imports: crate::imports::Imports,
 }
 
 impl Module {
@@ -362,7 +401,7 @@ impl Module {
     pub unsafe fn new(protos: Vec<Proto>, main: usize, slots: Vec<String>, slot_types: Vec<SlotTy>) -> Module {
         assert!(main < protos.len(), "the module's main function is not one of its functions");
         assert!(slot_types.len() == slots.len(), "a module slot without a type");
-        Module { protos, main, slots, slot_types }
+        Module { protos, main, slots, slot_types, imports: Default::default() }
     }
 
     /// A module of functions made elsewhere (a loader, a host): its bytecode is not trusted but
@@ -370,9 +409,30 @@ impl Module {
     /// that cannot prove the interpreter runs it safely. What it still takes on trust is each
     /// function's constants, `Proto::new`'s to vouch for.
     pub fn verified(protos: Vec<Proto>, main: usize, slots: Vec<String>, slot_types: Vec<SlotTy>) -> Result<Module, crate::verify::VerifyError> {
-        let m = Module { protos, main, slots, slot_types };
+        let m = Module { protos, main, slots, slot_types, imports: Default::default() };
         crate::verify::verify(&m)?;
         Ok(m)
+    }
+
+    /// The module with this import table (`imports.rs`): its slots of type `SlotTy::Host(i)` are
+    /// import `i`'s. The verifier checks the two together (`verify`).
+    pub fn with_imports(mut self, imports: crate::imports::Imports) -> Module {
+        self.imports = imports;
+        self
+    }
+
+    /// The host functions it imports, and the bridges it needs.
+    pub fn imports(&self) -> &crate::imports::Imports {
+        &self.imports
+    }
+
+    /// The import table, to change (see `protos_mut`).
+    ///
+    /// # Safety
+    ///
+    /// As `protos_mut`.
+    pub unsafe fn imports_mut(&mut self) -> &mut crate::imports::Imports {
+        &mut self.imports
     }
 
     /// The functions, `main`, the slots' names and their types, to make another module of
@@ -526,6 +586,8 @@ pub struct Vm {
     /// caught ends at (the unwinder sends it there). Every pseudo-frame runs this code: the
     /// `CallM` is executed once, when the run starts, so a nested run may rewrite its operand.
     pub(crate) host_code: [u32; 3],
+    /// The host's bridges, every context's (`imports.rs`): what a module's imports link to.
+    pub(crate) bridges: crate::imports::Bridges,
     /// The frame whose instruction compiled code is running through the interpreter's handler (a
     /// step, `interp/jit.rs`): an exception that instruction raises is not unwound (`throw.rs`),
     /// and the unwinder says so by setting this to null. Null at any other time.
@@ -580,6 +642,7 @@ impl Vm {
                 c
             },
             host_code: [0, enc_abc(Op::Halt, 0, 0, 0), enc_abc(Op::Halt, 0, 1, 0)],
+            bridges: Default::default(),
             jit_step_base: core::ptr::null_mut(),
             _runtime: runtime,
         })
@@ -596,7 +659,7 @@ impl Vm {
                     decref_if_heap(v);
                     Ok(())
                 }
-                Err(e) => {
+                Err((e, _)) => {
                     let text = self.uncaught_text(e);
                     decref_if_heap(e);
                     Err(text)
@@ -620,12 +683,14 @@ impl Vm {
 
     /// `run_module` for a host that wants the values: what the top-level code returned
     /// (undefined), or the exception no handler caught; either is owned by the caller. A module
-    /// the verifier rejects (`TSUN_VERIFY=1`) is an Error with the reason, nothing of it run.
-    pub(crate) fn eval_module(&mut self, module: Module) -> Result<Value, Value> {
+    /// the verifier rejects (`TSUN_VERIFY=1`) or whose imports do not link is an Error with the
+    /// reason, nothing of it run, and the reason beside it (`NotRun`), which tells the host so
+    /// without the text; `None` beside what the module threw.
+    pub(crate) fn eval_module(&mut self, module: Module) -> Result<Value, (Value, Option<NotRun>)> {
         check_broken();
-        let protos = match self.load(module) {
+        let protos = match self.load(module, false) {
             Ok(p) => p,
-            Err(why) => return Err(error::new_error(error::Kind::Error, Some(crate::string::from_str(&why)))),
+            Err(why) => return Err((error::new_error(error::Kind::Error, Some(crate::string::from_str(&why.to_string()))), Some(why))),
         };
         let main = unsafe { new_closure(protos, core::ptr::null_mut()) };
         // SAFETY: `main` is the closure just made, alive until the release below. A host that
@@ -642,38 +707,57 @@ impl Vm {
             }
         };
         unsafe { decref(main) };
-        r
+        r.map_err(|e| (e, None))
     }
 
     /// Loads a module without running it: its functions linked to its slots, as `run_module`
     /// leaves them before the top-level code runs. For a tool that compiles every function ahead
     /// of time (`tsun-dev verify --jit`); nothing of the module runs. `Err` for a module the
-    /// verifier rejects (`TSUN_VERIFY=1`).
+    /// verifier rejects (`TSUN_VERIFY=1`). Its imports are linked leniently: one the host lacks,
+    /// or whose function does not fit its declaration, holds undefined (`Vm::link`).
     pub fn load_module(&mut self, module: Module) -> Result<&mut [Proto], String> {
-        self.load(module)?;
+        self.load(module, true).map_err(|e| e.to_string())?;
         let loaded = self.modules.last_mut().unwrap();
         Ok(&mut loaded.module.protos)
     }
 
     /// `eval_module` up to its top-level code: the module loaded and linked, its main function;
-    /// `Err` with the reason for a module the verifier rejects (`TSUN_VERIFY=1`).
-    fn load(&mut self, module: Module) -> Result<*mut Proto, String> {
+    /// `Err` with the reason for a module the verifier rejects (`TSUN_VERIFY=1`) or whose imports
+    /// do not link to the current context's bridges (`Vm::link`: every problem listed; nothing of
+    /// the module is kept). `lenient`: `link`'s.
+    fn load(&mut self, module: Module, lenient: bool) -> Result<*mut Proto, NotRun> {
         // `TSUN_VERIFY=1`: no module runs that the verifier does not accept; the host gets the
         // reason (`eval_module`'s error).
         if crate::verify::enabled()
             && let Err(e) = crate::verify::verify(&module)
         {
-            return Err(format!("bytecode verification failed: {e}"));
+            return Err(NotRun::Refused(format!("bytecode verification failed: {e}")));
         }
         // The compiler resolved the globals to the first slots by name; the slots are filled in
         // the realm's order, so the two must be the same list. A global's slot holds whatever the
         // realm or the host put there: it is no typed slot. The verifier proves both when a VM
         // exists; a module made by hand that was not verified is refused here.
         let names = realm::realm().global_names();
-        realm::check_globals(realm::realm(), &module.slots, &module.slot_types)?;
+        realm::check_globals(realm::realm(), &module.slots, &module.slot_types).map_err(NotRun::Refused)?;
+        // The host functions it imports, before anything else is made: a module that does not
+        // link leaves nothing behind.
+        let linked = if module.imports.functions.is_empty() && module.imports.bridges.is_empty() {
+            Vec::new()
+        } else {
+            self.link(&module.imports, self.current, lenient).map_err(NotRun::Link)?
+        };
         // A typed slot holds a zero of its type from the start, so a typed read finds one
-        // whatever runs first.
+        // whatever runs first; an import's holds what the link found.
         let mut slots: Vec<Value> = module.slot_types.iter().map(|t| t.initial()).collect();
+        for (slot, t) in slots.iter_mut().zip(&module.slot_types) {
+            if let SlotTy::Host(i) = *t {
+                *slot = linked.get(i as usize).copied().unwrap_or(Value::UNDEFINED);
+                unsafe { incref_if_heap(*slot) };
+            }
+        }
+        for v in linked {
+            unsafe { decref_if_heap(v) };
+        }
         for (slot, v) in slots.iter_mut().zip(realm::globals()) {
             *slot = v;
         }
@@ -706,9 +790,13 @@ impl Vm {
         let protos = loaded.module.protos.as_mut_ptr();
         let context = loaded.context;
         let types: *const [SlotTy] = loaded.module.slot_types.as_slice();
+        // The vectors' buffers, which stay where they are while the module is loaded (the
+        // `Loaded` itself moves when the list grows).
+        let imports: *const [crate::imports::Import] = loaded.module.imports.functions.as_slice();
         for (i, p) in loaded.module.protos.iter_mut().enumerate() {
             p.index = i as u32;
             p.slot_types = types;
+            p.imports = imports;
             p.link(slots, protos, context);
             p.literals_in_realm();
         }
@@ -1070,6 +1158,7 @@ impl Drop for Vm {
                 unsafe { decref_if_heap(v) };
             }
         }
+        self.bridges.release(None);
         // The prototype / constructor cycles the engine made.
         crate::func::release();
         self.modules.clear();

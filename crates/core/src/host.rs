@@ -174,8 +174,9 @@ pub struct Signature {
     /// ... an integer of that width, `Bool` a byte 0 or 1, `Undefined` nothing). `data` is the
     /// `HostFn`'s; `status` is left alone on success and set to 1 when the function threw (the
     /// exception pending in the VM) or 2 when it panicked (the panic kept for the host's
-    /// outermost call). The contract a caller keeps is the embedder's (the repository's
-    /// docs/jit.md, "Typed native functions": not built).
+    /// outermost call). The contract a caller keeps is the embedder's: compiled code calls it for
+    /// a function a module imports, the VM made enterable first (the repository's
+    /// docs/host-imports.md, "The unboxed call").
     pub raw: *const (),
 }
 
@@ -498,13 +499,15 @@ impl Vm {
     }
 
     /// Runs a compiled module's top-level code (`run_module`), the result or the exception as
-    /// handles.
-    pub fn eval(&mut self, module: Module) -> Result<Handle, Handle> {
-        self.eval_module(module).map(Handle::from_raw).map_err(Handle::from_raw)
+    /// handles; beside the exception, why nothing of the module ran when it did not
+    /// (`vm::NotRun`: refused, or its imports do not link), `None` when it is what the module
+    /// threw.
+    pub fn eval(&mut self, module: Module) -> Result<Handle, (Handle, Option<crate::vm::NotRun>)> {
+        self.eval_module(module).map(Handle::from_raw).map_err(|(e, why)| (Handle::from_raw(e), why))
     }
 
     /// `eval` in a context, as `enter_in` runs a closure in one.
-    pub fn eval_in(&mut self, context: u32, module: Module) -> Result<Handle, Handle> {
+    pub fn eval_in(&mut self, context: u32, module: Module) -> Result<Handle, (Handle, Option<crate::vm::NotRun>)> {
         let back = self.current_context();
         self.switch(context);
         let r = self.eval(module);

@@ -106,6 +106,15 @@
 //!   it), so every call of it is one of those, checked; `CallT` reads its callee from a slot of
 //!   type `SlotTy::Fn` itself (a slot of another type is refused) and is checked as that `GetMod`
 //!   and its `Call`. Proved.
+//! - An import's slot (`SlotTy::Host(i)`, `imports.rs`) holds what the link put there, the host's
+//!   function or undefined: no `SetMod` writes it, and each import is the type of exactly one slot.
+//!   `CallI` reads its callee from such a slot itself (another slot is refused), and is checked
+//!   against the import's declared signature, which must be a typed call's
+//!   (`ImportSig::typed`): its mode word says that signature's arguments and its result's
+//!   representation (or any value), each argument holds the representation its type says (a
+//!   double, an int32, a value), and the result has the mode's. The table itself is one a compiler makes (`Imports::check`). Proved; that the host's
+//!   function has that signature is the link's (`imports::matches`), and a host that breaks its
+//!   own (a C function returning no number) is tested at run time (`calls::calli_result`).
 //! - `NewObj` / `NewArr` move their values out (the registers hold undefined after).
 //! - An iterator's two registers are the pair `IterInit` made: an array with an int32 position
 //!   is the only pair `step` reads as an `Array`. Only `IterInit` makes either kind, a copy of
@@ -136,7 +145,8 @@
 //! - `main` is a function of the module, with no captured variables (`eval_module` makes its
 //!   closure with no frame) and no generator or class flags. Proved.
 //! - A slot type `Fn(f)` names a typed function of the module; typed slots start as a zero of
-//!   their type (`Vm::eval_module`) and return to it when their context is freed. The first
+//!   their type (`Vm::eval_module`) and return to it when their context is freed. A slot type
+//!   `Host(i)` names an import of the table, each import exactly one slot's. The first
 //!   slots are the realm's globals, by name, and untyped (`realm::check_globals`): proved when a
 //!   VM exists (the realm says which they are); a module verified with none (a file written with
 //!   no VM) is checked when it is loaded (`eval_module` refuses it with the reason).
@@ -221,6 +231,8 @@ struct ModuleInfo<'a> {
     protos: &'a [Proto],
     slots: usize,
     slot_types: &'a [SlotTy],
+    /// The host functions the module imports (`imports.rs`).
+    imports: &'a crate::imports::Imports,
     /// The runtime's atom count when verification started (atoms are never freed).
     atoms: u32,
 }
@@ -250,13 +262,26 @@ pub fn verify(module: &Module) -> Result<(), VerifyError> {
     if let Some(realm) = crate::realm::current() {
         crate::realm::check_globals(realm, module.slots(), module.slot_types()).map_err(module_err)?;
     }
-    let info = ModuleInfo { protos, slots: module.slots().len(), slot_types: module.slot_types(), atoms: crate::rt::atom_count() };
+    let imports = module.imports();
+    imports.check().map_err(|e| module_err(format!("the import table: {e}")))?;
+    let info = ModuleInfo { protos, slots: module.slots().len(), slot_types: module.slot_types(), imports, atoms: crate::rt::atom_count() };
+    let mut import_slots = vec![0usize; imports.functions.len()];
     for (s, t) in module.slot_types().iter().enumerate() {
         if let SlotTy::Fn(f) = *t
             && !protos.get(f as usize).and_then(|p| p.sig.as_ref()).is_some_and(|sig| sig.typed())
         {
             return Err(module_err(format!("slot {s} holds fn#{f}, which is no typed function of the module")));
         }
+        if let SlotTy::Host(f) = *t {
+            match import_slots.get_mut(f as usize) {
+                Some(n) => *n += 1,
+                None => return Err(module_err(format!("slot {s} holds import {f}, past the module's {} imports", imports.functions.len()))),
+            }
+        }
+    }
+    // Each import is one slot's: the link fills it, the calls read it.
+    if let Some(f) = import_slots.iter().position(|n| *n != 1) {
+        return Err(module_err(format!("import {f} is the type of {} slots, not one", import_slots[f])));
     }
     let m = &protos[main];
     if !m.upvals.is_empty() || m.flags & (GENERATOR | ASYNC | CLASS) != 0 || m.sig.as_ref().is_some_and(|s| s.typed()) {

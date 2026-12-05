@@ -56,6 +56,10 @@ name = "bytecode"
 required-features = ["bundler"]
 
 [[test]]
+name = "imports"
+required-features = ["bundler"]
+
+[[test]]
 name = "run"
 required-features = ["compiler"]
 

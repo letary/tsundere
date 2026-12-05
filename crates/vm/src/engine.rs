@@ -784,6 +784,10 @@ impl<'e> Context<'e> {
     /// on the global object stays there. Each run loads the program anew, and what is loaded
     /// stays until the context is dropped and nothing of it is left (`collect`). The jobs it
     /// leaves (promise reactions) wait for [`run_jobs`](Context::run_jobs).
+    ///
+    /// A program whose host imports do not link to this context's bridges does not start: its
+    /// error is no exception of JS, and says so ([`Exception::link_error`], with every problem;
+    /// `?` into an [`Error`] makes it [`Error::Link`]).
     pub fn run(&self, program: &Program) -> Result<Value<'e>, Exception<'e>> {
         self.inner.check(true);
         // SAFETY: a `Program` holds bytes `read` verified, which it never changes.
@@ -797,7 +801,8 @@ impl<'e> Context<'e> {
     /// script in its errors' positions; one that ends in `.ts` is TypeScript.
     ///
     /// A script that does not compile is [`Error::Compile`], the compiler's
-    /// `<file>:<line>:<column>: <what>`, not an exception: no JS ran, and nothing was thrown.
+    /// `<file>:<line>:<column>: <what>`, not an exception: no JS ran, and nothing was thrown. A
+    /// script whose host imports do not link is [`Error::Link`], for the same reason.
     /// The C API's `tsun_eval` throws a SyntaxError of that text instead; [`Error::into_value`]
     /// makes the same value, for a host that reports both alike (an error's `stack`, as a
     /// thrown one has) or a native function that throws it on:
@@ -825,12 +830,14 @@ impl<'e> Context<'e> {
         Ok(self.eval_module(module)?)
     }
 
-    fn eval_module(&self, module: tsundere_core::Module) -> Result<Value<'e>, Exception<'e>> {
+    pub(crate) fn eval_module(&self, module: tsundere_core::Module) -> Result<Value<'e>, Exception<'e>> {
         // SAFETY: as `Inner::enter`.
         let r = unsafe { (*self.inner.vm()).eval_in(self.id, module) };
         let r = match r {
             Ok(v) => Ok(Value::new(v)),
-            Err(e) => Err(self.exception(e)),
+            // Nothing ran: the mark of a program that does not link (`Exception::link_error`).
+            Err((e, Some(tsundere_core::vm::NotRun::Link(link)))) => Err(self.exception(e).not_linked(link)),
+            Err((e, _)) => Err(self.exception(e)),
         };
         self.inner.after();
         r

@@ -28,6 +28,7 @@ pub mod func;
 pub mod fuzz;
 pub mod gc;
 pub mod host;
+pub mod imports;
 pub mod interp;
 mod js;
 pub mod native;

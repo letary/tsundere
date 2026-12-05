@@ -14,6 +14,8 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 use std::borrow::Cow;
 use tsundere_core::Vm;
 use tsundere_core::host::{self, EXCEPTION, Finalizer, HostCall, HostFn, borrow, borrow_all, into_bits};
+use tsundere_core::imports::LinkError;
+use tsundere_core::vm::NotRun;
 use tsundere_core::native::{Cx, ErrorKind, Handle, Name, Throw};
 use tsundere_vm::shared;
 
@@ -148,16 +150,79 @@ pub unsafe extern "C" fn tsun_eval(ctx: *mut Context, source: *const c_char, len
         let code = if source.is_null() { &[][..] } else { core::slice::from_raw_parts(source as *const u8, len) };
         let module = match shared::load(code, &c_text(filename)) {
             Ok(m) => m,
-            Err(msg) => return enter(ctx, |cx| out(Err(cx.error(ErrorKind::Syntax, &msg)))),
+            Err(msg) => {
+                refused(ctx, REFUSED_LOAD, None);
+                return enter(ctx, |cx| out(Err(cx.error(ErrorKind::Syntax, &msg))));
+            }
         };
         let (id, vm) = ((*ctx).id, &mut *(*ctx).vm);
+        // The refusal is written once the call is over: a call the program made through this
+        // handle has written its own by then.
         match vm.eval_in(id, module) {
-            Ok(v) => into_bits(v),
-            Err(e) => {
+            Ok(v) => {
+                refused(ctx, RAN, None);
+                into_bits(v)
+            }
+            Err((e, why)) => {
+                match why {
+                    Some(NotRun::Link(link)) => refused(ctx, REFUSED_LINK, Some(link)),
+                    Some(NotRun::Refused(_)) => refused(ctx, REFUSED_LOAD, None),
+                    None => refused(ctx, RAN, None),
+                }
                 vm.set_pending(e);
                 EXCEPTION
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What kept a call from running
+
+/// `tsun_refusal`'s answers (the header's `TSUN_RAN`, ...).
+const RAN: c_int = 0;
+const REFUSED_LOAD: c_int = 1;
+const REFUSED_LINK: c_int = 2;
+const REFUSED_FREED: c_int = 3;
+
+/// Records why the call through `ctx` that is returning ran nothing (`RAN`: it ran), and the
+/// link's problems when it did not link.
+unsafe fn refused(ctx: *mut Context, why: c_int, link: Option<LinkError>) {
+    unsafe {
+        (*ctx).refusal = why;
+        if why == REFUSED_LINK {
+            (*ctx).link = link.map(Box::new);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_refusal(ctx: *mut Context) -> c_int {
+    unsafe { (*ctx).refusal }
+}
+
+#[allow(non_camel_case_types)]
+pub type tsun_link_problem = unsafe extern "C" fn(user: *mut c_void, kind: c_int, bridge: *const c_char, function: *const c_char, message: *const c_char);
+
+/// The names and the line are made NUL-terminated for the call (a NUL inside one, which no name
+/// a program can import holds, ends it there). The problems are copied first: the callback may
+/// call into the VM, and a `tsun_eval` there replaces them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_link_problems(ctx: *mut Context, problem: Option<tsun_link_problem>, user: *mut c_void) -> c_int {
+    unsafe {
+        if (*ctx).refusal != REFUSED_LINK {
+            return 0;
+        }
+        let Some(link) = (*ctx).link.as_deref().cloned() else { return 0 };
+        let c = |s: &str| std::ffi::CString::new(s.split('\0').next().unwrap_or_default()).unwrap_or_default();
+        if let Some(problem) = problem {
+            for p in &link.problems {
+                let (bridge, message) = (c(&p.bridge), c(&p.message));
+                let function = p.function.as_deref().map(c);
+                problem(user, p.kind as c_int, bridge.as_ptr(), function.as_ref().map_or(core::ptr::null(), |f| f.as_ptr()), message.as_ptr());
+            }
+        }
+        link.problems.len().min(c_int::MAX as usize) as c_int
     }
 }
 
@@ -543,23 +608,32 @@ unsafe fn not_late(ctx: *mut Context, cx: &mut Cx, f: &Handle) -> Result<(), Thr
     }
 }
 
+/// `call` of `f` unless it is late (`not_late`), the refusal written once the call is over (a
+/// call made through `ctx` while it ran has written its own by then).
+unsafe fn call_or_refuse(ctx: *mut Context, f: &Handle, call: impl FnOnce(&mut Cx) -> Result<Handle, Throw>) -> tsun_value {
+    unsafe {
+        let (r, late) = enter(ctx, |cx| match not_late(ctx, cx, f) {
+            Ok(()) => (out(call(cx)), false),
+            Err(e) => (out(Err(e)), true),
+        });
+        refused(ctx, if late { REFUSED_FREED } else { RAN }, None);
+        r
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_call(ctx: *mut Context, f: tsun_value, this: tsun_value, argc: c_int, argv: *const tsun_value) -> tsun_value {
     unsafe {
-        enter(ctx, |cx| {
-            let f = borrow(&f);
-            out(not_late(ctx, cx, f).and_then(|()| cx.call(f, borrow(&this), args(argc, argv))))
-        })
+        let f = borrow(&f);
+        call_or_refuse(ctx, f, |cx| cx.call(f, borrow(&this), args(argc, argv)))
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_construct(ctx: *mut Context, ctor: tsun_value, argc: c_int, argv: *const tsun_value) -> tsun_value {
     unsafe {
-        enter(ctx, |cx| {
-            let f = borrow(&ctor);
-            out(not_late(ctx, cx, f).and_then(|()| cx.construct(f, args(argc, argv), f)))
-        })
+        let f = borrow(&ctor);
+        call_or_refuse(ctx, f, |cx| cx.construct(f, args(argc, argv), f))
     }
 }
 
@@ -595,6 +669,200 @@ pub unsafe extern "C" fn tsun_function(
         let name = c_text(name);
         // A function's shape is its context's (`Function.prototype`).
         enter(ctx, |_| into_bits(host::function(&name, length.clamp(0, 255) as u8, HostFn { context: ctx as *mut c_void, call, data, magic, finalizer, signature: core::ptr::null(), fast: None })))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed functions and bridges
+
+/// A `tsun_typedesc` of the header.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct tsun_typedesc {
+    kind: u8,
+    elem: u8,
+    optional: u8,
+}
+
+/// A `tsun_signature` of the header.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct tsun_signature {
+    params: *const tsun_typedesc,
+    nparams: c_int,
+    result: tsun_typedesc,
+    required: c_int,
+    flags: c_int,
+    raw: *const c_void,
+}
+
+/// The header's `TSUN_SIG_NO_THIS`.
+const SIG_NO_THIS: c_int = 8;
+
+/// A typed C function's cell (`HostFn::data`): what the C function was made with, and its
+/// signature, which its `HostFn` points to. Its first word is the C function's `data`, which the
+/// raw entry reads there (the header's `raw`).
+#[repr(C)]
+struct Typed {
+    data: *mut c_void,
+    call: HostCall,
+    context: *mut c_void,
+    magic: i32,
+    finalizer: Option<Finalizer>,
+    _params: Box<[host::TypeDesc]>,
+    signature: host::Signature,
+}
+
+/// `HostFn::call` of a typed C function: the C function, with its own data.
+unsafe extern "C" fn typed_call(_: *mut c_void, data: *mut c_void, _: i32, this: u64, argc: i32, argv: *const u64) -> u64 {
+    // SAFETY: the cell `tsun_function_typed` made, alive while its function is.
+    unsafe {
+        let t = &*(data as *const Typed);
+        (t.call)(t.context, t.data, t.magic, this, argc, argv)
+    }
+}
+
+/// The fast entry of a typed C function that reads no `this` (`TSUN_SIG_NO_THIS`): the VM made
+/// enterable (`Vm::native_call_at`), then the C function on the arguments as they are.
+unsafe extern "C" fn typed_fast(data: *mut c_void, argv: *const u64, argc: usize) -> u64 {
+    // SAFETY: as `typed_call`; the context handle's VM is the one calling.
+    unsafe {
+        let t = &*(data as *const Typed);
+        (*(*(t.context as *mut Context)).vm).native_call_at(argv, argc);
+        (t.call)(t.context, t.data, t.magic, host::bits(&Handle::undefined()), argc as i32, argv)
+    }
+}
+
+/// Frees a typed C function's cell, after the C finalizer.
+unsafe extern "C" fn typed_drop(data: *mut c_void) {
+    // SAFETY: the box `tsun_function_typed` made, freed once.
+    unsafe {
+        let t = Box::from_raw(data as *mut Typed);
+        if let Some(f) = t.finalizer {
+            f(t.data);
+        }
+    }
+}
+
+/// The host's type of a `tsun_typedesc` (a parameter's, or the result's), or why it is none.
+fn type_of(t: tsun_typedesc) -> Result<host::TypeDesc, String> {
+    let Some(&kind) = tsundere_core::imports::DECLARED.get(t.kind as usize) else { return Err(format!("the type kind {}", t.kind)) };
+    let elem = if kind == host::TypeKind::View { t.elem } else { 0 };
+    Ok(host::TypeDesc { kind, elem, flags: if t.optional != 0 { host::TypeDesc::OPTIONAL } else { 0 } })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_function_typed(
+    ctx: *mut Context,
+    name: *const c_char,
+    length: c_int,
+    call: HostCall,
+    data: *mut c_void,
+    magic: i32,
+    finalizer: Option<Finalizer>,
+    sig: *const tsun_signature,
+) -> tsun_value {
+    unsafe {
+        let s = &*sig;
+        let made: Result<(Vec<host::TypeDesc>, host::TypeDesc), String> = (|| {
+            if !(0..=255).contains(&s.nparams) {
+                return Err(format!("{} parameters", s.nparams));
+            }
+            let n = s.nparams as usize;
+            let given = if n == 0 || s.params.is_null() { &[][..] } else { core::slice::from_raw_parts(s.params, n) };
+            let params = given.iter().map(|t| type_of(*t)).collect::<Result<Vec<_>, _>>()?;
+            let result = type_of(s.result)?;
+            // What a program can declare is what it can be held to (`imports::ImportSig::check`).
+            tsundere_core::imports::ImportSig { params: params.clone(), result }.check()?;
+            Ok((params, result))
+        })();
+        let (params, result) = match made {
+            Ok(m) => m,
+            Err(why) => {
+                let message = format!("tsun_function_typed: {why}: no signature a program can declare");
+                return enter(ctx, |cx| out(Err(cx.error(ErrorKind::Type, &message))));
+            }
+        };
+        let decl = tsundere_core::imports::ImportSig { params: params.clone(), result };
+        let required = if s.required < 0 { decl.required() } else { (s.required as usize).min(params.len()) };
+        // A raw entry only for a signature compiled code can call so (`ImportSig::typed`).
+        let raw = if decl.typed().is_some() { s.raw as *const () } else { core::ptr::null() };
+        let quick = params.iter().all(|p| tsundere_core::imports::arg_rep(p.kind).is_some() && p.flags == 0);
+        let fast = (s.flags & SIG_NO_THIS != 0 && quick).then_some(typed_fast as host::FastCall);
+        let params: Box<[host::TypeDesc]> = params.into_boxed_slice();
+        // SAFETY: the parameters live in the cell, as long as the signature that points to them.
+        let static_params: &'static [host::TypeDesc] = core::slice::from_raw_parts(params.as_ptr(), params.len());
+        let flags = (s.flags & (host::Signature::LEAF | host::Signature::FALLIBLE) as c_int) as u8;
+        let cell = Box::into_raw(Box::new(Typed {
+            data,
+            call,
+            context: ctx as *mut c_void,
+            magic,
+            finalizer,
+            _params: params,
+            signature: host::Signature { params: static_params, result, required: required as u8, flags, raw },
+        }));
+        let name = c_text(name);
+        let f = HostFn {
+            context: ctx as *mut c_void,
+            call: typed_call,
+            data: cell as *mut c_void,
+            magic,
+            finalizer: Some(typed_drop),
+            signature: &raw const (*cell).signature,
+            fast,
+        };
+        enter(ctx, |_| into_bits(host::function(&name, length.clamp(0, 255) as u8, f)))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_bridge_set(ctx: *mut Context, bridge: *const c_char, name: *const c_char, f: tsun_value) -> c_int {
+    unsafe {
+        let (bridge, name) = (c_text(bridge), c_text(name));
+        match shared::bridge_set((*ctx).vm, (*ctx).id, &bridge, &name, borrow(&f)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_bridge_level(ctx: *mut Context, bridge: *const c_char, level: u32) -> c_int {
+    unsafe {
+        let bridge = c_text(bridge);
+        match (*(*ctx).vm).bridge_level((*ctx).id, &bridge, level) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+}
+
+#[allow(non_camel_case_types)]
+type tsun_bridge_cb = unsafe extern "C" fn(user: *mut c_void, name: *const c_char, level: u32);
+#[allow(non_camel_case_types)]
+type tsun_import_cb = unsafe extern "C" fn(user: *mut c_void, bridge: *const c_char, name: *const c_char, optional: c_int);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsun_bytecode_imports(bytes: *const u8, len: usize, bridge: Option<tsun_bridge_cb>, function: Option<tsun_import_cb>, user: *mut c_void) -> c_int {
+    unsafe {
+        let bytes = if len == 0 || bytes.is_null() { &[][..] } else { core::slice::from_raw_parts(bytes, len) };
+        let Ok(t) = shared::imports(bytes) else { return -1 };
+        let c = |s: &str| std::ffi::CString::new(s.replace('\0', "")).unwrap_or_default();
+        if let Some(f) = bridge {
+            for b in &t.bridges {
+                let name = c(&b.name);
+                f(user, name.as_ptr(), b.level);
+            }
+        }
+        if let Some(f) = function {
+            for i in &t.functions {
+                let (b, name) = (c(&t.bridges[i.bridge as usize].name), c(&i.name));
+                f(user, b.as_ptr(), name.as_ptr(), i.optional as c_int);
+            }
+        }
+        0
     }
 }
 

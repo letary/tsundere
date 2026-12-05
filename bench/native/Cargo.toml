@@ -1,0 +1,17 @@
+# The benchmark programs of bench/ written in Rust: the native column of docs/benchmarks.md.
+# Its own workspace (not a member of the engine's), built into target/native:
+#   cargo build --release --manifest-path bench/native/Cargo.toml --target-dir target/native
+# The profile is the engine's release profile; no SIMD intrinsics, no unsafe, no target-cpu.
+[package]
+name = "bench-native"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

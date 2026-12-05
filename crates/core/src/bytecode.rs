@@ -20,13 +20,20 @@
 //! ```text
 //! magic "\0tsu"   version u32   opcodes u32 (the opcode table's fingerprint)
 //! preamble:  length u32, then the text
+//! host:      length u32, then what the module imports from its host (`imports.rs`), readable
+//!            alone (`imports`): n bridges, each: its name (n bytes, then the UTF-8 bytes), n its
+//!            least level; n functions, each: n its bridge, its name (as a bridge's), u8 flags (1
+//!            optional, 2 a declared signature), then the signature: n parameters, each a declared
+//!            type, then the result's. A declared type: u8 its code (`imports::DECLARED`), u8 the
+//!            element kind of a view, u8 its flags
 //! module:    u32, the length in bytes of what follows up to the debug section (texts to the
 //!            code's streams); the debug section is the rest of the file, none when it ends there
 //! texts:     n, then each: n (length << 1 | wide), the units: a byte each, or two (wide, little-
 //!            endian)
 //! shapes:    n, then each: n inline slots, n k, k text indices (the keys, in slot order)
 //! slots:     n globals (how many of the first slots are the realm's), n, then each: the name's
-//!            text index, u8 type (0 any value, 1 f64, 2 i32, 3 a typed function: + n its index)
+//!            text index, u8 type (0 any value, 1 f64, 2 i32, 3 a typed function: + n its index,
+//!            4 an import: + n its index in the host section)
 //! constants: n, then each: n (payload << 2 | kind): 0 an int32 (the payload z), 1 a string (the
 //!            payload its text index), 2 another number (payload 0, then f64), 3 undefined, null,
 //!            false, true (the payload 0..=3), or a BigInt (the payload 4 + the index of its
@@ -154,7 +161,7 @@ pub const MAGIC: [u8; 4] = *b"\0tsu";
 
 /// The layout's version: changed with the layout above, or when an opcode keeps its name and
 /// form but not its meaning. A change of the opcode table itself shows in its fingerprint.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// The most keys and inline slots an object literal's shape has (the compiler's bound).
 const LITERAL_SLOTS: u32 = 60;
@@ -372,6 +379,45 @@ impl Out {
     fn f64(&mut self, bits: u64) {
         self.b.extend_from_slice(&bits.to_le_bytes());
     }
+
+    /// A name of the host section: its length, then its UTF-8 bytes.
+    fn name(&mut self, s: &str) {
+        self.len(s.len());
+        self.b.extend_from_slice(s.as_bytes());
+    }
+
+    /// A declared type (`imports::DECLARED`): its code, a view's element, its flags.
+    fn declared(&mut self, t: crate::host::TypeDesc) {
+        self.u8(crate::imports::code_of(t.kind).expect("a declared type"));
+        if t.kind == crate::host::TypeKind::View {
+            self.u8(t.elem);
+        }
+        self.u8(t.flags);
+    }
+}
+
+/// The host section (the module comment): the bridges and the imports, self-contained.
+fn host_section(imports: &crate::imports::Imports) -> Out {
+    let mut o = Out::default();
+    o.len(imports.bridges.len());
+    for b in &imports.bridges {
+        o.name(&b.name);
+        o.n(b.level as u64);
+    }
+    o.len(imports.functions.len());
+    for f in &imports.functions {
+        o.n(f.bridge as u64);
+        o.name(&f.name);
+        o.u8(f.optional as u8 | (f.sig.is_some() as u8) << 1);
+        if let Some(s) = &f.sig {
+            o.len(s.params.len());
+            for p in &s.params {
+                o.declared(*p);
+            }
+            o.declared(s.result);
+        }
+    }
+    o
 }
 
 /// A constant of the file: a number's bits, a string's text, or a BigInt's decimal text.
@@ -908,6 +954,10 @@ pub fn write(module: &Module, globals: usize, debug: bool) -> Result<Vec<u8>, St
     w.b.extend_from_slice(&VERSION.to_le_bytes());
     w.b.extend_from_slice(&opcodes().to_le_bytes());
     w.b.extend_from_slice(&0u32.to_le_bytes());
+    let host = host_section(module.imports());
+    let Ok(host_len) = u32::try_from(host.b.len()) else { return Err("an import table of more than 4 GB".into()) };
+    w.b.extend_from_slice(&host_len.to_le_bytes());
+    w.b.extend_from_slice(&host.b);
     // The module's length, known at the end.
     let module_at = w.b.len();
     w.b.extend_from_slice(&0u32.to_le_bytes());
@@ -930,6 +980,10 @@ pub fn write(module: &Module, globals: usize, debug: bool) -> Result<Vec<u8>, St
             SlotTy::I32 => w.u8(2),
             SlotTy::Fn(i) => {
                 w.u8(3);
+                w.n(*i as u64);
+            }
+            SlotTy::Host(i) => {
+                w.u8(4);
                 w.n(*i as u64);
             }
         }
@@ -982,7 +1036,8 @@ pub fn debug_size(bytes: &[u8]) -> Option<(usize, usize)> {
         return None;
     }
     let pre = preamble(bytes)?.len();
-    let at = PREAMBLE_AT + 4 + pre;
+    let host = PREAMBLE_AT + 4 + pre;
+    let at = host + 4 + u32::from_le_bytes(bytes.get(host..host + 4)?.try_into().unwrap()) as usize;
     let len = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().unwrap()) as usize;
     let start = at + 4 + len;
     (start <= bytes.len()).then(|| (bytes.len() - start, start))
@@ -1107,6 +1162,78 @@ impl<'a> Reader<'a> {
             _ => bad("an unknown type"),
         }
     }
+
+    /// A name of the host section: UTF-8, at most `imports::NAME_MAX` bytes.
+    fn name(&mut self) -> R<String> {
+        let n = self.upto(crate::imports::NAME_MAX as u64)? as usize;
+        match core::str::from_utf8(self.take(n)?) {
+            Ok(s) => Ok(s.to_string()),
+            Err(_) => bad("a name that is not UTF-8"),
+        }
+    }
+
+    /// A declared type (`Out::declared`).
+    fn declared(&mut self) -> R<crate::host::TypeDesc> {
+        let Some(&kind) = crate::imports::DECLARED.get(self.u8()? as usize) else { return bad("an unknown declared type") };
+        let elem = if kind == crate::host::TypeKind::View { self.u8()? } else { 0 };
+        Ok(crate::host::TypeDesc { kind, elem, flags: self.u8()? })
+    }
+}
+
+/// The host section: the bridges and the imports, checked as the verifier checks a table
+/// (`Imports::check`).
+fn read_host(r: &mut Reader) -> R<crate::imports::Imports> {
+    use crate::imports::{Bridge, Import, ImportSig, Imports};
+    let mut t = Imports::default();
+    let n = r.count(2)?;
+    for _ in 0..n {
+        let name = r.name()?;
+        let level = r.n32()?;
+        t.bridges.push(Bridge { name, level });
+    }
+    let n = r.count(3)?;
+    for _ in 0..n {
+        let bridge = r.n32()?;
+        let name = r.name()?;
+        let flags = r.u8()?;
+        if flags & !3 != 0 {
+            return bad("an import's unknown flag");
+        }
+        let sig = if flags & 2 != 0 {
+            let n = r.count(2)?;
+            let mut params = Vec::with_capacity(n);
+            for _ in 0..n {
+                params.push(r.declared()?);
+            }
+            Some(ImportSig { params, result: r.declared()? })
+        } else {
+            None
+        };
+        t.functions.push(Import { bridge, name, sig, optional: flags & 1 != 0 });
+    }
+    if r.left() != 0 {
+        return bad("bytes after the imports");
+    }
+    t.check().map_err(|e| LoadError::Malformed(format!("the import table: {e}")))?;
+    Ok(t)
+}
+
+/// What a bytecode file of this version imports from its host (`imports.rs`): the bridges it
+/// needs with their levels, the functions with their declared signatures. Read from the file's
+/// host section alone, which comes right after the preamble: no module is read, nothing is
+/// verified, no engine is needed.
+pub fn imports(bytes: &[u8]) -> R<crate::imports::Imports> {
+    if !is_bytecode(bytes) {
+        return Err(LoadError::NotBytecode);
+    }
+    if !fits(bytes) {
+        return Err(LoadError::Version);
+    }
+    let mut r = Reader { bytes, at: PREAMBLE_AT };
+    let n = r.u32()? as usize;
+    r.take(n)?;
+    let n = r.u32()? as usize;
+    read_host(&mut Reader { bytes: r.take(n)?, at: 0 })
 }
 
 /// The file's texts while it is read: the bytes of each (one or two per unit), its atom once a
@@ -1345,6 +1472,8 @@ fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Module> {
     }
     let n = r.u32()? as usize;
     let lines_before = r.take(n)?.iter().filter(|b| **b == b'\n').count() as u32;
+    let n = r.u32()? as usize;
+    let imports = read_host(&mut Reader { bytes: r.take(n)?, at: 0 })?;
     // The module, then the debug section to the end of the file (none when the file ends there).
     let n = r.u32()? as usize;
     let module = r.take(n)?;
@@ -1410,6 +1539,7 @@ fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Module> {
                 fn_slots.push(f);
                 SlotTy::Fn(f)
             }
+            4 => SlotTy::Host(r.upto(u16::MAX as u64)? as u16),
             _ => return bad("an unknown slot type"),
         };
         if i < file_globals {
@@ -1695,11 +1825,14 @@ fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Module> {
     if !debug.is_empty() {
         read_debug(debug, &mut protos, lines_before)?;
     }
-    if !verify {
-        // SAFETY: the caller's (`read_verified`): `verified` accepted this module once.
-        return Ok(unsafe { Module::new(protos, main as usize, slots, slot_types) });
+    // SAFETY: the protos were read for these slots, whose first names are the realm's globals;
+    // what the interpreter assumes of the rest is the verifier's, below.
+    let m = unsafe { Module::new(protos, main as usize, slots, slot_types) }.with_imports(imports);
+    if verify {
+        crate::verify::verify(&m).map_err(LoadError::Rejected)?;
     }
-    Module::verified(protos, main as usize, slots, slot_types).map_err(LoadError::Rejected)
+    // Without: the caller's (`read_verified`): the verifier accepted this module once.
+    Ok(m)
 }
 
 /// The debug section: the functions' positions, sources and real names. Data a stack reads and

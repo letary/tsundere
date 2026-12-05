@@ -42,7 +42,9 @@ impl Program {
     /// does not); once the shared engine exists ([`Engine::shared`](crate::Engine::shared)), it
     /// waits for a turn of it.
     pub fn from_bytes(bytes: &[u8]) -> Result<Program, Error<'static>> {
-        crate::shared_engine::with_runtime(|| shared::read(bytes)).map_err(Error::Load)?;
+        // What the read made is dropped while the runtime is held: dropped after a turn is given
+        // back, it would wait for the runtime for good.
+        crate::shared_engine::with_runtime(|| shared::read(bytes).map(drop)).map_err(Error::Load)?;
         Ok(Program { bytes: bytes.into() })
     }
 
@@ -67,6 +69,12 @@ impl Program {
     /// which a host reads before it runs anything ([`file::preamble`](crate::file::preamble)).
     pub fn preamble(&self) -> Option<&str> {
         crate::file::preamble(&self.bytes)
+    }
+
+    /// What the program imports from its host ([`Imports`](crate::Imports)): the bridges it needs
+    /// with their levels, the functions with their declared signatures.
+    pub fn imports(&self) -> crate::Imports {
+        shared::imports(&self.bytes).expect("a verified program's imports")
     }
 }
 

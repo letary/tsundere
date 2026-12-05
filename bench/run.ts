@@ -1,4 +1,5 @@
-// The benchmark runner: `bun bench/run.ts [filter] [--runs N]`.
+// The benchmark runner: `bun bench/run.ts [filter] [--runs N]`. The published comparison (V8
+// with its JIT, native code, the host calls, start-up) is bench/compare.ts.
 //
 // Every engine runs the same program text: bench/<name>.js + bench/driver.js, which calls
 // `main()` between two `now()` readings and prints the checksum and the milliseconds. The JS

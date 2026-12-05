@@ -34,7 +34,7 @@ function report(counts) {
 
 function main() {
   let checksum = 0;
-  for (let round = 0; round < 60; round++) {
+  for (let round = 0; round < 150; round++) {
     const text = makeText(6000 + round);
     const counts = countWords(text);
     const table = report(counts);

@@ -58,6 +58,7 @@ mod enums;
 mod expr;
 mod fresh;
 mod generators;
+mod host;
 mod infer;
 mod labels;
 mod loops;
@@ -91,6 +92,7 @@ use table::{Mode, Table};
 use tries::TryCtx;
 use typed::{Sig, Ty};
 
+pub use host::{HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType};
 pub use table::{Hint, NumType, Signature, TableReport, TypeTable, TypedArray};
 
 type R<T> = Result<T, String>;
@@ -295,6 +297,9 @@ pub struct Compiler {
     /// The `NewStruct`s of finished functions that name a constructor compiled after them: the
     /// function, where the instruction is, the class (`fresh::fix_new_structs`).
     struct_fixups: Vec<(usize, usize, BytePos)>,
+    /// What the module imports from its host (`host`), and the slot of each import.
+    imports: tsundere_core::imports::Imports,
+    host_slots: HashMap<usize, host::HostSlot>,
 }
 
 /// The real names of a tree's functions (`compile_tree`): what a stack shows for the function
@@ -331,9 +336,15 @@ pub fn parse(cm: &Lrc<SourceMap>, src: &str, name: &str) -> R<swc_ecma_ast::Modu
 /// `globals` are the names of the global bindings, which become its first slots in this order:
 /// the embedder's realm (`Realm::global_names`), which the VM fills them from.
 pub fn compile(src: &str, name: &str, globals: &[&str]) -> R<Module> {
+    compile_host(src, name, globals, &HostImports::default())
+}
+
+/// `compile` with what is declared of the host's functions besides the source's own ambient
+/// modules (`host`; a declaration of both is `host`'s).
+pub fn compile_host(src: &str, name: &str, globals: &[&str], host: &HostImports) -> R<Module> {
     let cm: Lrc<SourceMap> = Default::default();
     let module = parse(&cm, src, name)?;
-    let (module, _) = compile_with(&module, &cm, globals, None, true, Table::none(), None, name.ends_with(".ts"));
+    let (module, _) = compile_with(&module, &cm, globals, None, true, Table::none(), None, name.ends_with(".ts"), host);
     Ok(module?.expect("a strict compile builds its module"))
 }
 
@@ -351,13 +362,13 @@ const LENIENT_PASSES: usize = 8;
 /// `types` are the declared types the bundler collected from the modules (`TypeTable`), taken
 /// leniently: an entry the tree no longer bears out is dropped, the tree compiled again (`table`),
 /// and what became of them is the second result. An empty table compiles the tree as it is.
-pub fn compile_tree(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], names: &RealNames, types: &TypeTable) -> R<(Module, TableReport)> {
+pub fn compile_tree(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], names: &RealNames, types: &TypeTable, host: &HostImports) -> R<(Module, TableReport)> {
     let mode = if types.is_empty() { Mode::Strict } else { Mode::Lenient };
     // Each dropped entry, with the first error that blamed it.
     let mut dropped: HashMap<BytePos, String> = HashMap::new();
     for pass in 0.. {
         let table = Table::new(mode, types.clone(), dropped.keys().copied().collect());
-        let (r, t) = compile_with(module, cm, globals, Some(names), false, table, None, true);
+        let (r, t) = compile_with(module, cm, globals, Some(names), false, table, None, true, host);
         if t.errors.is_empty()
             && let Ok(m) = r
         {
@@ -418,9 +429,9 @@ pub fn compile_tree(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals:
 /// functions the module imports, by their local names. The module's `import` and `export`
 /// declarations are taken for what they bind; an error that is not one of the types (what the
 /// compiler does not support) ends the check, unreported: compiling the bundle reports it.
-pub fn check(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], types: &TypeTable, imports: &HashMap<String, Signature>) -> Vec<String> {
+pub fn check(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], types: &TypeTable, imports: &HashMap<String, Signature>, host: &HostImports) -> Vec<String> {
     let table = Table::new(Mode::Checking, types.clone(), HashSet::new());
-    let (_, t) = compile_with(module, cm, globals, None, false, table, Some(imports), true);
+    let (_, t) = compile_with(module, cm, globals, None, false, table, Some(imports), true, host);
     t.errors.into_iter().map(|(msg, _)| msg).collect()
 }
 
@@ -479,16 +490,16 @@ impl Locator {
 /// `imports`: a check's (`check`), whose `import` and `export` declarations are taken. `infer`:
 /// the compile infers the types of locals (`infer`: a TypeScript source, a bundler's tree).
 #[allow(clippy::too_many_arguments)]
-fn compile_with(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], names: Option<&RealNames>, script: bool, table: Table, imports: Option<&HashMap<String, Signature>>, infer: bool) -> (R<Option<Module>>, Table) {
+fn compile_with(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], names: Option<&RealNames>, script: bool, table: Table, imports: Option<&HashMap<String, Signature>>, infer: bool, host: &HostImports) -> (R<Option<Module>>, Table) {
     let locator = Locator { cm: cm.clone(), script, sources: Vec::new(), known: HashMap::new(), last: None };
-    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new() };
-    let r = c.module(module, globals, names, imports);
+    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new(), imports: Default::default(), host_slots: HashMap::new() };
+    let r = c.module(module, globals, names, imports, host);
     (r, c.table)
 }
 
 impl Compiler {
     /// `compile_with`'s compile.
-    fn module(&mut self, module: &swc_ecma_ast::Module, globals: &[&str], names: Option<&RealNames>, imports: Option<&HashMap<String, Signature>>) -> R<Option<Module>> {
+    fn module(&mut self, module: &swc_ecma_ast::Module, globals: &[&str], names: Option<&RealNames>, imports: Option<&HashMap<String, Signature>>, host: &HostImports) -> R<Option<Module>> {
         let c = self;
         // TypeScript's enums, as the statements `tsc` emits for them (`enums`).
         let lowered = enums::lower(module).map_err(|(span, what)| c.err(span, &what))?;
@@ -503,13 +514,24 @@ impl Compiler {
         let mut stmts = Vec::new();
         // A check's imported names, which the module's top level binds first.
         let mut imported = Vec::new();
+        // The imports of a host's functions (`host`), whatever the compile.
+        let mut host_decls = Vec::new();
         for item in &module.body {
             match item {
+                // An ambient module of a bridge is data (`host::ambient`), erased as any `declare`.
+                ModuleItem::Stmt(s) if host::is_host_module(s) => {}
                 ModuleItem::Stmt(s) => stmts.push(s.clone()),
+                ModuleItem::ModuleDecl(ModuleDecl::Import(i)) if host::host_bridge(&i.src).is_some() => host_decls.push(i),
                 ModuleItem::ModuleDecl(d) if imports.is_some() => module_decl(d, &mut stmts, &mut imported),
                 ModuleItem::ModuleDecl(d) => return Err(c.err(d.span(), "import / export is not supported yet")),
             }
         }
+        // What is declared of the host's functions: the bundler's, else the source's own.
+        let mut declared = host::ambient(c, module)?;
+        for (bridge, fns) in &host.functions {
+            declared.functions.entry(bridge.clone()).or_default().extend(fns.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        declared.levels.extend(host.levels.iter().map(|(k, v)| (k.clone(), *v)));
 
         let stmts = wrapper::unwrapped(stmts);
         c.prepare_structs(&stmts);
@@ -524,6 +546,7 @@ impl Compiler {
         main.captured = Captures::of(&[], &Body::Block(&stmts));
         c.fns.push(main);
         c.declare_this(&Body::Block(&[]), module.span)?;
+        c.host_imports(&host_decls, &declared)?;
         // An imported binding is a constant of the module's, a typed function one with its signature.
         for id in &imported {
             let name = id.sym.as_str();
@@ -576,9 +599,10 @@ impl Compiler {
                 p.with_positions(sources.clone(), positions).with_real_name(real)
             })
             .collect();
+        let imports = c.take_imports();
         // SAFETY: the protos were compiled together for these slots, whose first names are the
         // globals; `main` is the top-level function's index.
-        Ok(Some(unsafe { Module::new(protos, main, slots, slot_types) }))
+        Ok(Some(unsafe { Module::new(protos, main, slots, slot_types) }.with_imports(imports)))
     }
 }
 

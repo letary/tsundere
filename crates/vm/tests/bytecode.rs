@@ -103,7 +103,7 @@ fn a_tree_becomes_a_file_whose_stacks_name_the_sources() {
     // The header a host reads is no line of these files.
     assert_eq!(stack_of(&tsundere_vm::file::with_preamble(&file, "// sdk: 2.0.0\n// name: demo\n\n").unwrap()), stack);
     // The same program without its debug section: each frame by its function and instruction.
-    let bare = tsundere_vm::bundler::bytecode_tree(&tree, &cm, &names, &Default::default(), &tsundere_vm::bundler::Options { debug: false }).unwrap().0;
+    let bare = tsundere_vm::bundler::bytecode_tree(&tree, &cm, &names, &Default::default(), &tsundere_vm::bundler::Options { debug: false, ..Default::default() }).unwrap().0;
     assert!(bare.len() < file.len() && file.starts_with(&bare));
     let lines: Vec<String> = stack_of(&bare).lines().map(|l| l.trim().to_string()).collect();
     let frame = |l: &str, name: &str| l.strip_prefix(&format!("at {name} (#")).and_then(|r| r.strip_suffix(')')).is_some_and(|r| r.split_once('+').is_some_and(|(f, i)| f.parse::<u32>().is_ok() && i.parse::<u32>().is_ok()));

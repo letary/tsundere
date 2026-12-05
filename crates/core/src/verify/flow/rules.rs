@@ -59,6 +59,8 @@ impl Walker<'_> {
                     SlotTy::F64 => Kind::F64,
                     SlotTy::I32 => Kind::I32,
                     SlotTy::Fn(f) => Kind::TypedFn(f),
+                    // The host's function, or undefined: a value.
+                    SlotTy::Host(_) => Kind::Val,
                 }
             }
             SetMod => match self.m.slot_types[bx(i)] {
@@ -70,6 +72,8 @@ impl Walker<'_> {
                         return Err(format!("slot {} holds fn#{f}, but r{a} holds {}", bx(i), st.regs[a].name()));
                     }
                 }
+                // What a call of it trusts is the link's: nothing else writes it.
+                SlotTy::Host(f) => return Err(format!("writes slot {}, import {f}'s", bx(i))),
             },
             Closure => {
                 let f = bx(i);
@@ -158,6 +162,40 @@ impl Walker<'_> {
                 let result = self.call_args(st, a, self.m.protos[f as usize].nparams as usize)?;
                 out.raise = Self::call_raise(st, a, handler);
                 Self::clobber(st, a, result);
+            }
+            // A host function the module imports, with exactly its declared arguments, each in
+            // the representation its type says; the result in its own (`imports::ImportSig::typed`).
+            CallI => {
+                let SlotTy::Host(f) = self.m.slot_types[bx(i)] else {
+                    return Err(format!("calls slot {}, which holds no import", bx(i)));
+                };
+                let Some((args, result)) = self.m.imports.functions.get(f as usize).and_then(|imp| imp.sig.as_ref()).and_then(|s| s.typed()) else {
+                    return Err(format!("calls import {f}, whose signature is no typed call's"));
+                };
+                // The result as its type says, or as any value (a call whose result is dropped).
+                let mode = code.get(pc + 1).copied().unwrap_or(u32::MAX);
+                let result = if mode == crate::imports::calli_mode(args.len(), result) {
+                    result
+                } else if mode == crate::imports::calli_mode(args.len(), crate::imports::Rep::Value) {
+                    crate::imports::Rep::Value
+                } else {
+                    return Err(format!("calls import {f} with the mode {mode:#x}, not its signature's"));
+                };
+                self.range(a, 4 + args.len(), "the call window")?;
+                for (j, rep) in args.iter().enumerate() {
+                    match rep {
+                        crate::imports::Rep::F64 => self.f64(st, a + 4 + j)?,
+                        crate::imports::Rep::I32 => self.i32(st, a + 4 + j)?,
+                        crate::imports::Rep::Value => self.val(st, a + 4 + j)?,
+                    }
+                }
+                let kind = match result {
+                    crate::imports::Rep::F64 => Kind::F64,
+                    crate::imports::Rep::I32 => Kind::I32,
+                    crate::imports::Rep::Value => Kind::Val,
+                };
+                out.raise = Self::call_raise(st, a, handler);
+                Self::clobber(st, a, kind);
             }
             CallSpread => {
                 self.mode(b, 1, "B")?;

@@ -47,6 +47,23 @@ static tsun_value host_add(tsun_context* v, void* data, int32_t magic, tsun_valu
   if (tsun_to_number(v, argv[0], &a) != 0 || tsun_to_number(v, argv[1], &b) != 0) return TSUN_EXCEPTION;
   return tsun_number(a + b + magic + *(int*)data);
 }
+/* evalInner(source): `tsun_eval` of it from inside a native function, its throw passed on. */
+static tsun_value host_eval_inner(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+  (void)data; (void)magic; (void)this_;
+  if (argc < 1) return TSUN_UNDEFINED;
+  size_t len = 0;
+  char* src = tsun_to_utf8(v, argv[0], &len);
+  if (!src) return TSUN_EXCEPTION;
+  tsun_value r = tsun_eval(v, src, len, "inner.js");
+  CHECK(r != TSUN_EXCEPTION || tsun_refusal(v) == TSUN_REFUSED_LINK);
+  tsun_free_utf8(src, len);
+  return r;
+}
+/* word(): a string, whatever it is called with (a program may declare it gives a number). */
+static tsun_value host_word(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+  (void)data; (void)magic; (void)this_; (void)argc; (void)argv;
+  return tsun_string(v, "word", 4);
+}
 /* callTwice(f, x): f(f(x)), a call back into JS from inside a host function. */
 static tsun_value host_call_twice(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
   (void)data; (void)magic; (void)this_;
@@ -166,6 +183,40 @@ static void on_rejection(tsun_context* w, void* data, tsun_value promise, tsun_v
   else if (tsun_identity(promise) != rejected_promise) rejections[0] = '?';
 }
 static void count_function(void* data) { (void)data; finalized_functions++; }
+
+/* sum4(id, x, y, z): (uint32)id + (float)x + (float)y + (float)z + magic - 7, its own conversions;
+ * and its raw entry, which compiled code calls with the numbers unboxed. */
+static int sum4_data = 0;
+static int finalized_typed = 0;
+static void count_typed(void* data) { CHECK(data == &sum4_data); finalized_typed++; }
+static tsun_value host_sum4(tsun_context* v, void* data, int32_t magic, tsun_value this_, int argc, const tsun_value* argv) {
+  (void)data; (void)this_;
+  double a[4] = { 0, 0, 0, 0 };
+  for (int i = 0; i < 4 && i < argc; i++)
+    if (tsun_to_number(v, argv[i], &a[i]) != 0) return TSUN_EXCEPTION;
+  return tsun_number((double)(uint32_t)(int64_t)a[0] + (float)a[1] + (float)a[2] + (float)a[3] + magic - 7);
+}
+static int raw_calls = 0;
+static double raw_sum4(void* cell, uint32_t* status, uint32_t id, float x, float y, float z) {
+  (void)status;
+  raw_calls++;
+  CHECK(*(void**)cell == &sum4_data);
+  return (double)id + x + y + z;
+}
+static char imports_seen[256];
+static void seen_bridge(void* user, const char* name, uint32_t level) {
+  char* s = user;
+  snprintf(s + strlen(s), 256 - strlen(s), "%s@%u ", name, level);
+}
+static void seen_import(void* user, const char* bridge, const char* name, int optional) {
+  char* s = user;
+  snprintf(s + strlen(s), 256 - strlen(s), "%s.%s%s ", bridge, name, optional ? "?" : "");
+}
+static char problems_seen[1024];
+static void seen_problem(void* user, int kind, const char* bridge, const char* function, const char* message) {
+  char* s = user;
+  snprintf(s + strlen(s), 1024 - strlen(s), "%d %s %s: %s|", kind, bridge, function ? function : "-", message);
+}
 static void free_node(void* data) { free(data); finalized_objects++; }
 
 static void install(tsun_value obj, const char* name, int length, tsun_native fn, void* data, int32_t magic, tsun_finalizer fin) {
@@ -443,10 +494,115 @@ int main(void) {
   tsun_set_out_of_memory_handler(NULL);
   CHECK(out_of_memory_calls == 0);
 
+  /* Bridges (the repository's docs/host-imports.md): a typed C function and an untyped one in a
+   * bridge, a program that imports them (its typed calls, its link), what a file imports. */
+  {
+    static const tsun_typedesc four[] = { { TSUN_TY_U32, 0, 0 }, { TSUN_TY_F32, 0, 0 }, { TSUN_TY_F32, 0, 0 }, { TSUN_TY_F32, 0, 0 } };
+    tsun_signature s4 = { four, 4, { TSUN_TY_F64, 0, 0 }, -1, TSUN_SIG_NO_THIS, (void*)raw_sum4 };
+    tsun_value sum4 = tsun_function_typed(vm, "sum4", 4, host_sum4, &sum4_data, 7, count_typed, &s4);
+    CHECK(tsun_type(sum4) == TSUN_T_FUNCTION);
+    CHECK(tsun_bridge_level(vm, "c", 3) == 0);
+    CHECK(tsun_bridge_set(vm, "c", "sum4", sum4) == 0);
+    static int forty = 40;
+    tsun_value add = tsun_function(vm, "add", 2, host_add, &forty, 102, NULL);
+    CHECK(tsun_bridge_set(vm, "c", "add", add) == 0);
+    tsun_value word = tsun_function(vm, "word", 0, host_word, NULL, 0, NULL);
+    CHECK(tsun_bridge_set(vm, "c", "word", word) == 0);
+    tsun_release(word);
+    /* No native function, no name: refused, nothing pending. */
+    CHECK(tsun_bridge_set(vm, "c", "seven", tsun_number(7)) == -1);
+    CHECK(tsun_bridge_set(vm, "", "x", sum4) == -1);
+    CHECK(tsun_bridge_level(vm, "", 1) == -1);
+    tsun_release(add);
+    tsun_release(sum4);
+    static const char prog[] =
+        "declare module \"host:c\" { type Level = 3; function sum4(id: u32, x: f32, y: f32, z: f32): f64; }\n"
+        "import { sum4, add } from \"host:c\";\n"
+        "let s: f64 = 0;\n"
+        "for (let i: i32 = 0; i < 100; i++) s = s + sum4(i, 0.5, 0.25, -1);\n"
+        "globalThis.cs = [s, add(1, 2), sum4('2' as any, 1, 1, 1), sum4.name, typeof add].join(' ');\n";
+    CHECK(tsun_eval(vm, prog, strlen(prog), "bridge.ts") == TSUN_UNDEFINED);
+    CHECK(strcmp(text_owned(eval_value("cs")), "4925 145 5 sum4 function") == 0);
+    /* With the JIT the loop is compiled, and calls the raw entry (100 times) where it holds. */
+    if (raw_calls) printf("the raw entry: %d calls\n", raw_calls);
+    /* Signatures declared for the untyped functions (`add`, `word`): they link; a typed call gives
+     * them numbers and holds the result to the declared type (a string where an `f64` is
+     * declared: a TypeError the program catches). */
+    static const char declared[] =
+        "declare module \"host:c\" { function add(a: f64, b: f64): f64; function word(): f64; }\n"
+        "import { add, word } from \"host:c\";\n"
+        "let t: f64 = 0;\n"
+        "for (let i: i32 = 0; i < 10; i++) t = t + add(f64(i), 1);\n"
+        "let w = 'none';\n"
+        "try { const x: f64 = word(); w = 'no error ' + x; } catch (e) { w = e.name + ': ' + e.message; }\n"
+        "globalThis.dc = t + ' ' + w;\n";
+    CHECK(tsun_eval(vm, declared, strlen(declared), "declared.ts") == TSUN_UNDEFINED);
+    CHECK(strcmp(text_owned(eval_value("dc")), "1475 TypeError: a host function returned string \"word\", where the program declares a number") == 0);
+    /* What does not link: every problem in one error, nothing run. */
+    static const char bad[] =
+        "declare module \"host:c\" { type Level = 4; function sum4(id: u32): f64; function add(a: f64, b: f64): f64; }\n"
+        "import { sum4, add, nothere } from \"host:c\";\nglobalThis.ran = 1;\n";
+    CHECK(tsun_eval(vm, bad, strlen(bad), "bad.ts") == TSUN_EXCEPTION);
+    /* Told apart without the text: the refusal, and the problems as a list. */
+    CHECK(tsun_refusal(vm) == TSUN_REFUSED_LINK);
+    CHECK(tsun_link_problems(vm, NULL, NULL) == 3);
+    problems_seen[0] = 0;
+    CHECK(tsun_link_problems(vm, seen_problem, problems_seen) == 3);
+    CHECK(strcmp(problems_seen,
+                 "1 c -: c: level 4 needed, the host has 3|"
+                 "3 c sum4: c.sum4: declared (u32) -> f64, the host has (u32, f32, f32, f32) -> f64|"
+                 "2 c nothere: c.nothere: the host has no such function|") == 0);
+    thrown = tsun_take_exception(vm);
+    {
+      const char* m = text_owned(get(thrown, "message"));
+      CHECK(strstr(m, "the program does not link to its host:") == m);
+      CHECK(strstr(m, "c: level 4 needed, the host has 3") != NULL);
+      CHECK(strstr(m, "c.sum4: declared (u32) -> f64, the host has (u32, f32, f32, f32) -> f64") != NULL);
+      CHECK(strstr(m, "c.add") == NULL);   /* untyped: it links to its declaration */
+      CHECK(strstr(m, "c.nothere: the host has no such function") != NULL);
+      /* A plain Error: no property marks it. */
+      CHECK(strcmp(text_owned(get(thrown, "name")), "Error") == 0 && get(thrown, "problems") == TSUN_UNDEFINED);
+    }
+    tsun_release(thrown);
+    CHECK(tsun_refusal(vm) == TSUN_REFUSED_LINK);   /* taking the exception leaves it */
+    CHECK(strcmp(text_owned(eval_value("typeof ran")), "undefined") == 0);
+    /* Each `tsun_eval` answers for itself: one that ran, one that threw, one that did not compile. */
+    CHECK(tsun_refusal(vm) == TSUN_RAN && tsun_link_problems(vm, NULL, NULL) == 0);
+    CHECK(eval("throw new Error('the program does not link to its host:')") == TSUN_EXCEPTION);
+    tsun_release(tsun_take_exception(vm));
+    CHECK(tsun_refusal(vm) == TSUN_RAN && tsun_link_problems(vm, NULL, NULL) == 0);
+    CHECK(eval("let let = 1") == TSUN_EXCEPTION);
+    tsun_release(tsun_take_exception(vm));
+    CHECK(tsun_refusal(vm) == TSUN_REFUSED_LOAD);
+    /* A program refused at its link inside a native function the outer program calls: the outer
+     * one ran, whatever the inner one's refusal was. */
+    install(global, "evalInner", 1, host_eval_inner, NULL, 0, NULL);
+    CHECK(eval("evalInner('import { nothere } from \"host:c\";')") == TSUN_EXCEPTION);
+    tsun_release(tsun_take_exception(vm));
+    CHECK(tsun_refusal(vm) == TSUN_RAN && tsun_link_problems(vm, NULL, NULL) == 0);
+    /* A signature no program can declare. */
+    static const tsun_typedesc wrong[] = { { 99, 0, 0 } };
+    tsun_signature sw = { wrong, 1, { TSUN_TY_VOID, 0, 0 }, -1, 0, NULL };
+    CHECK(tsun_function_typed(vm, "w", 1, host_sum4, &sum4_data, 0, NULL, &sw) == TSUN_EXCEPTION);
+    thrown = tsun_take_exception(vm);
+    CHECK(tsun_is_error(thrown) && strcmp(text_owned(get(thrown, "name")), "TypeError") == 0);
+    tsun_release(thrown);
+    /* What a file imports, read with no VM. */
+    size_t file_len = 0;
+    uint8_t* file = tsun_compile(prog, strlen(prog), "bridge.ts", &file_len);
+    CHECK(tsun_compiled(file));
+    imports_seen[0] = 0;
+    CHECK(tsun_bytecode_imports(file, file_len, seen_bridge, seen_import, imports_seen) == 0);
+    CHECK(strcmp(imports_seen, "c@3 c.sum4 c.add ") == 0);
+    CHECK(tsun_bytecode_imports((const uint8_t*)"x", 1, seen_bridge, seen_import, imports_seen) == -1);
+    tsun_bytes_free(file);
+  }
+
   tsun_release(host);
   tsun_release(global);
   tsun_free(vm);
   CHECK(finalized_functions == 1);
+  CHECK(finalized_typed == 1);
   uint64_t allocated = 0, freed = 0;
   tsun_cell_counts(&allocated, &freed);
   if (allocated != 0) CHECK(allocated == freed);
@@ -585,13 +741,40 @@ int main(void) {
   /* A late call: a function of the freed context is not run; the host tells it beforehand. */
   CHECK(tsun_context_live(a) == 0 && tsun_function_context(b, read_top) == a);
   CHECK(tsun_call(b, read_top, TSUN_UNDEFINED, 0, NULL) == TSUN_EXCEPTION);
+  /* Told without the text: the call's refusal. */
+  CHECK(tsun_refusal(b) == TSUN_REFUSED_FREED && tsun_link_problems(b, NULL, NULL) == 0);
   {
     tsun_value e = tsun_take_exception(b);
     CHECK(tsun_is_error(e) && strcmp(text_owned(get(e, "message")), "the function's context has been freed: the call was not run") == 0);
     tsun_release(e);
   }
+  CHECK(tsun_refusal(b) == TSUN_REFUSED_FREED);   /* taking the exception leaves it */
   CHECK(tsun_call(b, mark_a, TSUN_UNDEFINED, 0, NULL) == TSUN_EXCEPTION);
   tsun_release(tsun_take_exception(b));
+  CHECK(tsun_construct(b, read_top, 0, NULL) == TSUN_EXCEPTION && tsun_refusal(b) == TSUN_REFUSED_FREED);
+  tsun_release(tsun_take_exception(b));
+  {
+    /* Each call answers for itself: one that runs and throws the same text ran. */
+    CHECK(eval("globalThis.boom = () => { throw new Error(\"the function's context has been freed: the call was not run\"); }") == TSUN_UNDEFINED);
+    tsun_value boom = get_in(b, gb, "boom");
+    CHECK(tsun_call(b, boom, TSUN_UNDEFINED, 0, NULL) == TSUN_EXCEPTION && tsun_refusal(b) == TSUN_RAN);
+    tsun_release(tsun_take_exception(b));
+    tsun_release(boom);
+    /* A native function that calls the late function and passes its throw on: the inner call was
+     * refused, the outer one (the native's) ran. */
+    tsun_value twice = tsun_function(b, "callTwice", 2, host_call_twice, NULL, 0, NULL);
+    tsun_value args2[2] = { read_top, tsun_number(1) };
+    CHECK(tsun_call(b, twice, TSUN_UNDEFINED, 2, args2) == TSUN_EXCEPTION && tsun_refusal(b) == TSUN_RAN);
+    tsun_release(tsun_take_exception(b));
+    CHECK(tsun_call(b, read_top, TSUN_UNDEFINED, 0, NULL) == TSUN_EXCEPTION && tsun_refusal(b) == TSUN_REFUSED_FREED);
+    tsun_release(tsun_take_exception(b));
+    /* A call that returns: it ran. */
+    CHECK(eval("globalThis.inc = (x) => x + 1") == TSUN_UNDEFINED);
+    args2[0] = get_in(b, gb, "inc");
+    CHECK(num(tsun_call(b, twice, TSUN_UNDEFINED, 2, args2)) == 3 && tsun_refusal(b) == TSUN_RAN);
+    tsun_release(args2[0]);
+    tsun_release(twice);
+  }
   /* Called from JS it runs, in the caller's context, with no globals of its own: `[].mark` is B's. */
   CHECK(tsun_set(b, gb, "markA", 5, mark_a) == 0);
   CHECK(strcmp(text_owned(eval_value("markA()")), "b") == 0);

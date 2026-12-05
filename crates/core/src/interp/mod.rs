@@ -480,6 +480,7 @@ macro_rules! for_each_op {
             ToNumeric(1, abc(Reg, Reg, No)) => coerce::op_tonumeric,
             CallT(1, abx(Reg, Slot)) => calls::op_callt,
             CallH(1, abc(Reg, Count, Mode)) => calls::op_callh,
+            CallI(2, abx(Reg, Slot).aux(Aux::Mode)) => calls::op_calli,
         }
     };
 }

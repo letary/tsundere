@@ -38,9 +38,11 @@ Conventions of the names, which the table keeps:
 A function is a `Proto` (`crates/core/src/vm.rs`): its code, constants, register and parameter
 counts, exception handlers, captured-variable descriptors, array templates (`NewArrK`), its
 typed signature (`Proto::sig`) or struct fields (`Proto::struct_fields`), and its positions for
-stacks. A `Module` is its functions, the index of `main`, and its module slots by name with
-their types (`SlotTy`: any value, `F64`, `I32`, or `Fn(f)`, the slot of typed function `f`). The
-first slots are the realm's globals, in the order the realm lists them.
+stacks. A `Module` is its functions, the index of `main`, its module slots by name with their
+types (`SlotTy`: any value, `F64`, `I32`, `Fn(f)`, the slot of typed function `f`, or `Host(i)`,
+the slot of the host function it imports as import `i`), and its import table
+([host-imports.md](host-imports.md)). The first slots are the realm's globals, in the order the
+realm lists them.
 
 `Proto::new` and `Module::new` are `unsafe`: the interpreter trusts its bytecode completely.
 What makes a module safe to run is the verifier, below.
@@ -72,6 +74,7 @@ its module comment). `tsundere_vm::compile` and `tsun-dev compile app.js -o app.
 ```text
 magic "\0tsu"  version u32  opcodes u32 (the opcode table's fingerprint)
 preamble       u32 length, then the text
+host           u32 length, then the bridges and the imports (host-imports.md), readable alone
 module         u32 length, then: texts, shapes, slots, constants, array templates, main,
                the functions' records, and the code as three streams
 debug          the rest of the file, optional: sources, positions, real names
@@ -109,7 +112,7 @@ debug          the rest of the file, optional: sources, positions, real names
 
 A file belongs to the engine that wrote it. Its header carries:
 
-- **`VERSION`** (`bytecode.rs`, 8 at this commit): changed by hand when the layout changes, or
+- **`VERSION`** (`bytecode.rs`, 9 at this commit): changed by hand when the layout changes, or
   when an opcode keeps its name and form but not its meaning;
 - **the opcode table's fingerprint** (`bytecode::opcodes`): an FNV-1a hash of every opcode's name,
   length and form, in order. Adding, removing, reordering or reshaping an opcode changes it with
@@ -161,6 +164,10 @@ function's closure is no value: it is only stored into the slot of its type (`Se
 of it returns its type. `CallT A Bx` is accepted only when slot Bx has type `SlotTy::Fn(f)`, and is
 checked as that slot's `GetMod` and a `Call` of `f`. So the slot holds `undefined` or a closure of
 `f`, nothing else, and a direct call from compiled code guards it with one test (is it an object).
+An import's slot (`SlotTy::Host`) is never written by the program: it holds what the link put
+there, so `CallI` (its typed call) is checked against the import's declared signature, each
+argument and the result in the representation its type says, and compiled code calls the function
+it finds there when it is compiled, guarded by the same one test.
 
 **Tested at run time** (the bytecode cannot say it): `new`'s new target is a constructor,
 `NewStruct`'s callee is the closure it names and each number field's argument a number,
@@ -181,12 +188,15 @@ the `tree` executor through a bundler's tree.
 case of the net, `tsun-dev fuzz-scan` compiles it once and applies seeded changes to its bytecode
 one at a time (`crates/core/src/fuzz.rs`: an operand, an opcode, an AUX word, a jump, two
 instructions swapped, the code cut, the header's numbers, a handler, a captured variable's
-descriptor, a constant, an array template's value, a slot's type, a signature), verifying each.
+descriptor, a constant, an array template's value, a slot's type, a signature, the import table),
+verifying each.
 Every change the verifier accepts runs in a process of its own (`tsun-dev fuzz-run`) under a time
 limit and `TSUN_MAX_MB`. A run may end any way a program can (normally, with an uncaught
 exception, at the memory or time limit); a crash (an access violation, an abort, a panic) is a
 hole in the verifier, listed with its case and seed (`tsun-dev fuzz-show <case> <seed>` prints the
-changed bytecode). The same seed gives the same change in any process.
+changed bytecode). The same seed gives the same change in any process. `--sample N` runs every Nth
+accepted change of each case (the verifier still sees them all): `tests/check.sh accept --fuzz`
+runs a sample, the release level all of them.
 
 The fuzzer found one hole: a `new` whose new target had been changed to a number, which a native
 constructor read as an object. Bytecode cannot say that a register is a copy of another, so

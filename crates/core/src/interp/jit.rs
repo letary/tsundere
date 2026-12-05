@@ -109,6 +109,9 @@ pub mod layout {
     /// `Header::b` (a closure's register count) and `Header::a` (its parameter count).
     pub const HDR_B: i32 = offset_of!(Header, b) as i32;
     pub const VM_STACK_END: i32 = offset_of!(crate::vm::Vm, stack_end) as i32;
+    /// `Vm::native.top`: where an entry into the VM from a native's call puts its frames, which a
+    /// raw call of a host function from compiled code sets as a native's call does.
+    pub const VM_NATIVE_TOP: i32 = (offset_of!(crate::vm::Vm, native) + offset_of!(crate::vm::NativeCall, top)) as i32;
     pub const PROTO_FLAGS: i32 = offset_of!(crate::vm::Proto, flags) as i32;
     pub const PROTO_INST_SHAPE: i32 = offset_of!(crate::vm::Proto, inst_shape) as i32;
     pub const PROTO_INST_FN_SHAPE: i32 = offset_of!(crate::vm::Proto, inst_fn_shape) as i32;
@@ -905,6 +908,42 @@ pub fn slot_function(p: &Proto, slot: usize) -> Option<*mut Proto> {
         crate::vm::SlotTy::Fn(f) => Some(module_proto(p, f as usize) as *mut Proto),
         _ => None,
     }
+}
+
+/// A host function compiled code calls itself, read from its `HostFn` when the caller is compiled:
+/// its fast entry (`host::FastCall`), its data, and its signature (null when it declares none),
+/// which has the raw entry (`Signature::raw`).
+#[derive(Clone, Copy, Debug)]
+pub struct HostTarget {
+    pub fast: Option<crate::host::FastCall>,
+    pub data: usize,
+    pub signature: *const crate::host::Signature,
+}
+
+/// The host function an import's slot holds (`SlotTy::Host`, `imports.rs`), as compiled code calls
+/// it: `None` when the slot holds no host function now (an optional import the host lacks). What
+/// the slot holds from its link on is that function or, once its context is freed, undefined:
+/// compiled code tests the slot for an object once, and the rest is constant.
+pub fn import_target(p: &Proto, slot: usize) -> Option<HostTarget> {
+    if !matches!(p.slot_type(slot)?, crate::vm::SlotTy::Host(_)) {
+        return None;
+    }
+    let v = module_slot_value(p, slot);
+    // SAFETY: the slot's value is alive while the module is; a native's `HostFn` while it is.
+    unsafe {
+        if !v.is_object() || (*v.ptr::<Header>()).kind != KIND_NATIVE {
+            return None;
+        }
+        let host = (*v.ptr::<Native>()).host;
+        (!host.is_null()).then(|| HostTarget { fast: (*host).fast, data: (*host).data as usize, signature: (*host).signature })
+    }
+}
+
+/// The result compiled code got from a `CallI`'s fast entry (owned), as its representation `rep`
+/// says (`calls::calli_result`): the value's bits, or `EXCEPTION` (a TypeError pending) for one of
+/// no number where one is due.
+pub unsafe extern "C" fn calli_result(vm: *mut Vm, r: u64, rep: u32) -> u64 {
+    unsafe { super::calls::calli_result(vm, Value(r), rep).0 }
 }
 
 /// Whether `JIT_COMPILE` was asked for `p` yet, and the entry it gave.

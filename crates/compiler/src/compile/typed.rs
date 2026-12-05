@@ -254,7 +254,10 @@ impl Compiler {
             },
             Expr::Call(c) => match self.gate(c) {
                 Some(t) => t.into(),
-                None => self.typed_callee(c).map_or(ETy::Dyn, |(_, sig)| sig.ret.into()),
+                None => match self.typed_callee(c) {
+                    Some((_, sig)) => sig.ret.into(),
+                    None => self.host_call_ty(c).map_or(ETy::Dyn, ETy::from),
+                },
             },
             Expr::Assign(a) => match &a.left {
                 AssignTarget::Simple(SimpleAssignTarget::Ident(id)) => self.var_ty(id.id.sym.as_str()).into(),

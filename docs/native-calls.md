@@ -153,6 +153,13 @@ in a register in loops that make direct calls. `vmj::call` calls a native the or
 `SITE_VM` site or a non-direct site reaches it); `vmj::native_hook` gives `stats` / `profile`
 builds the stress and the count before the entry.
 
+## Host imports
+
+A host function a program imports (`import { set4 } from "host:gl"`) is called through its
+module slot with no lookup: the interpreter's `CallI` calls the fast entry on the window as it is,
+and compiled code calls it with the function's data and entry as constants, its only guard the
+slot's presence ([host-imports.md](host-imports.md), with the costs).
+
 ## Results
 
 A result is made after the closure returns (`IntoJs`), in the function's context. Two kinds are

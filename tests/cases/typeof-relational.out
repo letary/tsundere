@@ -1,0 +1,11 @@
+object: lt ge-object false false false false true false false true
+number: lt le-number false true false false false true true false
+string: lt ge-object false false true false false true false true
+undefined: gt ge-object rev-gt true false true false false true false true
+object: lt ge-object false false false false true false false true
+boolean: lt le-number false true false false false true false true
+function: lt le-number false true false false false true false true
+symbol: lt ge-object false false true false false true false true
+bigint: lt le-number false true false false false true false true
+true false undefined object
+0

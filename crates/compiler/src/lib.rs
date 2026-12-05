@@ -6,7 +6,10 @@
 
 mod compile;
 
-pub use compile::{Hint, NumType, RealNames, Signature, TableReport, TypeTable, TypedArray, check, compile, compile_tree, parse};
+pub use compile::{
+    Hint, HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType, NumType, RealNames, Signature, TableReport, TypeTable, TypedArray, check, compile, compile_host, compile_tree,
+    parse,
+};
 
 /// The bytecode file of a script (`tsundere_core::bytecode`): the line comments it starts with are
 /// the file's preamble, the rest is compiled, and the file's positions are the script's. `Err`
@@ -18,11 +21,20 @@ pub fn bytecode(src: &str, name: &str, globals: &[&str]) -> Result<Vec<u8>, Stri
     Ok(tsundere_core::bytecode::with_preamble(&bytes, head).expect("a file the writer made"))
 }
 
-/// The bytecode file of a bundler's tree (`compile_tree`, with its declared types), with no
-/// preamble: its positions are the files' the tree came from, whatever header a caller puts in.
-/// `debug`: with the debug section (positions, sources, real names).
-pub fn bytecode_tree(module: &swc_ecma_ast::Module, cm: &swc_common::sync::Lrc<swc_common::SourceMap>, globals: &[&str], names: &RealNames, types: &TypeTable, debug: bool) -> Result<(Vec<u8>, TableReport), String> {
-    let (module, used) = compile_tree(module, cm, globals, names, types)?;
+/// The bytecode file of a bundler's tree (`compile_tree`, with its declared types and what it
+/// declares of the host's functions), with no preamble: its positions are the files' the tree came
+/// from, whatever header a caller puts in. `debug`: with the debug section (positions, sources,
+/// real names).
+pub fn bytecode_tree(
+    module: &swc_ecma_ast::Module,
+    cm: &swc_common::sync::Lrc<swc_common::SourceMap>,
+    globals: &[&str],
+    names: &RealNames,
+    types: &TypeTable,
+    host: &HostImports,
+    debug: bool,
+) -> Result<(Vec<u8>, TableReport), String> {
+    let (module, used) = compile_tree(module, cm, globals, names, types, host)?;
     Ok((tsundere_core::bytecode::write(&module, globals.len(), debug)?, used))
 }
 

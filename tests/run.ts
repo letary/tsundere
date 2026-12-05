@@ -5,7 +5,8 @@
 // running the case as an ES module (.mjs / .mts: strict, TypeScript transformed: types stripped,
 // `enum` lowered, `--experimental-transform-types`) after a prelude that
 // gives the globals their JS meaning (`--bless [filter]` regenerates them; a normal run needs no
-// node). Output is compared line by line, CRLF taken as LF. A case's leading comment lines may
+// node). A case that imports a host's functions (`import { f } from "host:test"`) gets
+// tests/host/loader.mjs, which resolves `host:<bridge>` to the model tests/host/<bridge>.mjs. Output is compared line by line, CRLF taken as LF. A case's leading comment lines may
 // hold:
 //
 //   // @error: <substring>    must fail to compile (`<exe> dis`): exit != 0, stderr has it. No .out.
@@ -33,7 +34,9 @@
 // The run fails when no executor binary exists, and when a binary is older than the newest
 // source under crates/ (a stale build tests old code): `--stale-ok` runs it anyway.
 //
-// Executors (one whose binary is missing is skipped):
+// Executors (one whose binary is missing is skipped); the binaries are the release profile's, or
+// with TSUN_CARGO_PROFILE=<name> those of that cargo profile, under target/.../<name>/ instead
+// of target/.../release/ (tests/check.sh's `check-fast`):
 //   tsun             target/release/tsun-dev.exe                tail-call dispatch
 //   verify           the same with TSUN_VERIFY=1: every module the bytecode verifier accepts
 //   bytecode         the same with TSUN_BYTECODE=1: every script through a bytecode file
@@ -55,6 +58,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, cpus } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 
 const root = resolve(import.meta.dir, "..");
@@ -80,18 +84,22 @@ const TIMEOUT_MS = 20000;
 // `family`: the @skip names that cover this executor besides its own.
 type Executor = { name: string; exe: string; pre: string[]; env?: Record<string, string>; stats?: boolean; family?: string[] };
 
-const jitExe = join(root, "target/jit/release/tsun-dev.exe");
-const jitStatsExe = join(root, "target/jit-stats/release/tsun-dev.exe");
+const profile = process.env.TSUN_CARGO_PROFILE || "release";
+/** The tsun-dev a target directory holds, of the profile. */
+const build = (dir: string) => join(root, dir, profile, process.platform === "win32" ? "tsun-dev.exe" : "tsun-dev");
+const tsunExe = build("target");
+const jitExe = build("target/jit");
+const jitStatsExe = build("target/jit-stats");
 const allExecutors: Executor[] = [
-  { name: "tsun", exe: join(root, "target/release/tsun-dev.exe"), pre: [] },
+  { name: "tsun", exe: tsunExe, pre: [] },
   // The verifier accepts everything the compiler emits (a rejection ends the run with its reason).
-  { name: "verify", exe: join(root, "target/release/tsun-dev.exe"), pre: [], env: { TSUN_VERIFY: "1" } },
-  { name: "bytecode", exe: join(root, "target/release/tsun-dev.exe"), pre: [], env: { TSUN_BYTECODE: "1" } },
+  { name: "verify", exe: tsunExe, pre: [], env: { TSUN_VERIFY: "1" } },
+  { name: "bytecode", exe: tsunExe, pre: [], env: { TSUN_BYTECODE: "1" } },
   // The tree path a bundler takes (`tsundere_vm::bundler::bytecode_tree`): the same results, and for one file the
   // same stacks, as the text's.
-  { name: "tree", exe: join(root, "target/release/tsun-dev.exe"), pre: [], env: { TSUN_TREE: "1" } },
-  { name: "loop", exe: join(root, "target/loop/release/tsun-dev.exe"), pre: [] },
-  { name: "stats", exe: join(root, "target/stats/release/tsun-dev.exe"), pre: ["--stats"], stats: true },
+  { name: "tree", exe: tsunExe, pre: [], env: { TSUN_TREE: "1" } },
+  { name: "loop", exe: build("target/loop"), pre: [] },
+  { name: "stats", exe: build("target/stats"), pre: ["--stats"], stats: true },
   { name: "jit", exe: jitExe, pre: [] },
   { name: "jit-off", exe: jitExe, pre: [], env: { TSUN_DERE: "0" } },
   ...[1, 7, 100].map((n) => ({ name: `jit-fuel${n}`, exe: jitExe, pre: [], env: { TSUN_DERE_FUEL: String(n) }, family: ["jit"] })),
@@ -318,6 +326,8 @@ if (bless) {
       writeFileSync(tmpFile, PRELUDE + src);
       // TypeScript's own run-time forms (`enum`) need node's transform, not only the stripping.
       const flags = c.name.endsWith(".ts") ? ["--experimental-transform-types", "--no-warnings"] : [];
+      // A host's functions (`import { f } from "host:test"`): the models in tests/host.
+      if (/from\s+["']host:/.test(src)) flags.push("--import", pathToFileURL(join(root, "tests", "host", "loader.mjs")).href);
       const r = await exec("node", [...flags, tmpFile], c.env);
       // An @uncaught case ends with an exception in node too: exit 1.
       const want = c.uncaught === undefined ? 0 : 1;

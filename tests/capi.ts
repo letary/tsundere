@@ -3,7 +3,8 @@
 // result, which checks itself. `--stats` builds the library with cell counts (its own target
 // directory), and the host then also checks that a VM it freed left nothing live; `--dere` builds it
 // with the JIT (`target/capi-dere`). What it proves that a Rust test cannot: the header and the
-// library agree, and the library links into a program that is not Rust's.
+// library agree, and the library links into a program that is not Rust's. The library is built in
+// the release profile, or with TSUN_CARGO_PROFILE=<name> in that cargo profile.
 //
 // The C compiler: `TSUN_CC`, else `clang` on the path, else the clang of Visual Studio's build
 // tools (Windows).
@@ -42,9 +43,10 @@ const stats = process.argv.includes("--stats");
 const dere = process.argv.includes("--dere");
 const target = stats ? "target/capi-stats" : dere ? "target/capi-dere" : "target";
 const features = [...(stats ? ["stats"] : []), ...(dere ? ["dere"] : [])];
+const profile = process.env.TSUN_CARGO_PROFILE || "release";
 const built = run(
   "cargo",
-  ["rustc", "-j", "8", "--release", "-p", "tsundere-capi", "--lib", "--crate-type", "staticlib", ...(features.length ? ["--features", features.join(","), "--target-dir", target] : []), "--", "--print", "native-static-libs"],
+  ["rustc", "-j", "8", ...(profile === "release" ? ["--release"] : ["--profile", profile]), "-p", "tsundere-capi", "--lib", "--crate-type", "staticlib", ...(features.length ? ["--features", features.join(","), "--target-dir", target] : []), "--", "--print", "native-static-libs"],
   "cargo",
 );
 const libs = (built.match(/native-static-libs: (.*)/)?.[1] ?? "").split(/\s+/).filter((l) => l && !l.startsWith("/defaultlib"));
@@ -60,7 +62,7 @@ if (windows && libs.some((l) => /^windows\.\d/.test(l))) {
     }
   }
 }
-const lib = join(root, target, "release", windows ? "tsundere_capi.lib" : "libtsundere_capi.a");
+const lib = join(root, target, profile, windows ? "tsundere_capi.lib" : "libtsundere_capi.a");
 const out = join(root, "target/capi-test");
 mkdirSync(out, { recursive: true });
 const exe = join(out, windows ? "host.exe" : "host");
