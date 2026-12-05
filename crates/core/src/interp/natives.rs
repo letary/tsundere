@@ -28,6 +28,8 @@ pub(crate) unsafe fn call_native(vm: *mut Vm, f: NativeFn, this: *mut Value, nar
     unsafe {
         let args = this.add(1);
         (*vm).native.top = args.add(nargs);
+        #[cfg(feature = "profile")]
+        crate::profile::count(&crate::profile::NATIVE);
         #[cfg(feature = "stats")]
         crate::gc::stress(vm);
         match f(Cx::of(vm), Handle::borrow(this), Args::borrow(args, nargs)) {

@@ -16,12 +16,12 @@ How it is built, what was measured and what is open:
 ## Use it from Rust
 
 The library is [`tsundere-vm`](https://crates.io/crates/tsundere-vm). It builds on **nightly Rust
-only**: the engine uses features stable Rust does not have yet (guaranteed tail calls for the
-interpreter's dispatch among them), on the nightly pinned in the repository's
-`rust-toolchain.toml` (`nightly-2026-11-18`). Pin the same in your project:
+only, `nightly-2026-11-18`**: the engine uses features stable Rust does not have yet (guaranteed
+tail calls for the interpreter's dispatch among them), and the `rust-toolchain.toml` of a
+dependency does not choose your compiler. Pin the same nightly in your project:
 
 ```toml
-# rust-toolchain.toml
+# rust-toolchain.toml, beside your Cargo.toml
 [toolchain]
 channel = "nightly-2026-11-18"
 ```
@@ -31,6 +31,21 @@ channel = "nightly-2026-11-18"
 [dependencies]
 tsundere-vm = "0.1"
 ```
+
+On stable Rust or an older nightly the build stops before anything compiles, with that advice:
+
+```text
+error: tsundere-core@0.1.0: tsundere needs nightly Rust (nightly-2026-11-18): it uses features stable Rust does not have yet, guaranteed tail calls among them. This compiler is rustc 1.95.0 (2026-04-14).
+error: tsundere-core@0.1.0: Pin it in a rust-toolchain.toml beside your Cargo.toml (a dependency's own does not apply to your build):
+error: tsundere-core@0.1.0:     [toolchain]
+error: tsundere-core@0.1.0:     channel = "nightly-2026-11-18"
+```
+
+A newer nightly builds it, with no promise (the unstable features can change): checked through
+`nightly-2026-12-04`.
+
+Before "X does not work": [what the engine leaves out, and why](https://docs.rs/tsundere-vm/latest/tsundere_vm/limits/)
+(also below).
 
 ## Embedding
 
@@ -72,18 +87,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   context it runs in and fails with the `Exception` JS threw, with its message and its stack.
 - **Native functions** are `'static` Rust closures of typed parameters (`|id: u32, xs: &[f32],
   name: Option<&str>|`), each argument converted by one documented rule and the result made by
-  its type; `Err` throws. One that takes its arguments as they are is `function_untyped`. They
-  may be re-entered (they call JS that calls them), so their state is in a `Cell` or a
-  `RefCell`. A panic in one unwinds the JS below it as an exception and comes back to the host's
-  call into the engine.
+  its type; `Err` throws. A typed array is lent (`&[f32]`, `&mut [u8]`) or copied (`Vec<f32>`),
+  a plain array converted element by element (`List<f64>`), both ways. One that takes its
+  arguments as they are is `function_untyped`. They may be re-entered (they call JS that calls
+  them), so their state is in a `Cell` or a `RefCell`. A panic in one unwinds the JS below it as
+  an exception and comes back to the host's call into the engine.
 - **Host classes** (`ctx.class::<T>(name)`): JS objects that own a Rust `T`, dropped exactly once
   when JS and the host are done with the object: how a host hands out native resources with no
   `dispose()`. Methods and accessors on the class's prototype get the instance's `&T`.
 - **Bytes**: ArrayBuffers and typed arrays made from a copy or (`unsafe`) over the host's memory
-  with a release callback; their bytes lent to a closure while no JS runs.
+  with a release callback; their bytes lent to a closure while no JS runs (values are still made
+  and their properties defined, `Value::define`, meanwhile).
 - **Contexts** keep programs apart (what one does to `Array.prototype` the next does not see) over
   one heap: values pass between them. A `Persistent` keeps a value past its scope (a callback for
   later); `Engine::collect` frees cycles; `Engine::on_rejection` hears unhandled rejections.
+- **One engine per process**, run by one thread at a time (`Engine::adopt_thread` moves it).
+  Users of a process that cannot pass one engine around share the process's: `Engine::shared`
+  runs a closure with it on the calling thread, one call at a time, made at the first call and
+  kept for the process.
+
+### Writing tests
+
+`cargo test` runs a binary's tests on threads of one process, where a second `Engine::new` fails
+while the first lives. Each test takes a turn of the shared engine and makes its own context:
+
+```rust
+#[test]
+fn adds() -> Result<(), Box<dyn std::error::Error>> {
+    tsundere_vm::Engine::shared(|engine| {
+        let ctx = engine.context();
+        ctx.eval("globalThis.sum = 1 + 2;", "test.js")?;
+        assert_eq!(ctx.global().get(&ctx, "sum")?.as_number(), Some(3.0));
+        Ok(())
+    })?
+}
+```
+
+Nothing of a turn (a context, a value) outlives it, so no test sees another's globals; programs
+compiled outside a turn run in any. The shared engine is never dropped: in a test binary that uses
+it `Engine::new` fails, so a test that needs an engine of its own goes in a file of its own.
 
 The crate's documentation has the tutorial and every rule. `tsundere_vm::file` reads a bytecode
 file without running it: `is_bytecode`, `fits`, `preamble`, `with_preamble`, `verify`,
@@ -91,7 +133,7 @@ file without running it: `is_bytecode`, `fits`, `preamble`, `with_preamble`, `ve
 
 | Feature | What it adds |
 |---|---|
-| `compiler` (default) | `compile` and `Context::eval` (a script run with no file between). Without it the library loads and runs bytecode files only and links no parser: what a device links when its programs are compiled elsewhere (about half the size). |
+| `compiler` (default) | `compile` and `Context::eval` (a script run with no file between). Without it (`default-features = false`) the library loads and runs bytecode files only and links no parser (no SWC: 44 crates in its tree instead of 123): what a device links when its programs are compiled elsewhere. The crate's `examples/run`, a clean release build (x64, 8 jobs): 3.9 MB built in 49 to 67 s with the compiler, 1.9 MB in 18 to 19 s without (two runs). |
 | `bundler` | `tsundere_vm::bundler`: a bundler's SWC tree and the declared types it collected, compiled to a file whose stacks name the source files, lines and real function names (`bytecode_tree`), and the check of its modules (`check`). Its tree is SWC's `swc_ecma_ast` 31 / `swc_common` 28, the versions `swc_core` 85 resolves, re-exported as `tsundere_vm::bundler::swc_ecma_ast` / `swc_common`. |
 | `dere` | The engine compiles the functions with typed code to machine code with Cranelift (the JIT, the half of the engine that warms to the code it likes); `TSUN_DERE=0` leaves it off at run time. |
 
@@ -117,11 +159,45 @@ class Vec3 implements Struct {                                          // one l
 const samples: f64[] = [0.5, 1, 2]                                      // a dense array of doubles
 ```
 
-A declared type is proven when the program is compiled, never trusted: a value of another kind
-flowing into it is a compile error, and `f64(x)` / `i32(x)` convert where the program means to.
-Code that declares nothing stays ordinary JavaScript. The rules, and what the interpreter does
-with them: [ARCHITECTURE.md](https://github.com/letary/tsundere/blob/main/ARCHITECTURE.md),
-"Types".
+They make code faster, and with the JIT (the `dere` feature) much faster. Milliseconds on x64
+(the measurements are ARCHITECTURE.md's):
+
+| | untyped | typed, interpreted | typed, compiled (`dere`) | node (V8's JIT) |
+|---|---|---|---|---|
+| Mandelbrot (`f64` locals) | 154.2 | 85.2 | 13.8 | 13.5 |
+| N-body over a `Body` struct class (`f64` locals) | 95.6 | 86.1 | 24.2 | 6.3 |
+| a `Mat4` (`m: f64[]`): invert, invert, translate, determinant | 123.2 | 96.8 | 69.0 | 6 |
+| 1,000 vectors × 300 steps of method calls, `Vec3` a struct class | 180 | 90 | | |
+
+When a value does not match:
+
+- **A typed variable, parameter or result** is proven when the program is compiled, never
+  trusted: a flow the compiler cannot prove (a value read from an object, `JSON.parse`'s result)
+  is a compile error at its place that names the fix, `f64(x)` / `i32(x)`. `i32` arithmetic that
+  can overflow is an `f64` unless wrapped, `i32(a + b)`. A function used as a value (a method, an
+  arrow, what the host calls) converts its typed parameters on entry, as the gates do.
+- **Struct fields and dense array elements** are predictions behind a guard: anything else takes
+  the code as written, with the same result. Every store converts (`v.x = "2.5"` stores 2.5);
+  adding a property to a struct instance is a TypeError, and so is a write that would leave a hole
+  in a dense array.
+- **The gates** never fail: `f64(x)` is `+x`, `i32(x)` is `x | 0`.
+
+A `.ts` source compiled by `compile` or `Context::eval` needs no declaration of these names; a
+project that type-checks with `tsc` declares them (the engine accepts and ignores it):
+
+```ts
+type f64 = number
+type i32 = number
+interface Struct {}
+declare function f64(x: unknown): f64
+declare function i32(x: unknown): i32
+```
+
+With `dere`, a function at least a tenth typed is compiled with Cranelift when its first closure
+is made; the rest stays interpreted (untyped code gains nothing compiled). It runs on x86-64
+(Windows, Linux) and arm64 (Android, macOS); iOS never has it; `TSUN_DERE=0` leaves it off at run
+time. The crate's documentation, "Declared types", has the rules with an example; ARCHITECTURE.md,
+"Types" and "JIT", how they are built.
 
 ## Versions
 
@@ -150,6 +226,32 @@ That is 11,497 of the suite's 47,728 tests.
 
 What still fails inside the scope: array elements that are accessors or not writable, some
 Proxy invariants, the global object as `this`, detached buffers, a part of the early errors.
+
+## What is not there
+
+Each checked against the engine; the [crate's documentation](https://docs.rs/tsundere-vm/latest/tsundere_vm/limits/)
+has why and what to do instead.
+
+- **Modules** (`import`, `export`, `import()`, top-level `await`): a compile error. Bundle to one
+  script first (esbuild `--format=iife`, or the `bundler` feature with an SWC tree).
+- **Code from text**: `eval(text)` and `Function(text)` throw. The host compiles with
+  `Context::eval`.
+- **Sloppy mode**: every program is strict (`with`, octal literals: compile errors). Assigning a
+  global the program does not declare is a compile error even when the host defined it: write
+  `globalThis.x = v`.
+- **`Intl`** and locale data; **`SharedArrayBuffer` / `Atomics`**; Temporal, `ShadowRealm`,
+  decorators, `using`, `Float16Array`, resizable or transferred (detached) buffers,
+  `structuredClone`, `FinalizationRegistry`, `RegExp.$1`; `debugger`; a function's source text.
+- **Host APIs** (`setTimeout`, `queueMicrotask`, `TextEncoder`, `fetch`, `URL`, `process`): not the
+  engine's; the host provides them as native functions. `Date` is in UTC; `Math.random` has a fixed
+  seed (replace it); `console` prints objects as `[object Object]`.
+- **Forms that end the process** instead of throwing (`tsun: error: ... is not supported yet`,
+  exit 1): the inherited `__proto__` accessor, an accessor or a non-default attribute on an array
+  element, an array as a `WeakMap` key, `console.log("%o")`, a function capturing more than 255
+  variables. Run programs nobody vetted in a child process.
+- **The embedding**: one engine per process (`Engine::shared` for tests and libraries), one thread
+  at a time, no memory or time limit per context (a child process again), a bytecode file runs only
+  on the version that wrote it, 64-bit targets only tested.
 
 ## Working on the engine
 

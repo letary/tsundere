@@ -214,11 +214,24 @@ pub struct Shape {
     pub(crate) dict: bool,
     /// How many of a dictionary shape's `keys` are `TOMBSTONE`.
     pub(crate) holes: u32,
+    /// A dictionary shape's state, by a number no other state of any shape ever has (`next_stamp`):
+    /// new when the shape is made and at every change in place. What the one cache a dictionary
+    /// shape may prove is keyed by, the global object's (`interp::base::get_global`): an address
+    /// would not do (see `dict.rs`). 0 for a tree shape.
+    pub(crate) stamp: u64,
     /// A struct shape's slot kinds, one for each key ("Struct shapes"); `None` for every other.
     pub(crate) kinds: Option<Box<[Ty]>>,
 }
 
 const LINEAR_LIMIT: usize = 8;
+
+/// A number for a dictionary shape's state (`Shape::stamp`): never given twice, and with the top
+/// bit set, which no address has (a tree shape's address stands where a stamp does in
+/// `Vm::global_hits`).
+pub(crate) fn next_stamp() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) | 1 << 63
+}
 
 /// The number of properties at which the next add makes an object's shape a dictionary. Below
 /// it an object is taken for a record (its shape shared, its sites cached), at it for a table.
@@ -270,6 +283,7 @@ impl Shape {
             table,
             dict: false,
             holes: 0,
+            stamp: 0,
             kinds: None,
         }));
         if root.is_null() {

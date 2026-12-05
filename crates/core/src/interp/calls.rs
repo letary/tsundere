@@ -68,6 +68,8 @@ pub(super) unsafe fn call(s: &mut St, fp: *mut Value, nargs: usize) -> Ctl {
 #[inline(always)]
 pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const u32) -> Ctl {
     unsafe {
+        #[cfg(feature = "profile")]
+        crate::profile::count(&crate::profile::JS);
         let cl = (*fp).ptr::<Closure>();
         let nb = fp.add(3);
         let nparams = (*cl).obj.hdr.a as usize;

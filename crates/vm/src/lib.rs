@@ -5,9 +5,25 @@
 //! `tsundere-regexp`, `tsundere-jit`) are published only because this one needs them; they promise
 //! nothing, and what is here is the promise.
 //!
-//! The engine builds on a pinned nightly Rust (the repository's `rust-toolchain.toml`): it uses
+//! **Nightly Rust only: `nightly-2026-11-18`**, the nightly the engine is tested with. It uses
 //! features stable Rust does not have yet, guaranteed tail calls for the interpreter's dispatch
-//! among them.
+//! among them, and a dependency's `rust-toolchain.toml` does not choose your compiler, so pin it in
+//! your project:
+//!
+//! ```toml
+//! # rust-toolchain.toml, beside your Cargo.toml
+//! [toolchain]
+//! channel = "nightly-2026-11-18"
+//! ```
+//!
+//! On stable Rust or an older nightly the build stops at once with that advice (the build script
+//! of `tsundere-core`); a newer nightly builds it with no promise (it did through
+//! `nightly-2026-12-04`: the unstable features it uses can change).
+//!
+//! Before "X does not work": [`limits`], what the engine leaves out and why (`import`, `eval`,
+//! `Intl`, sloppy mode, shared memory, ...) and the limits of the embedding (one engine per
+//! process, one thread at a time, no memory or time limit). Tests and libraries share the
+//! process's engine: [`Engine::shared`] ("Writing tests", below).
 //!
 //! # Run a script
 //!
@@ -104,6 +120,8 @@
 //! | `Value`, `&Value` | any value | none |
 //! | `Option<T>` | any value | `None` for a missing argument, `undefined` and `null`; `T`'s rule otherwise |
 //! | `&[T]`, `&mut [T]` (`T` an [`Elem`]) | a typed array of `T` (`Float32Array` for `f32`, `BigInt64Array` for `i64`; for `u8` a `Uint8Array`, a `Uint8ClampedArray` or an `ArrayBuffer`) | its elements lent for the call, borrowed by buffer as [`Value::with_bytes`] lends them: no JS runs meanwhile, and a buffer lent mutably once and anywhere else in the call is a TypeError |
+//! | `Vec<T>` (`T` an [`Elem`]) | a typed array of `T`, as `&[T]` takes one | its elements copied when the arguments are converted: nothing is lent, so the closure may run JS |
+//! | [`List<T>`] (`T` a number type, `bool`, `String`, `Value`, an `Option` of one: a [`ListItem`]) | an array, a typed array, any other object with a `length` | each element by `T`'s rule, in order, copied (reading a hole or an array-like's index, or converting an element, may run JS); a primitive is refused, as is an element `T` refuses (`sum: element 1 of argument 1 is a symbol, not a number`) |
 //! | [`Callback<A, R>`] | a function | kept for later calls |
 //! | [`Persistent`] | any value | kept |
 //! | `T` a [`Struct`] | an object | a struct instance's fields, an array's elements, or `v.x ?? v[0]` per field |
@@ -120,7 +138,15 @@
 //! - **Refusals** are TypeErrors that name the function and the argument (`setPosition: argument
 //!   2 is a symbol, not a number`); what a conversion's JS throws is thrown as it is.
 //! - **Order.** The arguments are converted first, in order (a conversion may run JS), then the
-//!   views are lent, then the closure runs; its result is made before the views are given back.
+//!   views are lent, then the closure runs, then the views are given back and its result is made
+//!   (a [`make`] may run JS). A result that may borrow what the call was lent is made before the
+//!   views are given back, with no JS: text (a `fn` can return a `&str` in a view's bytes), an
+//!   error type of the host's, a tuple holding either.
+//! - **While a view is lent** the closure may make values ([`Context::object`], `array`,
+//!   `string`, `array_of`, `object_of`, `typed_array`, `build`, `name`), read what they are
+//!   ([`Value::array_len`], `as_number`, `with_str`, an array's element that is there) and define
+//!   their properties ([`Value::define`]); what can run JS (`set`, `call`, a `get` by name, a
+//!   conversion of an object) panics, as for [`Value::with_bytes`].
 //!
 //! | Result | Is |
 //! |---|---|
@@ -131,9 +157,12 @@
 //! | `Option<T>` | `None` null, `Some(t)` `t`'s |
 //! | `Result<T, E>` (`E` an [`IntoThrow`]: [`Throw`], `Exception`, `Value`, `Error`, `String`, ...) | `t`'s, or `e` thrown |
 //! | `[T; N]`, `Vec<T>`, `Box<[T]>` (`T` an [`Elem`]) | a new typed array of `T` (`[f32; 2]` a `Float32Array` of 2) |
+//! | [`List<T>`] (`T` a result type) | a new plain array, each element by `T`'s rule |
 //! | a tuple of results (up to four) | a new array |
 //! | `T` a [`Struct`] | an instance of the struct class named ([`Context::struct_class`]), else an object of the fields |
 //! | [`Make`] ([`make`]), [`Persistent`], [`Callback`] | the value made in the call's context, or kept |
+//!
+//! So `Vec<f32>` is a `Float32Array` both ways and `List<f32>` a plain array both ways.
 //!
 //! A closure's result cannot borrow what the closure was lent, its context included (Rust gives a
 //! closure's parameters lifetimes of their own and cannot tie the result to them): a value it
@@ -163,6 +192,30 @@
 //! g.set(&ctx, "copy", ctx.function("copy", |dst: &mut [f32], src: &[f32]| dst.copy_from_slice(src)))?;
 //! let e = ctx.eval("const w = new Float32Array(3); copy(w, new Float32Array([1, 2, 3])); copy(w, w);", "app.js").unwrap_err();
 //! assert_eq!(e.to_string(), "Uncaught TypeError: copy: argument 2 views a buffer another argument views, and one of the two is written");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A function lent a buffer still builds what it returns, and a copy or a plain array lends
+//! nothing:
+//!
+//! ```
+//! use tsundere_vm::{Context, Engine, Exception, List, TypedArrayKind, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! fn measure<'e>(ctx: &Context<'e>, px: &[u8]) -> Result<Value<'e>, Exception<'e>> {
+//!     let o = ctx.object();
+//!     o.define(ctx, "max", px.iter().copied().max().unwrap_or(0) as i32)?;
+//!     o.define(ctx, "head", ctx.typed_array(TypedArrayKind::Uint8, &px[..px.len().min(2)])?)?;
+//!     Ok(o)
+//! }
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! let g = ctx.global();
+//! g.set(&ctx, "measure", ctx.function("measure", measure))?;
+//! g.set(&ctx, "total", ctx.function("total", |xs: Vec<f32>| xs.iter().sum::<f32>()))?;
+//! g.set(&ctx, "doubled", ctx.function("doubled", |xs: List<f64>| xs.iter().map(|x| x * 2.0).collect::<List<f64>>()))?;
+//! ctx.eval("globalThis.r = [JSON.stringify(measure(new Uint8Array([3, 9, 4]))), total(new Float32Array([1, 2])), doubled([1, '2']).join()].join(' ');", "app.js")?;
+//! assert_eq!(g.get(&ctx, "r")?.to_string(&ctx)?, r#"{"max":9,"head":{"0":3,"1":9}} 3 2,4"#);
 //! # Ok(())
 //! # }
 //! ```
@@ -392,13 +445,15 @@
 //!   changes uses interior mutability. It is dropped once, when the engine frees its object; its
 //!   `Drop` cannot enter the engine (that aborts: the engine is in the middle of a free).
 //! - **Bytes** of a buffer are lent to a closure ([`Value::with_bytes`]); while they are, nothing
-//!   that can run JS (which could write them) may be asked of the engine, which panics instead.
-//!   They are borrowed by buffer, as a `RefCell` is: a buffer read while another is written, not
-//!   while the same one is. [`Value::raw_bytes`] gives the pointer itself, for code that takes
-//!   one, under the same rules, kept by hand. A typed function's views (`&[f32]`, `&mut [u8]`)
-//!   are lent by the same rules for its call, and what it was lent (views, text, values, its
-//!   context) cannot outlive the call: its parameters are higher-ranked, as an untyped
-//!   function's arguments are.
+//!   that can run JS (which could write them) may be asked of the engine, which panics instead
+//!   (what runs none is allowed: making values, defining their properties). They are borrowed by
+//!   buffer, as a `RefCell` is: a buffer read while another is written, not while the same one
+//!   is. [`Value::raw_bytes`] gives the pointer itself, for code that takes one, under the same
+//!   rules, kept by hand. A typed function's views (`&[f32]`, `&mut [u8]`) are lent by the same
+//!   rules for its call, and what it was lent (views, text, values, its context) cannot outlive
+//!   the call: its parameters are higher-ranked, as an untyped function's arguments are. They are
+//!   given back before its result is made when the result's type cannot hold a borrow of them (a
+//!   [`make`]'s closure is `'static`), and after it otherwise.
 //! - **Leaf functions** ([`FunctionOptions::leaf`]) promised not to enter the engine: an entry
 //!   while one runs panics.
 //! - **Walks and builds** run the host's code inside one entry into the engine: a walk's visitor
@@ -500,6 +555,15 @@
 //! ```
 //!
 //! ```compile_fail,E0521
+//! // A `make` keeping a view its function was lent: its closure runs once the views are given
+//! // back, and owns what it captures.
+//! use tsundere_vm::{Context, Make, Value, make};
+//! fn first<'a>(xs: &'a [f32]) -> Make<impl for<'b> FnOnce(&Context<'b>) -> Value<'b> + 'a> {
+//!     make(move |_| Value::from(xs[0] as f64))
+//! }
+//! ```
+//!
+//! ```compile_fail,E0521
 //! // A typed function keeping the value it was given.
 //! use std::cell::RefCell;
 //! use tsundere_vm::Value;
@@ -560,32 +624,184 @@
 //! The engine's runtime state (its heap, its names) is the process's, guarded by a lock that an
 //! engine holds for its whole life. So one engine exists at a time, and compiling or loading a
 //! file ([`compile`], [`Program::from_bytes`]) on another thread while an engine lives waits for
-//! that engine to be dropped. On the engine's own thread they do not wait. A [`Program`] is plain
-//! bytes and goes anywhere.
+//! that engine to be dropped (for the shared engine, which is never dropped: for a turn of it). On
+//! the engine's own thread they do not wait. A [`Program`] is plain bytes and goes anywhere.
 //!
 //! An engine runs on one thread at a time, not necessarily the one that made it: a host that
 //! continues on another thread hands the engine over ([`Engine::adopt_thread`], with
 //! [`Handover`] to carry what is `!Send`), and the lock goes with it.
 //!
+//! Users of one process that cannot pass an engine around (tests on threads of their own, two
+//! libraries that embed the engine) share the process's: [`Engine::shared`] runs a closure with
+//! it on the calling thread, one call at a time, each in contexts of its own.
+//!
+//! # Writing tests
+//!
+//! `cargo test` runs the tests of a binary on threads of one process, where a second
+//! [`Engine::new`] fails while the first lives ([`Error::EngineExists`]). Each test takes a turn of
+//! the shared engine instead, and makes its own context:
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use tsundere_vm::Engine;
+//!
+//! // #[test]
+//! // fn adds() -> Result<(), Box<dyn std::error::Error>> {
+//! Engine::shared(|engine| {
+//!     let ctx = engine.context();
+//!     ctx.eval("globalThis.sum = 1 + 2;", "test.js")?;
+//!     assert_eq!(ctx.global().get(&ctx, "sum")?.as_number(), Some(3.0));
+//!     Ok(())
+//! })?
+//! // }
+//! # }
+//! ```
+//!
+//! The turns of the tests running at the same moment wait for each other (a turn is the closure's
+//! call), and a test's context is gone when its turn ends: what one test's program does to its
+//! globals and builtins the next does not see. Programs compiled outside a turn
+//! ([`compile`], [`Program::from_bytes`], once in a `static` for all the tests) run in any.
+//!
+//! The shared engine is never dropped, so in a test binary that uses it [`Engine::new`] fails for
+//! good: a test that needs an engine of its own (one it drops, to see every host value's `Drop`
+//! run) goes in a test binary of its own, a file of `tests/` that makes its engines one at a time.
+//!
 //! # Declared types
 //!
-//! A program may declare `f64` and `i32` (aliases of `number` to TypeScript): a variable, a
-//! parameter or a result declared so holds a double or an int32 and nothing else, proven when it
-//! is compiled, and the interpreter runs its arithmetic on unboxed numbers. A class that
-//! `implements Struct` with `f64` / `i32` fields keeps one layout for life; `f64[]` / `i32[]` are
-//! dense arrays of numbers. Everything else is ordinary JavaScript. The rules are in the
-//! repository's ARCHITECTURE.md ("Types").
+//! The engine believes some of TypeScript's annotations, and they make code faster: much faster
+//! compiled by the JIT (the `dere` feature). To TypeScript they are ordinary (`f64` and `i32` are
+//! aliases of `number`, `Struct` an empty interface), so the same source type-checks with `tsc` and
+//! runs anywhere. Code that declares none of them is ordinary JavaScript, neither checked nor
+//! slowed.
+//!
+//! | Write | What it is to the engine |
+//! |---|---|
+//! | `x: f64`, `n: i32` on a `let` / `const`, a parameter, a result | a double, an int32, and nothing else: proven when compiled, its arithmetic on unboxed numbers. Locals that declare nothing are inferred from what flows into them. |
+//! | `class V implements Struct { x: f64; y: i32 }` | one layout for life, each field a number in an inline slot; read and written unchecked where the program predicts a `V` (a variable declared `V`, `new V(...)`, `this`), behind one guard |
+//! | `f64[]`, `i32[]` (on a variable, a field, a result) | a dense array: numbers of one kind, no holes; its elements read and written unchecked behind one guard |
+//! | `f64(x)`, `i32(x)` | the gates: `+x` and `x \| 0`, the one place typed code converts a value |
+//!
+//! Measured (x64, milliseconds; the repository's ARCHITECTURE.md, "Types" and "JIT", has these
+//! and more):
+//!
+//! | | untyped | typed, interpreted | typed, compiled (`dere`) | node (V8's JIT) |
+//! |---|---|---|---|---|
+//! | Mandelbrot (`f64` locals) | 154.2 | 85.2 | 13.8 | 13.5 |
+//! | N-body over a `Body` struct class (`f64` locals) | 95.6 | 86.1 | 24.2 | 6.3 |
+//! | a `Mat4` (`m: f64[]`): invert, invert, translate, determinant | 123.2 | 96.8 | 69.0 | 6 |
+//! | 1,000 vectors × 300 steps of method calls, `Vec3` a struct class | 180 | 90 | | |
+//!
+//! Integer loops gain little interpreted (an int32 pair is already one test: 117.1 to 113.5 ms)
+//! and much compiled (21.5). On arm64 (Android), typed Mandelbrot runs in 175 ms interpreted and 42
+//! compiled. Untyped code runs about as fast compiled as interpreted, so the JIT compiles only a
+//! function whose code is at least a tenth typed instructions.
+//!
+//! **When a value does not match**, what happens depends on the place:
+//!
+//! - **A typed variable, parameter or result** is proven, never guarded: a flow the compiler cannot
+//!   prove (a value read from an object, `JSON.parse`'s result, an untyped parameter) is a compile
+//!   error at its place, which names the gate that fixes it. `i32` arithmetic that can overflow is
+//!   an `f64` unless the program wraps it, `i32(a + b)`: never a silent wrap. A function with
+//!   typed parameters is called directly by name; one used as a value (a method, an arrow, what the
+//!   host calls) converts its typed parameters at its entry, as the gates do.
+//! - **A struct class's fields and a dense array's elements** are predictions behind a guard: an
+//!   object that is not the predicted kind takes the code as written, with the same result. Every
+//!   store converts, from any code (`v.x = "2.5"` stores 2.5, an `i32` field takes 1.9 as 1, `push("3")`
+//!   on an `f64[]` pushes 3). Adding a property to a struct instance or deleting its field is a
+//!   TypeError, and a field not written yet reads 0; a write that would leave a hole in a dense
+//!   array is a TypeError (`delete a[i]` a compile error), and `new Array(n)` there is n zeros.
+//! - **The gates** never fail: `f64(x)` converts as `+x` does (a string parsed, an object's
+//!   `valueOf` run, `undefined` NaN), `i32(x)` as `x | 0`.
+//!
+//! **In [`Context::eval`] and [`compile`]**, a source whose name ends in `.ts` is TypeScript: its
+//! annotations are read and its locals inferred. `f64`, `i32`, `Struct` and the gates need no
+//! declaration there. A project that type-checks with `tsc` declares them once, which the engine
+//! accepts and ignores:
+//!
+//! ```ts
+//! type f64 = number
+//! type i32 = number
+//! interface Struct {}
+//! declare function f64(x: unknown): f64
+//! declare function i32(x: unknown): i32
+//! ```
+//!
+//! (A function *defined* under one of those names hides the gate in that program: a browser that
+//! runs the same code gets `const f64 = (x) => +x` from a file only it loads.) A JavaScript source
+//! has no annotations and infers nothing; its gates still convert.
+//!
+//! ```
+//! use tsundere_vm::{Engine, Value};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new()?;
+//! let ctx = engine.context();
+//! ctx.eval(
+//!     r#"
+//! class Body implements Struct {
+//!   x: f64; v: f64
+//!   constructor(x = 0, v = 0) { this.x = x; this.v = v }   // stores convert: no types here
+//! }
+//!
+//! function step(bodies: Body[], dt: f64): f64 {
+//!   let energy: f64 = 0
+//!   for (let i: i32 = 0; i < bodies.length; i++) {
+//!     const b = bodies[i]           // predicted a Body: its fields are guarded reads and writes
+//!     b.v -= b.x * dt               // a spring, on unboxed doubles
+//!     b.x += b.v * dt
+//!     const e = 0.5 * (b.v * b.v + b.x * b.x)   // inferred: an f64
+//!     energy += e
+//!   }
+//!   return energy
+//! }
+//!
+//! const bodies: Body[] = [new Body(1, 0), new Body(0, 1)]
+//! // What the host calls: a function used as a value converts its typed parameters on entry.
+//! globalThis.simulate = (steps: i32, dt: f64): f64 => {
+//!   let energy: f64 = 0
+//!   for (let i: i32 = 0; i < steps; i++) energy = step(bodies, dt)
+//!   return energy
+//! }
+//! "#,
+//!     "springs.ts",
+//! )?;
+//! let simulate = ctx.global().get(&ctx, "simulate")?;
+//! let energy = simulate.call(&ctx, &Value::undefined(), &[1000.into(), 0.01.into()])?.as_number().unwrap();
+//! assert!((energy - 1.0).abs() < 0.01, "{energy}"); // the springs keep their energy
+//! // The entry converts what it is given, as `i32(x)` and `f64(x)` do.
+//! let again = simulate.call(&ctx, &Value::undefined(), &[ctx.string("1000")?, 0.01.into()])?.as_number().unwrap();
+//! assert!((again - 1.0).abs() < 0.01);
+//!
+//! // A value the compiler cannot prove a number does not flow into a typed place...
+//! let refused = ctx.eval("const n = JSON.parse('2');\nlet x: f64 = n;", "bad.ts").unwrap_err();
+//! assert_eq!(refused.to_string(), "bad.ts:2:14: `x` is f64, but this value is dynamic: convert it with f64(x)");
+//! // ... the gate converts it.
+//! ctx.eval("const n = JSON.parse('2');\nlet x: f64 = f64(n);", "good.ts")?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! **The JIT**: with the `dere` feature, [`Engine::new`] installs a Cranelift JIT that compiles each
+//! function that is at least a tenth typed when its first closure is made (0.5 to 15 ms a
+//! function); the rest runs interpreted, and compiled code leaves to the interpreter for what it
+//! does not compile, with the same results. It runs on x86-64 (Windows, Linux) and arm64 (Android;
+//! macOS); iOS never has it, and an Android app's process that is refused executable memory runs
+//! every function interpreted. `TSUN_DERE=0` in the environment leaves it off at run time. Its
+//! cost is Cranelift, in the build and in the binary (the repository's `tsun-dev`: 3.8 MB without
+//! `dere`, 8.5 MB with it, on x64).
 //!
 //! # Features
 //!
-//! - `compiler` (default): [`compile`] and [`Context::eval`]. Without it the library loads and
-//!   runs bytecode files only, and links no parser (no SWC): what a device links when its
-//!   programs are compiled elsewhere.
+//! - `compiler` (default): [`compile`] and [`Context::eval`]. Without it (`default-features =
+//!   false`) the library loads and runs bytecode files ([`Program::from_bytes`]) only, and links
+//!   no parser (no SWC: 44 crates in its tree instead of 123): what a device links when its
+//!   programs are compiled elsewhere. This crate's `examples/run`, a clean release build (x64, 8
+//!   jobs): 3.9 MB built in 49 to 67 s with the compiler, 1.9 MB in 18 to 19 s without (two
+//!   runs).
 //! - `bundler`: the `bundler` module, the entry for a bundler that hands over its syntax tree
 //!   (SWC's) with the declared types it collected. Implies `compiler`.
 //! - `dere`: the engine compiles the functions with typed code to machine code with Cranelift (the
 //!   engine's JIT, the half of it that warms to the code it likes); `TSUN_DERE=0` in the
-//!   environment leaves it off.
+//!   environment leaves it off ("Declared types", above).
 //! - `interop`: the `interop` module, the door between this API and the C API on one VM, for a
 //!   host moving from the C API to this one module by module.
 //!
@@ -601,11 +817,12 @@
 //! made is a key as any value); a constructor for a host class that JS can `new` (instances are
 //! made by [`Class::wrap`], in a native function for JS); a build ([`Context::build`]) through the
 //! C API (a C host makes values container by container). Of typed functions: a derive of
-//! [`Struct`] (its impl is written by hand), views of the 64-bit typed arrays, a `Vec` of values
-//! or of text as a JS array (a `fn` makes one with [`Context::array_of`]), conversions of the
-//! host's own parameter types (a newtype is converted in the closure, or is a [`Struct`]), and
-//! compiled code's direct call of a typed function (its signature is there for it: the
-//! repository's ARCHITECTURE.md, "Direct calls of typed natives").
+//! [`Struct`] (its impl is written by hand), conversions of the host's own parameter types (a
+//! newtype is converted in the closure, or is a [`Struct`]), a [`List`] of structs or of lent
+//! text, a `List` or a `Vec` as a [`Callback`]'s result, a read of a property by name while a
+//! view is lent (a `get` may run a getter), and compiled code's direct call of a typed function
+//! (its signature is there for it: the repository's ARCHITECTURE.md, "Direct calls of typed
+//! natives").
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // A typed function's closure is bound by the form of its arguments as a tuple (`Fn<Args>`), with
@@ -621,9 +838,12 @@ mod error;
 #[cfg(feature = "interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "interop")))]
 pub mod interop;
+pub mod limits;
+mod lists;
 mod program;
 #[doc(hidden)]
 pub mod shared;
+mod shared_engine;
 mod structs;
 mod typed;
 mod value;
@@ -633,6 +853,7 @@ pub use callback::{CallArgs, CallError, Callback};
 pub use class::Class;
 pub use engine::{Context, ContextId, Engine, Handover, Persistent};
 pub use error::{Error, ErrorKind, Exception};
+pub use lists::{List, ListItem};
 pub use program::Program;
 pub use structs::Struct;
 pub use typed::{Elem, FromJs, FunctionOptions, IntoJs, IntoThrow, Make, Missing, Param, Rest, This, Throw, TypedFn, TypedMethod, make};
@@ -667,8 +888,10 @@ pub mod __private {
 #[cfg(feature = "compiler")]
 #[cfg_attr(docsrs, doc(cfg(feature = "compiler")))]
 pub fn compile(code: &str, name: &str) -> Result<Program, Error<'static>> {
-    let bytes = shared::compile_file(code, name).map_err(Error::Compile)?;
-    Program::verified(bytes)
+    shared_engine::with_runtime(|| {
+        let bytes = shared::compile_file(code, name).map_err(Error::Compile)?;
+        Program::verified(bytes)
+    })
 }
 
 /// The bytecode file: what is in one, read without running it.
@@ -726,13 +949,13 @@ pub mod file {
     /// Loads the file as [`Program::from_bytes`](crate::Program::from_bytes) does, which runs the
     /// bytecode verifier over it, and keeps nothing: `Ok` when this engine would run it.
     pub fn verify(bytes: &[u8]) -> Result<(), Error<'static>> {
-        crate::shared::read(bytes).map(drop).map_err(Error::Load)
+        crate::shared_engine::with_runtime(|| crate::shared::read(bytes).map(drop)).map_err(Error::Load)
     }
 
     /// The file's functions and their instructions as text (what `tsun-dev dis` prints), once it
     /// is loaded and verified. The listing is for a person and changes with the engine.
     pub fn disassemble(bytes: &[u8]) -> Result<String, Error<'static>> {
-        crate::shared::read(bytes).map(|m| tsundere_core::dis::module(&m)).map_err(Error::Load)
+        crate::shared_engine::with_runtime(|| crate::shared::read(bytes).map(|m| tsundere_core::dis::module(&m))).map_err(Error::Load)
     }
 }
 
@@ -823,9 +1046,11 @@ pub mod bundler {
         types: &TypeTable,
         options: &Options,
     ) -> Result<(Vec<u8>, TableReport), Error<'static>> {
-        let _one = one_compile();
-        let globals = crate::shared::globals();
-        tsundere_compiler::bytecode_tree(module, cm, &globals, names, types, options.debug).map_err(Error::Compile)
+        crate::shared_engine::with_runtime(|| {
+            let _one = one_compile();
+            let globals = crate::shared::globals();
+            tsundere_compiler::bytecode_tree(module, cm, &globals, names, types, options.debug).map_err(Error::Compile)
+        })
     }
 
     /// The errors of the declared types in one of a program's modules, as a bundler parsed it
@@ -840,8 +1065,10 @@ pub mod bundler {
         types: &TypeTable,
         imports: &HashMap<String, Signature>,
     ) -> Vec<String> {
-        let _one = one_compile();
-        let globals = crate::shared::globals();
-        tsundere_compiler::check(module, cm, &globals, types, imports)
+        crate::shared_engine::with_runtime(|| {
+            let _one = one_compile();
+            let globals = crate::shared::globals();
+            tsundere_compiler::check(module, cm, &globals, types, imports)
+        })
     }
 }

@@ -39,9 +39,10 @@ impl Program {
     ///
     /// Reading takes the engine's process-wide runtime lock: while an [`Engine`](crate::Engine)
     /// lives on another thread, this waits for it to be dropped (on the engine's own thread it
-    /// does not).
+    /// does not); once the shared engine exists ([`Engine::shared`](crate::Engine::shared)), it
+    /// waits for a turn of it.
     pub fn from_bytes(bytes: &[u8]) -> Result<Program, Error<'static>> {
-        shared::read(bytes).map_err(Error::Load)?;
+        crate::shared_engine::with_runtime(|| shared::read(bytes)).map_err(Error::Load)?;
         Ok(Program { bytes: bytes.into() })
     }
 

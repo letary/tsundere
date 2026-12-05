@@ -4,11 +4,17 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+# Built with the engine's nightly (the repository's rust-toolchain.toml), as part of it.
 description = "The tsundere engine's ECMAScript regular expressions: a backtracking matcher on Latin-1 or UTF-16. Internal to tsundere-vm, the tsundere engine's library; no stability."
+documentation = "https://docs.rs/tsundere-regexp"
 keywords = ["javascript", "regex", "ecmascript"]
 categories = ["text-processing"]
 readme = "README.md"
+# The sources; not the generator of the Unicode tables (`gen/`) nor the tests.
+include = ["src/**/*.rs", "README.md", "LICENSE"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 # The regular expression engine behind `RegExp`: ECMAScript's pattern syntax and semantics, a
 # backtracking interpreter of its own instructions. It knows nothing of the VM: it takes a

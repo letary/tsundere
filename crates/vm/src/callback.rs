@@ -226,6 +226,7 @@ impl<'a, A, R> IntoJs<'a> for Callback<A, R> {
     const EMPTY: Empty = Empty::Undefined;
     const FALLIBLE: bool = false;
     const RAW: bool = false;
+    const BORROWS: bool = false;
     type Raw = NoRaw;
     /// The function.
     fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {

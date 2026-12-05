@@ -9,8 +9,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Mutex;
 use tsundere_vm::{
-    CallError, Callback, Context, Engine, ErrorKind, Exception, FunctionOptions, Missing, Persistent, Rest, Signature, Struct, This, Throw, TypeDesc,
-    TypeKind, TypedArrayKind, TypedFn, Value, make,
+    BuildFailed, CallError, Callback, Context, Engine, ErrorKind, Exception, FunctionOptions, List, Missing, Persistent, Rest, Signature, Struct, This,
+    Throw, TypeDesc, TypeKind, TypedArrayKind, TypedFn, Value, make,
 };
 
 /// One engine at a time in the process: the tests take turns.
@@ -49,6 +49,18 @@ fn thrown(ctx: &Context<'_>, code: &str) -> String {
 fn def<M, F: TypedFn<M>>(ctx: &Context<'_>, name: &str, f: F) {
     ctx.global().set(ctx, name, ctx.function(name, f)).unwrap();
 }
+
+/// The text of the panic a JS statement ends in (a native function's, carried through JS and
+/// resumed at the host's call), or "" when it ran to its end.
+fn panicked(ctx: &Context<'_>, code: &str) -> String {
+    match catch_unwind(AssertUnwindSafe(|| ctx.eval(&format!("{code};"), "test.js"))) {
+        Ok(_) => String::new(),
+        Err(p) => p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default(),
+    }
+}
+
+/// What a lent view's bar says when it refuses an entry that could run JS.
+const BARRED: &str = "JS cannot run while the bytes of a buffer are lent out";
 
 #[test]
 fn numbers_by_the_table() {
@@ -736,6 +748,267 @@ fn leaves_panics_and_late_functions() {
         drop(old);
         g.set(&ctx, "id", f).unwrap();
         assert_eq!(text(&ctx, "id(5)"), "5");
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn values_built_while_a_view_is_lent() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        // A `fn` lent a pixel slice builds the object it returns while the slice is out: the
+        // constructors and the reads that run no JS, and `define` on what it made.
+        fn stats<'a>(ctx: &Context<'a>, px: &'a [u8]) -> Result<Value<'a>, Exception<'a>> {
+            let count = ctx.name("count");
+            let o = ctx.object();
+            o.define(ctx, "sum", px.iter().map(|&p| p as i32).sum::<i32>())?;
+            o.define(ctx, count, px.len() as i32)?;
+            o.define(ctx, "label", ctx.string("rgba")?)?;
+            let list = ctx.array();
+            list.define(ctx, 0u32, ctx.string("first")?)?;
+            list.define(ctx, 1u32, 2.5)?;
+            o.define(ctx, "list", &list)?;
+            o.define(ctx, "pair", ctx.array_of([px[0] as f64, px[1] as f64]))?;
+            o.define(ctx, "inner", ctx.object_of([(count, Value::from(1))])?)?;
+            o.define(ctx, "copy", ctx.typed_array(TypedArrayKind::Uint8, &px[..2])?)?;
+            let built = ctx.build(|b| -> Result<(), BuildFailed> {
+                b.object()?;
+                b.key(count)?;
+                b.int(3)?;
+                b.end()
+            });
+            o.define(ctx, "built", built.unwrap())?;
+            assert_eq!((list.array_len(), list.get(ctx, 1u32)?.as_number()), (Some(2), Some(2.5)));
+            assert_eq!(list.get(ctx, 0u32)?.with_str(str::len), Some(5));
+            assert_eq!(o.keys(ctx).len(), 8);
+            Ok(o)
+        }
+        def(&ctx, "stats", stats);
+        let want = r#"{"sum":10,"count":4,"label":"rgba","list":["first",2.5],"pair":[1,2],"inner":{"count":1},"copy":{"0":1,"1":2},"built":{"count":3}}"#;
+        assert_eq!(text(&ctx, "JSON.stringify(stats(new Uint8Array([1, 2, 3, 4])))"), want);
+        // The same under the host's own lend.
+        let pixels = ctx.typed_array(TypedArrayKind::Uint8, &[9, 8]).unwrap();
+        let o = pixels
+            .with_bytes(|px| {
+                let o = ctx.object();
+                o.define(&ctx, "first", px[0] as i32).map(|()| o)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.get(&ctx, "first").unwrap().as_number(), Some(9.0));
+        // A closure's `make` runs once the views are given back: it may run JS.
+        ctx.eval("globalThis.describe = (n) => ({ n, kind: 'pixels' });", "test.js").unwrap();
+        def(&ctx, "described", |px: &[u8]| {
+            let n = px.len() as i32;
+            make(move |ctx| {
+                let f = ctx.global().get(ctx, "describe").unwrap();
+                f.call(ctx, &Value::undefined(), &[n.into()]).unwrap()
+            })
+        });
+        assert_eq!(text(&ctx, "JSON.stringify(described(new Uint8Array(3)))"), r#"{"n":3,"kind":"pixels"}"#);
+        def(&ctx, "written", |px: &mut [f32]| -> Result<_, Throw> {
+            px[0] = 5.0;
+            Ok(make(|ctx| {
+                ctx.global().set(ctx, "after", true).unwrap();
+                Value::from(1)
+            }))
+        });
+        assert_eq!(text(&ctx, "(() => { const v = new Float32Array(1); return [written(v), v[0], after].join() })()"), "1,5,true");
+        // A result that may borrow what was lent is made while it is: a `fn`'s text in the bytes;
+        // a `make` beside text in a tuple runs then too, and may not run JS.
+        fn ascii<'a>(b: &'a [u8]) -> &'a str {
+            core::str::from_utf8(b).unwrap_or("?")
+        }
+        def(&ctx, "ascii", ascii);
+        assert_eq!(text(&ctx, "ascii(new Uint8Array([104, 105]))"), "hi");
+        def(&ctx, "both", |_px: &[u8]| {
+            (
+                "tag",
+                make(|ctx| {
+                    let _ = ctx.global().get(ctx, "describe");
+                    Value::undefined()
+                }),
+            )
+        });
+        assert!(panicked(&ctx, "both(new Uint8Array(1))").contains(BARRED));
+        // Every view was given back, after the panic too.
+        assert_eq!(text(&ctx, "stats(new Uint8Array([1, 2])).sum"), "3");
+        assert_eq!(pixels.with_bytes_mut(|b| b[0]), Some(9));
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn what_a_lent_view_still_refuses() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        ctx.eval("globalThis.view = new Float32Array(1);", "test.js").unwrap();
+        // `set` runs a setter: refused while a slice is lent, before any of it runs.
+        def(&ctx, "poke", |ctx: &Context, _px: &[f32], o: Value| {
+            let _ = o.set(ctx, "x", 1);
+        });
+        assert!(panicked(&ctx, "poke(view, { set x(v) { globalThis.ran = 1 } })").contains(BARRED));
+        assert!(panicked(&ctx, "poke(view, {})").contains(BARRED), "any `set`: it can run JS");
+        // `define` where it can run JS: refused the same way.
+        def(&ctx, "defineIn", |ctx: &Context, _px: &[f32], o: Value, k: Value, v: Value| -> Result<(), Throw> {
+            o.define(ctx, &k, v)?;
+            Ok(())
+        });
+        ctx.eval("globalThis.dense = (() => { const xs: f64[] = [1, 2]; return xs })();\nclass P implements Struct { x: f64; constructor(x: number) { this.x = x } }\nglobalThis.P = P;", "types.ts")
+            .unwrap();
+        for code in [
+            // A proxy: JS has its trap.
+            "defineIn(view, new Proxy({}, {}), 'a', 1)",
+            // A typed array: its element converts the value, into its bytes.
+            "defineIn(view, new Float32Array(2), 0, 5)",
+            // A key that is an object converts through its `toString`.
+            "defineIn(view, {}, { toString() { globalThis.ran = 2; return 'k' } }, 1)",
+            // A dense array converts an object through its `valueOf`.
+            "defineIn(view, dense, 0, { valueOf() { globalThis.ran = 3; return 3 } })",
+        ] {
+            assert!(panicked(&ctx, code).contains(BARRED), "{code}");
+        }
+        assert_eq!(text(&ctx, "typeof ran"), "undefined", "nothing ran");
+        // Where it cannot run JS it is allowed: the definition made, or a TypeError thrown.
+        assert_eq!(text(&ctx, "(() => { const a = [1]; defineIn(view, a, 1, 'x'); defineIn(view, a, 'name', 2); return JSON.stringify([a, a.name]) })()"), r#"[[1,"x"],2]"#);
+        assert_eq!(text(&ctx, "(() => { defineIn(view, dense, 1, '7'); return typeof dense[1] + dense[1] })()"), "number7");
+        assert_eq!(text(&ctx, "(() => { const s = Symbol('s'), o = {}; defineIn(view, o, s, 1); return o[s] })()"), "1");
+        // A function's `name`, made when it is first asked for, is the one redefined.
+        assert_eq!(text(&ctx, "(() => { function f() {} defineIn(view, f, 'k', 2); defineIn(view, f, 'name', 'g'); return f.k + f.name + Object.getOwnPropertyNames(f).filter(n => n == 'name').length })()"), "2g1");
+        assert_eq!(thrown(&ctx, "defineIn(view, class C {}, 'prototype', 1)"), "TypeError: Cannot redefine property: prototype");
+        // No setter runs, inherited or not: the property is the object's own.
+        assert_eq!(text(&ctx, "(() => { const o = Object.create({ set k(v) { globalThis.ran = 4 } }); defineIn(view, o, 'k', 4); return o.k + ' ' + typeof ran })()"), "4 undefined");
+        assert_eq!(thrown(&ctx, "defineIn(view, Object.freeze({}), 'a', 1)"), "TypeError: Cannot define property a, object is not extensible");
+        assert_eq!(thrown(&ctx, "defineIn(view, [1], 'length', 5)"), "TypeError: Cannot redefine property: length");
+        assert_eq!(thrown(&ctx, "defineIn(view, 5, 'a', 1)"), "TypeError: Cannot define a property on a value that is no object");
+        // A struct's field is refused without converting the value.
+        assert_eq!(thrown(&ctx, "defineIn(view, new P(1), 'x', { valueOf() { globalThis.ran = 5; return 2 } })"), "TypeError: Cannot redefine property: x");
+        assert_eq!(text(&ctx, "typeof ran"), "undefined", "nothing ran");
+        // With no view lent, what can run JS runs: the dense array converts the object.
+        let dense = ctx.global().get(&ctx, "dense").unwrap();
+        dense.define(&ctx, 0u32, eval(&ctx, "{ valueOf() { return 6 } }")).unwrap();
+        assert_eq!(text(&ctx, "typeof dense[0] + dense[0]"), "number6");
+        let proxy = eval(&ctx, "new Proxy({}, {})");
+        proxy.define(&ctx, "p", 1).unwrap();
+        assert_eq!(proxy.get(&ctx, "p").unwrap().as_number(), Some(1.0));
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn typed_arrays_copied() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        def(&ctx, "total", |xs: Vec<f32>| xs.iter().sum::<f32>());
+        def(&ctx, "count", |xs: Vec<u8>| xs.len() as u32);
+        def(&ctx, "twice", |xs: Vec<f64>| xs.into_iter().map(|x| x * 2.0).collect::<Vec<f64>>());
+        def(&ctx, "maybe", |xs: Option<Vec<i16>>| xs.map_or(-1, |x| x.len() as i32));
+        assert_eq!(text(&ctx, "total(new Float32Array([1, 2, 3]))"), "6");
+        assert_eq!(text(&ctx, "total(new Float32Array([1, 2, 3, 4]).subarray(1, 3))"), "5");
+        assert_eq!(text(&ctx, "[count(new Uint8Array(3)), count(new Uint8ClampedArray(4)), count(new ArrayBuffer(5)), count(new ArrayBuffer(0))].join()"), "3,4,5,0");
+        assert_eq!(text(&ctx, "(r => r instanceof Float64Array && r.join())(twice(new Float64Array([1, 2.5])))"), "2,5");
+        assert_eq!(text(&ctx, "[maybe(), maybe(null), maybe(new Int16Array(2))].join()"), "-1,-1,2");
+        // `&[T]`'s rule: a typed array of exactly `T`.
+        assert_eq!(thrown(&ctx, "total([1, 2])"), "TypeError: total: argument 1 is an array, not a Float32Array");
+        assert_eq!(thrown(&ctx, "total(new Float64Array(2))"), "TypeError: total: argument 1 is a Float64Array, not a Float32Array");
+        assert_eq!(thrown(&ctx, "count(new Int8Array(2))"), "TypeError: count: argument 1 is an Int8Array, not a Uint8Array (or a Uint8ClampedArray, an ArrayBuffer)");
+        // Nothing is lent: the closure runs JS, which may write the buffer; the copy is the host's.
+        def(&ctx, "later", |ctx: &Context, xs: Vec<f32>, f: Value| -> Result<f64, Throw> {
+            let r = f.call(ctx, &Value::undefined(), &[])?.to_number(ctx)?;
+            Ok(xs[0] as f64 + r)
+        });
+        assert_eq!(text(&ctx, "(() => { const a = new Float32Array([1]); return later(a, () => { a[0] = 100; return a[0] }) })()"), "101");
+        // A copy and a view of one buffer in one call: the copy is made before the view is lent.
+        def(&ctx, "shift", |dst: &mut [f32], src: Vec<f32>| dst[1..].copy_from_slice(&src[..src.len() - 1]));
+        assert_eq!(text(&ctx, "(() => { const a = new Float32Array([1, 2, 3]); shift(a, a); return a.join() })()"), "1,1,2");
+        // Elements not aligned for the host's type are copied as they are.
+        let bytes: &'static mut [u8] = Box::leak(vec![0u8; 9].into_boxed_slice());
+        bytes[1..5].copy_from_slice(&2.5f32.to_ne_bytes());
+        // SAFETY: the bytes are leaked: valid for good, touched only through the engine.
+        let odd = unsafe { ctx.typed_array_external(TypedArrayKind::Float32, bytes.as_mut_ptr().add(1), 8, || {}) }.unwrap();
+        ctx.global().set(&ctx, "odd", odd).unwrap();
+        assert_eq!(text(&ctx, "total(odd)"), "2.5");
+        // The signature: a typed array of `T` in.
+        let sig = eval(&ctx, "total").signature().map(|s| s.params[0]).unwrap();
+        assert_eq!(sig, TypeDesc { kind: TypeKind::View, elem: TypedArrayKind::Float32 as u8, flags: 0 });
+    }
+    drop(engine);
+    balanced();
+}
+
+#[test]
+fn lists_both_ways() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        def(&ctx, "sum", |xs: List<f64>| xs.iter().sum::<f64>());
+        // An array, a typed array, an array-like; each element by ToNumber.
+        for (arg, want) in [
+            ("[1, 2.5, 3]", "6.5"),
+            ("[1, '2', true, null, { valueOf() { return 4 } }]", "8"),
+            ("[]", "0"),
+            ("[1, , 3]", "NaN"),
+            ("new Float32Array([1, 2])", "3"),
+            ("new Int8Array([-1, 5])", "4"),
+            ("{ length: 2, 0: 5, 1: 6 }", "11"),
+            ("{ length: 1, get 0() { return 7 } }", "7"),
+            ("{}", "0"),
+        ] {
+            assert_eq!(text(&ctx, &format!("sum({arg})")), want, "sum({arg})");
+        }
+        assert_eq!(thrown(&ctx, "sum(5)"), "TypeError: sum: argument 1 is a number, not an array");
+        assert_eq!(thrown(&ctx, "sum('ab')"), "TypeError: sum: argument 1 is a string, not an array");
+        assert_eq!(thrown(&ctx, "sum()"), "TypeError: sum: 1 argument required, 0 passed");
+        assert_eq!(thrown(&ctx, "sum([1, Symbol()])"), "TypeError: sum: element 1 of argument 1 is a symbol, not a number");
+        assert_eq!(thrown(&ctx, "sum([2n])"), "TypeError: sum: element 0 of argument 1 is a BigInt, not a number");
+        assert_eq!(thrown(&ctx, "sum(new BigInt64Array(1))"), "TypeError: sum: element 0 of argument 1 is a BigInt, not a number");
+        assert_eq!(thrown(&ctx, "sum([{ valueOf() { throw new RangeError('mine') } }])"), "RangeError: mine");
+        assert_eq!(thrown(&ctx, "sum({ length: 1, get 0() { throw new Error('getter') } })"), "Error: getter");
+        // In argument order, element by element.
+        def(&ctx, "order", |a: List<f64>, b: f64| a.len() as f64 + b);
+        assert_eq!(text(&ctx, "(() => { const log = []; const n = (x) => ({ valueOf() { log.push(x); return 0 } }); order([n('a0'), n('a1')], n('b')); return log.join() })()"), "a0,a1,b");
+        // Each element type's own rule.
+        def(&ctx, "strings", |xs: List<String>| xs.join("|"));
+        def(&ctx, "flags", |xs: List<bool>| xs.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
+        def(&ctx, "bytes", |xs: List<u8>| xs.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","));
+        def(&ctx, "ints", |xs: List<i32>| xs.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","));
+        def(&ctx, "holes", |xs: List<Option<f64>>| xs.iter().map(|x| x.map_or("-".to_string(), |x| x.to_string())).collect::<Vec<_>>().join(","));
+        def(&ctx, "kinds", |xs: List<Value>| xs.iter().map(|v| format!("{:?}", v.type_of())).collect::<Vec<_>>().join(","));
+        def(&ctx, "opt", |xs: Option<List<f64>>| xs.map_or(-1.0, |x| x.len() as f64));
+        assert_eq!(text(&ctx, "strings(['a', 1, null, { toString() { return 'o' } }])"), "a|1|null|o");
+        assert_eq!(thrown(&ctx, "strings(['a', Symbol()])"), "TypeError: strings: element 1 of argument 1 is a symbol, not a string");
+        assert_eq!(text(&ctx, "flags([0, 1, '', 'x', NaN, -0, {}])"), "0101001");
+        assert_eq!(text(&ctx, "bytes([300, -1, 255.9, '7'])"), "44,255,255,7");
+        assert_eq!(text(&ctx, "ints(new Float64Array([2 ** 31, -1.5]))"), "-2147483648,-1");
+        assert_eq!(text(&ctx, "holes([1, null, undefined, , 2])"), "1,-,-,-,2");
+        assert_eq!(text(&ctx, "kinds([1, 'a', {}, null, () => 1])"), "Number,String,Object,Null,Function");
+        assert_eq!(text(&ctx, "kinds(new Uint8Array([1]))"), "Number");
+        assert_eq!(text(&ctx, "[opt(), opt(null), opt([1, 2])].join()"), "-1,-1,2");
+        // Out: a plain array, its elements by their result rule.
+        def(&ctx, "halves", |xs: List<f32>| xs.iter().map(|x| x / 2.0).collect::<List<f32>>());
+        def(&ctx, "parts", |s: &str| List(s.split(',').map(str::to_owned).collect()));
+        def(&ctx, "mixed", || List(vec![Some(1.5), None]));
+        def(&ctx, "words", || List(vec!["a", "b"]));
+        def(&ctx, "none", List::<f64>::default);
+        assert_eq!(text(&ctx, "(r => Array.isArray(r) && !(r instanceof Float32Array) && r.join())(halves([1, 3]))"), "0.5,1.5");
+        assert_eq!(text(&ctx, "JSON.stringify([parts('x,y'), mixed(), words(), none()])"), r#"[["x","y"],[1.5,null],["a","b"],[]]"#);
+        // The signature: any value in, a value made out.
+        let sig = eval(&ctx, "halves").signature().map(|s| (s.params[0].kind, s.result.kind)).unwrap();
+        assert_eq!(sig, (TypeKind::Value, TypeKind::Made));
+        // Too few arguments with `Missing::Empty`: undefined, as a typed array's.
+        let f = ctx.function_with("listed", FunctionOptions::new().missing(Missing::Empty), |n: u32| List(vec![n]));
+        ctx.global().set(&ctx, "listed", f).unwrap();
+        assert_eq!(text(&ctx, "typeof listed() + ' ' + listed(4)"), "undefined 4");
     }
     drop(engine);
     balanced();

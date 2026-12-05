@@ -6,9 +6,15 @@ license.workspace = true
 repository.workspace = true
 # Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
 description = "The tsundere engine's builtins (Object, Array, String, Promise, RegExp, ...), in safe Rust. Internal to tsundere-vm, the tsundere engine's library; no stability."
+documentation = "https://docs.rs/tsundere-builtins"
 keywords = ["javascript", "typescript", "builtins"]
 categories = ["compilers"]
-readme = "README.md"
+# README.md is the repository's guide to writing a builtin; the package's own is short.
+readme = "README.crate.md"
+include = ["src/**/*.rs", "README.crate.md", "LICENSE"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 # The builtins: safe Rust written against the VM's native contract (`tsundere_core::native`) and
 # nothing else. `#![forbid(unsafe_code)]` makes the contract the compiler's to enforce.

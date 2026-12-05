@@ -413,6 +413,8 @@ impl crate::vm::Vm {
     /// program whose garbage is all freed by counts never comes here.
     #[inline(always)]
     pub(crate) fn collect_if_grown(&mut self) {
+        #[cfg(feature = "profile")]
+        crate::profile::tick();
         if rt::pages() >= self.collect_at && !crate::object::freeing() {
             self.collect();
         }

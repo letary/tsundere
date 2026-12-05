@@ -2,6 +2,7 @@
 //!
 //! Internal to `tsundere-vm`, the tsundere engine's library: published only because it needs
 //! this crate. No stability: anything here may change in any release. Use `tsundere-vm`.
+//! Nightly Rust only: `nightly-2026-11-18`.
 
 mod compile;
 

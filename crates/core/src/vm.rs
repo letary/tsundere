@@ -445,6 +445,19 @@ struct Loaded {
 /// Whether a VM exists: the runtime state is process-wide, so there is one at a time.
 pub(crate) static VM_LIVE: AtomicBool = AtomicBool::new(false);
 
+/// One name's place in a global object: the slot of a data property `atom` of the shape `stamp`
+/// says: a dictionary shape's state (`Shape::stamp`) or a tree shape's address; 0 is no entry.
+/// Either says which layout alone, so contexts share the table.
+#[derive(Clone, Copy)]
+pub(crate) struct GlobalHit {
+    pub(crate) stamp: u64,
+    pub(crate) atom: u32,
+    pub(crate) slot: u32,
+}
+
+/// The size of `Vm::global_hits`, a power of two: a name's entry is its atom's low bits.
+pub(crate) const GLOBAL_HITS: usize = 128;
+
 /// Hot fields first: the interpreter reads them through a raw pointer.
 #[repr(C)]
 pub struct Vm {
@@ -478,6 +491,8 @@ pub struct Vm {
     /// statics'.
     pub(crate) contexts: Vec<crate::context::Context>,
     pub(crate) current: u32,
+    /// Where the global objects' data properties are, by name (`interp::base::get_global`).
+    pub(crate) global_hits: [GlobalHit; GLOBAL_HITS],
     /// The frames the pending exception has unwound, as the lines of its `stack` (`trace.rs`),
     /// while it is an error that has none.
     pub(crate) trace: String,
@@ -536,6 +551,7 @@ impl Vm {
             modules: Vec::new(),
             contexts: vec![crate::context::Context::parked()],
             current: 0,
+            global_hits: [GlobalHit { stamp: 0, atom: 0, slot: 0 }; GLOBAL_HITS],
             trace: String::new(),
             trace_frames: 0,
             tracing: false,
@@ -702,6 +718,7 @@ impl Vm {
     /// first form (it caches again when it next runs), each constructor forgets the shape of
     /// its instances, and the shared cache is emptied.
     pub(crate) fn forget_shapes(&mut self) {
+        self.global_hits = [GlobalHit { stamp: 0, atom: 0, slot: 0 }; GLOBAL_HITS];
         use crate::opcode::{Op, len, op_of};
         for m in self.modules.iter_mut() {
             for p in m.module.protos.iter_mut() {
@@ -875,6 +892,8 @@ impl Vm {
     /// undefined, so the frame rules hold again when it returns.
     pub(crate) unsafe fn call_at(&mut self, top: *mut Value, f: Value, this: Value, args: &[Value]) -> Value {
         unsafe {
+            #[cfg(feature = "profile")]
+            crate::profile::count(&crate::profile::HOST);
             let n = args.len();
             // 255 is a rest parameter's count (`interp::REST`): a call instruction never passes
             // as many. More than that (`f.apply(null, bigArray)`) go as a spread call does: one

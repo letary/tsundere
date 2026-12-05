@@ -3,6 +3,7 @@
 //!
 //! Internal to `tsundere-vm`, the tsundere engine's library: published only because it needs
 //! this crate. No stability: anything here may change in any release. Use `tsundere-vm`.
+//! Built with the engine's nightly Rust, `nightly-2026-11-18`.
 //!
 //! A pattern is parsed to a tree (`parse.rs`), compiled to the instructions of a backtracking
 //! machine (`compile.rs`) and run by an interpreter (`exec.rs`) generic over how the subject is

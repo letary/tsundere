@@ -4,11 +4,16 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
-description = "tsundere, a TypeScript interpreter in Rust: compile TypeScript or JavaScript to verified bytecode and run it, embedded in a Rust program with its own functions and objects. The library of the engine."
-keywords = ["typescript", "javascript", "interpreter", "bytecode", "engine"]
+# Nightly Rust only (nightly-2026-11-18, the repository's rust-toolchain.toml): tsundere-core's
+# build script says so, with the file to add, to a build on any other compiler. No field of the
+# manifest can say it (`rust-version`: the workspace's Cargo.toml).
+description = "tsundere, a TypeScript interpreter in Rust (nightly only): compile TypeScript or JavaScript to verified bytecode and run it, embedded in a Rust program with its own functions and objects; declared f64 / i32 types run unboxed, and with a Cranelift JIT."
+documentation = "https://docs.rs/tsundere-vm"
+keywords = ["typescript", "javascript", "scripting", "interpreter", "jit"]
 categories = ["compilers", "game-development"]
 readme = "../../README.md"
+# The sources and the examples; the tests stay in the repository (they read its other files).
+include = ["src/**/*.rs", "examples/**/*.rs", "LICENSE"]
 
 [features]
 default = ["compiler"]
@@ -36,8 +41,12 @@ swc_common = { workspace = true, optional = true }
 swc_ecma_ast = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
+# docs.rs builds with its own recent nightly, which no setting here can pin (a newer nightly than
+# the pinned one builds the engine with tsundere-core's warning; checked through
+# nightly-2026-12-04 with these features).
 features = ["bundler", "dere", "interop"]
 rustdoc-args = ["--cfg", "docsrs"]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
@@ -56,4 +65,12 @@ required-features = ["compiler"]
 
 [[test]]
 name = "typed"
+required-features = ["compiler"]
+
+[[test]]
+name = "shared"
+required-features = ["compiler"]
+
+[[test]]
+name = "shared_new"
 required-features = ["compiler"]

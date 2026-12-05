@@ -487,6 +487,63 @@ impl<'e> Value<'e> {
         })
     }
 
+    /// Defines `self[key]` as an own data property holding `value`, writable, enumerable and
+    /// configurable: JS's CreateDataPropertyOrThrow, what an object literal and `JSON.parse` do.
+    /// Where [`set`](Value::set) assigns (a setter of the object or of its prototypes runs, a
+    /// read-only property inherited refuses), `define` neither runs a setter nor consults the
+    /// prototype: the property is the object's own after it, whatever was there or inherited. A
+    /// TypeError when `self` is no object, or refuses it (frozen, not extensible, a property that
+    /// is not configurable: an array's `length`, a struct's field). An array takes an index as its
+    /// element (a dense array's converted to its kind, as an assignment does).
+    ///
+    /// It runs no JS for a plain object, a function, or an array (but a dense array given an
+    /// object, which converts it), with a key that is no object: such a definition is allowed
+    /// while bytes are lent ([`with_bytes`](Value::with_bytes), a typed function's views), so a
+    /// typed function that is lent a buffer can still build the object it returns. Anything else
+    /// can run JS (a key that is an object converts through its `toString`; a proxy, whose trap
+    /// JS has; a typed array, whose element converts the value into its bytes) and is refused
+    /// then, as [`set`](Value::set) always is.
+    ///
+    /// ```
+    /// # use tsundere_vm::{Engine, Value};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = Engine::new()?;
+    /// let ctx = engine.context();
+    /// ctx.eval("Object.defineProperty(Object.prototype, 'id', { set(v) { throw new Error('no') }, configurable: true });", "app.js")?;
+    /// let o = ctx.object();
+    /// assert!(o.set(&ctx, "id", 1).is_err()); // the inherited setter runs
+    /// o.define(&ctx, "id", 1)?; // an own property, no setter run
+    /// assert_eq!(o.get(&ctx, "id")?.as_number(), Some(1.0));
+    /// // Allowed while bytes are lent: no JS can run.
+    /// let pixels = ctx.typed_array(tsundere_vm::TypedArrayKind::Uint8, &[1, 2, 3])?;
+    /// let stats = ctx.object();
+    /// pixels.with_bytes(|px| stats.define(&ctx, "sum", px.iter().map(|&p| p as i32).sum::<i32>()))
+    ///     .unwrap()?;
+    /// assert_eq!(stats.get(&ctx, "sum")?.as_number(), Some(6.0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn define(&self, ctx: &Context<'e>, key: impl Key, value: impl Into<Value<'e>>) -> Result<(), Exception<'e>> {
+        let v = value.into();
+        let key = key.key();
+        // A plain object defines its own property (a struct's field refused, not converted);
+        // anything else goes the way of `Object.defineProperty` (a function's lazy `name`,
+        // `length` and `prototype`, an array's elements and `length`).
+        let plain = host::plain_define(&self.h, &v.h);
+        let runs = !plain || matches!(key, KeyRef::Value(k) if k.is_object());
+        ctx.attempt(runs, |cx| {
+            if !self.h.is_object() {
+                return Err(cx.type_error("Cannot define a property on a value that is no object"));
+            }
+            let key = key.handle(cx)?;
+            if plain && !self.h.is_array() && !self.h.is_callable() {
+                cx.create_data_property(&self.h, &key, &v.h)
+            } else {
+                crate::shared::define_value(cx, &self.h, &key, &v.h, true).map(drop)
+            }
+        })
+    }
+
     /// `key in self`: an own property or one of the prototype chain. A TypeError when `self` is
     /// no object, as in JS.
     pub fn has(&self, ctx: &Context<'e>, key: impl Key) -> Result<bool, Exception<'e>> {
@@ -758,11 +815,13 @@ impl<'e> Value<'e> {
     /// machine's byte order), to `f`; `None` for any other value.
     ///
     /// No JS may run while they are lent, since JS could write them: an operation of the engine
-    /// that can run JS panics when `f` asks for one (making values does not). Views are
-    /// borrowed by buffer, as a `RefCell` is: shared views of one buffer nest, a mutable one
-    /// ([`with_bytes_mut`](Value::with_bytes_mut)) of the same buffer cannot be taken inside
-    /// (that panics), and views of other buffers are independent. A typed array's view borrows
-    /// its whole buffer: two typed arrays over one ArrayBuffer are one buffer.
+    /// that can run JS panics when `f` asks for one (making values does not, nor reading what a
+    /// value is, nor defining a property of a plain object or an array with
+    /// [`define`](Value::define)). Views are borrowed by buffer, as a `RefCell` is: shared views of
+    /// one buffer nest, a mutable one ([`with_bytes_mut`](Value::with_bytes_mut)) of the same
+    /// buffer cannot be taken inside (that panics), and views of other buffers are independent. A
+    /// typed array's view borrows its whole buffer: two typed arrays over one ArrayBuffer are one
+    /// buffer.
     ///
     /// ```
     /// # use tsundere_vm::{Engine, TypedArrayKind};
@@ -1032,6 +1091,11 @@ impl View {
     /// Lends the bytes `start..end`, or says why not: a view is out that this one would alias,
     /// mutable (`Err(true)`) or shared while this one is mutable (`Err(false)`).
     pub(crate) fn try_lend(start: usize, end: usize, mutable: bool) -> Result<View, bool> {
+        View::push(start, end, mutable).map(|()| View((start, end, mutable)))
+    }
+
+    /// `try_lend` with no guard: the view is given back by the `Lending` it was lent under.
+    pub(crate) fn push(start: usize, end: usize, mutable: bool) -> Result<(), bool> {
         let this = (start, end, mutable);
         VIEWS.with(|views| {
             let mut views = views.borrow_mut();
@@ -1042,8 +1106,43 @@ impl View {
             }
             views.push(this);
             crate::engine::bar(crate::engine::LENT);
-            Ok(View(this))
+            Ok(())
         })
+    }
+}
+
+/// The views a typed call lends (`View::push`), given back together: when the call says so
+/// (`give_back`), which is before its result is made unless the result may borrow them, or when
+/// it is dropped (a refused argument, a panic). They are the views lent after it was made, the
+/// last ones of `VIEWS`: what a call's closure lends of its own it gives back before it returns.
+pub(crate) struct Lending(usize);
+
+impl Lending {
+    /// Starts a call's lending; `views` false (a call of no view parameter) reads nothing.
+    #[inline(always)]
+    pub(crate) fn new(views: bool) -> Lending {
+        Lending(if views { VIEWS.with(|v| v.borrow().len()) } else { usize::MAX })
+    }
+
+    /// Gives back the views lent since `new`, once.
+    #[inline(always)]
+    pub(crate) fn give_back(&mut self) {
+        if self.0 != usize::MAX {
+            let from = core::mem::replace(&mut self.0, usize::MAX);
+            let _ = VIEWS.try_with(|views| {
+                let mut views = views.borrow_mut();
+                let lent = views.len().saturating_sub(from);
+                views.truncate(from);
+                crate::engine::unbar(crate::engine::LENT * lent as u64);
+            });
+        }
+    }
+}
+
+impl Drop for Lending {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.give_back();
     }
 }
 

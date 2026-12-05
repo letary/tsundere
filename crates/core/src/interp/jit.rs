@@ -658,6 +658,11 @@ pub unsafe extern "C" fn enter_new(vm: *mut Vm, base: *mut Value, pc: *const u32
 /// `JIT_RET` as its return address, and runs it to its end.
 unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> u32 {
     unsafe {
+        #[cfg(feature = "profile")]
+        {
+            crate::profile::count(&crate::profile::JS);
+            crate::profile::count(&crate::profile::COMPILED);
+        }
         let cl = (*fp).ptr::<Closure>();
         let nb = fp.add(3);
         let nparams = (*cl).obj.hdr.a as usize;

@@ -4,11 +4,18 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
+# Nightly Rust only: the toolchain of the repository's rust-toolchain.toml, which `build.rs` names
+# to a build on any other compiler (the first crate of the engine to compile).
 description = "The tsundere engine's values, objects, shapes, interpreter, bytecode file and verifier. Internal to tsundere-vm, the tsundere engine's library; no stability."
+documentation = "https://docs.rs/tsundere-core"
 keywords = ["javascript", "typescript", "interpreter", "bytecode"]
 categories = ["compilers"]
 readme = "README.md"
+include = ["src/**/*.rs", "build.rs", "README.md", "LICENSE"]
+
+[package.metadata.docs.rs]
+# One target: the engine is built for 64-bit ones, and its documentation is the same on each.
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 # Dispatch through `loop { match }` instead of guaranteed tail calls (the A/B of ARCHITECTURE.md §7).
@@ -17,6 +24,8 @@ loop-dispatch = []
 no-ic = []
 # Counts cell allocations and frees; `tsun-dev run --stats` prints what is still live at exit.
 stats = []
+# Counts calls (`profile.rs`): what share of a host's frame they are. Never in a shipped build.
+profile = []
 # The bytecode mutator of the verifier's fuzzer (`fuzz.rs`, `tests/verify-fuzz.ts`).
 fuzz = []
 # What the JIT (crates/jit) calls and reads: the interpreter's handlers as steps, the property and

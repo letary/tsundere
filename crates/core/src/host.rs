@@ -557,6 +557,26 @@ pub fn array_element(v: &Handle, i: u32) -> Option<Handle> {
     }
 }
 
+/// Whether defining an own data property of `o` with the value `v` (CreateDataProperty, of a key
+/// that is no object) can run none of the program's code and write no bytes of a buffer: true for
+/// a plain object (by `Cx::create_data_property`, which refuses a struct's field without
+/// converting `v`), for a function and an array but a dense one given an object (by
+/// `Cx::define_property` with a data descriptor; a dense array's element converts `v` through its
+/// `valueOf`), and for a value that is no object (refused); false for a proxy (JS gives it a
+/// `defineProperty` trap), a typed array (an element converts `v`, into its bytes), and a dense
+/// array given an object. No JS runs.
+pub fn plain_define(o: &Handle, v: &Handle) -> bool {
+    let x = o.raw();
+    if !x.is_object() {
+        return true;
+    }
+    match unsafe { (*x.ptr::<Header>()).kind } {
+        crate::object::KIND_OBJECT => true,
+        crate::object::KIND_ARRAY => !v.is_object() || unsafe { crate::dense::kind(x.ptr()) }.is_none(),
+        kind => crate::object::is_function_kind(kind),
+    }
+}
+
 /// The most properties `object_of` gives a cell of its own; more are defined one by one.
 pub const OBJECT_OF_MAX: usize = 64;
 

@@ -12,7 +12,9 @@ version = "0.1.0"
 license = "MIT"
 repository = "https://github.com/letary/tsundere"
 # No `rust-version`: the engine builds on the nightly of rust-toolchain.toml only (it uses unstable
-# features), which a stable version number cannot say.
+# features), which a version number cannot say. Cargo checks `rust-version` before any build
+# script runs, so `1.102` would tell a user on stable Rust that it "requires rustc 1.102", which no
+# stable Rust will be enough for; tsundere-core's build script says what is needed instead.
 
 [workspace.dependencies]
 # The workspace's crates as dependencies: the path, and the version crates.io needs beside it

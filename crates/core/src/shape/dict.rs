@@ -47,6 +47,7 @@ impl Shape {
                 table: Some(t.keys.iter().enumerate().map(|(i, k)| (*k, i as u32)).collect()),
                 dict: true,
                 holes: 0,
+                stamp: super::next_stamp(),
                 kinds: None,
             }))
         }
@@ -67,6 +68,7 @@ impl Shape {
     /// A dictionary shape gains `atom` with `flags` in the next slot.
     pub(crate) fn dict_add(&mut self, atom: u32, flags: u8) {
         debug_assert!(self.dict);
+        self.stamp = super::next_stamp();
         let slot = self.keys.len();
         self.keys.push(atom);
         if flags != 0 || !self.flags.is_empty() {
@@ -80,6 +82,7 @@ impl Shape {
     /// The flags of `slot` of a dictionary shape change.
     pub(crate) fn dict_reflag(&mut self, slot: usize, flags: u8) {
         debug_assert!(self.dict);
+        self.stamp = super::next_stamp();
         self.flags.resize(self.keys.len(), 0);
         self.flags[slot] = flags;
         self.reflags();
@@ -89,6 +92,7 @@ impl Shape {
     /// in place (`Object.setPrototypeOf`). `proto` becomes a prototype, if it was not one.
     pub(crate) fn dict_rebase(&mut self, proto: *mut Obj, counted: bool) {
         debug_assert!(self.dict);
+        self.stamp = super::next_stamp();
         self.root = root_in(proto, self.inline_cap, self.kind, counted, self.is_proto);
         self.proto = proto;
         self.counted = counted;
@@ -97,6 +101,7 @@ impl Shape {
     /// A dictionary shape closed to `level`, in place.
     pub(crate) fn dict_restrict(&mut self, level: Integrity) {
         debug_assert!(self.dict);
+        self.stamp = super::next_stamp();
         let flags: Vec<u8> = (0..self.keys.len()).map(|i| level.flags(self.keys[i], self.flag(i))).collect();
         self.flags = if flags.iter().all(|f| *f == 0) { Vec::new() } else { flags };
         self.extensible = false;
@@ -106,6 +111,7 @@ impl Shape {
     /// The property in `slot` of a dictionary shape goes: the slot stays, as a hole.
     pub(crate) fn dict_delete(&mut self, slot: usize) {
         debug_assert!(self.dict);
+        self.stamp = super::next_stamp();
         self.table.as_mut().unwrap().remove(&self.keys[slot]);
         self.keys[slot] = TOMBSTONE;
         self.holes += 1;
@@ -119,6 +125,7 @@ impl Shape {
     /// `0..`. Returns, for each new slot, the slot it was (the caller moves the values).
     pub(crate) fn dict_squeeze(&mut self) -> Vec<usize> {
         debug_assert!(self.dict);
+        self.stamp = super::next_stamp();
         let old: Vec<usize> = (0..self.keys.len()).filter(|i| self.keys[*i] != TOMBSTONE).collect();
         let had_flags = !self.flags.is_empty();
         let flags: Vec<u8> = old.iter().map(|i| self.flag(*i)).collect();

@@ -1,7 +1,8 @@
 //! What a native function's call from JS costs, by the way it is declared: an untyped one that
 //! decodes its arguments by hand (the generated bridges of a host this API grew from), the typed
-//! forms of the same, a view of a typed array, a 3-vector in each shape a typed function returns
-//! one, a kept callback called by the host, and the C API's function as the control.
+//! forms of the same, a view of a typed array and a copy of one, a plain array in and out, a
+//! 3-vector in each shape a typed function returns one, an object built while a view is lent, a
+//! kept callback called by the host, and the C API's function as the control.
 //!
 //! `cargo run --release -p tsundere-capi --example native_calls` prints ns per call (the best of
 //! rounds that run every kind in turn); with `--features dere` the JS loops are compiled. With
@@ -9,9 +10,10 @@
 //! instructions (`perf stat`, the difference of `n` and 0 over `n`).
 
 use std::hint::black_box;
+use std::sync::OnceLock;
 use std::time::Instant;
 use tsundere_capi::*;
-use tsundere_vm::{Callback, Context, Engine, FunctionOptions, Struct, Value};
+use tsundere_vm::{Callback, Context, Engine, Exception, FunctionOptions, List, Name, Struct, Value};
 
 /// The loops, typed so that the JIT compiles them (`--features dere`). Each reads its function
 /// into a local first: a host's global read by name each time would be half of what is counted.
@@ -22,6 +24,8 @@ function loop_set4(n: i32): void { const f = set4; for (let i: i32 = 0; i < n; i
 function loop_view(n: i32): void { const f = sumv; const v = new Float32Array([1, 2, 3, 4]); for (let i: i32 = 0; i < n; i++) f(v); }
 function loop_vec(n: i32): void { const f = vec3; for (let i: i32 = 0; i < n; i++) f(i); }
 function loop_into(n: i32): void { const f = into3; const out = new Float32Array(3); for (let i: i32 = 0; i < n; i++) f(i, out); }
+function loop_list(n: i32): void { const f = suml; const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]; for (let i: i32 = 0; i < n; i++) f(a); }
+function loop_stats(n: i32): void { const f = stats3; const v = new Float32Array([1, 2, 3]); for (let i: i32 = 0; i < n; i++) f(v); }
 class Vec3 implements Struct {
   x: f64; y: f64; z: f64;
   constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }
@@ -33,6 +37,8 @@ globalThis.loop_set4 = (n) => loop_set4(i32(n));
 globalThis.loop_view = (n) => loop_view(i32(n));
 globalThis.loop_vec = (n) => loop_vec(i32(n));
 globalThis.loop_into = (n) => loop_into(i32(n));
+globalThis.loop_list = (n) => loop_list(i32(n));
+globalThis.loop_stats = (n) => loop_stats(i32(n));
 globalThis.Vec3 = Vec3;
 globalThis.jsSet4 = (id, x, y, z) => {};
 globalThis.tick = (dt) => dt * 2;
@@ -96,6 +102,29 @@ fn engine_get(id: u32) -> [f32; 3] {
     black_box([id as f32, 2.0, 3.0])
 }
 
+/// The names of a 3-vector's object, interned once.
+fn xyz(ctx: &Context<'_>) -> [Name; 3] {
+    static NAMES: OnceLock<[Name; 3]> = OnceLock::new();
+    *NAMES.get_or_init(|| [ctx.name("x"), ctx.name("y"), ctx.name("z")])
+}
+
+/// An object of a lent view's first three numbers, built while the view is out: property by
+/// property.
+fn stats_define<'e>(ctx: &Context<'e>, v: &[f32]) -> Result<Value<'e>, Exception<'e>> {
+    let [x, y, z] = xyz(ctx);
+    let o = ctx.object();
+    o.define(ctx, x, v[0] as f64)?;
+    o.define(ctx, y, v[1] as f64)?;
+    o.define(ctx, z, v[2] as f64)?;
+    Ok(o)
+}
+
+/// The same object made at once.
+fn stats_object_of<'e>(ctx: &Context<'e>, v: &[f32]) -> Result<Value<'e>, Exception<'e>> {
+    let [x, y, z] = xyz(ctx);
+    ctx.object_of([(x, v[0] as f64), (y, v[1] as f64), (z, v[2] as f64)])
+}
+
 /// The kinds of the Rust API: the global function each loop calls, and the loop.
 const KINDS: &[(&str, &str)] = &[
     ("loop", "loop_none"),
@@ -104,12 +133,17 @@ const KINDS: &[(&str, &str)] = &[
     ("typed4", "loop_set4"),
     ("typed4-leaf", "loop_set4"),
     ("view", "loop_view"),
+    ("vec-in", "loop_view"),
+    ("list-in", "loop_list"),
     ("out-untyped", "loop_vec"),
     ("out-f32x3", "loop_vec"),
     ("out-tuple", "loop_vec"),
     ("out-object", "loop_vec"),
     ("out-struct", "loop_vec"),
+    ("list-out", "loop_vec"),
     ("into", "loop_into"),
+    ("define-lent", "loop_stats"),
+    ("objectof-lent", "loop_stats"),
 ];
 
 /// Puts the kind's functions on the global object.
@@ -130,6 +164,11 @@ fn install(ctx: &Context<'_>, kind: &str) {
         "typed4" => set("set4", ctx.function("set4", |id: u32, x: f32, y: f32, z: f32| engine_set(id, x, y, z))),
         "typed4-leaf" => set("set4", ctx.function_with("set4", FunctionOptions::new().leaf(), |id: u32, x: f32, y: f32, z: f32| engine_set(id, x, y, z))),
         "view" => set("sumv", ctx.function("sumv", |v: &[f32]| v.iter().sum::<f32>())),
+        "vec-in" => set("sumv", ctx.function("sumv", |v: Vec<f32>| v.iter().sum::<f32>())),
+        "list-in" => set("suml", ctx.function("suml", |v: List<f64>| v.iter().sum::<f64>())),
+        "list-out" => set("vec3", ctx.function("vec3", |id: u32| (0..16).map(|k| (id + k) as f64).collect::<List<f64>>())),
+        "define-lent" => set("stats3", ctx.function("stats3", stats_define)),
+        "objectof-lent" => set("stats3", ctx.function("stats3", stats_object_of)),
         "out-untyped" => set(
             "vec3",
             ctx.function_untyped("vec3", 1, |ctx, _, a| {

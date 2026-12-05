@@ -22,8 +22,9 @@ pub enum Error<'e> {
     Load(String),
     /// The program threw a value that nothing caught.
     Thrown(Exception<'e>),
-    /// [`Engine::new`](crate::Engine::new) while an engine exists (on any thread): the engine's
-    /// runtime state is the process's, so there is one at a time.
+    /// [`Engine::new`](crate::Engine::new) while an engine exists (on any thread, the shared one
+    /// included), or [`Engine::shared`](crate::Engine::shared) while an engine the host made
+    /// lives: the engine's runtime state is the process's, so there is one at a time.
     EngineExists,
 }
 

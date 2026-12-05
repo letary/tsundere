@@ -56,8 +56,27 @@ pub(super) unsafe fn op_getglobal(s: &mut St, i: u32) -> Ctl {
 unsafe fn get_global(vm: *mut crate::vm::Vm, base: *mut Value, k: *const Value, atom: u32, quiet: bool) -> Value {
     unsafe {
         let g = (*vm).global_of(crate::vm::context_of_k(k));
-        if g.is_object() && crate::object::lookup(g.ptr(), atom).is_some() {
-            return super::get_atom(crate::js::Js::frame(vm, base), g, atom);
+        if g.is_object() {
+            // The instruction has no cache of its own, and a global object with a host's names
+            // is a table (a dictionary shape), which no site's cache is proved by. This one is
+            // proved by the state's stamp, or by the address of a tree shape (never changed;
+            // `forget_shapes` empties the table when shapes are freed). Without it a bridge the
+            // host put on `globalThis` cost two searches of the shape at every use.
+            let o: *mut crate::object::Obj = g.ptr();
+            let shape = (*o).shape;
+            let stamp = if (*shape).dict { (*shape).stamp } else { shape as u64 };
+            let hit = (&raw mut (*vm).global_hits).cast::<crate::vm::GlobalHit>().add(atom as usize & (crate::vm::GLOBAL_HITS - 1));
+            if stamp != 0 && (*hit).stamp == stamp && (*hit).atom == atom {
+                let v = crate::object::slot_value(o, (*hit).slot as usize);
+                incref_if_heap(v);
+                return v;
+            }
+            if let Some((holder, slot)) = crate::object::lookup(o, atom) {
+                if holder == o && stamp != 0 && (*o).hdr.kind == crate::object::KIND_OBJECT && !(*shape).is_accessor(slot) {
+                    *hit = crate::vm::GlobalHit { stamp, atom, slot: slot as u32 };
+                }
+                return super::get_atom(crate::js::Js::frame(vm, base), g, atom);
+            }
         }
         if quiet {
             return Value::UNDEFINED;

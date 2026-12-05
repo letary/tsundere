@@ -8,8 +8,9 @@
 //! count of arguments against the required one, then every parameter *held* in order (the
 //! conversions, which may run JS: an object's `valueOf`, a getter of a struct's field; what one
 //! throws is thrown on), then every one *lent* (the views of typed arrays borrowed by buffer,
-//! from here on no JS may run), the closure called, its result made into a value, the views given
-//! back.
+//! from here on no JS may run), the closure called, the views given back, its result made into a
+//! value (a `make` may run JS). A result that may borrow what was lent (`IntoJs::BORROWS`: text,
+//! a host's own error type) is made before the views are given back instead.
 //!
 //! The traits are public for their bounds; what they are made of is hidden: a type outside this
 //! crate takes part through [`Struct`](crate::Struct) and [`host_type!`](crate::host_type).
@@ -23,7 +24,7 @@ use tsundere_core::host::{HostFn, Signature, TypeDesc, TypeKind};
 use tsundere_core::native::{Cx, Handle, Throw as Pending};
 
 use crate::engine::{Inner, LEAF, bar, finalize, finish, panicked, unbar};
-use crate::value::View;
+use crate::value::{Lending, View};
 use crate::{Class, Context, Error, ErrorKind, Exception, Persistent, Type, TypedArrayKind, Value};
 
 // ---------------------------------------------------------------------------------------------
@@ -58,7 +59,7 @@ pub enum Bad<'e> {
 }
 
 /// The place `this` is at, for the messages.
-const THIS_PLACE: usize = usize::MAX;
+pub(crate) const THIS_PLACE: usize = usize::MAX;
 
 /// What a missing argument reads as: undefined (only an optional parameter ever reads it).
 const UNDEFINED: &Value<'static> = &Value::undefined();
@@ -224,6 +225,9 @@ pub trait Param {
     /// Whether it has a raw form (a number or a boolean).
     #[doc(hidden)]
     const RAW: bool;
+    /// Whether its `lend` lends a view of a buffer (the call's `Lending` gives it back).
+    #[doc(hidden)]
+    const LENDS: bool = false;
     /// Converts the argument `v` (undefined when it is missing); `at` is its place (where the
     /// rest begins, for `Rest`).
     #[doc(hidden)]
@@ -538,6 +542,7 @@ impl<P: Param> Param for Option<P> {
         TypeDesc { flags: t.flags | TypeDesc::OPTIONAL, ..t }
     };
     const RAW: bool = false;
+    const LENDS: bool = P::LENDS;
     #[inline(always)]
     fn hold<'e>(call: &Call<'_, 'e>, v: &Value<'e>, at: usize) -> Result<Self::Hold<'e>, Bad<'e>> {
         if v.is_undefined() || v.is_null() {
@@ -594,6 +599,7 @@ impl<P: Param> Param for This<P> {
         TypeDesc { flags: t.flags | TypeDesc::THIS, ..t }
     };
     const RAW: bool = false;
+    const LENDS: bool = P::LENDS;
     #[inline(always)]
     fn hold<'e>(call: &Call<'_, 'e>, v: &Value<'e>, at: usize) -> Result<Self::Hold<'e>, Bad<'e>> {
         P::hold(call, v, at)
@@ -680,14 +686,13 @@ elem!(i64, BigInt64, "a BigInt64Array");
 elem!(u64, BigUint64, "a BigUint64Array");
 
 /// A view's argument before it is lent: its elements, and the bytes of its whole buffer (what
-/// the borrow is by), then the borrow itself.
+/// the borrow is by, which the call's `Lending` gives back).
 #[doc(hidden)]
 pub struct ViewHold {
     ptr: *mut u8,
     len: usize,
     start: usize,
     end: usize,
-    view: Option<View>,
 }
 
 /// Reads a view's argument: a typed array of `T`'s kind (or what else `T` takes).
@@ -704,13 +709,13 @@ fn view_hold<'e, T: Elem>(v: &Value<'e>) -> Result<ViewHold, Bad<'e>> {
         return Err(Bad::Unaligned);
     }
     let (p, n) = tsundere_core::host::buffer_extent(h).unwrap_or((ptr, 0));
-    Ok(ViewHold { ptr, len, start: p as usize, end: p as usize + n, view: None })
+    Ok(ViewHold { ptr, len, start: p as usize, end: p as usize + n })
 }
 
-/// Borrows a view's buffer for the call (by buffer, as `Value::with_bytes` does).
+/// Borrows a view's buffer for the call (by buffer, as `Value::with_bytes` does), until the call's
+/// `Lending` gives it back.
 fn view_lend<'e>(hold: &mut ViewHold, mutable: bool) -> Result<(), Bad<'e>> {
-    hold.view = Some(View::try_lend(hold.start, hold.end, mutable).map_err(|_| Bad::Shared)?);
-    Ok(())
+    View::push(hold.start, hold.end, mutable).map_err(|_| Bad::Shared)
 }
 
 impl<T: Elem> Param for &[T] {
@@ -719,6 +724,7 @@ impl<T: Elem> Param for &[T] {
     type Raw = NoRaw;
     const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: 0 };
     const RAW: bool = false;
+    const LENDS: bool = true;
     #[inline]
     fn hold<'e>(_: &Call<'_, 'e>, v: &Value<'e>, _: usize) -> Result<ViewHold, Bad<'e>> {
         view_hold::<T>(v)
@@ -727,8 +733,9 @@ impl<T: Elem> Param for &[T] {
     fn lend<'a, 'e: 'a>(hold: &'a mut ViewHold, _: &'a Call<'a, 'e>) -> Result<&'a [T], Bad<'e>> {
         view_lend(hold, false)?;
         // SAFETY: `len` aligned elements of a live buffer (the caller's frame holds the array),
-        // which never moves or shrinks; borrowed by buffer until the hold is dropped, after the
-        // call, and no JS runs meanwhile (`View`).
+        // which never moves or shrinks; borrowed by buffer until the call's `Lending` gives it
+        // back, once the closure has returned and nothing of its result borrows the slice
+        // (`IntoJs::BORROWS`), and no JS runs meanwhile (`View`).
         Ok(unsafe { core::slice::from_raw_parts(hold.ptr as *const T, hold.len) })
     }
     fn from_raw(raw: NoRaw) -> &'static [T] {
@@ -742,6 +749,7 @@ impl<T: Elem> Param for &mut [T] {
     type Raw = NoRaw;
     const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: TypeDesc::MUTABLE };
     const RAW: bool = false;
+    const LENDS: bool = true;
     #[inline]
     fn hold<'e>(_: &Call<'_, 'e>, v: &Value<'e>, _: usize) -> Result<ViewHold, Bad<'e>> {
         view_hold::<T>(v)
@@ -898,6 +906,12 @@ pub trait IntoJs<'a> {
     /// It has a raw form.
     #[doc(hidden)]
     const RAW: bool;
+    /// It may hold a borrow of what the call was lent (a `fn`'s `&'a str` result can be text in
+    /// a view's bytes), so it is made while the views are still lent: no JS may run to make it.
+    /// A result that holds none is made after the views are given back, free to run JS (a
+    /// `make`'s closure).
+    #[doc(hidden)]
+    const BORROWS: bool = true;
     #[doc(hidden)]
     type Raw: Copy;
     /// The value, or (`Err`) a value to throw.
@@ -927,6 +941,7 @@ macro_rules! scalar_result {
             const EMPTY: Empty = Empty::$empty;
             const FALLIBLE: bool = false;
             const RAW: bool = true;
+            const BORROWS: bool = false;
             type Raw = $t;
             #[inline(always)]
             fn into_js(self, _: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
@@ -958,6 +973,7 @@ impl<'a> IntoJs<'a> for () {
     const EMPTY: Empty = Empty::Undefined;
     const FALLIBLE: bool = false;
     const RAW: bool = true;
+    const BORROWS: bool = false;
     type Raw = ();
     #[inline(always)]
     fn into_js(self, _: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
@@ -1002,6 +1018,7 @@ impl<'a> IntoJs<'a> for Value<'a> {
     const TYPE: TypeDesc = TypeDesc::of(TypeKind::Value);
     const EMPTY: Empty = Empty::Undefined;
     const FALLIBLE: bool = false;
+    const BORROWS: bool = false;
     #[inline(always)]
     fn into_js(self, _: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
         Ok(self)
@@ -1013,6 +1030,7 @@ impl<'a, T: IntoJs<'a>> IntoJs<'a> for Option<T> {
     const TYPE: TypeDesc = { TypeDesc { flags: T::TYPE.flags | TypeDesc::OPTIONAL, ..T::TYPE } };
     const EMPTY: Empty = Empty::Null;
     const FALLIBLE: bool = T::FALLIBLE;
+    const BORROWS: bool = T::BORROWS;
     /// `None` is null.
     #[inline(always)]
     fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
@@ -1029,6 +1047,7 @@ impl<'a, T: IntoJs<'a>, E: IntoThrow<'a>> IntoJs<'a> for Result<T, E> {
     const EMPTY: Empty = T::EMPTY;
     const FALLIBLE: bool = true;
     const RAW: bool = T::RAW;
+    const BORROWS: bool = T::BORROWS || E::BORROWS;
     type Raw = T::Raw;
     /// `Err` is thrown.
     #[inline(always)]
@@ -1058,6 +1077,7 @@ impl<'a, T: Elem, const N: usize> IntoJs<'a> for [T; N] {
     const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: 0 };
     const EMPTY: Empty = Empty::Undefined;
     const FALLIBLE: bool = false;
+    const BORROWS: bool = false;
     /// A fresh typed array of the elements' kind (`[f32; 3]`: a `Float32Array` of 3).
     fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
         typed_of(ctx, &self)
@@ -1069,6 +1089,7 @@ impl<'a, T: Elem> IntoJs<'a> for Vec<T> {
     const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: 0 };
     const EMPTY: Empty = Empty::Undefined;
     const FALLIBLE: bool = false;
+    const BORROWS: bool = false;
     fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
         typed_of(ctx, &self)
     }
@@ -1079,6 +1100,7 @@ impl<'a, T: Elem> IntoJs<'a> for Box<[T]> {
     const TYPE: TypeDesc = TypeDesc { kind: TypeKind::View, elem: T::KIND as u8, flags: 0 };
     const EMPTY: Empty = Empty::Undefined;
     const FALLIBLE: bool = false;
+    const BORROWS: bool = false;
     fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
         typed_of(ctx, &self)
     }
@@ -1091,6 +1113,7 @@ macro_rules! tuple_result {
             const TYPE: TypeDesc = TypeDesc { kind: TypeKind::Array, elem: $n, flags: 0 };
             const EMPTY: Empty = Empty::Undefined;
             const FALLIBLE: bool = false $(|| $t::FALLIBLE)+;
+            const BORROWS: bool = false $(|| $t::BORROWS)+;
             /// A fresh array of the values.
             fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
                 let ($($x,)+) = self;
@@ -1110,6 +1133,7 @@ impl<'a> IntoJs<'a> for Persistent {
     const TYPE: TypeDesc = TypeDesc::of(TypeKind::Made);
     const EMPTY: Empty = Empty::Undefined;
     const FALLIBLE: bool = false;
+    const BORROWS: bool = false;
     /// The value it keeps (no longer kept by it).
     fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
         Ok(self.get(ctx))
@@ -1124,22 +1148,25 @@ impl<'a> IntoJs<'a> for Persistent {
 pub struct Make<F>(F);
 
 /// A result made with the call's context: `make(move |ctx| sprite.wrap(ctx, Sprite::at(x)))`.
-/// The closure runs after the function, when its result is made; it may make values, and may
-/// not run JS while a view the function was lent is out.
+/// The closure runs after the function, when its result is made, and after the views the function
+/// was lent are given back: it may make values and run JS. It owns what it captures (`'static`),
+/// so it cannot keep a view (a slice, text) past the call; a `make` inside a result that may
+/// borrow (a tuple with text) runs while the views are lent, and may not run JS then.
 pub fn make<F>(f: F) -> Make<F>
 where
-    F: for<'b> FnOnce(&Context<'b>) -> Value<'b>,
+    F: for<'b> FnOnce(&Context<'b>) -> Value<'b> + 'static,
 {
     Make(f)
 }
 
 impl<'a, F> IntoJs<'a> for Make<F>
 where
-    F: for<'b> FnOnce(&Context<'b>) -> Value<'b>,
+    F: for<'b> FnOnce(&Context<'b>) -> Value<'b> + 'static,
 {
     const TYPE: TypeDesc = TypeDesc::of(TypeKind::Made);
     const EMPTY: Empty = Empty::Undefined;
     const FALLIBLE: bool = false;
+    const BORROWS: bool = false;
     fn into_js(self, ctx: &Context<'a>) -> Result<Value<'a>, Value<'a>> {
         Ok((self.0)(ctx))
     }
@@ -1156,30 +1183,38 @@ where
 pub trait IntoThrow<'a> {
     /// The value to throw, made in `ctx` when it is new.
     fn into_thrown(self, ctx: &Context<'a>) -> Value<'a>;
+    /// It may hold a borrow of what a typed function was lent (`IntoJs::BORROWS`): a host's own
+    /// type is taken to, so its `into_thrown` runs while the views are still lent.
+    #[doc(hidden)]
+    const BORROWS: bool = true;
 }
 
 impl<'a> IntoThrow<'a> for Value<'a> {
     fn into_thrown(self, _: &Context<'a>) -> Value<'a> {
         self
     }
+    const BORROWS: bool = false;
 }
 
 impl<'a> IntoThrow<'a> for Exception<'a> {
     fn into_thrown(self, _: &Context<'a>) -> Value<'a> {
         self.into_value()
     }
+    const BORROWS: bool = false;
 }
 
 impl<'a> IntoThrow<'a> for Error<'a> {
     fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
         self.into_value(ctx)
     }
+    const BORROWS: bool = false;
 }
 
 impl<'a> IntoThrow<'a> for String {
     fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
         ctx.error(ErrorKind::Error, &self)
     }
+    const BORROWS: bool = false;
 }
 
 impl<'a> IntoThrow<'a> for &str {
@@ -1192,12 +1227,14 @@ impl<'a> IntoThrow<'a> for Box<dyn std::error::Error> {
     fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
         ctx.error(ErrorKind::Error, &self.to_string())
     }
+    const BORROWS: bool = false;
 }
 
 impl<'a> IntoThrow<'a> for Box<dyn std::error::Error + Send + Sync> {
     fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
         ctx.error(ErrorKind::Error, &self.to_string())
     }
+    const BORROWS: bool = false;
 }
 
 /// A value a typed function throws, with no lifetime: a new error of a kind and a message, or the
@@ -1266,6 +1303,7 @@ impl<'a> IntoThrow<'a> for Throw {
     fn into_thrown(self, ctx: &Context<'a>) -> Value<'a> {
         self.into_value(ctx)
     }
+    const BORROWS: bool = false;
 }
 
 impl From<Exception<'_>> for Throw {
@@ -1603,6 +1641,7 @@ macro_rules! typed {
                         Err(bad) => return Err(refuse(call, $l, $v, bad)),
                     };
                 )*
+                let mut lent = Lending::new(false $(|| $p::LENDS)*);
                 $(
                     let $r = match $p::lend(&mut $h, call) {
                         Ok(x) => x,
@@ -1612,6 +1651,11 @@ macro_rules! typed {
                 let leaf = LeafBar::new(call.leaf);
                 let out = Fn::call(self, ($($r,)*));
                 drop(leaf);
+                // The views go back before the result is made (a `make` may run JS), unless the
+                // result may borrow them.
+                if !<<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::BORROWS {
+                    lent.give_back();
+                }
                 rebind(out.into_js(call.ctx))
             }
         }
@@ -1646,6 +1690,7 @@ macro_rules! typed {
                         Err(bad) => return Err(refuse(call, $l, $v, bad)),
                     };
                 )*
+                let mut lent = Lending::new(false $(|| $p::LENDS)*);
                 $(
                     let $r = match $p::lend(&mut $h, call) {
                         Ok(x) => x,
@@ -1655,6 +1700,10 @@ macro_rules! typed {
                 let leaf = LeafBar::new(call.leaf);
                 let out = Fn::call(self, (this, $($r,)*));
                 drop(leaf);
+                // As a function's: the views go back first unless the result may borrow them.
+                if !<<F as FnOnce<(&'static T, $($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::BORROWS {
+                    lent.give_back();
+                }
                 rebind(out.into_js(call.ctx))
             }
         }

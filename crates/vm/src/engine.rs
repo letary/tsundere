@@ -185,9 +185,17 @@ pub(crate) struct Inner {
 
 impl Engine {
     /// The engine, with its first context to be handed out by [`context`](Engine::context).
-    /// [`Error::EngineExists`] while another engine lives, on this thread or another. With the
-    /// `dere` feature, the JIT compiles typed functions from here on (unless `TSUN_DERE=0`).
+    /// [`Error::EngineExists`] while another engine lives, on this thread or another, and for good
+    /// once the process's shared engine exists ([`Engine::shared`], what tests and libraries use).
+    /// With the `dere` feature, the JIT compiles typed functions from here on (unless
+    /// `TSUN_DERE=0`).
     pub fn new() -> Result<Engine, Error<'static>> {
+        let _making = crate::shared_engine::making()?;
+        Engine::make()
+    }
+
+    /// `new`, with no regard for the shared engine (which is made by this).
+    pub(crate) fn make() -> Result<Engine, Error<'static>> {
         let vm = shared::new_vm().ok_or(Error::EngineExists)?;
         let inner = Box::new(Inner {
             vm: Box::into_raw(vm),

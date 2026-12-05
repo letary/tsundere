@@ -6,9 +6,14 @@ license.workspace = true
 repository.workspace = true
 # Nightly Rust only: the toolchain of the repository's rust-toolchain.toml.
 description = "The tsundere engine's compiler: TypeScript or JavaScript (SWC's tree) to its bytecode. Internal to tsundere-vm, the tsundere engine's library; no stability."
+documentation = "https://docs.rs/tsundere-compiler"
 keywords = ["javascript", "typescript", "compiler", "bytecode"]
 categories = ["compilers"]
 readme = "README.md"
+include = ["src/**/*.rs", "README.md", "LICENSE"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
 tsundere-core.workspace = true
