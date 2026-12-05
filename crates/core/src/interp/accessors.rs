@@ -71,8 +71,12 @@ pub(super) unsafe fn enterable(f: Value, nargs: usize) -> bool {
 pub(super) unsafe fn enter_accessor(s: &mut St, f: Value, this: Value, arg: Option<Value>, ret: *const u32) -> Ctl {
     unsafe {
         let top = frame_top(s.base);
-        // The six slots written here; `enter` checks the callee's registers.
-        if top as usize + 6 * size_of::<Value>() > (*s.vm).stack_end as usize {
+        // The slot below the frame and the whole frame (the callee, the links, its registers),
+        // tested before anything is written: `enter` tests the same, but by then the receiver and
+        // the argument written above this frame's registers would be left with their counts, which
+        // no frame releases (`enterable`: the callee's registers cover the six slots written here).
+        let nregs = (*f.ptr::<Closure>()).obj.hdr.b as usize;
+        if top as usize + (4 + nregs) * size_of::<Value>() > (*s.vm).stack_end as usize {
             stack_overflow(s.vm);
             return throw(s);
         }

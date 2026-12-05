@@ -119,6 +119,8 @@ const hostRows: [string, string | undefined, string | undefined, string][] = [
   ["matrix-local", "matrix-local", undefined, "`getMatrix`: through a local"],
   ["matrix-import", "matrix-import", undefined, "`getMatrix`: imported, declared"],
   ["matrix-direct", undefined, "hostcalls/matrix", "`getMatrix`: called directly (Rust)"],
+  ["setter-scale", "setter-scale", undefined, "a typed setter calling `set4` (`node.scale = 1.5`) from a loop that declares nothing"],
+  ["setter-position", "setter-position", undefined, "the same of a vector (`node.position = v`: three small untyped helpers)"],
 ];
 const hostLabel = (p: Program) => hostRows.find((r) => "host/" + r[0] === p.name)?.[3] ?? p.name;
 for (const [name, file, native] of hostRows) {

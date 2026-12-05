@@ -202,8 +202,9 @@ declare function f64(x: unknown): f64
 declare function i32(x: unknown): i32
 ```
 
-With `dere`, a function at least a tenth typed is compiled with Cranelift when its first closure
-is made; the rest stays interpreted (untyped code gains nothing compiled). It runs on x86-64
+With `dere`, a function at least a tenth typed is compiled with Cranelift at a call: at its first
+one when it has a loop, else at its second (a function called once, as start-up code is, is not
+compiled); the rest stays interpreted (untyped code gains nothing compiled). It runs on x86-64
 (Windows, Linux) and arm64 (Android, macOS); iOS never has it; `TSUN_DERE=0` leaves it off at run
 time. The crate's documentation, "Declared types", has the rules with an example;
 [docs/language.md](https://github.com/letary/tsundere/blob/main/docs/language.md) ("Declared

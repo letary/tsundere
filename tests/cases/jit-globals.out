@@ -1,0 +1,4 @@
+1:2 1:2 two:2 two:three 
+ReferenceError: g1 is not defined
+undefined/number undefined/number undefined/undefined 
+10 20 30  Error: getter 4

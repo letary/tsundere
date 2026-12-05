@@ -39,10 +39,12 @@ builds the engines with the NDK and pushes them with the programs, and `adb shel
   the plain source, `tsun .ts` and `tsun-jit .ts` the typed one.
 - **The time is taken inside the program**: `bench/driver.js` calls `main()` between two `now()`
   readings and prints the checksum and the milliseconds. The numbers leave out the process's
-  start-up, parsing and compiling the source, and on tsundere the JIT's compile of the functions
-  made before `main` runs (every top-level function and class: [jit.md](jit.md), "What is
-  compiled, and when"). Those are in their own tables: start-up (an empty program's whole
-  process) and what each run spent outside `main`.
+  start-up and parsing and compiling the source. The JIT compiles a function at a call
+  ([jit.md](jit.md), "What is compiled, and when"), so since 8987749 the `tsun-jit` columns
+  include the compile of what `main` calls; the tables of the 2026-12-05 run below were measured
+  when it compiled every function before `main` ran and left that out, and their cells that
+  changed since are marked with the new number (`old → new`). Start-up (an empty program's
+  whole process) and what each run spent outside `main` are tables of their own.
 - **Rounds.** Every program runs once on every engine per round, one engine after another; a cell
   is the best of the rounds, and the medians are tables of their own, so the noise shows.
 - **Checksums.** Every engine's checksum of a program must equal the others' within 10^-9
@@ -124,18 +126,18 @@ in the tables after this one). An empty cell: the engine has no source for that 
 | collections | 105 | 104 |  |  | 229 | 138 | 78.9 | 47.6 |
 | concat | 70.4 | 69.6 |  |  | 217 | 60.0 | 20.1 | 13.9 |
 | fib | 267 | 266 | 274 | 72.8 | 579 | 411 | 55.7 | 14.8 |
-| intloop | 124 | 125 | 121 | 23.5 | 261 | 163 | 14.6 | 2.84 |
+| intloop | 124 | 125 | 121 | 23.5 → 25.1 | 261 | 163 | 14.6 | 2.84 |
 | mandelbrot | 164 | 165 | 89.3 | 14.8 | 380 | 269 | 14.3 | 13.2 |
-| mat4 | 145 | 93.6 | 103 | 26.5 | 334 | 309 | 9.36 | 4.03 |
-| mat4struct | 261 | 255 | 183 | 68.4 | 568 | 412 | 18.4 | 3.13 |
-| nbody | 207 | 208 | 245 | 155 | 745 | 386 | 31.8 | 3.24 |
+| mat4 | 145 | 93.6 | 103 | 26.5 → 51.0 | 334 | 309 | 9.36 | 4.03 |
+| mat4struct | 261 | 255 | 183 | 68.4 → 109 | 568 | 412 | 18.4 | 3.13 |
+| nbody | 207 | 208 | 245 → 228 | 155 → 148 | 745 | 386 | 31.8 | 3.24 |
 | parser | 94.3 | 95.1 |  |  | 329 | 98.9 | 31.0 | 26.3 |
-| particles | 220 | 225 | 165 | 52.1 | 444 | 396 | 18.0 | 10.6 |
-| raysphere | 97.6 | 97.3 | 80.7 | 45.2 | 280 | 143 | 12.6 | 1.28 |
+| particles | 220 | 225 | 165 | 52.1 → 63.6 | 444 | 396 | 18.0 | 10.6 |
+| raysphere | 97.6 | 97.3 | 80.7 → 74.0 | 45.2 → 68.9 | 280 | 143 | 12.6 | 1.28 |
 | regexp | 97.9 | 100 |  |  | 180 | 51.8 | 20.3 |  |
 | strings | 110 | 115 |  |  | 257 | 139 | 88.2 |  |
 | table | 105 | 103 |  |  | 139 | 181 | 165 |  |
-| vecmath | 231 | 227 | 188 | 141 | 798 | 368 | 21.0 | 2.18 |
+| vecmath | 231 | 227 | 188 → 167 | 141 → 133 | 798 | 368 | 21.0 | 2.18 |
 
 - **Untyped code runs interpreted with the JIT too** (`tsun-jit .js` is `tsun .js`): the JIT
   compiles a function when enough of its instructions are typed ([jit.md](jit.md), "What is
@@ -148,12 +150,17 @@ in the tables after this one). An empty cell: the engine has no source for that 
   matrix per multiply, a new point per transform), against 3.2 to 6.1 times on `fib`, `intloop`,
   `mandelbrot`, `mat4` and `particles`, whose loops are typed arithmetic and field and element
   reads.
-- **`new Vec3(this.x + o.x, ...)` computes its arguments untyped**: an argument of `new` that is
-  one operation is not made a typed region (`region_worth`, `crates/compiler/src/compile/structs.rs`:
-  in the interpreter it is as fast as written), so compiled code reads those fields and adds them
-  generically. `vecmath`'s typed program with the three sums put into `f64` locals first runs in
-  104 ms compiled instead of 143 (195 interpreted either way; best of 7, measured right after
-  this run).
+- **`new Vec3(this.x + o.x, ...)` computes its arguments typed** since 8987749: an argument of
+  `new` that is one operation is a typed region (`region_worth`, `crates/compiler/src/compile/structs.rs`;
+  it was left as written, when the interpreter ran it about as fast either way). `main` run a
+  second time, best of 7 interleaved rounds against 36176d5: `vecmath` 167 ms interpreted (180)
+  and 115 compiled (133), `nbody` 227 (237) and 129 (146), `raysphere` 73.7 (76.3) and 39.0
+  (43.0).
+- **The cells marked `→`** are of 2026-12-05 too, 7 interleaved rounds of 31ea9b8 against
+  36176d5 (`tsun-jit .ts`: with the compile, see above). `main` run a second time, the steady
+  state, takes what it took before or less: `mat4` 25.0 ms (24.8 before), `mat4struct` 66.1
+  (65.8), `particles` 50.1 (49.6), `intloop` 22.1 (22.1), `fib` 68.8 (69.1), `mandelbrot` 13.7
+  (13.7); the whole process is in "Outside the timed part".
 - **The typed `nbody` is slower interpreted than the plain one** (245 against 207 ms, as in the
   measurements before these); not investigated.
 - tsundere's interpreter is 1.3 to 3.6 times as fast as QuickJS on every program's plain source,
@@ -213,11 +220,11 @@ call (`#[inline(never)]`). The programs are `bench/hostcalls`.
 | | tsun .js | tsun-jit .js | tsun .ts | tsun-jit .ts | qjs | v8-jitless | v8 | native |
 |---|---|---|---|---|---|---|---|---|
 | the loop alone | 4.70 | 4.75 | 2.73 | 0.388 | 12.2 | 6.08 | 0.279 | 0.000 |
-| `set4`: `api.set4(...)`, a property of a global object | 12.0 | 12.1 | 11.7 | 11.0 | 31.9 | 34.6 | 22.5 |  |
+| `set4`: `api.set4(...)`, a property of a global object | 12.0 | 12.1 | 11.7 | 11.0 → 9.71 | 31.9 | 34.6 | 22.5 |  |
 | `set4`: through a local (`const set4 = api.set4`) | 9.27 | 9.39 | 8.94 | 3.94 | 30.2 | 31.9 | 22.5 |  |
 | `set4`: imported from `host:bench`, declared |  |  | 8.19 | 1.84 |  |  |  |  |
 | `set4`: called directly (Rust) |  |  |  |  |  |  |  | 0.992 |
-| `getMatrix`: `api.getMatrix(...)` | 10.8 | 11.0 | 10.8 | 13.8 | 38.7 | 44.4 | 34.9 |  |
+| `getMatrix`: `api.getMatrix(...)` | 10.8 | 11.0 | 10.8 | 13.8 → 12.3 | 38.7 | 44.4 | 34.9 |  |
 | `getMatrix`: through a local | 8.02 | 8.17 | 7.72 | 6.31 | 35.6 | 42.8 | 34.7 |  |
 | `getMatrix`: imported, declared |  |  | 7.40 | 5.89 |  |  |  |  |
 | `getMatrix`: called directly (Rust) |  |  |  |  |  |  |  | 0.798 |
@@ -227,11 +234,22 @@ call (`#[inline(never)]`). The programs are `bench/hostcalls`.
   unboxed call"). `getMatrix` takes a typed array, so its import is no typed call but the plain
   call of the import's slot, the function known to compiled code: 5.89 ns, against 6.31 through a
   local. Interpreted, the three forms of `set4` cost 11.7, 8.9 and 8.2 ns (the loop 2.7).
-- **`api.f(...)` reads the global `api` at every call, and in compiled code that read is a step**
-  (the interpreter's handler called from compiled code: `TSUN_DERE_LOG=1` lists `steps:
-  GetGlobal`). With `const a = api` before the loop, `a.set4(...)` takes 6.1 ns compiled (10.1
-  interpreted) and `a.getMatrix(...)` 8.4 (8.8): the global's read is why `api.getMatrix(...)` is
-  slower compiled (13.8) than interpreted (10.8). Measured right after this run, best of 7.
+- **`api.f(...)` reads the global `api` at every call.** In compiled code that read was a step
+  (the interpreter's handler called from compiled code), and `api.getMatrix(...)` took 13.8 ns
+  compiled against 10.8 interpreted; since 8c86e96 it is a call of the handler's lookup
+  (`vmj::get_global`), and the row is 12.3 against 10.1 (7 interleaved rounds of 31ea9b8; `set4`
+  9.71 against 11.0). Compiled code runs fewer instructions for it than the interpreter (x64,
+  perf stat: 284 an iteration against 333) and more cycles (55 against 49): it writes the global
+  object and the method it reads to the frame with their counts and releases the ones of the pass
+  before, at every pass. Not fixed: hoisting the global (`const a = api`) or importing the
+  function avoids it.
+- **A typed setter called from a loop that declares nothing** (bench/hostcalls/setter-*.ts, the
+  shape of a 3D SDK's `node.scale = s`, added after this run): ns an iteration, 7 interleaved
+  rounds, interpreted / compiled at 36176d5 / compiled at 31ea9b8: `node.scale = 1.5` (a
+  `typeof` test, an import's typed call) 23.2 / 29.6 / 15.2; `node.position = v` (three untyped
+  helpers read the vector) 49.2 / 61.7 / 48.1. Compiled code met the setter, an inherited
+  accessor, on the generic path (a lookup, then a native's nested call); it enters it as a call
+  now ([jit.md](jit.md), "Typed code and guards").
 - QuickJS takes 30 to 39 ns per iteration (its loop alone 12), node 22 to 35 with its JIT (its loop
   0.3) and 32 to 44 without: a Node-API call costs about 22 ns even from V8's optimized code.
 - The native rows are a call that is not inlined: 0.99 and 0.80 ns. The loop with no call is
@@ -260,29 +278,79 @@ the JIT's compile of what it compiles before `main`, and the exit.
 | classes | 6.72 | 7.13 |  |  | 4.96 | 47.4 | 41.9 | 4.37 |
 | collections | 6.64 | 7.36 |  |  | 5.18 | 49.5 | 46.6 | 4.71 |
 | concat | 6.92 | 6.97 |  |  | 5.03 | 47.2 | 42.8 | 4.49 |
-| fib | 6.75 | 6.88 | 6.82 | 8.81 | 4.80 | 46.4 | 40.6 | 4.32 |
-| intloop | 6.78 | 6.96 | 6.80 | 11.8 | 5.35 | 46.5 | 44.0 | 4.51 |
-| mandelbrot | 6.16 | 6.88 | 6.73 | 8.21 | 4.90 | 46.8 | 40.8 | 4.16 |
-| mat4 | 7.02 | 20.1 | 7.11 | 47.1 | 5.21 | 46.6 | 41.2 | 4.39 |
-| mat4struct | 6.79 | 7.42 | 7.56 | 77.2 | 5.20 | 49.0 | 41.9 | 4.23 |
-| nbody | 6.80 | 7.09 | 7.32 | 41.7 | 5.08 | 45.7 | 41.9 | 4.39 |
+| fib | 6.75 | 6.88 | 6.82 | 8.81 → 6.67 | 4.80 | 46.4 | 40.6 | 4.32 |
+| intloop | 6.78 | 6.96 | 6.80 | 11.8 → 6.92 | 5.35 | 46.5 | 44.0 | 4.51 |
+| mandelbrot | 6.16 | 6.88 | 6.73 | 8.21 → 6.66 | 4.90 | 46.8 | 40.8 | 4.16 |
+| mat4 | 7.02 | 20.1 | 7.11 | 47.1 → 8.17 | 5.21 | 46.6 | 41.2 | 4.39 |
+| mat4struct | 6.79 | 7.42 | 7.56 | 77.2 → 8.99 | 5.20 | 49.0 | 41.9 | 4.23 |
+| nbody | 6.80 | 7.09 | 7.32 | 41.7 → 8.36 | 5.08 | 45.7 | 41.9 | 4.39 |
 | parser | 22.9 | 25.2 |  |  | 4.84 | 45.7 | 41.9 | 4.55 |
-| particles | 6.85 | 7.02 | 7.41 | 30.3 | 5.12 | 46.1 | 41.7 | 4.32 |
-| raysphere | 6.85 | 7.03 | 7.58 | 49.9 | 5.19 | 47.2 | 43.8 | 4.10 |
+| particles | 6.85 | 7.02 | 7.41 | 30.3 → 8.10 | 5.12 | 46.1 | 41.7 | 4.32 |
+| raysphere | 6.85 | 7.03 | 7.58 | 49.9 → 8.45 | 5.19 | 47.2 | 43.8 | 4.10 |
 | regexp | 6.90 | 7.34 |  |  | 4.94 | 46.3 | 42.5 |  |
 | strings | 7.03 | 6.99 |  |  | 4.87 | 46.6 | 42.4 |  |
 | table | 8.05 | 7.82 |  |  | 5.00 | 51.0 | 47.8 |  |
-| vecmath | 7.40 | 7.43 | 7.50 | 33.1 | 4.92 | 47.3 | 42.5 | 4.28 |
+| vecmath | 7.40 | 7.43 | 7.50 | 33.1 → 7.98 | 4.92 | 47.3 | 42.5 | 4.28 |
 
-- **The JIT compiles every typed function when its closure is made, before `main` runs**, with no
-  lazy compile ([jit.md](jit.md)), and here that takes up to 70 ms. `tsun-dev verify <file> --jit`
-  times the compile alone (best of 3): `mandelbrot` 1.2 ms, `fib` 1.4, `intloop` 4.4, `particles`
-  22.5, `vecmath` 26.4, `nbody` 34.6, `mat4` 40.0, `raysphere` 44.0, `mat4struct` 68.6. Counted
-  whole, the typed program's process is still shorter with the JIT than interpreted for `mat4`
-  (74 against 110 ms) and `mat4struct` (146 against 191), and longer for `raysphere` (95 against
-  88).
+- **The JIT compiled every typed function when its closure was made, before `main` ran**, those
+  never called too, and here that took up to 70 ms. Since f4ffaf3 it compiles a function at a
+  call (at its first when it has a loop, else at its second), and with Cranelift's verifier off
+  (a quarter of the compile time) less: the cells marked `→` (9 rounds of 31ea9b8). `tsun-dev
+  verify <file> --jit` times the compile alone (best of 3, at 36176d5): `mandelbrot` 1.2 ms,
+  `fib` 1.4, `intloop` 4.4, `particles` 22.5, `vecmath` 26.4, `nbody` 34.6, `mat4` 40.0,
+  `raysphere` 44.0, `mat4struct` 68.6. The typed program's whole process, ms, best of 7
+  interleaved rounds (36176d5 → 31ea9b8; the interpreter of 36176d5 in brackets): `raysphere`
+  90.8 → 77.2 (83.3), `mat4` 68.7 → 58.7 (105), `mat4struct` 137 → 120 (181), `nbody` 184 → 156
+  (243), `particles` 76.5 → 70.8 (163), `vecmath` 162 → 140 (188), `fib` 76.6 → 75.7 (268),
+  `intloop` 32.6 → 31.6 (120), `mandelbrot` 21.0 → 20.6 (90.4): shorter with the JIT than without
+  for every one, `raysphere` too, which was not.
 - `parser` spends 16 ms more outside `main` on tsundere than the other programs do, after `main`
   returns, and less with less work (9 ms in all with a tenth of the iterations); not investigated.
+
+### Every function compiled (`TSUN_DERE_ALL=1`)
+
+A test mode that overrides the planner (the test net's `jit-all` executors): every function is
+compiled at its first call, typed or not, with Cranelift's verifier on. The plain programs, ms,
+best of 5 interleaved rounds (2026-12-05: the interpreter and every function compiled, at 3f8ccdf;
+every function compiled at 36176d5). "Again": `main` run a second time, timed (the steady
+state); "whole": the process, the compile of every function in it.
+
+| | interpreted, again | all, again, 36176d5 | all, again | interpreted, whole | all, whole, 36176d5 | all, whole |
+|---|---|---|---|---|---|---|
+| array | 92.9 | 76.0 | 76.0 | 104 | 98.7 | 98.3 |
+| classes | 199 | 217 | 178 | 210 | 255 | 216 |
+| collections | 104 | 98.8 | 99.5 | 115 | 143 | 146 |
+| concat | 68.4 | 64.0 | 65.6 | 76.3 | 86.8 | 86.8 |
+| fib | 260 | 196 | 195 | 276 | 216 | 211 |
+| intloop | 123 | 105 | 103 | 130 | 123 | 122 |
+| mandelbrot | 162 | 75.2 | 74.9 | 171 | 91.2 | 91.7 |
+| mat4 | 143 | 94.8 | 96.2 | 153 | 188 | 192 |
+| mat4struct | 255 | 201 | 194 | 270 | 276 | 270 |
+| nbody | 209 | 157 | 152 | 220 | 201 | 207 |
+| parser | 92.2 | 94.5 | 96.3 | 120 | 146 | 149 |
+| particles | 216 | 140 | 140 | 224 | 183 | 187 |
+| raysphere | 96.8 | 77.5 | 74.2 | 105 | 143 | 134 |
+| regexp | 99.6 | 99.3 | 96.8 | 109 | 140 | 137 |
+| strings | 111 | 117 | 119 | 118 | 148 | 152 |
+| table | 102 | 109 | 106 | 123 | 144 | 143 |
+| vecmath | 222 | 210 | 183 | 232 | 259 | 233 |
+
+- **`classes`** ran slower with every function compiled (217 against 199 ms) and now runs faster
+  (178): its getter (`lengthSq`) was called through the generic path, its polymorphic calls
+  (`s.step()`, `this.area()`) through the VM at each change of class, its constructors' adds
+  (`this.x = x`) through `vmj::set_prop` ([jit.md](jit.md), "Typed code and guards", "Calls").
+- **`strings`, `parser` and `table` run slower in this mode** (7, 4 and 4 %), and the planner
+  compiles none of their functions (no typed instruction). What they do runs in compiled code
+  through the VM, mostly as steps, each about 30 instructions more than the interpreter's
+  dispatch of the same handler: `TSUN_DERE_COUNT=1` under this mode lists, of `strings`, a
+  string's read by index (`GetElem`) and write (`SetElem`), `%` and `&` of untyped numbers
+  (`Mod`, `ModK`, `BitAnd`), calls of a string's methods through the VM, a million of each; of
+  `parser`, reads of a string's characters (`GetElem`) and their comparisons (`JLe`, `JNLe`),
+  `ModK`, `ToNumeric`, `ToStr`; of `table`, `for..in` (`ForInNext`), reads and writes by a
+  string key, `+` of strings. A mode that compiles what the planner refuses is exempt from the
+  rule by what it is for: it runs every compiled path the test net has.
+- **The whole process** is longer than interpreted for the programs whose functions are many and
+  untyped: their compile (every one, the verifier on) is most of the difference.
 
 ### The spread
 

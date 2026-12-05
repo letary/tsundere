@@ -126,8 +126,9 @@ A reader that plans from code the interpreter may have rewritten decodes `opcode
 
 A `Call` / `CallM` in `Plan::direct` (`codegen.rs`, `call_up`) whose result is untyped tries the
 fast entry where it would call through the VM (`host_call`). The direct-call site word
-(`vmj::Site::seen`) has a fourth state: `SITE_EMPTY` (9, no call yet), an entry's address,
-`SITE_NEVER` (3, no direct call) and `SITE_VM` (7). The direct guard compares `seen < SITE_OFF`
+(`vmj::Site::seen`) has these states: `SITE_EMPTY` (9, no call yet), an entry's address,
+`SITE_POLY` (11, entries of several functions: [jit.md](jit.md), "Calls"), `SITE_NEVER` (3, no
+direct call) and `SITE_VM` (7). The direct guard compares `seen < SITE_OFF`
 (8) as it compared `SITE_NEVER` before; below it, `SITE_VM` goes to the VM's call and `SITE_NEVER`
 to `host_call`:
 

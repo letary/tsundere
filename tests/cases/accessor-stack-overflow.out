@@ -1,0 +1,16 @@
+0 false RangeError Maximum call stack size exceeded
+0 true RangeError Maximum call stack size exceeded
+1 false RangeError Maximum call stack size exceeded
+1 true RangeError Maximum call stack size exceeded
+2 false RangeError Maximum call stack size exceeded
+2 true RangeError Maximum call stack size exceeded
+3 false RangeError Maximum call stack size exceeded
+3 true RangeError Maximum call stack size exceeded
+4 false RangeError Maximum call stack size exceeded
+4 true RangeError Maximum call stack size exceeded
+5 false RangeError Maximum call stack size exceeded
+5 true RangeError Maximum call stack size exceeded
+6 false RangeError Maximum call stack size exceeded
+6 true RangeError Maximum call stack size exceeded
+7 false RangeError Maximum call stack size exceeded
+7 true RangeError Maximum call stack size exceeded

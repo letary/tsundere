@@ -36,7 +36,8 @@
 //! every other callee is called through the VM.
 //!
 //! What is compiled: a function whose code reachable from pc 0 is at least a tenth typed
-//! instructions (plan.rs, `analyze`). Under the typed opcodes' contract an operand of a `..F` /
+//! instructions (plan.rs, `analyze`), at a call (`wait`: its first when it has a loop, else its
+//! second), never when its closure is made. Under the typed opcodes' contract an operand of a `..F` /
 //! `..W` opcode IS a double / an int32, so no tag is tested.
 //!
 //! A function the JIT cannot compile stays in the interpreter: the plan refuses it, or Cranelift
@@ -78,6 +79,36 @@ use std::time::Instant;
 /// `p` is a live proto of the running module; the VM asks once per proto.
 pub unsafe fn compile(p: *mut Proto) -> Option<JitEntry> {
     unsafe { compile_in(p, true) }.entry
+}
+
+/// Installed as `JIT_WAIT`: how many calls of `p` the VM counts before it asks `compile`
+/// (`tsundere_core::vm::JIT_WAIT`). A function `plan::analyze` would refuse for sure (no typed
+/// instruction: `plan::may_compile`) is never compiled (`JIT_NEVER`). One with a loop is compiled at
+/// its first call: compiled code is entered only at a function's start, so its loop would run
+/// interpreted to its end. Any other at its `CALLS`th call (`TSUN_DERE_WAIT=n` sets it): a function
+/// called once, as start-up code is, is not compiled at all. `TSUN_DERE_ALL=1`: every function at
+/// its first call.
+///
+/// # Safety
+///
+/// `p` is a live proto of a loaded module.
+pub unsafe fn wait(p: *const tsundere_core::vm::Proto) -> u32 {
+    let p = unsafe { &*p };
+    if std::env::var_os("TSUN_DERE_ALL").is_some() {
+        return 1;
+    }
+    if !plan::may_compile(p) {
+        return tsundere_core::vm::JIT_NEVER;
+    }
+    if plan::has_loop(p) { 1 } else { calls() }
+}
+
+/// The calls a function with no loop waits for (`wait`).
+const CALLS: u32 = 2;
+
+fn calls() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("TSUN_DERE_WAIT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0).unwrap_or(CALLS))
 }
 
 /// What compiling a function gave: its entry, or why there is none; its typed instructions, and
@@ -266,7 +297,18 @@ impl Jit {
         // Stack probes: a frame larger than a page touches each page on the way down, as a
         // thread's guard page needs (Windows commits the stack page by page; a large function's
         // spill slots can pass one).
-        let flags = [("opt_level", "speed"), ("enable_probestack", "true"), ("probestack_strategy", "inline"), ("log2_min_function_alignment", "6")];
+        // Cranelift's verifier checks every function's IR before compiling it, a debugging aid
+        // that took a quarter of the compile time: on in the test modes (`TSUN_DERE_ALL`, which the
+        // net runs every case under, and `TSUN_DERE_FUEL`), with `TSUN_DERE_VERIFY=1` and in a
+        // debug build; off otherwise.
+        let verify = cfg!(debug_assertions) || env("TSUN_DERE_VERIFY") || std::env::var_os("TSUN_DERE_ALL").is_some() || std::env::var_os("TSUN_DERE_FUEL").is_some();
+        let flags = [
+            ("opt_level", "speed"),
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "inline"),
+            ("log2_min_function_alignment", "6"),
+            ("enable_verifier", if verify { "true" } else { "false" }),
+        ];
         let mut jb = JITBuilder::with_flags(&flags, default_libcall_names()).map_err(|e| e.to_string())?;
         // The functions of the VM compiled code calls, by the names `symbol` gives their addresses.
         jb.symbol_lookup_fn(Box::new(|name| name.strip_prefix("vm_").and_then(|h| usize::from_str_radix(h, 16).ok()).map(|a| a as *const u8)));

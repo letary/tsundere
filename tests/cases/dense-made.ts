@@ -41,6 +41,8 @@ let p = new M([1, 2, 3, 4], true);
 const q = new M([0.5, -1, 2, 0]);
 for (let i = 0; i < 50; i++) p = mulLike(p, q);
 print(p.m.join(","), p.m.length);
+// Called twice: compiled at its second call (a function with no loop waits for one: docs/jit.md).
+viaFrom(new M([3, 4, 0, 0], 1), 0.5);
 const v = viaFrom(new M([3, 4, 0, 0], 1), 0.5);
 print(v.m.join(","), Object.is(v.m[2], -0), v.m.length, Array.isArray(v.m));
 print(new M([1, 2, 3, 4], !0).m.join(","), new M([5, 6, 7, 8], false).m.join(","), new M([9, 9, 9, 9]).m.join(","), new M().m.join(","));

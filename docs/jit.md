@@ -20,23 +20,59 @@ The rules it is built by:
 
 ## What is compiled, and when
 
-`JIT_COMPILE` is asked once per function (`Proto`), when its first closure is made. `plan::analyze`
-takes the code reachable from pc 0 and compiles the function when:
+**At a call, never before.** When a function's (`Proto`'s) first closure is made, the VM asks the
+JIT how many calls to wait for (`JIT_WAIT`, `lib.rs` `wait`); while it waits, its closures' code
+is `vmj::lazy_entry`, which counts the call and does nothing (`JIT_LEAVE`: the interpreter runs
+the frame). At the count it asks `JIT_COMPILE`, and the call that compiles the function runs its
+compiled code; closures made before take the code at their next call.
+
+- A function with a loop (an instruction that jumps back) is compiled at its first call. Compiled
+  code is entered only at a function's start (there is no entry into compiled code in the middle
+  of a function), so the loop of a function compiled later would run interpreted to its end.
+- Any other function at its second call (`TSUN_DERE_WAIT=n`: its nth). A function called once,
+  as start-up code is, is not compiled at all.
+- A function with no instruction the plan counts as typed (`plan::may_compile`: below) is never
+  asked about, and its closures have no code.
+- `TSUN_DERE_ALL=1`: every function at its first call.
+
+Compiled where the closure was made, as before, every typed function of a program was compiled
+before `main` ran, those never called too; [benchmarks.md](benchmarks.md), "Outside the timed
+part", has what that cost and what this saves. A compiled caller's call site that meets a closure
+the JIT still waits for calls it through the VM, which counts the call, and enters its code
+directly once it has some (`vmj::fill_site` leaves the site unfilled; a polymorphic site does not
+enter `lazy_entry`, whose `JIT_LEAVE` would make the caller leave its compiled code).
+
+**What `plan::analyze` compiles**: the code reachable from pc 0, when
 
 - at least a tenth of its instructions are typed (`..F` / `..W`, the guarded accesses, the gates;
-  a `NewStruct`, a `GetNumsF` / `GetElems` run count as the reads they stand for), or
+  a `NewStruct`, a `GetNumsF` / `GetElems` run count as the reads they stand for), and its typed
+  work is worth more than its calls of functions that stay interpreted cost: a typed instruction
+  counts 1, a host import's typed call (`CallI`) 24, each such call 8 (a `Call` whose callee it
+  read from a module slot that holds, when it is compiled, a closure of a function the JIT does
+  not compile; only those before its first branch, which every call makes, and none in a function
+  with a loop, whose compiled loop saves more than its typed instructions say: `interpreted_calls`);
+  or
 - it is a struct class's constructor, whatever its instructions, or
 - it is a typed function (`Proto::sig`) of at most 24 instructions: its callers are typed code,
   which calls it directly once both are compiled;
 - it makes a struct (`NewStruct`) in at most 24 instructions, whatever its parameters say (a
   vector's `sub(a: Vec3, b: Vec3)`): for the same reason.
 
-Untyped code runs about as fast compiled as interpreted (its instructions become calls of the
-handlers) and costs compile time and code memory; `TSUN_DERE_ALL=1` compiles every function
-anyway, which the test net uses. A typed function that a compiled function calls and that has no
-closure yet (declared further on) is compiled first, up to four levels deep (`EAGER_DEPTH`), so
-the call enters code at an address known when the caller is compiled. There is no lazy
-compilation and no entry into compiled code in the middle of a function.
+The rules are the costs measured (x64, `perf stat`, instructions): untyped code runs about as fast
+compiled as interpreted (its instructions become inline paths that do what the handlers do, or
+calls of the handlers) and costs compile time and code memory; a typed instruction saves about 8
+of the interpreter's, a host import's typed call by its raw entry about 190; a call of an
+interpreted function from compiled code is a nested run of the interpreter, about 60 more than
+the interpreter's own call (`helper(v) { const x: f64 = f64(cx(v)) }` of an untyped `cx`, called
+from an interpreted loop: 689 instructions an iteration compiled, 629 interpreted; a setter with
+three such calls, four typed instructions and an import's typed call: 1509 compiled, 1549
+interpreted). Called from compiled code, such a function runs faster compiled (521 against 595):
+the rule gives that up so that no caller finds it slower than the interpreter. `TSUN_DERE_ALL=1` compiles every
+function anyway, which the test net uses: [benchmarks.md](benchmarks.md) has what that costs.
+
+A typed function that a compiled function calls directly and that is not compiled yet (declared
+further on, or waiting for its calls) is compiled first, up to four levels deep (`EAGER_DEPTH`),
+so the call enters code at an address known when the caller is compiled.
 
 The plan refuses bytecode that breaks the typed instructions' contract (a typed register read on a
 path where nothing wrote it, an int read by a `..F` instruction), and a function with no typed
@@ -108,6 +144,19 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   then tests the index alone.
 - **Generic arithmetic and comparisons** on numbers are inline; `typeof x === "..."` (`JTypeOf`)
   is a tag test.
+- **Named properties** (`get_prop`, `set_prop`): the forms a site caches that a shape proves are
+  inline (an own slot, a slot up the chain under the prototype epoch, a struct's field, a property
+  added to a free inline slot: `SetPropAdd`); anything else calls `vmj::get_prop` / `set_prop`,
+  which read the site's other forms and the shared cache before the generic path. An inherited
+  getter or setter that the site or the shared cache holds is entered as a call is
+  (`vmj::accessor`): a frame above the caller's registers, its compiled code called at once or the
+  interpreter run nested on it, the result taken from the callee slot. Through the generic path
+  (the lookup again, then a native's nested call) a setter called from a compiled loop cost 865
+  instructions an iteration, now 372 (the interpreter: 355); a typed setter that calls a host
+  import 1067, now 532 (753).
+- **Globals** (`GetGlobal`): a call of the handler's own lookup (`vmj::get_global`), not a step:
+  `api.set4(...)` from a typed loop 297 instructions an iteration as a step, 261 now (376
+  interpreted).
 - **`Math` intrinsics** (`plan::intrinsics`): `sqrt`, `abs`, `floor`, `ceil`, `trunc`, `round`,
   `sign`, `min` / `max` of two, and `sin` / `cos` through the builtins' own `libm`, computed inline
   when the callee is that builtin (its `Native::f`, so what a program does to `Math` cannot fool
@@ -152,7 +201,13 @@ callee has compiled code the site can enter enters it from compiled code, with n
   whose code takes exactly the call's arguments and makes its returns itself:
   `vmj::direct_entry`), or marks the site as never (its callee a native, an interpreted function),
   after which the site tests one word and goes to the VM. Code is never freed, so an entry address
-  stands for one function.
+  stands for one function. A site that recorded one entry and meets a closure of another function
+  it may enter becomes **polymorphic** (`SITE_POLY`): each callee is then tested as
+  `direct_entry` tests it (a closure with compiled code, its parameters the call's arguments, no
+  generator or async function, not `lazy_entry`) and entered when it passes; before, a method of
+  several classes called through such a site went through the VM at every change of class. A
+  callee the JIT still waits for (`lazy_entry`) leaves the site unfilled: it goes to the VM, which
+  counts the call, until the callee has code.
 - **Room** is tested once, at the entry of a function that makes direct calls: the native stack
   above the VM's reserve, and the register stack for a frame of any size above this one at each
   of its calls. Without it the function returns `JIT_LEAVE` and the interpreter runs it; a direct
@@ -224,11 +279,13 @@ instruction cache coherent).
 | Variable | Effect |
 |---|---|
 | `TSUN_DERE=0` | the JIT is not installed: the plain interpreter, same binary |
-| `TSUN_DERE_ALL=1` | compile every function, typed or not |
+| `TSUN_DERE_ALL=1` | compile every function, typed or not, at its first call |
 | `TSUN_DERE_LOG=1` | list what was compiled (where it can leave, what it steps through) or refused, with the compile time |
 | `TSUN_DERE_CLIF=1` | also print the optimised IR and the machine code |
 | `TSUN_DERE_COUNT=1` | count, at each site, the steps, calls, slow paths and exits, and print the busiest at exit |
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
+| `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
+| `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |
 | `TSUN_DERE_PERFMAP=1` | name compiled code in `perf-<pid>.map` in the temporary directory (Linux `perf`) |
 | `TSUN_DERE_FUEL=n` | test mode: compiled code counts instruction boundaries process-wide and exits at every nth; every third guard takes its slow path, and every third direct call goes through the VM |

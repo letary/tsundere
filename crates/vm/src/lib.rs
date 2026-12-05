@@ -796,8 +796,8 @@
 //! ```
 //!
 //! **The JIT**: with the `dere` feature, [`Engine::new`] installs a Cranelift JIT that compiles each
-//! function that is at least a tenth typed when its first closure is made (0.5 to 15 ms a
-//! function); the rest runs interpreted, and compiled code leaves to the interpreter for what it
+//! function that is at least a tenth typed at a call (its first when it has a loop, else its
+//! second; 0.5 to 15 ms a function); the rest runs interpreted, and compiled code leaves to the interpreter for what it
 //! does not compile, with the same results. It runs on x86-64 (Windows, Linux) and arm64 (Android;
 //! macOS); iOS never has it, and an Android app's process that is refused executable memory runs
 //! every function interpreted. `TSUN_DERE=0` in the environment leaves it off at run time. Its

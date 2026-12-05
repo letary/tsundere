@@ -191,7 +191,10 @@ fn install_jit() {
         if std::env::var("TSUN_DERE").as_deref() != Ok("0") {
             // SAFETY: written once, before the first VM made here runs; a VM only reads it, when
             // it decides to compile a function.
-            unsafe { tsundere_core::vm::JIT_COMPILE = Some(tsundere_jit::compile) };
+            unsafe {
+                tsundere_core::vm::JIT_COMPILE = Some(tsundere_jit::compile);
+                tsundere_core::vm::JIT_WAIT = Some(tsundere_jit::wait);
+            }
         }
     });
 }

@@ -1,8 +1,8 @@
-// @jit: throwing, drain, V2, Odd, Tagged
+// @jit: throwing, drain, Odd, Tagged
 // Creation in compiled code (`codegen.rs`, "Allocation", `new_inline`): array literals (a dense one
 // made dense at once, a template's, a long one), object literals, `new` of struct classes and of
-// ordinary classes with the instance made inline and the constructor (compiled: a struct class's
-// always is) entered from compiled code; a constructor that throws, caught in the compiled caller
+// ordinary classes with the instance made inline and the constructor (compiled when it is called
+// twice; a `NewStruct` of `V2` runs none) entered from compiled code; a constructor that throws, caught in the compiled caller
 // and outside it; one that reads `new.target`; a class whose prototype is replaced (the cache no
 // longer holds: the VM's `new`); allocation at the bottom of a recursion as deep as the stack
 // allows; the free lists drained (every allocation the VM's) and refilled. Under the fuel modes

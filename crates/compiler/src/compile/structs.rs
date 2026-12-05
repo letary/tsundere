@@ -1089,13 +1089,16 @@ impl Compiler {
     }
 
     /// Whether a region whose value leaves it as a value (no gate converts it) is worth its jump
-    /// over the code as written: it replaces a helper's call or a `??` (a fold), or it computes
-    /// at least two typed operations. A guarded read costs what the cached property read does
-    /// and an unchecked operation little less than a generic one, so `t.x - p.x` into a dynamic
-    /// local is faster as written.
+    /// over the code as written: it replaces a helper's call or a `??` (a fold), or it computes a
+    /// typed operation. A lone guarded read is not (the cached property read serves it as fast).
+    /// One operation was left as written once, when the interpreter ran it about as fast either
+    /// way; compiled code runs it typed much faster (`new Vec3(this.x + o.x, ...)`: its reads and
+    /// its sum in machine registers instead of three values written to the frame), and the
+    /// interpreter runs it no slower (x64, instructions: bench/typed/vecmath.ts 5.60 -> 5.53
+    /// billion interpreted, 3.85 -> 3.34 compiled; nbody 7.09 -> 7.00, 4.71 -> 4.02).
     pub(super) fn region_worth(&self, e: &Expr) -> bool {
         let (ops, folded) = self.region_ops(e);
-        folded || ops >= 2
+        folded || ops >= 1
     }
 
     /// The typed operations of a region's tree, and whether a guard of it folds a call or a `??`.

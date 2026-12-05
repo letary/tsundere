@@ -42,6 +42,11 @@ pub struct Proto {
     /// Compiled code, once `JIT_COMPILE` has been asked (`jit_tried`) and produced some.
     pub(crate) jit_entry: Option<JitEntry>,
     pub(crate) jit_tried: bool,
+    /// The calls the JIT waits for before it compiles the function (`JIT_WAIT`, asked when its
+    /// first closure is made; 0 before), and the calls counted so far. While it waits, the
+    /// function's closures have `interp::jit::lazy_entry` as their compiled code.
+    pub(crate) jit_wait: u32,
+    pub(crate) jit_calls: u32,
     /// The constants as a frame sees them: the module's slots and functions and the function's
     /// array templates in the three words in front (raw pointers, which read as doubles), the
     /// context the module was loaded in in the fourth (a small integer's bits: `context_of_k`),
@@ -199,6 +204,8 @@ impl Proto {
             handlers,
             jit_entry: None,
             jit_tried: false,
+            jit_wait: 0,
+            jit_calls: 0,
             frame_k: Vec::new(),
             flags: 0,
             inst_slots: 0,
@@ -371,9 +378,18 @@ impl core::fmt::Display for NotRun {
     }
 }
 
-/// The JIT, when one is linked in: asked once per function, the first time a closure of it is
-/// created. The VM knows nothing else about it (see `JitEntry`).
+/// The JIT, when one is linked in: asked once per function to compile it, when `JIT_WAIT` says,
+/// or the first time a closure of it is created without one. The VM knows nothing else about it
+/// (see `JitEntry`).
 pub static mut JIT_COMPILE: Option<unsafe fn(*mut Proto) -> Option<JitEntry>> = None;
+
+/// When the JIT compiles a function, asked once, when its first closure is made: after that many
+/// calls (`interp::jit::lazy_entry` counts them), never (`JIT_NEVER`: it would not compile it), or
+/// at once (0, as without this).
+pub static mut JIT_WAIT: Option<unsafe fn(*const Proto) -> u32> = None;
+
+/// `JIT_WAIT`'s answer for a function the JIT would not compile.
+pub const JIT_NEVER: u32 = u32::MAX;
 
 /// A compiled source file. Module-scope bindings are slots, resolved at compile time.
 ///
@@ -1172,22 +1188,46 @@ impl Drop for Vm {
     }
 }
 
+/// The compiled code a new closure of `p` gets: the function's once the JIT was asked for it;
+/// while the JIT waits for calls (`JIT_WAIT`), the entry that counts them
+/// (`interp::jit::lazy_entry`); the first time, the JIT's answer.
+unsafe fn closure_entry(p: *mut Proto) -> Option<JitEntry> {
+    unsafe {
+        if (*p).jit_tried {
+            return (*p).jit_entry;
+        }
+        #[cfg(feature = "jit")]
+        if (*p).jit_wait != 0 {
+            return Some(interp::jit::lazy_entry);
+        }
+        let (compile, wait) = (JIT_COMPILE, JIT_WAIT);
+        let Some(compile) = compile else {
+            (*p).jit_tried = true;
+            return None;
+        };
+        match wait.map_or(0, |w| w(p)) {
+            JIT_NEVER => {}
+            #[cfg(feature = "jit")]
+            n @ 1.. => {
+                (*p).jit_wait = n;
+                return Some(interp::jit::lazy_entry);
+            }
+            _ => (*p).jit_entry = compile(p),
+        }
+        (*p).jit_tried = true;
+        (*p).jit_entry
+    }
+}
+
 /// A closure of `p` created by the frame at `base`: it captures cells from that frame's
 /// registers and from that frame's own closure.
 pub(crate) unsafe fn new_closure(p: *mut Proto, base: *mut Value) -> Value {
     unsafe {
-        if !(*p).jit_tried {
-            (*p).jit_tried = true;
-            let compile = JIT_COMPILE;
-            if let Some(compile) = compile {
-                (*p).jit_entry = compile(p);
-            }
-        }
         let n = (*p).upvals.len();
         // A rest parameter's count is `REST`, which sends every call through the cold path.
         let nparams = if (*p).rest { interp::REST } else { (*p).nparams };
         let v = new_closure_raw((*p).code.as_mut_ptr(), (*p).frame_constants(), nparams, (*p).nregs, n, p);
-        (*v.ptr::<Closure>()).entry = (*p).jit_entry;
+        (*v.ptr::<Closure>()).entry = closure_entry(p);
         // A generator or async function inherits from its kind's prototype
         // (%GeneratorFunction.prototype%, ...), which the realm keeps as long as the VM.
         if (*p).flags & (crate::func::GENERATOR | crate::func::ASYNC) != 0 {

@@ -1,0 +1,8 @@
+4 6 0 
+3 4 p2 102 1 gen:2 -1 
+RangeError: thrower 3
+2 2 -2 
+2 1000 -2 
+23 32 6 
+0/s0/0/ 1/s1/1/ 2/s2/2/ 3//3/s3 4//4/s4 5/s5/5/ 16.407958984375
+0 0 TypeError TypeError 0 1 1 TypeError TypeError 1 

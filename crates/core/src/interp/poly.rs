@@ -104,10 +104,10 @@ pub(super) unsafe fn own_slot(shape: *const Shape, atom: u32, set: bool) -> Opti
     }
 }
 
-/// The answers of `op_getproppoly` that read a slot (owned), for compiled code (`jit.rs`), which
-/// calls a getter through the generic path instead of entering its frame.
+/// The answers of `op_getproppoly`, for compiled code (`jit.rs`): a slot's value (owned), or the
+/// getter to enter (borrowed: the accessor pair holds it), which compiled code enters as a call.
 #[cfg(feature = "jit")]
-pub(super) unsafe fn get_slot(x: Value, atom: u32) -> Option<Value> {
+pub(super) unsafe fn get_slot(x: Value, atom: u32) -> Option<Result<Value, Value>> {
     unsafe {
         let shape = (*x.ptr::<Obj>()).shape;
         let e = *entry(shape, atom, false);
@@ -119,23 +119,27 @@ pub(super) unsafe fn get_slot(x: Value, atom: u32) -> Option<Value> {
             GET_INLINE => *inline_slots(x.ptr::<Object>()).add(e.payload >> 3),
             GET_EXTRA => *(*x.ptr::<Object>()).extra.add(e.payload >> 3),
             GET_CHAIN if fresh => *((e.payload & !KIND) as *const Value),
+            GET_GETTER if fresh => {
+                let get = (*(*((e.payload & !KIND) as *const Value)).ptr::<Accessor>()).get;
+                return enterable(get, 0).then_some(Err(get));
+            }
             _ => return None,
         };
         incref_if_heap(v);
-        Some(v)
+        Some(Ok(v))
     }
 }
 
-/// The answers of `op_setproppoly` that write a slot, for compiled code (`jit.rs`): whether the
-/// write is done.
+/// The answers of `op_setproppoly`, for compiled code (`jit.rs`): the write done, or the setter
+/// to enter (borrowed), which compiled code enters as a call.
 #[cfg(feature = "jit")]
-pub(super) unsafe fn set_slot(x: Value, atom: u32, v: Value) -> bool {
+pub(super) unsafe fn set_slot(x: Value, atom: u32, v: Value) -> Option<Result<(), Value>> {
     unsafe {
         let o = x.ptr::<Object>();
         let shape = (*o).obj.shape;
         let e = *entry(shape, atom, true);
         if e.shape != shape || e.atom != atom {
-            return false;
+            return None;
         }
         let fresh = e.epoch == (*rt::rt()).proto_epoch;
         match e.payload & KIND {
@@ -152,9 +156,13 @@ pub(super) unsafe fn set_slot(x: Value, atom: u32, v: Value) -> bool {
                 *inline_slots(o).add((*shape).keys.len()) = v;
                 (*o).obj.shape = (e.payload & !KIND) as *const Shape;
             }
-            _ => return false,
+            SET_SETTER if fresh => {
+                let setter = (*(*((e.payload & !KIND) as *const Value)).ptr::<Accessor>()).set;
+                return enterable(setter, 1).then_some(Err(setter));
+            }
+            _ => return None,
         }
-        true
+        Some(Ok(()))
     }
 }
 

@@ -53,7 +53,7 @@ pub(super) unsafe fn op_getglobal(s: &mut St, i: u32) -> Ctl {
 }
 
 #[inline(never)]
-unsafe fn get_global(vm: *mut crate::vm::Vm, base: *mut Value, k: *const Value, atom: u32, quiet: bool) -> Value {
+pub(super) unsafe fn get_global(vm: *mut crate::vm::Vm, base: *mut Value, k: *const Value, atom: u32, quiet: bool) -> Value {
     unsafe {
         let g = (*vm).global_of(crate::vm::context_of_k(k));
         if g.is_object() {

@@ -29,13 +29,17 @@ function* gen(n: number) {
 }
 function callAll(n: i32): number {
   let s = 0;
+  // Typed work enough for the planner to compile a function that calls two interpreted ones in
+  // its loop (`plan::interpreted_calls`).
+  let t: f64 = 0;
   const bound = interp.bind(null);
   for (let i: i32 = 0; i < n; i++) {
+    t = t * 0.5 + i * 0.25 - t / 3 + 1;
     s += f64(interp(i)) + typedOne(f64(s)) * 0 + f64(obj.m(i, 1)) + f64(bound(1)) + f64(obj.twice);
     obj.twice = i;
     s += f64(Math.max(i, 2)) + f64([...gen(3)].length) + f64(parseInt("12", 10));
   }
-  return s;
+  return s + t * 0;
 }
 print(callAll(4), obj.k);
 function thrower(x: number) {

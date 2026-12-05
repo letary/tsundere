@@ -1065,6 +1065,13 @@ impl<'a> Gen<'a> {
                 let r = self.call_fn(vmj::type_of as *const () as usize, &[I64], Some(I64), &[v]).unwrap();
                 self.write_through(i.a(), r, true);
             }
+            Class::GetGlobal => {
+                self.count("global read through the VM", i.pc);
+                let (vm, base, pcp) = (self.vm, self.base, self.code_at(i.pc));
+                let r = self.call_fn(vmj::get_global as *const () as usize, &[I64, I64, I64], Some(I64), &[vm, base, pcp]).unwrap();
+                self.throw_if_exception(r, i.pc);
+                self.write_through(i.a(), r, true);
+            }
             Class::LooseEq { neg } => self.loose_eq(i, neg),
             Class::ToDense => self.to_dense(i),
             Class::Cmp(j) => self.cmp(i, j),
@@ -1528,8 +1535,8 @@ impl<'a> Gen<'a> {
         self.write_through(i.a(), v, true);
     }
 
-    /// `SetProp*`: an own inline slot inline (`SetPropOwn`), anything else through
-    /// `vmj::set_prop`.
+    /// `SetProp*`: an own inline slot inline (`SetPropOwn`), a struct's field (`SetPropNum`), a
+    /// property added to a free inline slot (`SetPropAdd`), anything else through `vmj::set_prop`.
     fn set_prop(&mut self, i: &Ins) {
         let x = self.bits(i.a());
         let v = self.bits(i.b());
@@ -1544,7 +1551,34 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(objb);
         let xp = self.ptr(x);
         let same = self.same_shape(xp, pcp, 2);
-        self.b.ins().brif(same, sameb, &[], slow, &[]);
+        let addb = self.b.create_block();
+        self.b.ins().brif(same, sameb, &[], addb, &[]);
+
+        // An add (`SetPropAdd`, `op_setpropadd`): the receiver's shape is the parent of the one
+        // cached, under the prototype epoch the add was proved under; the value goes to the free
+        // slot C (nothing to release) and the receiver takes the new shape.
+        self.b.switch_to_block(addb);
+        let is_add = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::SetPropAdd as i64);
+        let (addshape, addepoch, addhit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(is_add, addshape, &[], slow, &[]);
+        self.b.switch_to_block(addshape);
+        let child = self.b.ins().load(I64, raw(), pcp, 8);
+        let parent = self.b.ins().load(I64, mem(), child, layout::SHAPE_PARENT);
+        let shape = self.b.ins().load(I64, mem(), xp, layout::SHAPE);
+        let from = self.b.ins().icmp(IntCC::Equal, shape, parent);
+        self.b.ins().brif(from, addepoch, &[], slow, &[]);
+        self.b.switch_to_block(addepoch);
+        let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::SetProp) as i32 - 1));
+        let now = self.k64(vmj::proto_epoch() as u64);
+        let now = self.b.ins().load(I32, mem(), now, 0);
+        let fresh = self.b.ins().icmp(IntCC::Equal, epoch, now);
+        self.b.ins().brif(fresh, addhit, &[], slow, &[]);
+        self.b.switch_to_block(addhit);
+        self.incref_if_heap(v);
+        let at = self.slot_c(xp, w, layout::INLINE);
+        self.b.ins().store(mem(), v, at, 0);
+        self.b.ins().store(mem(), child, xp, layout::SHAPE);
+        self.b.ins().jump(done, &[]);
         self.b.switch_to_block(sameb);
         let is_own = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::SetPropOwn as i64);
         let numb = self.b.create_block();
@@ -4770,7 +4804,31 @@ impl<'a> Gen<'a> {
                 to_fill(self, closure);
                 let entry = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_ENTRY);
                 let same = self.b.ins().icmp(IntCC::Equal, entry, seen);
-                to_fill(self, same);
+                // A polymorphic site (`SITE_POLY`) tests the callee as `vmj::direct_entry` does:
+                // compiled code, the call's arguments as its parameters, no generator or async
+                // function; what fails goes to the VM's call.
+                let (polyb, hit) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(same, hit, &[], polyb, &[]);
+                self.b.switch_to_block(polyb);
+                let poly = self.b.ins().icmp_imm_u(IntCC::Equal, seen, vmj::SITE_POLY as i64);
+                to_fill(self, poly);
+                let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, entry, 0);
+                next(self, some);
+                // A closure of a function the JIT has not compiled yet (`vmj::lazy_entry`), whose
+                // `JIT_LEAVE` would make this caller leave its compiled code: the VM's call.
+                let lazy = self.k64(vmj::lazy_entry_at() as u64);
+                let compiled = self.b.ins().icmp(IntCC::NotEqual, entry, lazy);
+                next(self, compiled);
+                let nparams = self.b.ins().uload8(I32, mem(), fp, layout::HDR_A);
+                let given = self.b.ins().icmp_imm_u(IntCC::Equal, nparams, n as i64);
+                next(self, given);
+                let proto = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_PROTO);
+                let flags = self.b.ins().uload8(I32, mem(), proto, layout::PROTO_FLAGS);
+                let odd = self.b.ins().band_imm_u(flags, (vmj::flags::GENERATOR | vmj::flags::ASYNC) as i64);
+                let plain = self.b.ins().icmp_imm_u(IntCC::Equal, odd, 0);
+                next(self, plain);
+                self.b.ins().jump(hit, &[]);
+                self.b.switch_to_block(hit);
                 let forced = self.guard_forced();
                 next(self, forced);
                 let cont = self.b.current_block().unwrap();

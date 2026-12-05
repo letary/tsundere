@@ -68,5 +68,8 @@ const v = new V(3, 4), w = new V(-1, 2)
 const acct = new Account()
 acct.deposit(10.5)
 print(v.lengthSq(), v.scaled(0.5).x, v.dot(w), v.index(7, 3), acct.deposit(2.25), acct.double)
+// `mix` and `lerp` are called twice: compiled at the second call (a function with no loop waits for
+// one: docs/jit.md).
+o.mix(4, 8), lerp(1, 3, 0.25)
 print(o.mix(4, 8), lerp(1, 3, 0.25), clampI(15, 0, 10), clampI(-3, 0, 10), clampI(5, 0, 10), outer(5))
 print(useResults(v, w), useResults(w, v), useResults({ x: 1, y: 1, dot: () => 3, lengthSq: () => 4 } as any, w))

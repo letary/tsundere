@@ -120,6 +120,8 @@ pub mod layout {
     pub const PROTO_INST_ZEROS: i32 = offset_of!(crate::vm::Proto, inst_zeros_at) as i32;
     pub const PROTO_INST_NZEROS: i32 = offset_of!(crate::vm::Proto, inst_nzeros) as i32;
     pub const SHAPE_PROTO: i32 = offset_of!(crate::rt::Shape, proto) as i32;
+    /// The shape an add came from (`Shape::parent`): `SetPropAdd`'s cached shape is the child.
+    pub const SHAPE_PARENT: i32 = offset_of!(crate::rt::Shape, parent) as i32;
     pub const SHAPE_IS_PROTO: i32 = offset_of!(crate::rt::Shape, is_proto) as i32;
 }
 
@@ -129,6 +131,9 @@ pub mod flags {
     pub const DERIVED: u8 = crate::func::DERIVED;
     pub const FORWARD: u8 = crate::func::FORWARD;
     pub const NEW_TARGET: u8 = crate::func::NEW_TARGET;
+    /// A generator's or an async function's: no direct call enters its code (`direct_entry`).
+    pub const GENERATOR: u8 = crate::func::GENERATOR;
+    pub const ASYNC: u8 = crate::func::ASYNC;
 }
 
 /// The opcodes compiled code reads at a callee's return.
@@ -371,6 +376,15 @@ pub fn module_slot_value(p: &Proto, slot: usize) -> Value {
     unsafe { *module_slots(p).add(slot) }
 }
 
+/// The function of `v`, when it is a closure (the planner's hint of what a call will run).
+///
+/// # Safety
+///
+/// `v` is a live value.
+pub unsafe fn closure_function(v: Value) -> Option<*const Proto> {
+    unsafe { (v.is_object() && (*v.ptr::<Header>()).kind == KIND_CLOSURE).then(|| (*v.ptr::<Closure>()).proto).filter(|p| !p.is_null()) }
+}
+
 /// The `Native::f` of `v`, when it is a native function.
 ///
 /// # Safety
@@ -486,7 +500,8 @@ for_each_op!(steps);
 
 /// `GetProp*` at `pc` on `x` (borrowed): the value (owned), `EXCEPTION`, or `LEAVE`. The site's own cached
 /// forms, the shared cache, else the generic path (`get_prop_slow`, which caches as it goes and
-/// runs a getter nested).
+/// runs a getter nested). A getter the site or the shared cache holds (`GetPropGetter`,
+/// `poly::GET_GETTER`) is entered as a call is (`accessor`), with no lookup.
 pub unsafe extern "C" fn get_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64) -> u64 {
     unsafe {
         let x = Value(x);
@@ -500,13 +515,20 @@ pub unsafe extern "C" fn get_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
                 Some(*(*(o as *mut Object)).extra.add(c(*pc)))
             } else if hit && op == Op::GetPropProto as u8 && *pc.add(super::props::EPOCH_GET) == (*rt::rt()).proto_epoch {
                 Some(*super::props::cached_slot(pc))
+            } else if hit && op == Op::GetPropGetter as u8 && *pc.add(super::props::EPOCH_GET) == (*rt::rt()).proto_epoch {
+                let get = (*(*super::props::cached_slot(pc)).ptr::<crate::object::Accessor>()).get;
+                if super::accessors::enterable(get, 0) {
+                    return accessor(vm, base, get, x, None);
+                }
+                None
             } else if op == Op::GetArrLen as u8 && (*o).hdr.kind == KIND_ARRAY {
                 return Value::int((*(o as *mut Array)).len as i32).0;
             } else if op == Op::GetPropPoly as u8 {
-                if let Some(v) = super::poly::get_slot(x, *pc.add(1)) {
-                    return v.0;
+                match super::poly::get_slot(x, *pc.add(1)) {
+                    Some(Ok(v)) => return v.0,
+                    Some(Err(get)) => return accessor(vm, base, get, x, None),
+                    None => None,
                 }
-                None
             } else {
                 None
             };
@@ -524,13 +546,26 @@ pub unsafe extern "C" fn get_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
     }
 }
 
+/// `GetGlobal A C` at `pc` of the frame at `base` (`base::op_getglobal`): the global's value
+/// (owned), or `EXCEPTION` (the ReferenceError of a name not defined, or what a getter on the
+/// global object raised), as the handler computes it. Compiled code calls it where a step would
+/// build the interpreter's state around the handler and write R[A] for compiled code to read back.
+pub unsafe extern "C" fn get_global(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u64 {
+    unsafe {
+        let cl = (*base.sub(3)).ptr::<Closure>();
+        super::base::get_global(vm, base, (*cl).k, *pc.add(1), c(*pc) != 0).0
+    }
+}
+
 /// What `get_prop` and `set_prop` return when they did nothing because the native stack is low:
 /// compiled code leaves to the interpreter at the instruction (see `call`). A pattern of the special
 /// tag no value has.
 pub const LEAVE: u64 = Value::EXCEPTION.bits() + 2;
 
 /// `SetProp*` at `pc`: `x.name = v` (both borrowed): `UNDEFINED`, `EXCEPTION`, or `LEAVE`. The site's own
-/// cached forms, the shared cache, else the generic path (a setter runs nested).
+/// cached forms, the shared cache, else the generic path (a setter runs nested). A setter the site
+/// or the shared cache holds (`SetPropSetter`, `poly::SET_SETTER`) is entered as a call is
+/// (`accessor`), with no lookup.
 pub unsafe extern "C" fn set_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64, v: u64) -> u64 {
     unsafe {
         let (x, v) = (Value(x), Value(v));
@@ -565,14 +600,82 @@ pub unsafe extern "C" fn set_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
                 (*o).obj.shape = cached;
                 return Value::UNDEFINED.0;
             }
-            if op == Op::SetPropPoly as u8 && super::poly::set_slot(x, *pc.add(1), v) {
-                return Value::UNDEFINED.0;
+            if shape == cached && op == Op::SetPropSetter as u8 && *pc.add(super::props::EPOCH_SET) == (*rt::rt()).proto_epoch {
+                let setter = (*(*super::props::cached_slot(pc)).ptr::<crate::object::Accessor>()).set;
+                if super::accessors::enterable(setter, 1) {
+                    return setter_result(accessor(vm, base, setter, x, Some(v)));
+                }
+            }
+            if op == Op::SetPropPoly as u8 {
+                match super::poly::set_slot(x, *pc.add(1), v) {
+                    Some(Ok(())) => return Value::UNDEFINED.0,
+                    Some(Err(setter)) => return setter_result(accessor(vm, base, setter, x, Some(v))),
+                    None => {}
+                }
             }
         }
         if native_stack_low() {
             return LEAVE;
         }
         super::props::set_prop_slow(vm, base, pc, x, v).0
+    }
+}
+
+/// An inherited getter or setter `f` (a closure `accessors::enterable` with its arguments) that a
+/// property instruction of compiled code meets, entered as `call` enters a callee: on a frame
+/// above the registers of the frame at `base` (as the interpreter's accessor frame is, but with
+/// no slot for the instruction: it returns to `JIT_RET`), its compiled code called at once or the
+/// interpreter run nested on it, with `this` and at most one argument (both borrowed). What it
+/// returns (owned), `EXCEPTION` (pending; its frame is gone, as after a call), or `LEAVE` when the
+/// native stack is low (nothing done: the interpreter enters it as a frame). The generic path it
+/// stands for found the accessor by a lookup and called it through a native's nested call.
+#[inline(never)]
+unsafe fn accessor(vm: *mut Vm, base: *mut Value, f: Value, this: Value, arg: Option<Value>) -> u64 {
+    unsafe {
+        if native_stack_low() {
+            return LEAVE;
+        }
+        let fp = base.add((*(*base.sub(3)).ptr::<Closure>()).obj.hdr.b as usize);
+        // The whole frame (the callee, the links, its registers, which cover `this` and the
+        // argument), tested before anything is written above this frame's registers, as the
+        // interpreter's accessor frame tests it: `enter` tests the same, but what is written by then
+        // would be left with its counts.
+        let nregs = (*f.ptr::<Closure>()).obj.hdr.b as usize;
+        if fp as usize + (3 + nregs) * size_of::<Value>() > (*vm).stack_end as usize {
+            super::calls::stack_overflow(vm);
+            return Value::EXCEPTION.0;
+        }
+        crate::object::incref(f);
+        set(fp, f);
+        incref_if_heap(this);
+        set(fp.add(3), this);
+        let nargs = match arg {
+            Some(v) => {
+                incref_if_heap(v);
+                set(fp.add(4), v);
+                1
+            }
+            None => 0,
+        };
+        if enter(vm, base, fp, nargs) == CALL_THREW {
+            return Value::EXCEPTION.0;
+        }
+        // The result is in the callee slot, which the callee's return left holding nothing else.
+        let r = *fp;
+        *fp = Value::UNDEFINED;
+        r.0
+    }
+}
+
+/// What `set_prop` answers for a setter `accessor` called: its result dropped.
+#[inline(always)]
+unsafe fn setter_result(r: u64) -> u64 {
+    unsafe {
+        if r == Value::EXCEPTION.0 || r == LEAVE {
+            return r;
+        }
+        crate::object::decref_if_heap(Value(r));
+        Value::UNDEFINED.0
     }
 }
 
@@ -831,11 +934,23 @@ pub const SITE_VM: usize = 7;
 /// What the direct guard compares `Site::seen` with: below it are `SITE_NEVER` and `SITE_VM`,
 /// and no entry's address or `SITE_EMPTY`.
 pub const SITE_OFF: usize = 8;
-const _: () = assert!(SITE_NEVER < SITE_OFF && SITE_VM < SITE_OFF && SITE_EMPTY >= SITE_OFF && SITE_EMPTY % 2 == 1);
+/// `Site::seen` of a site that entered the compiled code of one function directly and then met a
+/// closure of another that a direct call may enter: compiled code then tests each callee as
+/// `direct_entry` does (a closure with an entry, its parameters the call's arguments, no generator
+/// or async function) and enters what passes, instead of comparing it with one entry. A
+/// polymorphic site (a method of several classes) so stays in compiled code; before, each change
+/// of callee refilled the site and went through the VM.
+pub const SITE_POLY: usize = 11;
+const _: () = assert!(
+    SITE_NEVER < SITE_OFF && SITE_VM < SITE_OFF && SITE_EMPTY >= SITE_OFF && SITE_EMPTY % 2 == 1 && SITE_POLY >= SITE_OFF && SITE_POLY % 2 == 1 && SITE_POLY != SITE_EMPTY
+);
 
 /// The cache of `site` (`Site`) after its guard missed on the callee `f`: `f`'s entry when a direct
-/// call can enter it (`direct_entry`), `SITE_NEVER` when the site's first callee is one it cannot
-/// (a site that entered one directly keeps it). The call then goes through the VM (`call`).
+/// call can enter it and the site entered none yet (`direct_entry`), `SITE_POLY` when it entered
+/// another one, `SITE_NEVER` when the site's first callee is one it cannot (a site that entered one
+/// directly keeps it). A closure of a function the JIT has not compiled yet (`lazy_entry`) leaves
+/// the site as it is: its calls count toward its compile, and the site records its code then. The
+/// call goes through the VM (`call`).
 ///
 /// # Safety
 ///
@@ -843,9 +958,53 @@ const _: () = assert!(SITE_NEVER < SITE_OFF && SITE_VM < SITE_OFF && SITE_EMPTY 
 pub unsafe extern "C" fn fill_site(site: *mut Site, f: u64) {
     unsafe {
         match direct_entry(Value(f), (*site).nargs) {
-            Some(e) => (*site).seen = e,
-            None if (*site).seen == SITE_EMPTY => (*site).seen = SITE_NEVER,
+            Some(e) if (*site).seen == SITE_EMPTY => (*site).seen = e,
+            Some(e) if (*site).seen != e && (*site).seen >= SITE_OFF => (*site).seen = SITE_POLY,
+            Some(_) => {}
+            None if (*site).seen == SITE_EMPTY && !waiting(Value(f)) => (*site).seen = SITE_NEVER,
             None => {}
+        }
+    }
+}
+
+/// Whether `f` is a closure whose function the JIT waits to compile (`lazy_entry`).
+unsafe fn waiting(f: Value) -> bool {
+    unsafe {
+        f.is_object()
+            && (*f.ptr::<Header>()).kind == KIND_CLOSURE
+            && (*f.ptr::<Closure>()).entry.map(|e| e as usize) == Some(lazy_entry as *const () as usize)
+            && !(*(*f.ptr::<Closure>()).proto).jit_tried
+    }
+}
+
+/// The compiled code of a closure whose function the JIT waits to compile (`Proto::jit_wait`): it
+/// counts the call, and at the count the JIT waits for compiles the function (`JIT_COMPILE`); then
+/// the closure takes the function's code (none: the JIT refused it), which runs this call. Before
+/// that it does nothing (`JIT_LEAVE`): the interpreter runs the frame. Any call that enters a
+/// closure's code may enter this one, a direct call of compiled code too: a frame built for the
+/// function's code is one for this. (`direct_entry` gives no direct call this entry: a direct call
+/// that met `JIT_LEAVE` would leave its caller's compiled code.)
+///
+/// # Safety
+///
+/// As any `JitEntry`: the frame at `base` was built for a closure of a function of a loaded module.
+pub unsafe extern "C" fn lazy_entry(base: *mut Value, vm: *mut Vm) -> u32 {
+    unsafe {
+        let cl = (*base.sub(3)).ptr::<Closure>();
+        let p = (*cl).proto as *mut Proto;
+        if !(*p).jit_tried {
+            (*p).jit_calls = (*p).jit_calls.saturating_add(1);
+            if (*p).jit_calls < (*p).jit_wait {
+                return crate::object::JIT_LEAVE;
+            }
+            (*p).jit_tried = true;
+            let compile = crate::vm::JIT_COMPILE;
+            (*p).jit_entry = compile.and_then(|c| c(p));
+        }
+        (*cl).entry = (*p).jit_entry;
+        match (*p).jit_entry {
+            Some(e) => e(base, vm),
+            None => crate::object::JIT_LEAVE,
         }
     }
 }
@@ -865,10 +1024,24 @@ pub unsafe fn direct_entry(f: Value, nargs: usize) -> Option<usize> {
         }
         let cl = f.ptr::<Closure>();
         let p = (*cl).proto;
-        let entry = (*cl).entry?;
+        let mut entry = (*cl).entry?;
+        // A closure made while the JIT waited: the function's code once it has some.
+        if entry as usize == lazy_entry as *const () as usize {
+            if !(*p).jit_tried {
+                return None;
+            }
+            (*cl).entry = (*p).jit_entry;
+            entry = (*p).jit_entry?;
+        }
         let plain = !p.is_null() && !(*p).rest && (*p).flags & (crate::func::GENERATOR | crate::func::ASYNC) == 0;
         (plain && (*cl).obj.hdr.a as usize == nargs).then_some(entry as usize)
     }
+}
+
+/// The address of `lazy_entry`, which a polymorphic direct call site does not enter
+/// (codegen.rs, `direct`).
+pub fn lazy_entry_at() -> usize {
+    lazy_entry as *const () as usize
 }
 
 /// A direct call's callee (codegen.rs, "Direct calls"), whose frame compiled code built above its
@@ -951,12 +1124,13 @@ pub fn compiled(p: &Proto) -> (bool, Option<crate::object::JitEntry>) {
     (p.jit_tried, p.jit_entry)
 }
 
-/// Records that `p` is compiled (or cannot be): what `JIT_COMPILE` gives the first closure of `p`
-/// when the JIT compiled `p` before it (a typed function its compiled callers call directly).
+/// Records that `p` is compiled (or cannot be): what the JIT records of `p` when it compiled `p`
+/// before its first call (a typed function its compiled callers call directly). Closures of `p`
+/// made while the JIT waited take the code at their next call (`lazy_entry`).
 ///
 /// # Safety
 ///
-/// `p` is a live proto no closure of which exists yet (`jit_tried` false).
+/// `p` is a live proto the JIT was not asked for yet (`jit_tried` false).
 pub unsafe fn set_compiled(p: *mut Proto, entry: Option<crate::object::JitEntry>) {
     unsafe {
         (*p).jit_tried = true;
