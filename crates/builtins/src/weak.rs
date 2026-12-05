@@ -8,16 +8,17 @@
 //! What this costs, by design: an entry outlives a WeakMap that is gone for as long as its key
 //! lives (it is a property no one can read any more), and the name is never freed (a symbol of
 //! the VM's table, as every symbol). A key gets a new shape per collection it is in, and a value
-//! that holds its own key is a cycle the reference counts do not free. A key is an object (a
-//! function too), or a symbol no registry made: a symbol holds no property, so its entries are
-//! a list in the collection's own data, which is no loss of weakness since no symbol is ever
-//! freed. An array cannot hold the property (`unsupported`). `has`, `get` and `delete` of
+//! that holds its own key is a cycle the reference counts do not free. A key is an object of any
+//! kind (a function, an array, a typed array, a proxy: the entry is a named property of the
+//! object's own, as a private field is, never the proxy's target's), or a symbol no registry
+//! made: a symbol holds no property, so its entries are a list in the collection's own data,
+//! which is no loss of weakness since no symbol is ever freed. `has`, `get` and `delete` of
 //! anything else answer that there is no entry, as in JS.
 
 use crate::collection::{adder, incompatible};
 use crate::map::add_entries;
 use crate::object::iterable_method;
-use tsundere_core::native::{Args, Class, Cx, Handle, Name, Table, Throw, unsupported};
+use tsundere_core::native::{Args, Class, Cx, Handle, Name, Table, Throw};
 
 pub static WEAK_MAP: Class = Class {
     name: "WeakMap",
@@ -79,7 +80,7 @@ pub fn weak_map(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw
     if !cx.is_construct() {
         return Err(cx.type_error("Constructor WeakMap requires 'new'"));
     }
-    let name = cx.new_internal_name();
+    let name = cx.new_internal_name()?;
     let m = cx.new_instance_with(&WEAK_MAP, WeakMapData { name, symbols: Vec::new() });
     let iterable = args.get(0);
     if iterable.is_nullish() {
@@ -95,7 +96,7 @@ pub fn weak_set(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw
     if !cx.is_construct() {
         return Err(cx.type_error("Constructor WeakSet requires 'new'"));
     }
-    let name = cx.new_internal_name();
+    let name = cx.new_internal_name()?;
     let s = cx.new_instance_with(&WEAK_SET, WeakSetData { name, symbols: Vec::new() });
     let iterable = args.get(0);
     if iterable.is_nullish() {
@@ -124,13 +125,9 @@ fn set_name(cx: &mut Cx, this: &Handle, method: &str) -> Result<Name, Throw> {
     }
 }
 
-/// CanBeHeldWeakly(v) (ECMA-262 9.13) for an entry to be added: an object that can hold a
-/// property, or a symbol no registry made (`Symbol.for`'s are not); a TypeError with `message`
-/// for anything else; `unsupported` for an array, which JS takes but this design cannot hold.
+/// CanBeHeldWeakly(v) (ECMA-262 9.13) for an entry to be added: an object, or a symbol no
+/// registry made (`Symbol.for`'s are not); a TypeError with `message` for anything else.
 fn check_key(cx: &mut Cx, v: &Handle, message: &str) -> Result<(), Throw> {
-    if v.is_array() {
-        unsupported("an array as a WeakMap key or WeakSet value (an array holds no named property)");
-    }
     if v.is_object() || (v.is_symbol() && cx.symbol_key_for(v).is_undefined()) {
         return Ok(());
     }

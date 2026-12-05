@@ -292,6 +292,25 @@ impl Engine {
         unsafe { (*self.inner.vm).set_stack_budget(bytes) };
     }
 
+    /// Sets what is called when the system refuses the engine memory it cannot go on without, with
+    /// the size of the request in bytes (`None` removes it): a small allocation in the middle of
+    /// an operation (a cell of the heap, an object's slots), where no exception can be raised
+    /// without leaving the operation half done. A size a program chose never comes here: a
+    /// buffer, an array's elements or a string the system refuses is a RangeError the program
+    /// can catch ("Array buffer allocation failed", "Invalid string length"). One handler for
+    /// the process, as one engine is, so it is set without an engine (before one is made, say).
+    ///
+    /// It runs on the engine's thread inside the engine's operation: it must not enter the
+    /// engine, and should allocate little. It may report, save what the host must not lose, and
+    /// end the process its own way (`std::process::exit`). When it returns, or panics, the
+    /// process ends as on any Rust allocation failure (`std::alloc::handle_alloc_error`: a
+    /// message and an abort, unless the host set an alloc error hook). An allocation the
+    /// builtins make through Rust's collections (a `Map`'s table, a `Vec`) fails that way
+    /// directly, without this handler: limits.rs, "Memory".
+    pub fn on_out_of_memory(handler: Option<fn(usize)>) {
+        tsundere_core::vm::set_out_of_memory_handler(handler);
+    }
+
     /// Sets the listener for promise rejections: called with a promise rejected while nothing
     /// handles it and the reason (`handled` false), and again with the same promise when a
     /// handler is added to it later (`handled` true). The context is the one JS runs in: the
@@ -1176,11 +1195,14 @@ pub(crate) fn finish(inner: &Inner, context: u32, r: std::thread::Result<Result<
 }
 
 /// A native function panicked: the panic kept for the outermost entry, an Error pending in its
-/// place.
+/// place. A panic that broke the engine on its way (an internal error in the JS the function
+/// called back into, `tsundere_core::vm::is_broken`) cannot be carried through JS, which would run
+/// on in a broken VM, nor unwind past the function's frame (`extern "C"`): the process aborts.
 #[cold]
 #[inline(never)]
 pub(crate) fn panicked(inner: &Inner, context: u32, p: Box<dyn Any + Send>) {
     let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+    abort_if_broken(&what);
     inner.stash(p);
     let msg = format!("a native function panicked: {what}");
     // SAFETY: as `Inner::enter`: this is the VM's call of a native function.
@@ -1215,7 +1237,16 @@ pub(crate) unsafe fn rejection(vm: *mut Vm, promise: u64, reason: u64, handled: 
     // SAFETY: both are borrowed for the call.
     let (promise, reason) = unsafe { (Value::borrow_bits(&promise), Value::borrow_bits(&reason)) };
     if let Err(p) = catch_unwind(AssertUnwindSafe(|| f(&ctx, promise, reason, handled))) {
+        abort_if_broken("the rejection listener panicked");
         inner.stash(p);
+    }
+}
+
+/// Ends the process when a panic caught at a native call's frame broke the engine (`panicked`).
+fn abort_if_broken(what: &str) {
+    if tsundere_core::vm::is_broken() {
+        eprintln!("tsundere: an internal error inside a call from a native function, which cannot unwind past it: {what}");
+        std::process::abort();
     }
 }
 

@@ -25,14 +25,22 @@
 //!
 //! # Calls into the VM
 //!
-//! The VM's functions are called through their addresses, with the platform's C calling
-//! convention (`extern "C"` on both sides): the code is the same on every target Cranelift has.
+//! The VM's functions are called as symbols of the module, which resolves each to the function's
+//! address (`call_fn`), with the platform's C calling convention (`extern "C"` on both sides): the
+//! code is the same on every target Cranelift has.
+//!
+//! # Calls of compiled code
+//!
+//! A `Call`, `CallM` or `CallT` enters its callee's compiled code from here when the site's guard
+//! holds, on a frame built above this function's registers (`call_up`, `direct`), and calls
+//! through the VM otherwise. docs/jit.md, "Calls", has the protocol.
 
-use crate::plan::{self, AOp, Cc, Class, Effects, FOp, Ins, Intrinsic, Jcc, Kind, MathFn, NativeCall, Plan, Rep, Rhs, State, WOp};
+use crate::plan::{self, AOp, Cc, Class, Direct, Effects, FOp, Ins, Intrinsic, Jcc, Kind, MathFn, NativeCall, Plan, Rep, Rhs, State, WOp};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind};
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
+use cranelift_module::Module;
 use cranelift_frontend::{FunctionBuilder, Variable};
 use std::collections::HashMap;
 use tsundere_core::Value;
@@ -41,7 +49,7 @@ use tsundere_core::interp::{TYPEOF_BIGINT, TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPE
 use tsundere_core::object::{JIT_DONE, JIT_THROW};
 use tsundere_core::opcode::{self, Op};
 use tsundere_core::value::{DEFAULT_NAN, HEAP_FIRST, HEAP_SPAN, INT_BASE, PTR_MASK};
-use tsundere_core::vm::Proto;
+use tsundere_core::vm::{Proto, Ty};
 
 /// The crate's own slow paths (lib.rs), by address.
 #[derive(Clone, Copy)]
@@ -107,7 +115,10 @@ pub struct Gen<'a> {
     blocks: Vec<Block>,
     /// The plan block being generated.
     cur: usize,
-    sigs: HashMap<(Vec<ir::Type>, Option<ir::Type>), ir::SigRef>,
+    /// The module, which declares the functions of the VM compiled code calls (`call_fn`), and
+    /// those declarations in this function, by address and signature.
+    module: &'a mut cranelift_jit::JITModule,
+    imports: HashMap<(usize, Vec<ir::Type>, Option<ir::Type>), ir::FuncRef>,
     /// The module's slots (`GetMod`, `SetMod`).
     slots: *mut Value,
     /// The stack slot every store of many registers and every array literal gathers its values in
@@ -125,6 +136,14 @@ pub struct Gen<'a> {
     /// The one block every return made here goes to (`ret_done`), with the result and the index
     /// its return gives as parameters: made at the first return, filled in at the end.
     ret_block: Option<Block>,
+    /// The calls compiled code may make itself (`call_up`): each one's `vmj::Site` (its cache, its
+    /// arguments), in memory that lives as long as the code; by the call's pc.
+    sites: HashMap<usize, *mut vmj::Site>,
+    /// This function's own code, for a direct call of itself (a typed function's recursion).
+    self_ref: Option<ir::FuncRef>,
+    /// The bits of the double constant a `Float` register holds, written in the plan block being
+    /// generated (`bits`).
+    konst: Vec<Option<u64>>,
 }
 
 /// Frame slots and heap cells: aligned, and never a trap.
@@ -138,7 +157,8 @@ fn raw() -> MemFlagsData {
 }
 
 impl<'a> Gen<'a> {
-    pub fn new(mut b: FunctionBuilder<'a>, p: &'a Proto, plan: &'a Plan, fns: Fns, fuel: Option<Fuel>, call_conv: CallConv) -> Gen<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(mut b: FunctionBuilder<'a>, p: &'a Proto, plan: &'a Plan, fns: Fns, fuel: Option<Fuel>, call_conv: CallConv, self_ref: Option<ir::FuncRef>, module: &'a mut cranelift_jit::JITModule) -> Gen<'a> {
         let n = plan.entry.rep.len();
         let vi = (0..n).map(|_| b.declare_var(I32)).collect();
         let vf = (0..n).map(|_| b.declare_var(F64)).collect();
@@ -153,7 +173,47 @@ impl<'a> Gen<'a> {
         let some = plan.entry.some.clone();
         let slots = vmj::module_slots(p);
         let facts = vec![None; n];
-        Gen { b, p, plan, fns, fuel, call_conv, vi, vf, vb, reps, init, some, base, vm, entry, blocks, cur: 0, sigs: HashMap::new(), slots, scratch: None, num_cache: None, at: 0, facts, ret_block: None }
+        // Each call's `Site`, its cache empty, or never filled when its callee is known; they live
+        // as long as the code (a compiled function is never freed).
+        let sites = plan
+            .direct
+            .iter()
+            .map(|(&pc, d)| {
+                let seen = if d.callee.is_some_and(|f| static_entry(p, f).is_some()) { vmj::SITE_NEVER } else { vmj::SITE_EMPTY };
+                let site = Box::leak(Box::new(vmj::Site { seen, nargs: plan::call_args(p.code[pc], p) }));
+                (pc, site as *mut vmj::Site)
+            })
+            .collect();
+        Gen {
+            b,
+            p,
+            plan,
+            fns,
+            fuel,
+            call_conv,
+            vi,
+            vf,
+            vb,
+            reps,
+            init,
+            some,
+            base,
+            vm,
+            entry,
+            blocks,
+            cur: 0,
+            module,
+            imports: HashMap::new(),
+            slots,
+            scratch: None,
+            num_cache: None,
+            at: 0,
+            facts,
+            ret_block: None,
+            sites,
+            self_ref,
+            konst: vec![None; n],
+        }
     }
 
     pub fn run(mut self, config: TargetFrontendConfig) {
@@ -165,17 +225,42 @@ impl<'a> Gen<'a> {
         for r in 0..self.reps.len() {
             match self.reps[r] {
                 Rep::Float => {
-                    let v = self.load_slot(r);
-                    let f = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
+                    let f = self.b.ins().load(F64, mem(), self.base, (8 * r) as i32);
                     self.b.def_var(self.vf[r], f);
                 }
+                // The low half of the word (little-endian: `layout`).
                 Rep::Int => {
-                    let v = self.load_slot(r);
-                    let x = self.b.ins().ireduce(I32, v);
+                    let x = self.b.ins().load(I32, mem(), self.base, (8 * r) as i32);
                     self.b.def_var(self.vi[r], x);
                 }
                 _ => {}
             }
+        }
+        // A function that may enter its callees' compiled code itself (`direct`) does so only
+        // with room for it, tested once here: on the native stack (as `vmj::call` tests at each
+        // of its calls), and on the register stack for a frame of any size above this one at each
+        // of its calls. Else it does nothing (`JIT_LEAVE`): the interpreter runs it, and its
+        // calls go through the interpreter's own, which use no native stack and put each frame
+        // where the bytecode's window is (near the stack's end, where the stack-overflow
+        // RangeError comes as without compiled code).
+        if !self.plan.direct.is_empty() {
+            let most = self.plan.direct.keys().map(|&pc| plan::call_args(self.p.code[pc], self.p)).max().unwrap_or(0);
+            let sp = self.b.ins().get_stack_pointer(I64);
+            let at = self.k64(vmj::stack_limit_at() as u64);
+            let limit = self.b.ins().load(I64, mem(), at, 0);
+            let limit = self.b.ins().iadd_imm_s(limit, vmj::STACK_RESERVE as i64);
+            let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
+            let end = self.b.ins().load(I64, mem(), self.vm, layout::VM_STACK_END);
+            let top = self.b.ins().iadd_imm_s(self.base, 8 * (self.reps.len() + 4 + most + 3 + 256) as i64);
+            let full = self.b.ins().icmp(IntCC::UnsignedGreaterThan, top, end);
+            let no = self.b.ins().bor(low, full);
+            let (out, cont) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(out);
+            self.b.ins().brif(no, out, &[], cont, &[]);
+            self.b.switch_to_block(out);
+            let leave = self.k32(tsundere_core::object::JIT_LEAVE as i64);
+            self.b.ins().return_(&[leave]);
+            self.b.switch_to_block(cont);
         }
         // The typed arrays of the registers that hold the same value throughout, tested once.
         for &r in &self.plan.invariant {
@@ -190,6 +275,7 @@ impl<'a> Gen<'a> {
             self.init = self.plan.block_in[bi].init.clone();
             self.some = self.plan.block_in[bi].some.clone();
             self.num_cache = None;
+            self.konst.fill(None);
             let range = self.plan.range(bi);
             for n in range.clone() {
                 let i = &self.plan.ins[n];
@@ -248,22 +334,26 @@ impl<'a> Gen<'a> {
         self.k64(p as u64)
     }
 
-    /// Calls the function at `addr` (`extern "C"`).
+    /// Calls the function at `addr` (`extern "C"`): a call of a symbol the module resolves to the
+    /// address (`lib.rs`, `symbol`), so that no register holds the address. An address as a
+    /// constant is a value Cranelift may hoist out of a loop and keep there, past what the loop's
+    /// calls leave of the registers that survive them (a cold call's address once pushed the
+    /// frame's base out of `fill`'s loop, 10 % of `intloop` compiled).
     fn call_fn(&mut self, addr: usize, params: &[ir::Type], ret: Option<ir::Type>, args: &[ir::Value]) -> Option<ir::Value> {
-        let key = (params.to_vec(), ret);
-        let sig = match self.sigs.get(&key) {
-            Some(s) => *s,
+        let key = (addr, params.to_vec(), ret);
+        let fref = match self.imports.get(&key) {
+            Some(f) => *f,
             None => {
                 let mut sig = Signature::new(self.call_conv);
                 sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
                 sig.returns.extend(ret.map(AbiParam::new));
-                let s = self.b.import_signature(sig);
-                self.sigs.insert(key, s);
-                s
+                let id = self.module.declare_function(&crate::symbol(addr), cranelift_module::Linkage::Import, &sig).expect("one signature per function of the VM");
+                let f = self.module.declare_func_in_func(id, self.b.func);
+                self.imports.insert(key, f);
+                f
             }
         };
-        let callee = self.k64(addr as u64);
-        let inst = self.b.ins().call_indirect(sig, callee, args);
+        let inst = self.b.ins().call(fref, args);
         self.b.inst_results(inst).first().copied()
     }
 
@@ -288,6 +378,10 @@ impl<'a> Gen<'a> {
                 let x = self.b.use_var(self.vi[r]);
                 self.box_int(x)
             }
+            // A constant's bits are an integer constant: Cranelift makes one again where it is
+            // used, where it keeps a double's bits live across a loop of calls (the arguments of
+            // `f(i, 1.5, 2.5, 3.5)`: three registers fewer for the loop).
+            Rep::Float if let Some(k) = self.konst[r] => self.k64(k),
             Rep::Float => {
                 let x = self.b.use_var(self.vf[r]);
                 self.b.ins().bitcast(I64, MemFlagsData::new(), x)
@@ -326,6 +420,7 @@ impl<'a> Gen<'a> {
     }
 
     fn set(&mut self, r: usize, rep: Rep, v: ir::Value) {
+        self.konst[r] = None;
         let var = match rep {
             Rep::Int => self.vi[r],
             Rep::Float => self.vf[r],
@@ -673,6 +768,24 @@ impl<'a> Gen<'a> {
         self.b.ins().band(hit, not_forced)
     }
 
+    /// Stores undefined at `addr + off` as two 32-bit immediates: a 64-bit constant needs a
+    /// register, which Cranelift hoists out of a loop and keeps there (a store's operand is not
+    /// made again where it is used), past what the loop's calls leave of the registers.
+    fn store_undef(&mut self, addr: ir::Value, off: i32) {
+        let bits = Value::UNDEFINED.bits();
+        let lo = self.b.ins().iconst(I32, bits as u32 as i32 as i64);
+        let hi = self.b.ins().iconst(I32, (bits >> 32) as u32 as i32 as i64);
+        self.b.ins().store(mem(), lo, addr, off);
+        self.b.ins().store(mem(), hi, addr, off + 4);
+    }
+
+    /// `guard` of a condition that holds: false every third time in the fuel mode, true else (no
+    /// code without fuel).
+    fn guard_forced(&mut self) -> ir::Value {
+        let t = self.b.ins().iconst(I8, 1);
+        self.guard(t)
+    }
+
     /// With `TSUN_DERE_COUNT=1`: one more pass of compiled code through this site (`crate::count`).
     fn count(&mut self, what: &'static str, pc: usize) {
         if !crate::counting() {
@@ -810,6 +923,7 @@ impl<'a> Gen<'a> {
                 } else {
                     let v = self.b.ins().f64const(k.as_double());
                     self.set(i.a(), Rep::Float, v);
+                    self.konst[i.a()] = Some(k.bits());
                 }
             }
             Class::LoadKRef => {
@@ -3447,10 +3561,11 @@ impl<'a> Gen<'a> {
     }
 
     /// `Ret A` / `RetUndef` made here (`JIT_DONE`): the result (R[A], whose count moves out of the
-    /// frame when the frame holds it; undefined) replaces the callee in its slot, whose count goes,
-    /// and the registers compiled code may have left a heap value in (`Plan::heap`: `this` and the
-    /// parameters among them) are released, as `op_ret` releases them; the rest of the window is the
-    /// caller's (`calls::release_window`). Each return jumps to the one block that does it
+    /// frame when the frame holds it; undefined) is written over the callee in its slot, whose count
+    /// is the caller's to give back (the VM's, or none: a direct call's), and the registers compiled
+    /// code may have left a heap value in (`Plan::heap`: `this` and the parameters among them) are
+    /// released, as `op_ret` releases them; the rest of the window is the caller's
+    /// (`calls::release_window`). Each return jumps to the one block that does it
     /// (`fill_ret_block`), with its result and its index: up to 8 such registers inline there,
     /// more through the VM's loop over their list (`vmj::release_list`).
     fn ret_done(&mut self, i: &Ins) {
@@ -3482,12 +3597,15 @@ impl<'a> Gen<'a> {
         self.b.ins().jump(block, &[v.into(), pc.into()]);
     }
 
-    /// The returns' block (`ret_done`), once every return jumps to it: the registers released, the
-    /// result in the callee slot, the callee's count given back, then the return.
+    /// The returns' block (`ret_done`), once every return jumps to it: the result in the callee
+    /// slot, the registers released, then the return. The result is stored first: what computes it
+    /// then runs before the releases, so nothing it reads lives across their calls of the VM (in a
+    /// small function, that kept its parameters in registers the function had to save and restore).
     fn fill_ret_block(&mut self) {
         let Some(block) = self.ret_block else { return };
         self.b.switch_to_block(block);
         let (v, pc) = (self.b.block_params(block)[0], self.b.block_params(block)[1]);
+        self.b.ins().store(mem(), v, self.base, -24);
         let regs: Vec<usize> = (0..self.reps.len()).filter(|&r| self.plan.heap.has(r)).collect();
         if regs.len() <= 8 {
             for r in regs {
@@ -3509,9 +3627,6 @@ impl<'a> Gen<'a> {
             let base = self.base;
             self.call_fn(vmj::release_list as *const () as usize, &[I64, I64, I64], None, &[base, at, n]);
         }
-        let callee = self.b.ins().load(I64, mem(), self.base, -24);
-        self.b.ins().store(mem(), v, self.base, -24);
-        self.decref_inline(callee);
         self.b.ins().return_(&[pc]);
     }
 
@@ -3799,6 +3914,11 @@ impl<'a> Gen<'a> {
         let ownb = self.b.create_block();
         let returned = self.b.ins().band_imm_u(r, JIT_DONE as i64);
         let notdone = self.b.create_block();
+        // `JIT_LEAVE` (nothing done) has `JIT_DONE`'s bit: the VM runs the constructor (`finish`).
+        let left = self.b.ins().icmp_imm_u(IntCC::Equal, r, tsundere_core::object::JIT_LEAVE as i64);
+        let own = self.b.create_block();
+        self.b.ins().brif(left, finb, &[], own, &[]);
+        self.b.switch_to_block(own);
         self.b.ins().brif(returned, ownb, &[], notdone, &[]);
         self.b.switch_to_block(ownb);
         {
@@ -3830,6 +3950,9 @@ impl<'a> Gen<'a> {
             self.decref_inline(x);
             self.b.ins().jump(head, &[j1.into()]);
             self.b.switch_to_block(out);
+            // The slot's count on the callee, which its return left to the caller (`JIT_DONE`).
+            let f = self.object_value(fp);
+            self.decref_inline(f);
             let d = self.k32(vmj::CALL_DONE as i64);
             self.b.ins().jump(done, &[d.into()]);
         }
@@ -3906,8 +4029,13 @@ impl<'a> Gen<'a> {
 
     /// `Call` / `CallM` / `New` / `NewSelf`: the window stored, then the VM's call
     /// (`vmj::call`, `vmj::construct`), which leaves the result in R[A]. Everything above R[A]
-    /// is dead after it.
+    /// is dead after it. A call in `Plan::direct` (every `Call`, `CallM`, `CallT` but those of a
+    /// `Math` function or a typed array's builtin) is made on a frame above this function's
+    /// registers instead (`call_up`).
     fn call(&mut self, i: &Ins) {
+        if let Some(d) = self.plan.direct.get(&i.pc).copied() {
+            return self.call_up(i, d);
+        }
         let a = i.a();
         let nregs = self.reps.len();
         let intrinsic = self.plan.intrinsics.get(&i.pc).copied();
@@ -3919,7 +4047,7 @@ impl<'a> Gen<'a> {
             self.b.switch_to_block(generic);
             done
         });
-        for r in a..(a + 4 + i.b()).min(nregs) {
+        for r in a..(a + 4 + plan::call_args(i.w, self.p)).min(nregs) {
             self.spill(r);
         }
         if i.class == Class::New {
@@ -3939,10 +4067,8 @@ impl<'a> Gen<'a> {
             (after, status)
         });
         let (vm, base) = (self.vm, self.base);
-        // `new` makes its instance inline (`new_inline`). A call does not enter its callee's
-        // compiled code itself (`direct_call` does that for a constructor): measured, a function's
-        // call gains about 1 ns so (7.4 to 6.5 ns on a loop of typed calls), the apps nothing, a
-        // method's call lost 2.5 ns, and the paths grow the machine code of drift by 8 to 17 %.
+        // `new` makes its instance inline (`new_inline`) and enters the constructor itself
+        // (`direct_call`).
         let r = if i.op() == Op::NewSelf {
             let (generic, after) = (self.b.create_block(), self.b.create_block());
             let status = self.b.append_block_param(after, I32);
@@ -3987,6 +4113,266 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A call compiled code may make itself ("Calls", in the crate's docs): the callee's compiled
+    /// code entered from here, on a frame above this function's registers, when the guard holds
+    /// (`direct`); else the VM's call of the window the bytecode has (`vmj::call`). R[A] holds the
+    /// result after either as the VM's call leaves it (in the frame), or a typed function's result
+    /// as its type (`Ins::call_ret`).
+    fn call_up(&mut self, i: &Ins, d: Direct) {
+        let (a, n) = (i.a(), plan::call_args(i.w, self.p));
+        let nregs = self.reps.len();
+        let typed = i.call_ret;
+        let (done, generic) = (self.b.create_block(), self.b.create_block());
+        if let Some(t) = typed {
+            self.b.append_block_param(done, if t == Ty::F64 { F64 } else { I32 });
+        }
+        let before = self.reps.clone();
+        self.direct(i, d, generic, done);
+        self.reps = before.clone();
+        // The VM's call, on the window where the bytecode has it.
+        self.b.switch_to_block(generic);
+        for r in a..(a + 4 + n).min(nregs) {
+            self.spill(r);
+        }
+        self.count("call", i.pc);
+        let (vm, base, pcp) = (self.vm, self.base, self.code_at(i.pc));
+        let st = self.call_fn(vmj::call as *const () as usize, &[I64, I64, I64], Some(I32), &[vm, base, pcp]).unwrap();
+        // An exception: the callee's window is gone (the unwinder released it), so what the
+        // frame holds above R[A] is the VM's. Nothing done (the native stack is low): the
+        // interpreter makes the call.
+        for r in a + 1..nregs {
+            self.reps[r] = Rep::Frame;
+        }
+        let threw = self.b.ins().icmp_imm_u(IntCC::Equal, st, vmj::CALL_THREW as i64);
+        self.exit_if(threw, i.pc, true);
+        self.reps = before;
+        let left = self.b.ins().icmp_imm_u(IntCC::Equal, st, vmj::CALL_LEAVE as i64);
+        self.exit_if(left, i.pc, false);
+        match typed {
+            Some(t) => {
+                let v = self.load_slot(a);
+                let x = if t == Ty::F64 { self.b.ins().bitcast(F64, MemFlagsData::new(), v) } else { self.b.ins().ireduce(I32, v) };
+                self.b.ins().jump(done, &[x.into()]);
+            }
+            None => {
+                self.b.ins().jump(done, &[]);
+            }
+        }
+        self.b.switch_to_block(done);
+        for r in a..nregs {
+            self.reps[r] = Rep::Frame;
+        }
+        if let Some(t) = typed {
+            let x = self.b.block_params(done)[0];
+            self.set(a, if t == Ty::F64 { Rep::Float } else { Rep::Int }, x);
+        }
+    }
+
+    /// A direct call ("Calls", in the crate's docs): the callee's compiled code entered from here,
+    /// on a frame built above this function's registers, and its return taken from there; on to
+    /// `done` with the call made as the VM's call leaves it (R[A] the result in the frame, or a
+    /// typed function's result as `done`'s parameter), or to `generic` before anything was done.
+    ///
+    /// The guard: R[A] holds the typed function `Direct::callee` whose code is known here (a
+    /// closure of it, which its slot proves once it holds an object), or a closure whose compiled
+    /// code is the one the site entered last (`Site::seen`, which the VM fills:
+    /// `vmj::direct_entry`): that entry stands for a function that takes exactly the call's
+    /// arguments and makes its returns itself, and is the address of code that is never freed, so
+    /// no other function's closure can have it. Then room for the frame on the native stack (as
+    /// `vmj::call`) and on the register stack for a frame of any size (near its end the VM's call
+    /// decides where the stack-overflow RangeError comes, as without compiled code). In the fuel
+    /// mode every third pass takes the VM's call.
+    ///
+    /// The frame is built above this function's registers, where every slot holds a value that
+    /// needs no release (the frame rules), with plain stores: the callee without a count of its
+    /// own (R[A] holds one throughout the call, or the typed function's slot, and nothing the
+    /// callee runs can write this frame's registers), `this` and the arguments moved there (a
+    /// value the frame held leaves an undefined behind it: the callee releases its parameters, as
+    /// it would in the window), the links not written: nothing reads them while the callee's
+    /// compiled code runs (an unwinding stops at the frames it calls through the VM, whose links
+    /// it writes), and when it leaves to the VM the frame becomes one the interpreter runs
+    /// (`vmj::finish_up`). The callee's return leaves the result in its callee slot, which moves
+    /// to R[A]; the slot is left undefined.
+    fn direct(&mut self, i: &Ins, d: Direct, generic: Block, done: Block) {
+        let (a, n) = (i.a(), plan::call_args(i.w, self.p));
+        let nregs = self.reps.len();
+        let callt = i.op() == Op::CallT;
+        let site = self.sites[&i.pc];
+        // `CallT`'s callee is its slot's, which holds it throughout (its function's closure from
+        // before any code runs to the end of its context): R[A] is not written.
+        let f = if callt {
+            let at = self.k64(unsafe { self.slots.add(opcode::bx(i.w)) } as u64);
+            self.b.ins().load(I64, mem(), at, 0)
+        } else {
+            self.bits(a)
+        };
+        let next = |s: &mut Self, ok: ir::Value| {
+            let b = s.b.create_block();
+            s.b.ins().brif(ok, b, &[], generic, &[]);
+            s.b.switch_to_block(b);
+        };
+        let entry = match d.callee.and_then(|q| static_entry(self.p, q)) {
+            Some(e) => {
+                let obj = self.is_object(f);
+                let obj = self.guard(obj);
+                next(self, obj);
+                Err(e)
+            }
+            None => {
+                // A site that will never enter its callee directly goes on at once; one whose
+                // callee is not the one it entered last tells the VM (`vmj::fill_site`), which
+                // records it when it can be entered, or that the site never will.
+                let at = self.k64(site as u64);
+                let seen = self.b.ins().load(I64, mem(), at, core::mem::offset_of!(vmj::Site, seen) as i32);
+                let never = self.b.ins().icmp_imm_u(IntCC::Equal, seen, vmj::SITE_NEVER as i64);
+                let (fill, go) = (self.b.create_block(), self.b.create_block());
+                self.b.set_cold_block(fill);
+                self.b.ins().brif(never, generic, &[], go, &[]);
+                self.b.switch_to_block(go);
+                let to_fill = |s: &mut Self, ok: ir::Value| {
+                    let b = s.b.create_block();
+                    s.b.ins().brif(ok, b, &[], fill, &[]);
+                    s.b.switch_to_block(b);
+                };
+                let obj = self.is_object(f);
+                to_fill(self, obj);
+                let fp = self.ptr(f);
+                let kind = self.b.ins().uload8(I32, mem(), fp, layout::KIND);
+                let closure = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::CLOSURE as i64);
+                to_fill(self, closure);
+                let entry = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_ENTRY);
+                let same = self.b.ins().icmp(IntCC::Equal, entry, seen);
+                to_fill(self, same);
+                let forced = self.guard_forced();
+                next(self, forced);
+                let cont = self.b.current_block().unwrap();
+                self.b.switch_to_block(fill);
+                self.call_fn(vmj::fill_site as *const () as usize, &[I64, I64], None, &[at, f]);
+                self.b.ins().jump(generic, &[]);
+                self.b.switch_to_block(cont);
+                Ok(entry)
+            }
+        };
+        if let Some(counters) = vmj::profile_counters() {
+            for c in counters {
+                let at = self.k64(c as u64);
+                let v = self.b.ins().load(I64, mem(), at, 0);
+                let v = self.b.ins().iadd_imm_s(v, 1);
+                self.b.ins().store(mem(), v, at, 0);
+            }
+        }
+        // The frame: the callee, `this`, the arguments.
+        let up = self.b.ins().iadd_imm_s(self.base, 8 * nregs as i64);
+        self.b.ins().store(mem(), f, up, 0);
+        // A typed function's parameter of a number type holds a number: nothing to move.
+        // SAFETY: a function of the module.
+        let number = |j: usize| d.callee.is_some_and(|q| unsafe { (*q).sig.as_ref() }.is_some_and(|s| s.params.get(j).is_some_and(|t| *t != Ty::Dyn)));
+        let mut moves = Vec::new();
+        if i.op() == Op::CallM {
+            moves.push((a + 3, 24, false));
+        } else if d.callee.is_none_or(|q| plan::reads_this(unsafe { &*q })) {
+            // `this` of a call; a function that never reads it finds a value that needs no
+            // release there, which its return releases as such.
+            self.store_undef(up, 24);
+        }
+        moves.extend((0..n).map(|j| (a + 4 + j, 32 + 8 * j as i32, number(j))));
+        let reps_before = self.reps.clone();
+        let mut moved = Vec::new();
+        for (r, off, number) in moves {
+            let held = self.reps[r].in_frame();
+            let v = self.bits(r);
+            self.b.ins().store(mem(), v, up, off);
+            if held && !number {
+                let base = self.base;
+                self.store_undef(base, (8 * r) as i32);
+                moved.push((r, off, v));
+            }
+        }
+        let nb = self.b.ins().iadd_imm_s(up, 24);
+        let vm = self.vm;
+        let status = match entry {
+            Err(StaticEntry::Itself) => {
+                let call = self.b.ins().call(self.self_ref.expect("a function's own code"), &[nb, vm]);
+                self.b.inst_results(call)[0]
+            }
+            Err(StaticEntry::At(e)) => self.call_fn(e, &[I64, I64], Some(I32), &[nb, vm]).unwrap(),
+            Ok(entry) => {
+                let mut sig = Signature::new(self.call_conv);
+                sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+                sig.returns.push(AbiParam::new(I32));
+                let sig = self.b.import_signature(sig);
+                let call = self.b.ins().call_indirect(sig, entry, &[nb, vm]);
+                self.b.inst_results(call)[0]
+            }
+        };
+        // It made its return (`JIT_DONE`), or the VM finishes the call (`vmj::finish_up`), or it
+        // did nothing (`JIT_LEAVE`: too little stack for its own direct calls): the window goes
+        // back where the bytecode has it and the interpreter makes the call.
+        let (got, slow, threw, notdone, leave) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        for b in [slow, threw, notdone, leave] {
+            self.b.set_cold_block(b);
+        }
+        let left = self.b.ins().icmp_imm_u(IntCC::Equal, status, tsundere_core::object::JIT_LEAVE as i64);
+        let checked = self.b.create_block();
+        self.b.ins().brif(left, leave, &[], checked, &[]);
+        self.b.switch_to_block(checked);
+        let returned = self.b.ins().band_imm_u(status, JIT_DONE as i64);
+        self.b.ins().brif(returned, got, &[], notdone, &[]);
+        self.b.switch_to_block(leave);
+        for &(r, off, v) in &moved {
+            self.b.ins().store(mem(), v, self.base, (8 * r) as i32);
+            self.store_undef(up, off);
+        }
+        self.store_undef(up, 0);
+        let saved = core::mem::replace(&mut self.reps, reps_before);
+        self.exit(i.pc, false);
+        self.reps = saved;
+        self.b.switch_to_block(notdone);
+        self.b.ins().jump(slow, &[]);
+        self.b.switch_to_block(slow);
+        self.count("direct call finished by the VM", i.pc);
+        let base = self.base;
+        let st = self.call_fn(vmj::finish_up as *const () as usize, &[I64, I64, I64, I32], Some(I32), &[vm, base, up, status]).unwrap();
+        let raised = self.b.ins().icmp_imm_u(IntCC::Equal, st, vmj::CALL_THREW as i64);
+        self.b.ins().brif(raised, threw, &[], got, &[]);
+        // An exception: the frame above is gone (the unwinder released it, the slot's count
+        // included); R[A] gives back its count on the callee, as the window's slot would have, and
+        // what this frame holds above R[A] is dead.
+        self.b.switch_to_block(threw);
+        let saved = self.reps.clone();
+        if !callt {
+            let base = self.base;
+            self.store_undef(base, (8 * a) as i32);
+            self.decref_inline(f);
+        }
+        for r in a..nregs {
+            self.reps[r] = Rep::Frame;
+        }
+        self.exit(i.pc, true);
+        self.reps = saved;
+        // The result, in the callee slot: to R[A], whose count on the callee goes.
+        self.b.switch_to_block(got);
+        let v = self.b.ins().load(I64, mem(), up, 0);
+        match i.call_ret {
+            Some(t) => {
+                // A number: nothing to move, and R[A] keeps what it held (its module slot holds the callee).
+                let x = if t == Ty::F64 { self.b.ins().bitcast(F64, MemFlagsData::new(), v) } else { self.b.ins().ireduce(I32, v) };
+                self.b.ins().jump(done, &[x.into()]);
+            }
+            None if callt => {
+                self.store_undef(up, 0);
+                self.set_frame(a, v);
+                self.b.ins().jump(done, &[]);
+            }
+            None => {
+                self.store_undef(up, 0);
+                self.b.ins().store(mem(), v, self.base, (8 * a) as i32);
+                self.decref_inline(f);
+                self.b.ins().jump(done, &[]);
+            }
+        }
+    }
+
     /// Any other instruction: through its handler, then on to where the handler went.
     fn step(&mut self, i: &Ins, edges: &Edges) {
         let r = self.step_vm(i);
@@ -4003,6 +4389,27 @@ impl<'a> Gen<'a> {
             self.b.switch_to_block(tb);
             self.goto(taken);
         }
+    }
+}
+
+/// How a direct call enters a typed function whose code is known when its caller is compiled: the
+/// function itself (a recursion: its own code), or compiled code at an address.
+#[derive(Clone, Copy)]
+enum StaticEntry {
+    Itself,
+    At(usize),
+}
+
+/// The code a direct call from `p` of the typed function `f` enters, when known now: `p`'s own, or
+/// `f`'s once it was compiled. Else the call tests its callee against the site's last.
+fn static_entry(p: &Proto, f: *mut Proto) -> Option<StaticEntry> {
+    if core::ptr::eq(p, f) {
+        return Some(StaticEntry::Itself);
+    }
+    // SAFETY: a function of the module, which lives as long as `p`.
+    match vmj::compiled(unsafe { &*f }) {
+        (true, Some(e)) => Some(StaticEntry::At(e as usize)),
+        _ => None,
     }
 }
 

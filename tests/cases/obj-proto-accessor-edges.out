@@ -1,0 +1,12 @@
+true true true true
+null true
+undefined false 1 1 __proto__
+true 0
+null undefined false
+TypeError: Cyclic __proto__ value true
+TypeError: #<Object> is not extensible [object Object]
+TypeError: Immutable prototype object 'Object.prototype' cannot have their prototype set null
+[object Object] true
+7 true
+true true true
+false true

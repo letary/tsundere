@@ -31,7 +31,7 @@ pub fn array_buffer(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, T
         return Err(cx.type_error("Constructor ArrayBuffer requires 'new'"));
     }
     let len = byte_count(cx, args.get(0), 1)?;
-    let b = cx.array_buffer(&ARRAY_BUFFER, len);
+    let b = cx.array_buffer(&ARRAY_BUFFER, len)?;
     crate::for_new_target(cx, &ARRAY_BUFFER, b)
 }
 

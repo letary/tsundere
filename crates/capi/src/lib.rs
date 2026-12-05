@@ -116,6 +116,27 @@ pub unsafe extern "C" fn tsun_set_stack_budget(ctx: *mut Context, bytes: usize) 
     unsafe { (*(*ctx).vm).set_stack_budget(bytes) };
 }
 
+/// The host's out-of-memory handler, a `tsun_out_of_memory` (null: none), which the engine's
+/// handler (`c_out_of_memory`) calls.
+static OUT_OF_MEMORY: core::sync::atomic::AtomicPtr<c_void> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+#[allow(non_camel_case_types)]
+pub type tsun_out_of_memory = unsafe extern "C" fn(bytes: usize);
+
+fn c_out_of_memory(bytes: usize) {
+    let p = OUT_OF_MEMORY.load(core::sync::atomic::Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: only `tsun_set_out_of_memory_handler` stores here, a `tsun_out_of_memory`.
+        unsafe { core::mem::transmute::<*mut c_void, tsun_out_of_memory>(p)(bytes) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsun_set_out_of_memory_handler(handler: Option<tsun_out_of_memory>) {
+    OUT_OF_MEMORY.store(handler.map_or(core::ptr::null_mut(), |f| f as *mut c_void), core::sync::atomic::Ordering::Release);
+    tsundere_core::vm::set_out_of_memory_handler(handler.map(|_| c_out_of_memory as fn(usize)));
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tsun_adopt_thread(ctx: *mut Context) {
     unsafe { (*(*ctx).vm).adopt_thread() };

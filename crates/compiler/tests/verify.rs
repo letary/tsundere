@@ -387,19 +387,29 @@ fn rejects_frames_broken() {
 #[test]
 fn rejects_typed_functions_misused() {
     // A typed function called with fewer arguments than its parameters (`fill_missing` would
-    // give it undefined for an f64).
+    // give it undefined for an f64): its `CallT` made a `GetMod` of its slot (where its argument's
+    // load was) and a `Call` of none.
     rejects("function f(x: f64): f64 { return x * 2; } print(f(1));", "takes 1 arguments", |m| {
-        let at = find(m, "<main>", Op::Call, 0);
-        let w = word(m, at);
-        set(m, at, enc_abc(Op::Call, opcode::a(w) as u32, 0, 0));
-    });
-    // A typed function's closure as a value: any caller could pass it anything.
-    rejects("function f(x: f64): f64 { return x * 2; } print(f(1));", "holds the typed function", |m| {
-        let at = find(m, "<main>", Op::Call, 0);
+        let at = find(m, "<main>", Op::CallT, 0);
         let w = word(m, at);
         let a = opcode::a(w) as u32;
-        set(m, at, enc_abc(Op::Move, a + 4, a, 0));
-        set(m, (at.0, at.1 + 1), enc_abc(Op::Call, a, 1, 0));
+        set(m, (at.0, at.1 - 1), enc_abx(Op::GetMod, a, opcode::bx(w) as u32));
+        set(m, at, enc_abc(Op::Call, a, 0, 0));
+    });
+    // A typed function's closure as a value: any caller could pass it anything (its slot read
+    // into the register `print` takes, the call gone).
+    rejects("function f(x: f64): f64 { return x * 2; } print(f(1));", "holds the typed function", |m| {
+        let at = find(m, "<main>", Op::CallT, 0);
+        let w = word(m, at);
+        set(m, (at.0, at.1 - 1), enc_abx(Op::GetMod, opcode::a(w) as u32, opcode::bx(w) as u32));
+        set(m, at, enc_j(Op::Jmp, 0));
+    });
+    // `CallT` of a slot that holds no typed function: it would read whatever the slot holds.
+    rejects("function f(x: f64): f64 { return x * 2; } print(f(1));", "holds no typed function", |m| {
+        let at = find(m, "<main>", Op::CallT, 0);
+        let w = word(m, at);
+        let print = m.slots().iter().position(|n| n == "print").unwrap() as u32;
+        set(m, at, enc_abx(Op::CallT, opcode::a(w) as u32, print));
     });
     // A typed function that returns undefined (a `return` of its f64 made a `RetUndef`).
     rejects("function f(x: f64): f64 { return x * 2; } print(f(1));", "returns undefined from a function that returns an f64", |m| {

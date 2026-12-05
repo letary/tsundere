@@ -37,6 +37,25 @@ pub(crate) const INSTANCE_SLOTS: u32 = 4;
 /// use otherwise): what makes an object an error in every context (`error::is_error_object`).
 pub(crate) const ERROR_PROTOTYPE: u8 = 1;
 
+/// The mark of each context's `Object.prototype` (its `hdr.c`): where JS has the `__proto__`
+/// accessor, which no slot holds (`interp/props.rs`, "`__proto__`").
+pub(crate) const OBJECT_PROTOTYPE: u8 = 2;
+
+/// Whether an `Object.prototype` of some context is `o` or on its prototype chain: where a
+/// lookup of `__proto__` that found no property of that name meets JS's accessor.
+pub(crate) unsafe fn inherits_object_prototype(o: *const Obj) -> bool {
+    unsafe {
+        let mut p = o;
+        while !p.is_null() {
+            if (*p).hdr.kind == KIND_OBJECT && (*p).hdr.c == OBJECT_PROTOTYPE {
+                return true;
+            }
+            p = (*(*p).shape).proto;
+        }
+        false
+    }
+}
+
 /// Where the optional intrinsics start: after the arrays', strings', numbers' and booleans'
 /// prototypes and one per error kind (the optional kinds' among them).
 const OPTIONAL: usize = 4 + KINDS;
@@ -223,6 +242,9 @@ pub(crate) fn init(realm: &'static Realm) {
         // The two roots, empty, so that what is made from here on inherits from them.
         let op = object_class.map(|c| blank_table_object(c.prototype, core::ptr::null_mut()));
         let op_ptr = op.map_or(core::ptr::null_mut(), |p| p.ptr::<Obj>());
+        if !op_ptr.is_null() {
+            (*op_ptr).hdr.c = OBJECT_PROTOTYPE;
+        }
         (*rt::rt()).object_proto = op_ptr;
         let fp = function_table.map(|_| {
             let f = new_native("", function_prototype, 0);

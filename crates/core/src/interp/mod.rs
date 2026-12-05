@@ -231,7 +231,6 @@ pub(crate) use define::{delete_key, has_key};
 pub use iter::{FOR_IN_REGS, ITER_REGS};
 pub(crate) use iter::{close as iter_close, init_with as iter_init_with, step as iter_step};
 pub(crate) use natives::{call_native, get_atom, get_str, get_with_receiver, has_index, set_atom};
-pub(crate) use props::no_proto_accessor;
 pub(crate) use poly::clear as clear_poly;
 pub use generator::{GenStep, ResumeMode, YIELD_DELEGATED};
 pub(crate) use generator::resume as resume_generator;
@@ -479,6 +478,7 @@ macro_rules! for_each_op {
             GetElems(1, abc(Reg, Reg, Mode)) => elems::op_getelems,
             Incr(1, abc(Reg, Reg, Imm)) => numbers::op_incr,
             ToNumeric(1, abc(Reg, Reg, No)) => coerce::op_tonumeric,
+            CallT(1, abx(Reg, Slot)) => calls::op_callt,
         }
     };
 }

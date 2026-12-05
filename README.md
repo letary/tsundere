@@ -7,8 +7,15 @@ reference counting with a cycle collector, shapes and inline caches in the bytec
 the outside (bytecode is verified before it runs, declared `f64` / `i32` types are enforced,
 a file of another engine is refused), fast once it lets the code in.
 
-How it is built, what was measured and what is open:
-[ARCHITECTURE.md](https://github.com/letary/tsundere/blob/main/ARCHITECTURE.md).
+How it is built and what was measured, in [`docs/`](https://github.com/letary/tsundere/tree/main/docs):
+[the language](https://github.com/letary/tsundere/blob/main/docs/language.md),
+[embedding](https://github.com/letary/tsundere/blob/main/docs/embedding.md),
+[values](https://github.com/letary/tsundere/blob/main/docs/values.md),
+[objects](https://github.com/letary/tsundere/blob/main/docs/objects.md),
+[bytecode](https://github.com/letary/tsundere/blob/main/docs/bytecode.md),
+[the interpreter](https://github.com/letary/tsundere/blob/main/docs/interpreter.md),
+[the JIT](https://github.com/letary/tsundere/blob/main/docs/jit.md),
+[benchmarks](https://github.com/letary/tsundere/blob/main/docs/benchmarks.md).
 
 > **Placeholder:** the link to the releases of `tsun`, the runner for TypeScript projects built on
 > this engine, goes here.
@@ -160,7 +167,8 @@ const samples: f64[] = [0.5, 1, 2]                                      // a den
 ```
 
 They make code faster, and with the JIT (the `dere` feature) much faster. Milliseconds on x64
-(the measurements are ARCHITECTURE.md's):
+(Windows, December 2026; the benchmark suite and how to run it:
+[docs/benchmarks.md](https://github.com/letary/tsundere/blob/main/docs/benchmarks.md)):
 
 | | untyped | typed, interpreted | typed, compiled (`dere`) | node (V8's JIT) |
 |---|---|---|---|---|
@@ -196,8 +204,10 @@ declare function i32(x: unknown): i32
 With `dere`, a function at least a tenth typed is compiled with Cranelift when its first closure
 is made; the rest stays interpreted (untyped code gains nothing compiled). It runs on x86-64
 (Windows, Linux) and arm64 (Android, macOS); iOS never has it; `TSUN_DERE=0` leaves it off at run
-time. The crate's documentation, "Declared types", has the rules with an example; ARCHITECTURE.md,
-"Types" and "JIT", how they are built.
+time. The crate's documentation, "Declared types", has the rules with an example;
+[docs/language.md](https://github.com/letary/tsundere/blob/main/docs/language.md) ("Declared
+types") and [docs/jit.md](https://github.com/letary/tsundere/blob/main/docs/jit.md), how they
+are built.
 
 ## Versions
 
@@ -245,19 +255,24 @@ has why and what to do instead.
 - **Host APIs** (`setTimeout`, `queueMicrotask`, `TextEncoder`, `fetch`, `URL`, `process`): not the
   engine's; the host provides them as native functions. `Date` is in UTC; `Math.random` has a fixed
   seed (replace it); `console` prints objects as `[object Object]`.
-- **Forms that end the process** instead of throwing (`tsun: error: ... is not supported yet`,
-  exit 1): the inherited `__proto__` accessor, an accessor or a non-default attribute on an array
-  element, an array as a `WeakMap` key, `console.log("%o")`, a function capturing more than 255
-  variables. Run programs nobody vetted in a child process.
+- **Forms the engine cannot represent** throw an error that says so (`... is not supported by
+  this engine`), which the program may catch: an accessor or a non-default attribute on an array
+  element, an array's `length` made read-only alone (TypeError), more than 2^24 holes added at
+  once, an `i32` loop counter stepped past the int32 range (RangeError). Nothing a program does
+  ends the process: a buffer, an array or a string the system has no memory for is a RangeError
+  too; only an internal error of the engine (a panic) and its own small allocations failing
+  (`Engine::on_out_of_memory`) do.
 - **The embedding**: one engine per process (`Engine::shared` for tests and libraries), one thread
-  at a time, no memory or time limit per context (a child process again), a bytecode file runs only
-  on the version that wrote it, 64-bit targets only tested.
+  at a time, no memory or time limit per context (a child process with the system's limits), a
+  bytecode file runs only on the version that wrote it, 64-bit targets only tested.
 
 ## Working on the engine
 
-The layout of the crates is in ARCHITECTURE.md ("Layout"). The repository's own tool for its tests
-and benchmarks is `tsun-dev` (`crates/dev`, published nowhere): `tsun-dev run app.ts`,
-`tsun-dev compile app.js -o app.tsb`, `tsun-dev dis <file>`, `tsun-dev verify <file>`.
+The crates and their roles are in
+[docs/embedding.md](https://github.com/letary/tsundere/blob/main/docs/embedding.md) ("Crates").
+The repository's own tool for its tests and benchmarks is `tsun-dev` (`crates/dev`, published
+nowhere): `tsun-dev run app.ts`, `tsun-dev compile app.js -o app.tsb`, `tsun-dev dis <file>`,
+`tsun-dev verify <file>`.
 
 ```
 cargo build --release                    # target/release/tsun-dev
@@ -266,6 +281,18 @@ bun tests/run.ts                         # the test net: every case on every exe
 bun tests/test262.ts ../test262          # test262, a checkout of it beside the repo
 bun tests/capi.ts                        # the C API from C
 bun bench/run.ts                         # the benchmarks, against QuickJS and others
+```
+
+The other builds the scripts look for (the test net's executors, which `tests/run.ts` lists and
+skips when their binary is missing; test262's; the fuzzer's):
+
+```
+cargo build --release -p tsun-dev --features loop-dispatch  --target-dir target/loop
+cargo build --release -p tsun-dev --features stats          --target-dir target/stats
+cargo build --release -p tsun-dev --features dere           --target-dir target/jit
+cargo build --release -p tsun-dev --features dere,stats     --target-dir target/jit-stats
+cargo build --release -p tsun-dev --features mem-limit      --target-dir target/limit   # test262
+cargo build --release -p tsun-dev --features mem-limit,fuzz --target-dir target/fuzz    # bun tests/verify-fuzz.ts
 ```
 
 The toolchain is the pinned nightly of `rust-toolchain.toml`. One cargo command at a time.

@@ -1,4 +1,4 @@
-//! Struct classes (ARCHITECTURE.md, "Struct classes"): the instances of a class whose constructor
+//! Struct classes (docs/objects.md, "Struct instances"): the instances of a class whose constructor
 //! lists its fields (`Proto::struct_fields`) have one closed shape for life (`shape::struct_shape`)
 //! whose slots each hold a number of one kind, a double (`F64`) or an int32 (`I32`), from the
 //! `new` that makes the object (`func::new_this`: every slot a zero of its kind) to its end.

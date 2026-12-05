@@ -21,8 +21,9 @@
 //! `nightly-2026-12-04`: the unstable features it uses can change).
 //!
 //! Before "X does not work": [`limits`], what the engine leaves out and why (`import`, `eval`,
-//! `Intl`, sloppy mode, shared memory, ...) and the limits of the embedding (one engine per
-//! process, one thread at a time, no memory or time limit). Tests and libraries share the
+//! `Intl`, sloppy mode, shared memory, ...), the forms it cannot represent yet (each an error the
+//! program can catch: nothing a program does ends the process), memory, internal errors, and the
+//! limits of the embedding (one engine per process, one thread at a time, no time limit). Tests and libraries share the
 //! process's engine: [`Engine::shared`] ("Writing tests", below).
 //!
 //! # Run a script
@@ -463,7 +464,9 @@
 //! - **Panics** in a native function never unwind through the interpreter: the closure's panic
 //!   is caught, thrown into JS as an `Error` (so the JS below it unwinds, its `finally` blocks
 //!   run), and resumed (`resume_unwind`) when control comes back to the host's outermost call
-//!   into the engine, even if JS caught the error. A host value's `Drop` that panics, or a
+//!   into the engine, even if JS caught the error. A panic of the engine's own (an internal
+//!   error: a bug) is no native function's: it breaks the engine ([`limits`], "Internal
+//!   errors"). A host value's `Drop` that panics, or a
 //!   release of host memory that does, aborts the process: those run while the engine frees,
 //!   where nothing can unwind. The workspace's release profile is `panic = "abort"`, where any
 //!   panic ends the process at once; this catching is what a `panic = "unwind"` build (a test)
@@ -681,8 +684,8 @@
 //! | `f64[]`, `i32[]` (on a variable, a field, a result) | a dense array: numbers of one kind, no holes; its elements read and written unchecked behind one guard |
 //! | `f64(x)`, `i32(x)` | the gates: `+x` and `x \| 0`, the one place typed code converts a value |
 //!
-//! Measured (x64, milliseconds; the repository's ARCHITECTURE.md, "Types" and "JIT", has these
-//! and more):
+//! Measured (x64, Windows, December 2026, milliseconds; the repository's docs/benchmarks.md has
+//! the benchmark suite and how to run it):
 //!
 //! | | untyped | typed, interpreted | typed, compiled (`dere`) | node (V8's JIT) |
 //! |---|---|---|---|---|
@@ -821,8 +824,8 @@
 //! newtype is converted in the closure, or is a [`Struct`]), a [`List`] of structs or of lent
 //! text, a `List` or a `Vec` as a [`Callback`]'s result, a read of a property by name while a
 //! view is lent (a `get` may run a getter), and compiled code's direct call of a typed function
-//! (its signature is there for it: the repository's ARCHITECTURE.md, "Direct calls of typed
-//! natives").
+//! (its signature is there for it: the repository's docs/jit.md, "Typed native
+//! functions").
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // A typed function's closure is bound by the form of its arguments as a tuple (`Fn<Args>`), with

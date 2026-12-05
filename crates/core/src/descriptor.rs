@@ -12,9 +12,10 @@
 //! - a string's units (read-only, enumerable, not configurable) and its `length` (read-only,
 //!   hidden, not configurable);
 //! - an array's elements (writable, enumerable, configurable) and its `length` (writable, hidden,
-//!   not configurable). An array is never closed and its elements and `length` keep those
-//!   attributes: a definition that would change them, and closing an array, end the program
-//!   (`unsupported`), since the element paths read and write without asking;
+//!   not configurable). Its elements and `length` keep those attributes but for an array closed
+//!   whole (frozen, sealed, not extensible: `closing.rs`): a definition that would change them on
+//!   one element, or make `length` alone read-only, is a TypeError (`error::unsupported`), since
+//!   the element paths read and write without asking;
 //! - a typed array's elements (writable, enumerable, configurable, the only attributes JS lets
 //!   them have);
 //! - a function's `length` and `name` (read-only, hidden, configurable) and a native
@@ -367,8 +368,9 @@ pub(crate) unsafe fn define_own(js: Js, x: Value, key: Value, d: &Descriptor) ->
 
 /// `define_own` of an index of an array: a definition that keeps the element writable,
 /// enumerable and configurable, of an element or of an index that has none (a hole, or past the
-/// length: the array grows, with holes between). Any other ends the program (`unsupported`: an
-/// element with other attributes).
+/// length: the array grows, with holes between). Any other is a TypeError (`unsupported`: an
+/// accessor as an element, an element with other attributes), which the array's element paths
+/// could not keep: they read and write elements without asking.
 unsafe fn define_element(js: Js, x: Value, i: u32, d: &Descriptor) -> Result<Option<Refused>, convert::Stop> {
     unsafe {
         let fresh = !crate::object::array_has(x.ptr::<Array>(), i);
@@ -397,12 +399,14 @@ unsafe fn define_element(js: Js, x: Value, i: u32, d: &Descriptor) -> Result<Opt
             }
         }
         if d.is_accessor() {
-            crate::error::unsupported("an accessor as an array's element");
+            (*js.vm).throw_unsupported("an accessor as an array's element");
+            return Err(convert::Stop);
         }
         // A new element takes false for an attribute the definition leaves out.
         let kept = |b: Option<bool>| b.unwrap_or(!fresh);
         if !kept(d.writable) || !kept(d.enumerable) || !kept(d.configurable) {
-            crate::error::unsupported("an array's element that is not writable, enumerable and configurable");
+            (*js.vm).throw_unsupported("an array's element that is not writable, enumerable and configurable");
+            return Err(convert::Stop);
         }
         let v = match &d.value {
             Some(v) => v.raw(),
@@ -417,8 +421,8 @@ unsafe fn define_element(js: Js, x: Value, i: u32, d: &Descriptor) -> Result<Opt
 }
 
 /// `define_own` of an array's `length`: writable, hidden and not configurable it stays; a value
-/// is set as an assignment sets it (ArraySetLength). A non-writable length ends the program
-/// (`unsupported`).
+/// is set as an assignment sets it (ArraySetLength). A non-writable length on an array that is
+/// not frozen is a TypeError (`unsupported`), and nothing of the definition is applied.
 unsafe fn define_array_length(js: Js, x: Value, d: &Descriptor) -> Result<Option<Refused>, convert::Stop> {
     unsafe {
         if d.is_accessor() || d.configurable == Some(true) || d.enumerable == Some(true) {
@@ -431,7 +435,8 @@ unsafe fn define_array_length(js: Js, x: Value, d: &Descriptor) -> Result<Option
             return Ok(if d.writable != Some(true) && same { None } else { Some(Refused::Redefine) });
         }
         if d.writable == Some(false) {
-            crate::error::unsupported("an array's `length` made read-only while its elements are not (freeze the array)");
+            (*js.vm).throw_unsupported("an array's `length` made read-only while its elements are not (freeze the array)");
+            return Err(convert::Stop);
         }
         if let Some(v) = &d.value
             && crate::interp::set_atom(js, x, ATOM_LENGTH, v.raw()) == Value::EXCEPTION

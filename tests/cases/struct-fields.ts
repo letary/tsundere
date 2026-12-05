@@ -1,4 +1,4 @@
-// Struct classes (ARCHITECTURE.md, "Struct classes"): the SDK's style of vector math, its fields
+// Struct classes (docs/language.md, "Struct classes"): the SDK's style of vector math, its fields
 // read and written through guards that hit on the struct's instances and miss on everything else a
 // `Vec3Like` may be (a tuple, an array, a typed array, a plain object, another class's instance),
 // where the code as written runs. Every result is the untyped program's (node blesses it).

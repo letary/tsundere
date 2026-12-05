@@ -1,0 +1,10 @@
+getter TypeError an accessor as an array's element is not supported by this engine
+setter past the end TypeError an accessor as an array's element is not supported by this engine
+read-only element TypeError an array's element that is not writable, enumerable and configurable is not supported by this engine
+hidden element TypeError an array's element that is not writable, enumerable and configurable is not supported by this engine
+new element, attributes left out TypeError an array's element that is not writable, enumerable and configurable is not supported by this engine
+read-only length TypeError an array's `length` made read-only while its elements are not (freeze the array) is not supported by this engine
+Reflect.defineProperty TypeError an accessor as an array's element is not supported by this engine
+1,2,3 3 false
+5 undefined 5 false
+length of a frozen array defined 5

@@ -232,10 +232,26 @@ impl Typed {
 /// below `MAX_LENGTH` (the counter proof's bound).
 pub const MAX_BYTES: usize = crate::MAX_LENGTH as usize - 1;
 
-/// A new buffer's data: `len` zero bytes.
-pub(crate) fn buffer(len: usize) -> Buffer {
-    Buffer::own(vec![0u8; len].into_boxed_slice())
+/// A new buffer's data: `len` zero bytes. `None` when the system refuses them: a size the program
+/// chose (`new ArrayBuffer(n)`, `new Float64Array(n)`), whose maker raises V8's RangeError
+/// ("Array buffer allocation failed", `ALLOCATION_FAILED`).
+pub(crate) fn buffer(len: usize) -> Option<Buffer> {
+    if len == 0 {
+        return Some(Buffer::own(Box::new([])));
+    }
+    let layout = std::alloc::Layout::array::<u8>(len).ok()?;
+    // SAFETY: a layout of `len` > 0 bytes.
+    let p = unsafe { std::alloc::alloc_zeroed(layout) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `len` zeroed bytes of the global allocator, with the layout a `Box<[u8]>` of that
+    // length frees them with.
+    Some(Buffer::own(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, len)) }))
 }
+
+/// The message of the RangeError of a buffer the system refused (V8's).
+pub const ALLOCATION_FAILED: &str = "Array buffer allocation failed";
 
 /// The length in bytes of the ArrayBuffer `v`, when it is one.
 pub(crate) unsafe fn buffer_len(v: Value) -> Option<usize> {
@@ -336,18 +352,18 @@ pub(crate) unsafe fn new_own(shape: *mut Shape, elem: Elem, len: usize) -> Optio
 
 /// A new typed array of `len` zero elements of `elem` (at most `MAX_BYTES` of them) whose bytes
 /// are its own, of the empty shape `shape`: in its cell when they fit (`new_own`), else over a new
-/// ArrayBuffer of the realm's.
-pub(crate) unsafe fn fresh(shape: *mut Shape, elem: Elem, len: usize) -> Value {
+/// ArrayBuffer of the realm's. `None` when the system refuses the buffer's bytes (`buffer`).
+pub(crate) unsafe fn fresh(shape: *mut Shape, elem: Elem, len: usize) -> Option<Value> {
     unsafe {
         if let Some(t) = new_own(shape, elem, len) {
-            return t;
+            return Some(t);
         }
         let proto = crate::realm::intrinsic_prototype(crate::native::Intrinsic::ArrayBufferPrototype).expect("the realm has no ArrayBuffer");
-        let data: crate::object::HostData = Box::new(buffer(len * elem.size()));
+        let data: crate::object::HostData = Box::new(buffer(len * elem.size())?);
         let b = crate::object::alloc_host(rt::root_shape(proto.ptr(), crate::realm::INSTANCE_SLOTS), data);
         let t = new(shape, elem, b, 0, len).expect("a view of a buffer made for it");
         decref(b);
-        t
+        Some(t)
     }
 }
 
@@ -364,7 +380,8 @@ pub(crate) unsafe fn from_numbers(shape: *mut Shape, elem: Elem, x: Value, itera
         if src.len() > MAX_BYTES / elem.size() || (iterated && !crate::realm::plain_iteration(x)) || !numbers(src) {
             return None;
         }
-        let t = fresh(shape, elem, src.len());
+        // No memory for it: nothing made, and the caller's generic path raises the RangeError.
+        let t = fresh(shape, elem, src.len())?;
         // Nothing between: the source is as it was read.
         store_source(t.ptr::<Typed>(), 0, src);
         Some(t)
@@ -379,7 +396,7 @@ unsafe fn from_bigints(shape: *mut Shape, elem: Elem, x: Value, src: Source, ite
         if src.len() > MAX_BYTES / elem.size() || (iterated && !crate::realm::plain_iteration(x)) || !storable(elem, src) {
             return None;
         }
-        let t = fresh(shape, elem, src.len());
+        let t = fresh(shape, elem, src.len())?;
         store_source(t.ptr::<Typed>(), 0, src);
         Some(t)
     }

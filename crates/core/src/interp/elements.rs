@@ -1,4 +1,4 @@
-//! The guarded element instructions (ARCHITECTURE.md, "Dense arrays"): a read or a write of an
+//! The guarded element instructions (docs/language.md, "Dense arrays"): a read or a write of an
 //! element of an array the compiler predicted dense (`f64[]` / `i32[]`) or a typed array, an
 //! array's length, an element of an array of objects; and `ToDense`, which gives an ordinary
 //! array its kind where the program stores it into a place it declared so.

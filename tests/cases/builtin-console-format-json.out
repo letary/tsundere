@@ -1,0 +1,9 @@
+{"a":[1,"x"],"b":null}|"s"|1.5|[null,null]
+undefined and undefined
+{"t":true}
+cycle: [Circular], then on
+TypeError
+42 -0 true null undefined
+3.25|Symbol(k)|10n
+"only"
+1 %j

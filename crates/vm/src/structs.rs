@@ -16,7 +16,7 @@ const MAX_FIELDS: usize = 32;
 
 /// A Rust type that is the value of a struct class of the program: a class that `implements
 /// Struct` and declares these number fields ("Struct classes" in the repository's
-/// ARCHITECTURE.md), the SDK's `Vec3 { x, y, z }`. Implemented by hand, it makes the type a
+/// docs/language.md), the SDK's `Vec3 { x, y, z }`. Implemented by hand, it makes the type a
 /// parameter and a result of typed functions:
 ///
 /// - **a parameter** takes an object and reads its fields: an instance of the struct class (or an

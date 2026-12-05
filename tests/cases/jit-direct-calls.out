@@ -1,0 +1,9 @@
+0 91.25 30415
+1000 2001 1055 7765 true
+0 75 9515
+1/0/100 0/2/101 -1/4/102 -4/6/103 -5/12/104 5/15/105 6/none/106 -7,/none/107 -8,/none/108 -9,/none/109
+0,undefined,undefined 0,1,2 5 5 1 0:0 0:2|1,undefined,undefined 1,1,2 6 6 2 1:0 1:2|2,undefined,undefined 2,1,2 7 7 3 2:0 2:2|
+undefined object object undefined | undefined object object undefined
+0+1 2 100 proxy 1 true TypeError;1+2 2 101 proxy 2 true TypeError;
+101
+0 430

@@ -377,7 +377,7 @@ unsafe fn make_class(vm: *mut Vm, base: *mut Value, f: Value, heritage: Option<V
 
 /// `ClassClose A`: a struct class's prototype (R[A], made by `Class`, its members defined) closed
 /// for good, as `Object.freeze` closes it: no method is replaced, added or deleted from here, so a
-/// method found on it stays the one found (ARCHITECTURE.md, "Struct classes").
+/// method found on it stays the one found (docs/language.md, "Struct classes").
 #[inline(always)]
 pub(super) unsafe fn op_classclose(s: &mut St, i: u32) -> Ctl {
     unsafe {

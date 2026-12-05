@@ -39,21 +39,47 @@ struct State<'a> {
     stack: Vec<(Via, Handle)>,
     to_json: Name,
     out: StrBuf,
+    /// What was thrown is the TypeError of a cycle (`enter`): `console.log`'s `%j` prints
+    /// `[Circular]` for it.
+    cycle: bool,
+}
+
+impl State<'_> {
+    fn new(cx: &mut Cx) -> Self {
+        State {
+            replacer: None,
+            names: None,
+            gap: StrBuf::default(),
+            indent: StrBuf::default(),
+            stack: Vec::new(),
+            to_json: cx.name("toJSON"),
+            out: StrBuf::default(),
+            cycle: false,
+        }
+    }
 }
 
 /// `JSON.stringify(value, replacer, space)`: the JSON text of `value`, or undefined when it has
 /// none (undefined, a function).
 pub fn stringify(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
-    let (value, replacer, space) = (args.get(0), args.get(1), args.get(2));
-    let mut st = State {
-        replacer: None,
-        names: None,
-        gap: StrBuf::default(),
-        indent: StrBuf::default(),
-        stack: Vec::new(),
-        to_json: cx.name("toJSON"),
-        out: StrBuf::default(),
-    };
+    let mut st = State::new(cx);
+    serialize(cx, &mut st, args.get(0), args.get(1), args.get(2))
+}
+
+/// `JSON.stringify(value)` for `console.log`'s `%j`: the text, `None` when there is none; what it
+/// threw, and whether that is the TypeError of a cycle.
+pub(crate) fn stringify_value(cx: &mut Cx, value: &Handle) -> Result<Option<Handle>, (Throw, bool)> {
+    let mut st = State::new(cx);
+    let none = Handle::undefined();
+    match serialize(cx, &mut st, value, &none, &none) {
+        Ok(s) if s.is_undefined() => Ok(None),
+        Ok(s) => Ok(Some(s)),
+        Err(t) => Err((t, st.cycle)),
+    }
+}
+
+/// The steps of `JSON.stringify` after the state is made.
+fn serialize<'a>(cx: &mut Cx, st: &mut State<'a>, value: &Handle, replacer: &'a Handle, space: &Handle) -> Result<Handle, Throw> {
     if replacer.is_callable() {
         st.replacer = Some(replacer);
     } else if replacer.is_array() {
@@ -103,9 +129,9 @@ pub fn stringify(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Thro
         None => Handle::undefined(),
     };
     let empty = cx.string("")?;
-    match prepare(cx, &st, &holder, Key::Name(&empty), value.clone())? {
+    match prepare(cx, st, &holder, Key::Name(&empty), value.clone())? {
         Some(v) => {
-            write(cx, &mut st, &v, Via::Root)?;
+            write(cx, st, &v, Via::Root)?;
             cx.string_from(&st.out)
         }
         None => Ok(Handle::undefined()),
@@ -267,6 +293,7 @@ fn enter(cx: &mut Cx, st: &mut State, o: &Handle, via: Via) -> Result<(), Throw>
     cx.check_stack()?;
     if let Some(start) = st.stack.iter().position(|(_, x)| x.strict_equals(o)) {
         let msg = circular(cx, st, start, &via)?;
+        st.cycle = true;
         return Err(cx.type_error(&msg));
     }
     st.stack.push((via, o.clone()));

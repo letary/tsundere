@@ -1,4 +1,4 @@
-// @engine: a struct's fields and a dense array's elements convert what is stored into them (ARCHITECTURE.md, "Struct classes", "Dense arrays"), where node stores the value: the expected output is the interpreter's, which compiled code must give on every executor.
+// @engine: a struct's fields and a dense array's elements convert what is stored into them (docs/language.md, "Struct classes", "Dense arrays"), where node stores the value: the expected output is the interpreter's, which compiled code must give on every executor.
 // @jit: sumX, scaleAll, pull, readM
 // Struct fields in compiled code: the guarded reads and writes hit on the struct, and miss on every
 // other receiver (a plain object with the same fields, another struct with the field in another

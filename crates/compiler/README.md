@@ -7,4 +7,4 @@ The engine's compiler: TypeScript or JavaScript, parsed by SWC, to the register 
 `tsundere-core`, with the scope analysis, the declared types (`f64`, `i32`, struct classes, dense
 arrays) and their checks, and a bundler's tree with its table of declared types.
 
-How it is built and why: the repository's [ARCHITECTURE.md](https://github.com/letary/tsundere/blob/main/ARCHITECTURE.md).
+How it is built and why: the repository's [docs/](https://github.com/letary/tsundere/tree/main/docs); the declared types are [docs/language.md](https://github.com/letary/tsundere/blob/main/docs/language.md).

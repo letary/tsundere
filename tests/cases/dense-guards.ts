@@ -1,4 +1,4 @@
-// Guarded element reads and writes (ARCHITECTURE.md, "Dense arrays"): a place declared `f64[]` /
+// Guarded element reads and writes (docs/language.md, "Dense arrays"): a place declared `f64[]` /
 // `i32[]` is a prediction, so `a[i]` and `a.length` in typed code read the element unchecked when
 // the array is a dense one of the kind and run the code as written otherwise: an ordinary array, a
 // tuple, a typed array, an array-like object, a dense array of the other kind, a hole, an index

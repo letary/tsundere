@@ -9,4 +9,4 @@ that runs what it does not compile itself through the interpreter's own handlers
 only at a return, an exception or the few instructions no handler can run alone.
 `tsundere-vm`'s and `tsundere-capi`'s `dere` feature installs it.
 
-How it is built and why: the repository's [ARCHITECTURE.md](https://github.com/letary/tsundere/blob/main/ARCHITECTURE.md), "JIT".
+How it is built and why: the repository's [docs/jit.md](https://github.com/letary/tsundere/blob/main/docs/jit.md).

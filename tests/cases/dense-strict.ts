@@ -1,4 +1,4 @@
-// @engine: a dense array converts what is stored into it and has no holes (ARCHITECTURE.md, "Dense arrays"): the deviations from JS a program that breaks its annotation meets
+// @engine: a dense array converts what is stored into it and has no holes (docs/language.md, "Dense arrays"): the deviations from JS a program that breaks its annotation meets
 // The rules of dense arrays where a program does what the annotation forbids: every store from
 // any code converts (`+x` for f64, `x | 0` for i32), a hole is a TypeError that names the index and
 // the length, `new Array(n)` under the annotation is n zeros, an ordinary array stored into an

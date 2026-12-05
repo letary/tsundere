@@ -24,7 +24,9 @@ pub enum Error<'e> {
     Thrown(Exception<'e>),
     /// [`Engine::new`](crate::Engine::new) while an engine exists (on any thread, the shared one
     /// included), or [`Engine::shared`](crate::Engine::shared) while an engine the host made
-    /// lives: the engine's runtime state is the process's, so there is one at a time.
+    /// lives: the engine's runtime state is the process's, so there is one at a time. Also for
+    /// good after an engine was broken by an internal error ([`limits`](crate::limits),
+    /// "Internal errors"): its state stays the process's.
     EngineExists,
 }
 

@@ -12,7 +12,7 @@
 //! it (`Global::Hidden`). Not here: a subclass of a typed array, resizable buffers.
 
 use crate::{array, array_build, array_search, callback, message_text, typedarray_order};
-use tsundere_core::native::{Args, Class, Cx, Elem, Handle, Intrinsic, MAX_BYTES, NativeFn, Table, Throw, WellKnown, unsupported};
+use tsundere_core::native::{Args, Class, Cx, Elem, Handle, Intrinsic, MAX_BYTES, NativeFn, Table, Throw, WellKnown};
 
 pub use crate::buffer::ARRAY_BUFFER;
 
@@ -253,7 +253,7 @@ pub(crate) fn fresh(cx: &mut Cx, elem: Elem, len: usize) -> Result<Handle, Throw
     if len > MAX_BYTES / elem.size() {
         return Err(cx.range_error("Array buffer allocation failed"));
     }
-    Ok(cx.new_typed_array(class_of(elem), elem, len))
+    cx.new_typed_array(class_of(elem), elem, len)
 }
 
 /// A new typed array of `elem` holding `values`, converted one by one.
@@ -324,67 +324,106 @@ fn construct(cx: &mut Cx, class: &'static Class, elem: Elem, args: Args) -> Resu
 /// A `[Symbol.iterator]` that is neither nullish nor callable is GetMethod's TypeError (V8's
 /// message names `caller`).
 fn list(cx: &mut Cx, source: &Handle, caller: &str) -> Result<Vec<Handle>, Throw> {
-    if source.is_nullish() {
-        let what = cx.describe(source);
-        return Err(cx.type_error(&format!("{what} is not iterable (cannot read property Symbol(Symbol.iterator))")));
-    }
     let mut values = Vec::new();
-    let method = cx.get_key(source, &Handle::well_known(WellKnown::Iterator))?;
-    if !method.is_nullish() && !method.is_callable() {
-        return Err(cx.type_error(&format!("{caller} requires that the property of the first argument, items[Symbol.iterator], when exists, be a function")));
-    }
-    if method.is_callable() {
-        cx.iterate(source, method, |_, v| {
+    match iterator_method(cx, source, caller)? {
+        Some(method) => cx.iterate(source, method, |_, v| {
             values.push(v);
             Ok(true)
-        })?;
-    } else {
-        let len = cx.length_of_array_like(source)?;
-        for i in 0..len {
-            values.push(cx.get_index(source, i)?);
+        })?,
+        None => {
+            let len = cx.length_of_array_like(source)?;
+            for i in 0..len {
+                values.push(cx.get_index(source, i)?);
+            }
         }
     }
     Ok(values)
 }
 
-/// The element type of the typed arrays `this` (the constructor `of` or `from` is called on)
-/// makes: a TypeError when it is no constructor; `None` for %TypedArray% itself, whose
-/// construction is the TypeError the caller raises when it comes to make the array (after it
-/// read the source); another constructor would be a subclass's (`unsupported`).
-fn constructed_elem(cx: &mut Cx, this: &Handle, method: &str) -> Result<Option<Elem>, Throw> {
+/// GetMethod(source, @@iterator) for `list` and `from`: `None` when `source` is no iterable (an
+/// array-like), V8's TypeError for undefined and null and for a method that is not callable.
+fn iterator_method(cx: &mut Cx, source: &Handle, caller: &str) -> Result<Option<Handle>, Throw> {
+    if source.is_nullish() {
+        let what = cx.describe(source);
+        return Err(cx.type_error(&format!("{what} is not iterable (cannot read property Symbol(Symbol.iterator))")));
+    }
+    let method = cx.get_key(source, &Handle::well_known(WellKnown::Iterator))?;
+    if method.is_nullish() {
+        return Ok(None);
+    }
+    if !method.is_callable() {
+        return Err(cx.type_error(&format!("{caller} requires that the property of the first argument, items[Symbol.iterator], when exists, be a function")));
+    }
+    Ok(Some(method))
+}
+
+/// What makes the typed arrays of `of` and `from`: one of the realm's constructors, whose arrays
+/// are made directly; %TypedArray% itself, whose construction is the TypeError the caller raises
+/// when it comes to make the array (after it read the source); or any other constructor (a
+/// subclass, a function of the program's), which is called (TypedArrayCreateFromConstructor).
+#[derive(Clone, Copy)]
+enum Maker {
+    Elem(Elem),
+    Abstract,
+    Ctor,
+}
+
+/// The `Maker` of `this` (the constructor `of` or `from` is called on): a TypeError when it is
+/// no constructor.
+fn maker(cx: &mut Cx, this: &Handle) -> Result<Maker, Throw> {
     for (elem, f) in CONSTRUCTORS {
         if cx.is_native(this, f) {
-            return Ok(Some(elem));
+            return Ok(Maker::Elem(elem));
         }
     }
     if cx.is_native(this, typed_array) {
-        return Ok(None);
+        return Ok(Maker::Abstract);
     }
     if cx.is_constructor(this) {
-        unsupported(&format!("%TypedArray%.{method} on a constructor other than a typed array's"));
+        return Ok(Maker::Ctor);
     }
     let text = message_text(cx, this)?;
     Err(cx.type_error(&format!("{text} is not a constructor")))
 }
 
-/// TypedArrayCreateFromConstructor's refusal of %TypedArray% (`constructed_elem` gave `None`).
-fn abstract_class(cx: &mut Cx, elem: Option<Elem>) -> Result<Elem, Throw> {
-    elem.ok_or_else(|| cx.type_error("Abstract class TypedArray not directly constructable"))
+/// TypedArrayCreateFromConstructor's refusal of %TypedArray% (`maker` gave `Abstract`); the element
+/// type of one of the realm's constructors.
+fn abstract_class(cx: &mut Cx, made: Maker) -> Result<Elem, Throw> {
+    match made {
+        Maker::Elem(elem) => Ok(elem),
+        _ => Err(cx.type_error("Abstract class TypedArray not directly constructable")),
+    }
 }
 
-/// `T.of(...items)`: a typed array of `this`'s type holding the arguments.
+/// `T.of(...items)`: a typed array of `this`'s type holding the arguments. Another constructor
+/// is called with the count, and the items set one by one on what it made.
 pub fn of(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
-    let elem = constructed_elem(cx, this, "of")?;
-    let elem = abstract_class(cx, elem)?;
+    let made = maker(cx, this)?;
+    if let Maker::Ctor = made {
+        let items = args.as_slice();
+        let t = construct_result(cx, this, &[Handle::integer(items.len() as i64)], Some(items.len()))?;
+        for (k, v) in items.iter().enumerate() {
+            cx.set_index(&t, k as u64, v)?;
+        }
+        return Ok(t);
+    }
+    let elem = abstract_class(cx, made)?;
     of_values(cx, elem, args.as_slice())
 }
 
 /// `T.from(source, mapFn, thisArg)`: a typed array of `this`'s type holding the values of an
 /// iterable or an array-like, each through `mapFn(value, index)` when it is given.
 pub fn from(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
-    let elem = constructed_elem(cx, this, "from")?;
+    let made = maker(cx, this)?;
     let map = args.get(1);
     let map = if map.is_undefined() { None } else { Some(callback(cx, map)?) };
+    if let Maker::Ctor = made {
+        return from_constructor(cx, this, args.get(0), map, args.get(2));
+    }
+    let elem = match made {
+        Maker::Elem(e) => Some(e),
+        _ => None,
+    };
     // An array's or a typed array's numbers, when iterating it runs no code: at once.
     if map.is_none()
         && let Some(e) = elem
@@ -393,7 +432,7 @@ pub fn from(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
         return Ok(t);
     }
     let values = list(cx, args.get(0), "%TypedArray%.from")?;
-    let elem = abstract_class(cx, elem)?;
+    let elem = abstract_class(cx, made)?;
     let t = fresh(cx, elem, values.len())?;
     if map.is_none() && cx.store_numbers(&t, 0, &values) {
         return Ok(t);
@@ -404,6 +443,38 @@ pub fn from(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
             None => v,
         };
         cx.set_index(&t, k as u64, &v)?;
+    }
+    Ok(t)
+}
+
+/// `from` on a constructor that is not one of the realm's, in the spec's order: an iterable's
+/// values are listed, then the constructor is called with their count
+/// (TypedArrayCreateFromConstructor); an array-like's length is read, the constructor called,
+/// then each element read, mapped and set in turn.
+fn from_constructor(cx: &mut Cx, c: &Handle, source: &Handle, map: Option<&Handle>, this_arg: &Handle) -> Result<Handle, Throw> {
+    let mapped = |cx: &mut Cx, v: Handle, k: u64| match map {
+        Some(f) => cx.call(f, this_arg, &[v, Handle::integer(k as i64)]),
+        None => Ok(v),
+    };
+    if let Some(method) = iterator_method(cx, source, "%TypedArray%.from")? {
+        let mut values = Vec::new();
+        cx.iterate(source, method, |_, v| {
+            values.push(v);
+            Ok(true)
+        })?;
+        let t = construct_result(cx, c, &[Handle::integer(values.len() as i64)], Some(values.len()))?;
+        for (k, v) in values.into_iter().enumerate() {
+            let v = mapped(cx, v, k as u64)?;
+            cx.set_index(&t, k as u64, &v)?;
+        }
+        return Ok(t);
+    }
+    let len = cx.length_of_array_like(source)?;
+    let t = construct_result(cx, c, &[Handle::integer(len as i64)], Some(len as usize))?;
+    for k in 0..len {
+        let v = cx.get_index(source, k)?;
+        let v = mapped(cx, v, k)?;
+        cx.set_index(&t, k, &v)?;
     }
     Ok(t)
 }

@@ -96,8 +96,8 @@
 //!
 //! # Struct shapes
 //!
-//! The instances of a struct class (`Proto::struct_fields`, ARCHITECTURE.md "Struct classes") have
-//! one shape for life (`struct_shape`): the fields as their first keys, in inline slots, each
+//! The instances of a struct class (`Proto::struct_fields`; docs/objects.md, "Struct instances")
+//! have one shape for life (`struct_shape`): the fields as their first keys, in inline slots, each
 //! `FIXED`, the shape not extensible, and `kinds` saying what each slot holds: a double (`F64`) or
 //! an int32 (`I32`), always (`structs.rs` keeps every store to it so). It is a transition of its
 //! own in the tree of the class's prototype, so the class's instances share it and the shapes are

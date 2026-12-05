@@ -1,4 +1,4 @@
-//! Converting reads (ARCHITECTURE.md, "Inference"): the guarded reads of a value that flows into an
+//! Converting reads (docs/language.md, "Inference"): the guarded reads of a value that flows into an
 //! inferred variable (`infer`). Such a read converts on a miss, as a gate written around it would:
 //! the read as written, then `+x` (`ToF64`), and execution goes on in typed code. Nothing restarts
 //! and no untyped copy of the tree is needed, so typed code spans statements.

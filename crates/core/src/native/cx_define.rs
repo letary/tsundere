@@ -25,8 +25,9 @@ impl Cx {
     /// [[DefineOwnProperty]](o, key, desc) on an object, as ValidateAndApplyPropertyDescriptor
     /// checks it: whether it was defined; with `throw` a refusal is V8's TypeError instead
     /// (DefinePropertyOrThrow: "Cannot redefine property: x"). Panics when `o` is no object (the
-    /// builtin's check, with its own message). What the VM cannot represent ends the program
-    /// (`unsupported`): an array's element or `length` given other attributes, a hole.
+    /// builtin's check, with its own message). What the VM cannot represent is a TypeError that
+    /// says so (`error::unsupported`): an array's element given an accessor or other attributes,
+    /// its `length` made read-only alone.
     pub fn define_property(&mut self, o: &Handle, key: &Handle, desc: &Descriptor, throw: bool) -> Result<bool, Throw> {
         assert!(o.is_object(), "define_property on a value that is no object");
         let js = self.js();
@@ -51,8 +52,8 @@ impl Cx {
     /// SetIntegrityLevel(o, level), and [[PreventExtensions]] for `Integrity::NoAdds`: no
     /// property can be added to `o` from now on, and (sealed) none deleted or reconfigured, and
     /// (frozen) no data property written. A primitive is left as it is. A typed array with
-    /// elements cannot be sealed or frozen (V8's TypeError); an array cannot be closed at all
-    /// (`unsupported`).
+    /// elements cannot be sealed or frozen (V8's TypeError); an array is closed whole, its
+    /// elements with it.
     pub fn close(&mut self, o: &Handle, level: Integrity) -> Result<(), Throw> {
         let js = self.js();
         unsafe { closing::close(js, o.raw(), level) }.map_err(|()| Throw::pending())

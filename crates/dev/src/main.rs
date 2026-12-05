@@ -15,8 +15,8 @@
 //! Environment: `TSUN_BYTECODE=1` sends every script through a bytecode file (written, read back,
 //! which verifies it); `TSUN_TREE=1` the same, the file made from the script's tree as a
 //! bundler's is (`tsundere_vm::bundler::bytecode_tree`); `TSUN_VERIFY=1` verifies every module
-//! before it runs (a module the verifier rejects ends the process with the reason); `TSUN_DERE=0`
-//! leaves the JIT out (the plain interpreter, same binary); the JIT's own switches
+//! before it runs (a module the verifier rejects is not run: an uncaught Error with the reason);
+//! `TSUN_DERE=0` leaves the JIT out (the plain interpreter, same binary); the JIT's own switches
 //! (`TSUN_DERE_LOG`, `TSUN_DERE_CLIF`, `TSUN_DERE_FUEL`) are listed in crates/jit.
 
 use tsundere_builtins::REALM;
@@ -24,6 +24,13 @@ use tsundere_builtins::REALM;
 fn main() {
     #[cfg(feature = "mem-limit")]
     limit::init();
+    // The engine's own allocation the system refused: the tool's message and status, as before
+    // the engine had a handler (`Engine::on_out_of_memory`). No allocation from here.
+    tsundere_vm::Engine::on_out_of_memory(Some(|_| {
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(b"tsun: error: out of memory\n");
+        std::process::exit(1);
+    }));
     let mut args: Vec<String> = std::env::args().collect();
     let stats = args.iter().any(|a| a == "--stats");
     let jit = args.iter().any(|a| a == "--jit");
@@ -138,7 +145,7 @@ fn run_in(ctx: &tsundere_vm::Context, path: &str, bytes: Vec<u8>) -> Option<Stri
 #[cfg(feature = "dere")]
 fn jit_all(module: tsundere_core::Module) {
     let mut vm = tsundere_core::Vm::new(&REALM);
-    let protos = vm.load_module(module);
+    let protos = vm.load_module(module).unwrap_or_else(|e| die(&e));
     let (mut compiled, mut typed, mut typed_compiled, mut bytes, mut ms, mut slowest) = (0, 0, 0, 0, 0.0f64, (0.0f64, String::new()));
     let mut refused: std::collections::BTreeMap<String, usize> = Default::default();
     let mut with_typed = 0;

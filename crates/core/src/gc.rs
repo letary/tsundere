@@ -374,6 +374,7 @@ pub(crate) const FIRST_PAGES: usize = 64;
 impl crate::vm::Vm {
     /// Frees the objects that only keep each other alive (the module comment says how).
     pub fn collect(&mut self) -> Collected {
+        crate::vm::check_broken();
         assert!(!crate::object::freeing(), "a collection while a cell is being freed");
         let c = unsafe { collect(self) };
         self.arm_collection();

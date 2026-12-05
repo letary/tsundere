@@ -1,4 +1,4 @@
-//! The typed field instructions of struct classes (ARCHITECTURE.md, "Struct classes"): a read or a
+//! The typed field instructions of struct classes (docs/language.md, "Struct classes"): a read or a
 //! write of a field the compiler predicted on a struct, guarded by the receiver's shape.
 //!
 //!   GetFieldF / GetFieldW / SetFieldF / SetFieldW   [op A B C] [atom] [shape: 2 words] [miss]
@@ -18,7 +18,7 @@
 //!
 //!   GetFieldNF / GetFieldNW   [op A B C] [atom] [shape: 2 words]
 //!
-//! A converting read (ARCHITECTURE.md, "Inference") of a field as one instruction: R[A] = `+R[B].x`,
+//! A converting read (docs/language.md, "Inference") of a field as one instruction: R[A] = `+R[B].x`,
 //! a double. The guard and the proof are the ones above; on any other receiver the slow path reads
 //! the property as `GetProp` would (a getter runs nested, a primitive's prototype is asked, undefined
 //! and null raise) and converts it with ToNumber, which may run the program's `valueOf`. So it

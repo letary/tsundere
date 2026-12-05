@@ -30,6 +30,36 @@ class Vec3 implements Struct {
   x: f64; y: f64; z: f64;
   constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }
 }
+// JS functions a compiled loop calls: untyped ones (compiled only under TSUN_DERE_ALL=1) through a
+// local, a module-level const and a property; typed ones (always compiled) through their module
+// slot; a method of a struct class's instance; a function that calls itself.
+function u0() {}
+function u2(a, b) {}
+function u4(a, b, c, d) {}
+const g4 = (a, b, c, d) => {};
+const api = { f(a, b, c, d) {} };
+function t0(): f64 { return 1.5 }
+function t2(a: f64, b: f64): f64 { return a + b }
+function t4(a: f64, b: f64, c: f64, d: f64): f64 { return a + b + c + d }
+function fibt(n: i32): i32 { if (n < 2) return n; return i32(fibt(i32(n - 1)) + fibt(i32(n - 2))) }
+function fibu(n) { if (n < 2) return n; return fibu(n - 1) + fibu(n - 2) }
+class P3 implements Struct {
+  x: f64; y: f64; z: f64;
+  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }
+  length(): f64 { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z) }
+}
+function loop_u0(n: i32): void { const f = u0; for (let i: i32 = 0; i < n; i++) f(); }
+function loop_u2(n: i32): void { const f = u2; for (let i: i32 = 0; i < n; i++) f(i, 1.5); }
+function loop_u4(n: i32): void { const f = u4; for (let i: i32 = 0; i < n; i++) f(i, 1.5, 2.5, 3.5); }
+function loop_mod4(n: i32): void { for (let i: i32 = 0; i < n; i++) g4(i, 1.5, 2.5, 3.5); }
+function loop_prop4(n: i32): void { for (let i: i32 = 0; i < n; i++) api.f(i, 1.5, 2.5, 3.5); }
+function loop_t0(n: i32): void { for (let i: i32 = 0; i < n; i++) t0(); }
+function loop_t2(n: i32): void { for (let i: i32 = 0; i < n; i++) t2(f64(i), 1.5); }
+function loop_t4(n: i32): void { for (let i: i32 = 0; i < n; i++) t4(f64(i), 1.5, 2.5, 3.5); }
+function loop_method(n: i32): void { const v = new P3(1, 2, 3); let s: f64 = 0; for (let i: i32 = 0; i < n; i++) s = s + v.length(); }
+// fib(15) is 1973 calls: n counts calls.
+function loop_fibt(n: i32): void { for (let c: i32 = 0; c < n; c = i32(c + 1973)) fibt(15); }
+function loop_fibu(n: i32): void { for (let c: i32 = 0; c < n; c = i32(c + 1973)) fibu(15); }
 // A typed function is called by name only: the host calls these.
 globalThis.loop_none = (n) => loop_none(i32(n));
 globalThis.loop_js = (n) => loop_js(i32(n));
@@ -39,6 +69,17 @@ globalThis.loop_vec = (n) => loop_vec(i32(n));
 globalThis.loop_into = (n) => loop_into(i32(n));
 globalThis.loop_list = (n) => loop_list(i32(n));
 globalThis.loop_stats = (n) => loop_stats(i32(n));
+globalThis.loop_u0 = (n) => loop_u0(i32(n));
+globalThis.loop_u2 = (n) => loop_u2(i32(n));
+globalThis.loop_u4 = (n) => loop_u4(i32(n));
+globalThis.loop_mod4 = (n) => loop_mod4(i32(n));
+globalThis.loop_prop4 = (n) => loop_prop4(i32(n));
+globalThis.loop_t0 = (n) => loop_t0(i32(n));
+globalThis.loop_t2 = (n) => loop_t2(i32(n));
+globalThis.loop_t4 = (n) => loop_t4(i32(n));
+globalThis.loop_method = (n) => loop_method(i32(n));
+globalThis.loop_fibt = (n) => loop_fibt(i32(n));
+globalThis.loop_fibu = (n) => loop_fibu(i32(n));
 globalThis.Vec3 = Vec3;
 globalThis.jsSet4 = (id, x, y, z) => {};
 globalThis.tick = (dt) => dt * 2;
@@ -144,6 +185,17 @@ const KINDS: &[(&str, &str)] = &[
     ("into", "loop_into"),
     ("define-lent", "loop_stats"),
     ("objectof-lent", "loop_stats"),
+    ("u0", "loop_u0"),
+    ("u2", "loop_u2"),
+    ("u4", "loop_u4"),
+    ("mod4", "loop_mod4"),
+    ("prop4", "loop_prop4"),
+    ("t0", "loop_t0"),
+    ("t2", "loop_t2"),
+    ("t4", "loop_t4"),
+    ("method", "loop_method"),
+    ("fibt", "loop_fibt"),
+    ("fibu", "loop_fibu"),
 ];
 
 /// Puts the kind's functions on the global object.

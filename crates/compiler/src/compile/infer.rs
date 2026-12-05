@@ -1,4 +1,4 @@
-//! Types for the locals that declare none (ARCHITECTURE.md, "Inference"): a `let` / `const` of a
+//! Types for the locals that declare none (docs/language.md, "Inference"): a `let` / `const` of a
 //! function (a register: no closure captures it) with no `f64` / `i32` of its own is compiled as one
 //! when every value that flows into it is typed and, if one of them is a converted read, every
 //! use of it is one that cannot tell the conversion. A module's own `const` (or a `let` nothing

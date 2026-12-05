@@ -21,8 +21,8 @@
 //
 // What comes out: a table by folder (`--by`: how many path parts make a row), and with `--out`
 // one line per test, `<outcome>\t<path>\t<first line of what it said>`. An outcome is `pass`,
-// `fail`, `unsupported` (the engine said the form is not supported yet: a compile error that
-// names it, or the fatal exit), `timeout` or `memory`.
+// `fail`, `unsupported` (the engine said the form is not supported: a compile error that names
+// it, or an error it threw that says so and nothing caught), `timeout` or `memory`.
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

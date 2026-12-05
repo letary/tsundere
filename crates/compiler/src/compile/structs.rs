@@ -1,5 +1,5 @@
-//! Struct classes (ARCHITECTURE.md, "Struct classes") and the other predictions of what a value is
-//! (ARCHITECTURE.md, "Dense arrays"): a class that implements the SDK's `Struct` and declares its
+//! Struct classes (docs/language.md, "Struct classes") and the other predictions of what a value is
+//! (docs/language.md, "Dense arrays"): a class that implements the SDK's `Struct` and declares its
 //! fields `f64` / `i32` has one shape for life, each field in an inline slot that always holds a
 //! number of its kind (`tsundere_core::structs`); an array of the dense kind `f64` / `i32` holds
 //! numbers of that kind only, with no hole (`tsundere_core::dense`). This module owns what the

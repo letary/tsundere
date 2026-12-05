@@ -1,4 +1,4 @@
-// @skip: unsupported: an array's `length` made read-only on its own, and an element given attributes other than writable, enumerable and configurable (freezing, sealing and preventExtensions of an array are in arr-frozen.js)
+// @skip: unsupported: an array's `length` made read-only on its own, and an element given attributes other than writable, enumerable and configurable, are a TypeError that says so (unsupported-array-element.js), where node defines them: the program stops at the first (freezing, sealing and preventExtensions of a whole array are in arr-frozen.js); all executors
 // Arrays closed to each level: writes to elements and `length`, adds, deletes, `push`.
 const t = (f) => {
   try {

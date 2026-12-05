@@ -139,9 +139,10 @@ impl Cx {
     }
 
     /// The value of `o`'s own data property `name` (with its count), without running anything:
-    /// `None` when `o` has none of that name (an accessor is none either), as for anything but a
-    /// plain object or a function. What a builtin reads its internal state with
-    /// (`Name::internal`), where an inherited property must not count.
+    /// `None` when `o` has none of that name (an accessor is none either), as for a primitive.
+    /// What a builtin reads its internal state with (`Name::internal`), where an inherited
+    /// property must not count. Of an array, a typed array or a proxy, only what `define_hidden`
+    /// put there under an internal name is found (a program's names are elements or a trap's).
     pub fn own_data(&mut self, o: &Handle, name: impl Key) -> Option<Handle> {
         let v = o.raw();
         if !v.is_object() {
@@ -149,13 +150,13 @@ impl Cx {
         }
         unsafe {
             let kind = (*v.ptr::<Header>()).kind;
-            if kind != KIND_OBJECT && !is_function_kind(kind) {
-                return None;
-            }
             let atom = match name.key() {
                 KeyRef::Text(t) => crate::rt::find_wtf8(t.as_bytes())?,
                 KeyRef::Atom(atom) => atom,
             };
+            if kind != KIND_OBJECT && !is_function_kind(kind) && !crate::rt::is_internal_key(atom) {
+                return None;
+            }
             let obj = v.ptr::<crate::object::Obj>();
             let shape = (*obj).shape;
             let slot = (*shape).find(atom)?;

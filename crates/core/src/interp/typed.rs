@@ -5,20 +5,13 @@ use super::{Ctl, St, branch, next, reg, set};
 use crate::number::to_int32;
 use crate::opcode::{Op as O, a, b, c, sc};
 use crate::value::Value;
-use crate::vm::fatal;
 
 // ---------------------------------------------------------------------------------------------
 // Typed forms: the operands are known to be doubles (`..F`) or int32 (`..W`), so no tag is
 // tested. What stays is what the semantics need: the overflow test of an int32 result.
 //
 // The compiler emits them for the declared types `f64` / `i32`, which it proves. See
-// ARCHITECTURE.md, "Types".
-
-#[cold]
-#[inline(never)]
-pub(super) fn int_overflow() -> ! {
-    fatal("internal error: a loop counter step the compiler proved overflowed")
-}
+// docs/language.md, "Declared types".
 
 #[inline(always)]
 pub(super) fn addf(x: Value, y: Value) -> Value {
@@ -47,22 +40,6 @@ pub fn remf(x: Value, y: Value) -> Value {
 }
 
 #[inline(always)]
-pub(super) fn addw(x: Value, y: Value) -> Value {
-    match x.as_int().checked_add(y.as_int()) {
-        Some(r) => Value::int(r),
-        None => int_overflow(),
-    }
-}
-
-#[inline(always)]
-pub(super) fn subw(x: Value, y: Value) -> Value {
-    match x.as_int().checked_sub(y.as_int()) {
-        Some(r) => Value::int(r),
-        None => int_overflow(),
-    }
-}
-
-#[inline(always)]
 pub(super) fn divw(x: Value, y: Value) -> Value {
     Value::double(x.as_int() as f64 / y.as_int() as f64)
 }
@@ -82,21 +59,36 @@ pub(super) unsafe fn op_divw(s: &mut St, i: u32) -> Ctl {
     }
 }
 
+/// `AddIW A B sC`: R[A] = R[B] + sC, the step of a loop counter the compiler proved stays an
+/// int32 (`compile/counter.rs`). The proof takes a bound's `length` for one below 2^31, which an
+/// object of the program's can break (`{ length: 2 ** 32 }`): the step past 2^31 - 1 is then a
+/// RangeError (`counter_overflow`), since an `i32` cannot go on where JS's number would.
 #[inline(always)]
 pub(super) unsafe fn op_addiw(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let r = addw(*reg(s, b(i)), Value::int(sc(i)));
-        set(reg(s, a(i)), r);
+        let Some(r) = (*reg(s, b(i))).as_int().checked_add(sc(i)) else { return counter_overflow(s) };
+        set(reg(s, a(i)), Value::int(r));
         next(s)
     }
 }
 
+/// `SubIW A B sC`: R[A] = R[B] - sC, as `AddIW`.
 #[inline(always)]
 pub(super) unsafe fn op_subiw(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let r = subw(*reg(s, b(i)), Value::int(sc(i)));
-        set(reg(s, a(i)), r);
+        let Some(r) = (*reg(s, b(i))).as_int().checked_sub(sc(i)) else { return counter_overflow(s) };
+        set(reg(s, a(i)), Value::int(r));
         next(s)
+    }
+}
+
+/// The RangeError of a proved counter's step out of the int32 range, raised at the step.
+#[cold]
+#[inline(never)]
+unsafe fn counter_overflow(s: &mut St) -> Ctl {
+    unsafe {
+        (*s.vm).throw_range_error(&crate::error::unsupported("an i32 loop counter stepped out of the int32 range"));
+        super::throw::throw(s)
     }
 }
 

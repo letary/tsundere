@@ -6,11 +6,12 @@ use crate::value::Value;
 use crate::vm::{Proto, Vm};
 use std::alloc::{Layout, alloc, dealloc, realloc};
 
-/// The result of a system allocation, which the VM cannot go on without.
+/// The result of a system allocation of `bytes`, which the VM cannot go on without
+/// (`vm::out_of_memory` when it is null).
 #[inline(always)]
-pub(crate) fn checked<T>(p: *mut T) -> *mut T {
+pub(crate) fn checked<T>(p: *mut T, bytes: usize) -> *mut T {
     if p.is_null() {
-        crate::vm::fatal("out of memory");
+        crate::vm::out_of_memory(bytes);
     }
     p
 }
@@ -20,7 +21,7 @@ pub(crate) fn checked<T>(p: *mut T) -> *mut T {
 pub(crate) fn values_layout(n: usize) -> Layout {
     match Layout::array::<Value>(n) {
         Ok(l) => l,
-        Err(_) => crate::vm::fatal("out of memory"),
+        Err(_) => crate::vm::out_of_memory(n.saturating_mul(size_of::<Value>())),
     }
 }
 
@@ -127,14 +128,22 @@ pub type JitEntry = unsafe extern "C" fn(base: *mut Value, vm: *mut Vm) -> u32;
 pub const JIT_THROW: u32 = 1 << 31;
 
 /// The bit of `JitEntry`'s result that says compiled code made the return at that instruction
-/// (a `Ret` or a `RetUndef`) itself: the result is in the callee slot (the count on the callee
-/// given back), and the registers it may have written a heap value to are released, `this` and
-/// the parameters among them. What else the frame's slots hold is its caller's to release
-/// (`interp::release_window`): arguments past the parameters, and the caller's own dead registers
-/// the frame's slots overlap (every other slot holds what it held at the entry, which above the
-/// caller's registers is nothing to release: every frame that returns or unwinds releases its
-/// own). The caller goes on at its return address.
+/// (a `Ret` or a `RetUndef`) itself: the result is in the callee slot, written over the callee
+/// without giving its count back (the caller does: the VM gives back the count it entered the
+/// frame with, a direct call of compiled code had none on the slot), and the registers it may
+/// have written a heap value to are released, `this` and the parameters among them. What else the
+/// frame's slots hold is its caller's to release (`interp::release_window`): arguments past the
+/// parameters, and the caller's own dead registers the frame's slots overlap (every other slot
+/// holds what it held at the entry, which above the caller's registers is nothing to release:
+/// every frame that returns or unwinds releases its own). The caller goes on at its return
+/// address.
 pub const JIT_DONE: u32 = 1 << 30;
+
+/// `JitEntry`'s result when compiled code did nothing at all: a function that calls its callees'
+/// compiled code itself found too little room on the native stack, or on the register stack, for
+/// that (`codegen.rs`, "Direct calls"). The interpreter runs the frame from its first instruction;
+/// a direct call makes the call through the interpreter instead.
+pub const JIT_LEAVE: u32 = JIT_DONE | JIT_THROW;
 
 pub(crate) const CLOSURE_HEAD: usize = size_of::<Closure>();
 
@@ -377,14 +386,22 @@ pub(crate) unsafe fn inline_elems(a: *mut Array) -> *mut Value {
 /// class has room for is used), else from the system allocator.
 #[inline]
 unsafe fn elems_alloc(n: usize) -> (*mut Value, usize) {
+    unsafe { try_elems_alloc(n).unwrap_or_else(|| crate::vm::out_of_memory(n * size_of::<Value>())) }
+}
+
+/// `elems_alloc`, `None` when the system refuses a block of its own (past the size classes):
+/// an array a program grows (`array_reserve`), whose failure is the program's RangeError.
+#[inline]
+unsafe fn try_elems_alloc(n: usize) -> Option<(*mut Value, usize)> {
     unsafe {
         if n <= BLOCK_MAX {
             let room = rt::cell_room(8 + 8 * n);
             let h = rt::alloc(room) as *mut Header;
             h.write(Header { rc: 0, kind: KIND_ELEMS, a: 0, b: 0, c: 0 });
-            ((h as *mut Value).add(1), (room - 8) / 8)
+            Some(((h as *mut Value).add(1), (room - 8) / 8))
         } else {
-            (checked(alloc(values_layout(n)) as *mut Value), n)
+            let p = alloc(values_layout(n)) as *mut Value;
+            (!p.is_null()).then_some((p, n))
         }
     }
 }
@@ -466,9 +483,36 @@ unsafe fn note_holes(a: *mut Array) {
 }
 
 /// The most holes one operation may add to an array (a write or a `length` far past the end):
-/// 128 MB of elements. Past it the program ends (`unsupported`): JS engines switch such an
-/// array to a table of its elements, which this one does not have.
+/// 128 MB of elements. Past it the operation is a RangeError (`Grow::Sparse`): JS engines switch
+/// such an array to a table of its elements, which this one does not have.
 pub(crate) const MAX_GAP: u32 = 1 << 24;
+
+/// Why an array did not grow (`array_push`, `array_set`, `array_extend`, `array_reserve`), left
+/// as it was: it would reach `MAX_LENGTH` elements, one operation would add more than `MAX_GAP`
+/// holes, or the system refused the memory for its elements (a block of its own, past the size
+/// classes: a size the program chose). The caller raises the RangeError (`Grow::throw`) with
+/// nothing half done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Grow {
+    TooLong,
+    Sparse,
+    Memory,
+}
+
+impl Grow {
+    /// Raises the RangeError that says what the array could not become; `EXCEPTION`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn throw(self, vm: *mut Vm) -> Value {
+        let msg = match self {
+            Grow::TooLong => crate::error::unsupported("an array of 2^31 - 2^16 elements or more"),
+            Grow::Sparse => crate::error::unsupported("a sparse array (more than 16 million holes added at once)"),
+            Grow::Memory => "Array allocation failed: out of memory".to_string(),
+        };
+        unsafe { (*vm).throw_range_error(&msg) }
+    }
+}
 
 /// Element `i` of an array (borrowed): undefined for a hole and past the end.
 #[inline(always)]
@@ -488,32 +532,47 @@ pub(crate) unsafe fn array_has(a: *const Array, i: u32) -> bool {
     unsafe { i < (*a).len && *(*a).elems.add(i as usize) != Value::HOLE }
 }
 
-/// Makes the array `len` long (longer than it is): the new elements are holes.
-pub(crate) unsafe fn array_extend(a: *mut Array, len: u32) {
+/// Makes the array `len` long (longer than it is): the new elements are holes. `Err` (the array
+/// as it was) for more than `MAX_GAP` holes or a length past the limit.
+pub(crate) unsafe fn array_extend(a: *mut Array, len: u32) -> Result<(), Grow> {
     unsafe {
         let gap = len - (*a).len;
         if gap > MAX_GAP {
-            crate::error::unsupported("a sparse array (more than 16 million holes added at once)");
+            return Err(Grow::Sparse);
         }
         // Room for the holes and the element a write past the end puts after them (`array_set`),
-        // grown as pushes would grow it: past the size classes, to a power of two.
+        // grown as pushes would grow it: past the size classes, to a power of two (at most the
+        // limit, `array_reserve`).
         let want = len as usize + 1;
-        array_reserve(a, if want > BLOCK_MAX { want.next_power_of_two() } else { want });
-        for _ in 0..gap {
-            array_push(a, Value::HOLE);
+        array_reserve(a, if want > BLOCK_MAX { want.next_power_of_two() } else { want })?;
+        if ((*a).cap as usize) < len as usize {
+            return Err(Grow::TooLong);
         }
+        let elems = (*a).elems;
+        for k in (*a).len..len {
+            *elems.add(k as usize) = Value::HOLE;
+        }
+        (*a).len = len;
         (*a).holes += gap;
         note_holes(a);
+        Ok(())
     }
 }
 
 /// `a[n] = v` (`v` owned): an element replaced, a hole filled, the next element appended, or
-/// the array extended with holes up to `n`.
-pub(crate) unsafe fn array_set(a: *mut Array, n: u32, v: Value) {
+/// the array extended with holes up to `n`. `Err` with the array as it was (`v` released) when it
+/// cannot grow so (`Grow`).
+pub(crate) unsafe fn array_set(a: *mut Array, n: u32, v: Value) -> Result<(), Grow> {
     unsafe {
         if n >= (*a).len {
             if n > (*a).len {
-                array_extend(a, n);
+                // The element after the holes must fit too: `array_extend` leaves room for it
+                // below the limit.
+                let r = if n as usize >= crate::MAX_LENGTH as usize - 1 { Err(Grow::TooLong) } else { array_extend(a, n) };
+                if let Err(e) = r {
+                    decref_if_heap(v);
+                    return Err(e);
+                }
             }
             return array_push(a, v);
         }
@@ -525,6 +584,7 @@ pub(crate) unsafe fn array_set(a: *mut Array, n: u32, v: Value) {
         } else {
             decref_if_heap(old);
         }
+        Ok(())
     }
 }
 
@@ -850,22 +910,28 @@ pub(crate) unsafe fn release_function_props(h: *mut Header) {
     }
 }
 
-/// Appends an owned value.
+/// Appends an owned value: `Err` (`v` released, the array as it was) when the array is at its
+/// length limit. The check is the growth's, out of line: the append itself tests what it always
+/// did.
 #[inline(always)]
-pub(crate) unsafe fn array_push(a: *mut Array, v: Value) {
+pub(crate) unsafe fn array_push(a: *mut Array, v: Value) -> Result<(), Grow> {
     unsafe {
-        if (*a).len == (*a).cap {
-            array_grow(a);
+        if (*a).len == (*a).cap
+            && let Err(e) = array_grow(a)
+        {
+            decref_if_heap(v);
+            return Err(e);
         }
         *(*a).elems.add((*a).len as usize) = v;
         (*a).len += 1;
+        Ok(())
     }
 }
 
 /// Room for twice the elements (4 at least); past the size classes, a power of two (a block of
 /// the size classes has room for an odd number, which doubling would carry on).
 #[inline(never)]
-unsafe fn array_grow(a: *mut Array) {
+unsafe fn array_grow(a: *mut Array) -> Result<(), Grow> {
     unsafe {
         let n = ((*a).cap as usize * 2).max(4);
         array_reserve(a, if n > BLOCK_MAX { n.next_power_of_two() } else { n })
@@ -874,32 +940,37 @@ unsafe fn array_grow(a: *mut Array) {
 
 /// Gives the array room for `n` elements at least, moving them to a block of their own when it
 /// has less ("Storage" at `Array`). An array is shorter than `MAX_LENGTH` (2^31 - 2^16 elements,
-/// 16 GB of values): one grown past it ends the program, as one past the memory would (the
-/// compiler's counter proof relies on the limit). The capacity (a u32) can always grow by one more
-/// element below it.
-pub(crate) unsafe fn array_reserve(a: *mut Array, n: usize) {
+/// 16 GB of values), which the compiler's counter proof relies on: room is given up to the limit
+/// (less than `n` when `n` is past it), and an array that has room for the limit already cannot
+/// grow (`Grow::TooLong`). The capacity (a u32) can always grow by one more element below it.
+pub(crate) unsafe fn array_reserve(a: *mut Array, n: usize) -> Result<(), Grow> {
     unsafe {
         let old = (*a).cap as usize;
         if n <= old {
-            return;
+            return Ok(());
         }
         let limit = crate::MAX_LENGTH as usize - 1;
         if old >= limit {
-            crate::error::unsupported("an array of 2^31 - 2^16 elements or more");
+            return Err(Grow::TooLong);
         }
         let n = n.min(limit);
         let p = (*a).elems;
         if old > BLOCK_MAX && p != inline_elems(a) {
-            // A block of the system allocator becomes a larger one.
-            (*a).elems = checked(realloc(p as *mut u8, values_layout(old), values_layout(n).size()) as *mut Value);
+            // A block of the system allocator becomes a larger one (or stays as it was).
+            let q = realloc(p as *mut u8, values_layout(old), values_layout(n).size()) as *mut Value;
+            if q.is_null() {
+                return Err(Grow::Memory);
+            }
+            (*a).elems = q;
             (*a).cap = n as u32;
-            return;
+            return Ok(());
         }
-        let (q, cap) = elems_alloc(n);
+        let Some((q, cap)) = try_elems_alloc(n) else { return Err(Grow::Memory) };
         core::ptr::copy_nonoverlapping(p, q, (*a).len as usize);
         free_elems(a);
         (*a).elems = q;
         (*a).cap = cap as u32;
+        Ok(())
     }
 }
 
@@ -910,7 +981,7 @@ pub(crate) unsafe fn array_reserve(a: *mut Array, n: usize) {
 unsafe fn alloc_array(n: usize) -> *mut Array {
     unsafe {
         if n >= u32::MAX as usize {
-            crate::vm::fatal("internal error: an array made past its length limit");
+            crate::vm::internal_error("internal error: an array made past its length limit");
         }
         let (a, room, elems, cap) = if n <= INLINE_MAX {
             let size = rt::cell_room(ARRAY_HEAD + 8 * n);

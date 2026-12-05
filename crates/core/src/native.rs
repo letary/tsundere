@@ -1,5 +1,5 @@
 //! The native function contract: the one interface every builtin is written against
-//! (`crates/builtins/README.md` is the guide; ARCHITECTURE.md "12. Native function contract").
+//! (`crates/builtins/README.md` is the guide; docs/interpreter.md, "Calls").
 //! The builtins are a crate of their own (`tsundere-builtins`) that sees only this module.
 //!
 //! A builtin is a safe Rust function
@@ -36,7 +36,7 @@ mod cx_own;
 mod name;
 mod register;
 
-pub use crate::error::{Kind as ErrorKind, unsupported};
+pub use crate::error::Kind as ErrorKind;
 pub use crate::string::convert::{CycleGuard, FUNCTION_TEXT};
 /// Whether a code unit is WhiteSpace or LineTerminator: what `trim` removes and what StringToNumber,
 /// `parseInt` and `parseFloat` skip.

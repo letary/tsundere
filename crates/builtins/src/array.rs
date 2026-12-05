@@ -6,11 +6,12 @@
 //! `array_build.rs` the ones that make or move elements (`concat`, `flat`, `splice`, ...),
 //! `array_sort.rs` the two sorts.
 //!
-//! The engine's arrays are dense: what would leave a hole in an array (`new Array(3)`, `map` over
-//! an array-like with a missing index, deleting an element before the last) ends the program
-//! through `unsupported`. An array's own last element can go (`pop`), which is what
-//! `delete_index` and `set_length` do for the methods that shrink one; another object's
-//! properties are deleted as `delete` does (`shift` on an array-like).
+//! An array keeps its holes among its elements (`object.rs`): what leaves one (`new Array(3)`,
+//! `map` over an array-like with a missing index, deleting an element before the last) makes
+//! it, as JS does; more than 2^24 holes added at once are a RangeError that says so. An array's
+//! own last element goes as `pop` takes it, which is what `delete_index` and `set_length` do for
+//! the methods that shrink one; another object's properties are deleted as `delete` does
+//! (`shift` on an array-like).
 //!
 //! `keys`, `values` (also `[Symbol.iterator]`, the same function) and `entries` make the
 //! iterators of `iterator.rs`. `Array.from` takes anything iterable through the protocol

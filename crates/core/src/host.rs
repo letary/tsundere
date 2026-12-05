@@ -155,8 +155,8 @@ pub struct Signature {
     /// ... an integer of that width, `Bool` a byte 0 or 1, `Undefined` nothing). `data` is the
     /// `HostFn`'s; `status` is left alone on success and set to 1 when the function threw (the
     /// exception pending in the VM) or 2 when it panicked (the panic kept for the host's
-    /// outermost call). The contract a caller keeps is the embedder's (`tsundere-vm`'s
-    /// ARCHITECTURE.md section on direct calls).
+    /// outermost call). The contract a caller keeps is the embedder's (the repository's
+    /// docs/jit.md, "Typed native functions": not built).
     pub raw: *const (),
 }
 
@@ -239,7 +239,7 @@ pub fn numbers_of(v: &Handle, names: &[crate::native::Name], out: &mut [f64]) ->
     }
 }
 
-/// The fields of a struct class (ARCHITECTURE.md, "Struct classes"), when `ctor` is its
+/// The fields of a struct class (docs/language.md, "Struct classes"), when `ctor` is its
 /// constructor: each field's name and whether it holds a number (`f64` / `i32`, not a
 /// reference), in slot order. `None` for any other value. No JS runs.
 pub fn struct_fields(ctor: &Handle) -> Option<Vec<(crate::native::Name, bool)>> {
@@ -399,6 +399,7 @@ impl Vm {
     /// operations runs (a getter, a setter, a `toString`), is entered in the context it was made
     /// in (`context.rs`, "Calls"), whichever context `f` was entered in.
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut Cx) -> R) -> R {
+        crate::vm::check_broken();
         let host = core::mem::replace(&mut self.host_call, true);
         if self.running() {
             let r = f(unsafe { Cx::of(self) });
@@ -478,7 +479,7 @@ fn trampoline(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
         let callee = *(this as *const Handle as *const Value).sub(3);
         let host = if callee.is_object() && (*callee.ptr::<Header>()).kind == KIND_NATIVE { (*callee.ptr::<Native>()).host } else { core::ptr::null_mut() };
         if host.is_null() {
-            crate::vm::fatal("a host function called outside a call window");
+            crate::vm::internal_error("internal error: a host function called outside a call window");
         }
         // The object can be released by the call it serves (the last reference dropped by the
         // host's code): what the call needs is read first.

@@ -201,8 +201,10 @@ unsafe fn push_owned(vm: *mut Vm, arr: *mut Array, v: Value) -> Value {
             }
             return (*vm).throw_range_error("Invalid array length");
         }
-        array_push(arr, v);
-        Value::UNDEFINED
+        match array_push(arr, v) {
+            Ok(()) => Value::UNDEFINED,
+            Err(e) => e.throw(vm),
+        }
     }
 }
 
@@ -236,9 +238,14 @@ unsafe fn spread_into(vm: *mut Vm, top: *mut Value, arr: *mut Array, x: Value) -
             && (*arr).len as u64 + (*t).len as u64 <= MAX_ARRAY as u64
         {
             let n = (*t).len as usize;
-            crate::object::array_reserve(arr, (*arr).len as usize + n);
+            if let Err(e) = crate::object::array_reserve(arr, (*arr).len as usize + n) {
+                return e.throw(vm);
+            }
             for k in 0..n {
-                array_push(arr, crate::typedarray::load_value(t, k));
+                // The room was reserved, up to the length limit.
+                if let Err(e) = array_push(arr, crate::typedarray::load_value(t, k)) {
+                    return e.throw(vm);
+                }
             }
             return Value::UNDEFINED;
         }

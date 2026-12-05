@@ -32,7 +32,7 @@ pub const fn enc_j(op: Op, off: i32) -> u32 {
 pub fn op_of(i: u32) -> Op {
     match decode(i) {
         Some(op) => op,
-        None => crate::vm::fatal("internal error: an invalid opcode"),
+        None => crate::vm::internal_error("internal error: an invalid opcode"),
     }
 }
 

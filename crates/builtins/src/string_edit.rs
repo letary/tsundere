@@ -18,11 +18,30 @@ fn max_len() -> usize {
     StrBuf::default().limit()
 }
 
-/// `n` copies of `u`, appended in one piece.
+/// `n` copies of `u`, appended a piece of up to `PIECE` units at a time: the builder grows as it
+/// would for a long join, and stops (`is_over`) where the limit or the memory ends, with no copy
+/// of the whole result made first.
 fn push_repeated(b: &mut StrBuf, u: Units, n: usize) {
+    const PIECE: usize = 4096;
+    let per = (PIECE / u.len().max(1)).clamp(1, n.max(1));
+    let mut left = n;
     match u {
-        Units::Narrow(x) => b.push_latin1(&x.repeat(n)),
-        Units::Wide(w) => b.push_units(Units::Wide(&w.repeat(n))),
+        Units::Narrow(x) => {
+            let piece = x.repeat(per);
+            while left > 0 && !b.is_over() {
+                let k = left.min(per);
+                b.push_latin1(&piece[..k * x.len()]);
+                left -= k;
+            }
+        }
+        Units::Wide(w) => {
+            let piece = w.repeat(per);
+            while left > 0 && !b.is_over() {
+                let k = left.min(per);
+                b.push_units(Units::Wide(&piece[..k * w.len()]));
+                left -= k;
+            }
+        }
     }
 }
 

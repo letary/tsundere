@@ -1,5 +1,5 @@
-//! The soundness rules of the declared types `f64` / `i32` (ARCHITECTURE.md, "Types"): flows the
-//! compiler must reject, and a few programs it must accept.
+//! The soundness rules of the declared types `f64` / `i32` (docs/language.md, "Declared types"):
+//! flows the compiler must reject, and a few programs it must accept.
 
 use std::sync::Mutex;
 

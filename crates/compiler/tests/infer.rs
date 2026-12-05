@@ -1,4 +1,4 @@
-//! Inference (ARCHITECTURE.md, "Inference"): which locals the compiler types without a declaration,
+//! Inference (docs/language.md, "Inference"): which locals the compiler types without a declaration,
 //! seen in the instructions it makes. The test net checks that what they compute is the untyped
 //! text's; these check that the typed forms are there (and are not where a use forbids them).
 

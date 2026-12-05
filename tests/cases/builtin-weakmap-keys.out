@@ -1,2 +1,6 @@
-array false
-symbol true
+object false object object false function symbol
+0,1 [1,2] 2 0,1,length 0,1 0
+true false false undefined
+true true false true false
+frozen true
+TypeError

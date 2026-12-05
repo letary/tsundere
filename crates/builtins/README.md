@@ -74,9 +74,11 @@ and `**`), `array_index`. Do not write another. ToUint32 and ToUint16 are ToInt3
 (`cx.to_int32(v)? as u32`, `as u16`). White space as StringToNumber and `trim` know it is
 `tsundere_core::native::is_space`.
 
-**What the VM cannot represent yet** (an array with holes, a wrapper object, ...): call
-`unsupported("what")`. The program ends with a message instead of going on with a behaviour JS
-does not have.
+**What the VM cannot represent yet** (an accessor as an array's element, ...): throw
+`cx.unsupported("what")`, the TypeError `<what> is not supported by this engine` (a size past the
+engine's limits is a RangeError worded the same).
+The program goes on only if it catches it: a visible difference, never a behaviour JS does not
+have, and never the end of the host's process.
 
 **Do not** keep handles in statics or thread-locals (they outlive the run and the count balance
 fails), and do not stash a `CycleGuard`.
@@ -91,7 +93,7 @@ fails), and do not stash a `CycleGuard`.
 | look at a value | `is_undefined`, `is_null`, `is_nullish`, `is_bool`, `is_number`, `is_string`, `is_symbol`, `is_object`, `is_array`, `is_callable`, `is_error` (an error object), `is_builtin` (an object the realm made from a table: a prototype, `Math`, `JSON`); `as_f64`, `as_i32`, `as_bool`, `as_units` (a string's UTF-16 units, borrowed); `to_boolean`, `strict_equals`, `same_value`, `same_value_zero`, `same_value_zero_hash` (a 64-bit hash: values SameValueZero calls equal hash alike, `Map`'s keys); `cx.describe(&v)` (V8's "number 5" of "... is not a function"), `cx.object_tag(&o)` (`#<Map>`: an object as V8's messages name it) |
 | convert | `cx.to_number`, `to_int32`, `to_integer_or_infinity`, `to_length`, `to_string` (a string handle), `to_property_key` (a string, or a symbol as it is), `to_primitive(&v, Hint::Default)` (ToPrimitive), `ordinary_to_primitive(&o, Hint::String)` (`valueOf` / `toString` in the hint's order), `to_rust_string`, `append_string(&mut StrBuf, &v)` |
 | properties | `cx.get(&o, name)`, `cx.set(&o, name, &v)` (a name is `"text"` or a `Name`: `cx.name("text")`, `Name::LENGTH`), `cx.get_key(&o, &key)`, `cx.set_key(&o, &key, &v)` (a key that is a value: `o[key]`, a symbol too), `cx.get_index(&o, k)`, `cx.set_index(&o, k, &v)`, `cx.has_index(&o, k)`, `cx.length_of_array_like(&o)`, `cx.push(&o, &[v])`, `cx.pop(&o)` |
-| own properties | `cx.own_keys(&o)` (EnumerableOwnProperties: the names, in JS's order), `cx.own_symbols(&o, enumerable)` (the symbol keys, after the names in JS's order), `cx.has_own(&o, &key)`, `cx.create_data_property(&o, &key, &v)` (CreateDataPropertyOrThrow: defines, never runs a setter; what `JSON.parse` and `Object.fromEntries` do where `cx.set_key` would assign), `cx.delete(&o, &key)` (DeletePropertyOrThrow, as `delete` in strict code; an array's element before its last is a hole: `unsupported`), `cx.define_hidden(&o, name, &v)` (a non-enumerable one: an error's `message`), `cx.own_data(&o, name)` (an own data property, read without running anything), `cx.delete_hidden(&o, name)` (removes one, running nothing), `cx.new_internal_name()` (a fresh `Name` no program can spell, made at run time) |
+| own properties | `cx.own_keys(&o)` (EnumerableOwnProperties: the names, in JS's order), `cx.own_symbols(&o, enumerable)` (the symbol keys, after the names in JS's order), `cx.has_own(&o, &key)`, `cx.create_data_property(&o, &key, &v)` (CreateDataPropertyOrThrow: defines, never runs a setter; what `JSON.parse` and `Object.fromEntries` do where `cx.set_key` would assign), `cx.delete(&o, &key)` (DeletePropertyOrThrow, as `delete` in strict code; an array's element before its last is a hole: `unsupported`), `cx.define_hidden(&o, name, &v)` (a non-enumerable one: an error's `message`), `cx.own_data(&o, name)` (an own data property, read without running anything), `cx.delete_hidden(&o, name)` (removes one, running nothing), `cx.new_internal_name()?` (a fresh `Name` no program can spell, made at run time; a RangeError past 2^31 - 1 symbols) |
 | attributes | `cx.own_property(&o, &key)` ([[GetOwnProperty]]: a `Descriptor`, or `None`), `cx.define_property(&o, &key, &desc, throw)` ([[DefineOwnProperty]] as ValidateAndApplyPropertyDescriptor checks it: whether it was defined, or with `throw` V8's TypeError), `cx.own_property_keys(&o)` (every own key, hidden ones and symbols too), `cx.close(&o, Integrity::Frozen)` (`preventExtensions` / `seal` / `freeze`: `Integrity::NoAdds`, `Sealed`, `Frozen`), `cx.is_closed(&o, level)` (TestIntegrityLevel; `NoAdds`: not extensible), `cx.has_property(&o, &key)` (`in`), `cx.delete_property(&o, &key)` (false for one that is not configurable) |
 | prototypes | `cx.prototype_of(&o)` (where the VM's lookup continues: an object's prototype, a primitive's class prototype; `None` for `Object.prototype`, undefined and null), `cx.set_prototype_of(&o, &proto, throw)`, `cx.object_with_prototype(&proto)` (`Object.create`), `cx.class_prototype(&CLASS)`, `cx.ordinary_has_instance(&f, &v)` |
 | call | `cx.call(&f, &this, &[args])`, `cx.construct(&f, &[args], &new_target)`, `cx.is_constructor(&v)`, `cx.new_target()` (NewTarget of a constructor's call), `cx.class_constructor(&CLASS)` (the constructor the realm made), `cx.get_with_receiver(&o, &key, &receiver)` (a read whose getter gets `receiver`), `cx.set_with_receiver(&o, &key, &v, &receiver)` (OrdinarySet: whether it was written), `cx.plain_array_species(&o, array)` and `cx.spreadable_is_array()` (whether ArraySpeciesCreate and IsConcatSpreadable can ask nothing), `cx.bind(&f, &this, &[args])` (a bound function), `cx.is_construct()`, `cx.check_stack()` (the stack-overflow RangeError, for a builtin that recurses on its own), `cx.is_native(&f, function)` (whether `f` is the realm's native for that Rust function: a shortcut that is right only while a method is the realm's, `RegExp.prototype.exec`) |
@@ -210,8 +212,8 @@ are classes (`array.rs`, `object.rs`; `Object`'s prototype is `Intrinsic::Object
 root every other object and prototype inherits from); so are `String`, `Number` and `Boolean`,
 whose prototypes are the intrinsics a primitive receiver reads its methods from (they answer
 "", 0 and false to their own methods, being wrappers in JS): their constructors called without
-`new` convert (`String(x)`), and with `new` end the program (`cx.is_construct()`: there are no
-wrapper objects). `Map`, `Set`, `WeakMap`, `WeakSet`, `Date`, `Promise` and `DataView` are
+`new` convert (`String(x)`), and with `new` make a wrapper object (`cx.is_construct()`,
+`wrapper.rs`). `Map`, `Set`, `WeakMap`, `WeakSet`, `Date`, `Promise` and `DataView` are
 classes whose instances carry native data. Every builtin prototype but `Function.prototype`, the
 iterators' prototypes and %TypedArray%.prototype (which no constructor has: the typed arrays'
 classes `extends` it) is carried by its class; `REALM.prototypes` holds those. %IteratorPrototype%
@@ -254,9 +256,10 @@ inputs before trusting it (`number_format.rs` and `fdlibm.rs` were), and keep a 
 Deliberate limits, each with a skip-marked case where node's answer can be shown:
 
 - `console` prints an object as ToString gives it (`[object Object]`, an array's join), not as
-  node's inspector does, so an object's symbol keys are not shown either; `%o`, `%O` and `%j`,
-  which exist to inspect, end the program (`builtin-console-objects`). Primitives print as node
-  prints them (`-0` and symbols included).
+  node's inspector does, so an object's symbol keys are not shown either; `%o` and `%O`, which
+  exist to inspect, print their argument so too, and a string unquoted
+  (`builtin-console-objects`). Primitives print as node prints them (`-0` and symbols included),
+  and `%j` is node's (`builtin-console-format-json`).
 - There is no locale data, as in an engine without `Intl` (QuickJS): `toLocaleLowerCase` and
   `toLocaleUpperCase` are the plain case mappings, `Number.prototype.toLocaleString` gives
   `toString`'s text (node groups digits by the machine's locale:
@@ -283,17 +286,19 @@ Deliberate limits, each with a skip-marked case where node's answer can be shown
   write, and gives NaN for anything else (V8's fallback parser takes `1970/01/01`, `Jan 1 1970`
   and more: `builtin-date-parse-legacy`). The cases that print local time set the zone
   (`// @env: TZ=UTC`).
-- A `WeakMap` keeps its entries on its keys (`weak.rs`): an array as a key ends the program (JS
-  takes it: `builtin-weakmap-keys`), and an entry whose value holds its key is a cycle the counts
-  do not free. A symbol no registry made is a key too, kept in the collection's own list. The
-  other limits are the design's, documented there.
+- A `WeakMap` keeps its entries on its keys (`weak.rs`), any kind of object (an array, a typed
+  array, a proxy: `builtin-weakmap-keys`), and an entry whose value holds its key is a cycle the
+  counts do not free. A symbol no registry made is a key too, kept in the collection's own list.
+  The other limits are the design's, documented there.
 - A receiver that is not the method's kind of object is named as V8 names it when its
   constructor is a data property up its chain (`#<Map>`, `#<Object>`); V8 names an iterator by
   its tag (`[object Set Iterator]`), this engine `#<Object>` (`builtin-map-iterator-receiver`).
 
-- An array cannot be frozen, sealed or made non-extensible, nor its `length` made read-only, nor
-  an element given other attributes than writable, enumerable and configurable: each ends the
-  program (`obj-freeze-array`). `Reflect.set` answers false, with the target as its receiver,
+- An array is frozen, sealed or made non-extensible whole (`arr-frozen`); its `length` alone
+  made read-only, an element given other attributes than writable, enumerable and configurable,
+  and an accessor as an element are each a TypeError that says so (`obj-freeze-array`,
+  `unsupported-array-element`). One write or `length` that adds more than 2^24 holes is a
+  RangeError (`unsupported-array-sparse`). `Reflect.set` answers false, with the target as its receiver,
   only where the property itself refuses the write; with another receiver it is OrdinarySet to
   the letter (`Cx::set_with_receiver`). V8's messages that quote a
   function's source show the engine's fixed text for it. A typed array that is not extensible
@@ -320,7 +325,7 @@ Deliberate limits, each with a skip-marked case where node's answer can be shown
   replaced by the matcher's after V8's prefix (`Invalid regular expression: /(/: ...`). No legacy
   statics (`RegExp.$1`, `RegExp.lastMatch`), no `RegExp.escape`.
 
-Not built: `String.raw`, the Annex B aliases (`trimLeft`, `trimRight`) and HTML
+Not built: the Annex B aliases (`trimLeft`, `trimRight`) and HTML
 methods, the `console` methods other than the five, the iterator helpers of the proposals not
 in the language yet (`Iterator.concat`, `zip`, `chunks`, `windows`, `includes`, `join`), `Intl`
 and the locale forms of `Date`'s texts, `Array.prototype[Symbol.unscopables]`. `eval` is a

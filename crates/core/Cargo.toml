@@ -18,9 +18,9 @@ include = ["src/**/*.rs", "build.rs", "README.md", "LICENSE"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
-# Dispatch through `loop { match }` instead of guaranteed tail calls (the A/B of ARCHITECTURE.md §7).
+# Dispatch through `loop { match }` instead of guaranteed tail calls (docs/interpreter.md, "Dispatch").
 loop-dispatch = []
-# Property sites never rewrite themselves into their cached forms (the A/B of ARCHITECTURE.md §5).
+# Property sites never rewrite themselves into their cached forms (docs/objects.md, "Inline caches").
 no-ic = []
 # Counts cell allocations and frees; `tsun-dev run --stats` prints what is still live at exit.
 stats = []

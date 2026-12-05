@@ -1,4 +1,4 @@
-//! Dense arrays (ARCHITECTURE.md, "Dense arrays"): an array of the dense kind `f64` or `i32` (the
+//! Dense arrays (docs/language.md, "Dense arrays"): an array of the dense kind `f64` or `i32` (the
 //! bit `object::DENSE_F64` / `DENSE_I32` of its header's `a`) holds numbers of that kind only, each
 //! a double (`F64`) or an int32 (`I32`) in its element's `Value`, with no hole, from the moment it
 //! gets the kind (`make`) to its end. Everything else about it is an ordinary array's: its
@@ -144,7 +144,9 @@ pub(crate) unsafe fn store(js: Js, arr: *mut Array, n: u32, v: Value) -> Value {
         if n < len {
             *(*arr).elems.add(n as usize) = num;
         } else if n == len {
-            array_push(arr, num);
+            if let Err(e) = array_push(arr, num) {
+                return e.throw(js.vm);
+            }
         } else {
             return hole(js.vm, arr, &format!("write index {n}"));
         }

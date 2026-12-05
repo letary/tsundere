@@ -7,12 +7,12 @@
 //!
 //! `Object.prototype` is the realm's root (`Intrinsic::ObjectPrototype`): plain objects, arrays,
 //! functions, class instances and the other prototypes inherit from it, so `({}).hasOwnProperty`
-//! and `String(o)` find these methods as JS does. There are no wrapper objects: ToObject of a
-//! primitive returns it as it is where only its properties are read, and ends the program where
-//! the wrapper itself would be the result.
+//! and `String(o)` find these methods as JS does. ToObject of a primitive returns it as it is
+//! where only its properties are read (`to_object`), and makes its wrapper object
+//! (`wrapper.rs`) where the object itself is the result (`Object(1)`, `Object.assign` onto one).
 
 use crate::{array, coercible, message_text, object_define, to_object};
-use tsundere_core::native::{Args, Class, Cx, Handle, Intrinsic, StrBuf, Table, Throw, WellKnown, unsupported};
+use tsundere_core::native::{Args, Class, Cx, Handle, Intrinsic, StrBuf, Table, Throw, WellKnown};
 
 pub static OBJECT: Class = Class {
     name: "Object",
@@ -65,9 +65,10 @@ pub const PROTOTYPE: Table = Table {
     ..Table::EMPTY
 };
 
-/// ToObject where the result is the object itself: a primitive's wrapper (`wrapper.rs`).
+/// ToObject where the result is the object itself: a primitive's wrapper (`wrapper.rs`). Every
+/// caller passes a primitive that is neither undefined nor null, which has one.
 fn wrapper(cx: &mut Cx, v: &Handle, what: &str) -> Handle {
-    crate::wrapper::wrap(cx, v).unwrap_or_else(|| unsupported(&format!("{what} of a symbol (a wrapper object)")))
+    crate::wrapper::wrap(cx, v).unwrap_or_else(|| panic!("{what}: no wrapper object for {v:?}"))
 }
 
 /// `Object(value)` and `new Object(value)`: a new plain object for undefined or null, the value

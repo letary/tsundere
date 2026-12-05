@@ -1,16 +1,19 @@
 //! `console`: `log`, `info` and `debug` write a line to stdout, `error` and `warn` to stderr.
 //!
 //! The line is node's `util.format` of the arguments for everything but objects: a first string
-//! argument with more arguments after it has its `%s %d %i %f %c %%` substituted, then the rest
-//! follow, joined by a space; a string prints as it is, a number as ToString except -0 ("-0"),
-//! a symbol as `Symbol(description)` (NaN for `%d %i %f`).
+//! argument with more arguments after it has its `%s %d %i %f %c %j %%` substituted, then the
+//! rest follow, joined by a space; a string prints as it is, a number as ToString except -0
+//! ("-0"), a symbol as `Symbol(description)` (NaN for `%d %i %f`). `%j` is node's: the
+//! argument's `JSON.stringify` (`undefined` when it has none, `[Circular]` for a cycle).
 //! An object prints as ToString gives it ("[object Object]", an array's join), not as node's
-//! inspector does (a deliberate limit, README), so `%o`, `%O` and `%j`, which exist to inspect,
-//! end the program instead of printing something else.
+//! inspector does (a deliberate limit, README). So `%o` and `%O`, which exist to inspect, print
+//! their argument as it prints outside a format string: the same as node's for a number, a
+//! boolean, undefined, null, a symbol and a BigInt, where node quotes a string and inspects an
+//! object.
 
 use crate::global::{parse_float_units, parse_int_units};
 use crate::string::{part, units};
-use tsundere_core::native::{Args, Cx, Handle, StrBuf, Table, Throw, unsupported};
+use tsundere_core::native::{Args, Cx, Handle, StrBuf, Table, Throw};
 use std::io::Write;
 
 pub const CONSOLE: Table = Table {
@@ -59,6 +62,25 @@ fn push_value(cx: &mut Cx, b: &mut StrBuf, v: &Handle) -> Result<(), Throw> {
     match v.as_f64() {
         Some(x) => push_number(cx, b, x),
         None => cx.append_string(b, v),
+    }
+}
+
+/// `%j`: node's `tryStringify`, `JSON.stringify(v)` (the engine's own, whatever a program did to
+/// the global `JSON`): its text, `undefined` when it has none (a function, undefined), and
+/// `[Circular]` for the TypeError of a cycle; any other error goes on to the caller.
+fn push_json(cx: &mut Cx, b: &mut StrBuf, v: &Handle) -> Result<(), Throw> {
+    match crate::json::stringify_value(cx, v) {
+        Ok(Some(s)) => cx.append_string(b, &s),
+        Ok(None) => {
+            b.push_latin1(b"undefined");
+            Ok(())
+        }
+        Err((t, true)) => {
+            drop(cx.catch(t));
+            b.push_latin1(b"[Circular]");
+            Ok(())
+        }
+        Err((t, false)) => Err(t),
     }
 }
 
@@ -112,8 +134,14 @@ fn format(cx: &mut Cx, args: Args) -> Result<String, Throw> {
                             push_number(cx, &mut item, parse_float_units(units(&s)))?;
                         }
                         0x63 /* c */ => a += 1,
-                        0x6a /* j */ => unsupported("console.log's %j (JSON of the argument)"),
-                        0x6f | 0x4f /* o O */ => unsupported("console.log's %o and %O (node's inspector)"),
+                        0x6a /* j */ => {
+                            a += 1;
+                            push_json(cx, &mut item, args.get(a))?;
+                        }
+                        0x6f | 0x4f /* o O */ => {
+                            a += 1;
+                            push_value(cx, &mut item, args.get(a))?;
+                        }
                         0x25 /* % */ => {
                             b.push_units(part(u, last, i));
                             last = i + 1;

@@ -3,7 +3,7 @@
 //! anything else (an array's names, a proxy, a primitive). The cached paths (`props.rs`) fall to
 //! these when what they meet proves nothing, and so do the builtins' doors (`natives.rs`).
 
-use super::props::{function_own, missing, no_proto_accessor};
+use super::props::{function_own, missing, proto_set};
 use super::set;
 use crate::error::{self, describe, describe_name};
 use crate::func;
@@ -39,7 +39,7 @@ pub(super) unsafe fn get_named(js: Js, o: *mut Obj, atom: u32, receiver: Value) 
         }
         match crate::object::lookup((*(*o).shape).proto, atom) {
             Some((holder, slot)) => read_slot(js, holder, slot, receiver),
-            None => missing(o, kind, atom),
+            None => missing(o, kind, atom, receiver),
         }
     }
 }
@@ -130,8 +130,10 @@ pub(super) unsafe fn set_named(js: Js, o: *mut Obj, atom: u32, v: Value) -> Valu
             Some(Err(())) => return read_only(js, x, atom),
             None => {}
         }
-        if atom == ATOM_PROTO {
-            no_proto_accessor();
+        if atom == ATOM_PROTO
+            && let Some(r) = proto_set(js, o, x, v)
+        {
+            return r;
         }
         if !(*shape).extensible {
             return not_extensible(js, atom);
@@ -204,6 +206,17 @@ pub(super) unsafe fn set_other(js: Js, x: Value, atom: u32, v: Value) -> Value {
                     return js.type_error(&msg);
                 }
                 return set_named(js, x.ptr(), atom, v);
+            }
+        }
+        // `Object.prototype.__proto__`'s setter, called with a primitive: it does nothing.
+        if atom == ATOM_PROTO
+            && !x.is_object()
+            && let Some(p) = crate::own::prototype_of(x)
+        {
+            let found = crate::realm::inherits_object_prototype(p.ptr());
+            crate::object::decref(p);
+            if found {
+                return Value::UNDEFINED;
             }
         }
         let name = describe_name(atom);

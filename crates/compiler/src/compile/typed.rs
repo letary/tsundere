@@ -1,8 +1,9 @@
-//! Declared types (`f64` / `i32` on `let` / `const`, parameters and results; ARCHITECTURE.md,
-//! "Types") are proven by the compiler, so a typed register always holds that representation (a
-//! raw double / an int32-tagged value) and typed code runs the unchecked opcodes. This module
-//! owns the static type of an expression (`ety`, found without compiling it), the checked flows
-//! into typed places (`texpr_to`), the gates and the code for typed operands. The rules:
+//! Declared types (`f64` / `i32` on `let` / `const`, parameters and results; docs/language.md,
+//! "Declared types") are proven by the compiler, so a typed register always holds that
+//! representation (a raw double / an int32-tagged value) and typed code runs the unchecked
+//! opcodes. This module owns the static type of an expression (`ety`, found without compiling
+//! it), the checked flows into typed places (`texpr_to`), the gates and the code for typed
+//! operands. The rules:
 //!
 //! - A value flows into a typed place only if it has that type, widens (`i32` -> `f64`) or is a
 //!   literal that fits. Anything else goes through a gate, `f64(x)` / `i32(x)`: the only
@@ -43,7 +44,8 @@ use super::expr::{assigns_to, const_num, unparen};
 use super::scope::{Binding, Resolved};
 use super::{Compiler, R};
 
-/// A declared type (ARCHITECTURE.md, "Types"). `Dyn` is everything else, on the generic path.
+/// A declared type (docs/language.md, "Declared types"). `Dyn` is everything else, on the generic
+/// path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Ty {
     Dyn,

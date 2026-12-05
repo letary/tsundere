@@ -39,7 +39,6 @@ pub use wtf8::{units_to_utf8_lossy, units_to_wtf8, wtf8_to_units, wtf8_to_utf8_l
 use crate::object::{Header, KIND_STRING, incref};
 use crate::rt;
 use crate::value::Value;
-use crate::vm::fatal;
 use core::cmp::Ordering;
 
 #[repr(C)]
@@ -93,27 +92,40 @@ fn cell_size(len: usize, wide: bool) -> usize {
 
 /// A new string of `len` units, not yet written, in a cell of the size the length gives. A
 /// program's operation that could pass `MAX_LEN` (`concat`, `StrBuf::finish`) checks first and
-/// reports it to its caller, which raises JS's RangeError; reaching it here is a bug.
+/// reports it to its caller, which raises JS's RangeError; reaching it here is a bug. A large
+/// block the system refuses is `vm::out_of_memory`: a string made from what is already there (a
+/// substring, a conversion's text).
 unsafe fn alloc(len: usize, wide: bool) -> *mut Str {
-    unsafe { alloc_block(len, wide, cell_size(len, wide), 0) }
+    unsafe { try_alloc(len, wide).unwrap_or_else(|| crate::vm::out_of_memory(cell_size(len, wide))) }
+}
+
+/// `alloc`, `None` when the system refuses a large block: what a program builds or joins
+/// (`concat`, `append`, `StrBuf::finish`, `with_latin1`), whose maker reports `TooLong` for it,
+/// JS's RangeError "Invalid string length" (V8 has no other answer for a string it cannot make).
+unsafe fn try_alloc(len: usize, wide: bool) -> Option<*mut Str> {
+    unsafe { try_alloc_block(len, wide, cell_size(len, wide), 0) }
 }
 
 /// A new string of `len` units in a block with room to grow (`append`): a power of two of bytes,
 /// which `hdr.b` records, so that a string grown by repeated appends is copied O(log n) times.
-unsafe fn alloc_growable(len: usize, wide: bool) -> *mut Str {
+/// `None` as `try_alloc`.
+unsafe fn try_alloc_growable(len: usize, wide: bool) -> Option<*mut Str> {
     let bytes = cell_size(len, wide).next_power_of_two().max(32);
-    unsafe { alloc_block(len, wide, bytes, bytes.trailing_zeros() as u8) }
+    unsafe { try_alloc_block(len, wide, bytes, bytes.trailing_zeros() as u8) }
 }
 
-unsafe fn alloc_block(len: usize, wide: bool, bytes: usize, log2: u8) -> *mut Str {
+unsafe fn try_alloc_block(len: usize, wide: bool, bytes: usize, log2: u8) -> Option<*mut Str> {
     if len > MAX_LEN {
-        fatal("internal error: a string past the length limit");
+        crate::vm::internal_error("internal error: a string past the length limit");
     }
     unsafe {
-        let s = rt::alloc_string(bytes) as *mut Str;
+        let s = rt::try_alloc_string(bytes) as *mut Str;
+        if s.is_null() {
+            return None;
+        }
         let hdr = Header { rc: 1, kind: KIND_STRING, a: if wide { WIDE } else { 0 }, b: log2, c: 0 };
         s.write(Str { hdr, len: len as u32, atom: NO_ATOM });
-        s
+        Some(s)
     }
 }
 
@@ -265,27 +277,37 @@ pub(crate) fn unit(c: u16) -> Value {
 }
 
 pub(crate) fn from_latin1(b: &[u8]) -> Value {
-    match b.len() {
+    try_from_latin1(b).unwrap_or_else(|| crate::vm::out_of_memory(cell_size(b.len(), false)))
+}
+
+/// `from_latin1`, `None` when the system refuses a large block (`try_alloc`).
+pub(crate) fn try_from_latin1(b: &[u8]) -> Option<Value> {
+    Some(match b.len() {
         0 => empty(),
         1 => static_string(b[0] as usize),
         n => unsafe {
-            let s = alloc(n, false);
+            let s = try_alloc(n, false)?;
             write(s, 0, Units::Narrow(b));
             Value::string(s as *const Header)
         },
-    }
+    })
 }
 
 /// From UTF-16 code units (lone surrogates included); narrow when every unit fits a byte.
 pub(crate) fn from_units(u: &[u16]) -> Value {
+    try_from_units(u).unwrap_or_else(|| crate::vm::out_of_memory(cell_size(u.len(), true)))
+}
+
+/// `from_units`, `None` when the system refuses a large block (`try_alloc`).
+pub(crate) fn try_from_units(u: &[u16]) -> Option<Value> {
     match u.len() {
-        0 => return empty(),
-        1 => return unit(u[0]),
+        0 => return Some(empty()),
+        1 => return Some(unit(u[0])),
         _ => {}
     }
     unsafe {
         let wide = u.iter().any(|c| *c > 0xff);
-        let s = alloc(u.len(), wide);
+        let s = try_alloc(u.len(), wide)?;
         if wide {
             write(s, 0, Units::Wide(u));
         } else {
@@ -294,7 +316,7 @@ pub(crate) fn from_units(u: &[u16]) -> Value {
                 *d.add(i) = *c as u8;
             }
         }
-        Value::string(s as *const Header)
+        Some(Value::string(s as *const Header))
     }
 }
 
@@ -315,18 +337,19 @@ pub(crate) fn from_atom(id: u32, name: &[u8]) -> Value {
 }
 
 /// A Latin-1 string of `n` units that `fill` writes (into zeroed units): a builtin that knows
-/// its result's length builds it in place, with no buffer to copy from. `n <= MAX_LEN`.
-pub(crate) fn with_latin1(n: usize, fill: impl FnOnce(&mut [u8])) -> Value {
+/// its result's length builds it in place, with no buffer to copy from. `n <= MAX_LEN`. `None`
+/// when the system refuses a large block (`try_alloc`), with `fill` not called.
+pub(crate) fn with_latin1(n: usize, fill: impl FnOnce(&mut [u8])) -> Option<Value> {
     if n <= 1 {
         let mut b = [0u8; 1];
         fill(&mut b[..n]);
-        return from_latin1(&b[..n]);
+        return Some(from_latin1(&b[..n]));
     }
     unsafe {
-        let s = alloc(n, false);
+        let s = try_alloc(n, false)?;
         core::ptr::write_bytes(data(s), 0, n);
         fill(core::slice::from_raw_parts_mut(data(s), n));
-        Value::string(s as *const Header)
+        Some(Value::string(s as *const Header))
     }
 }
 
@@ -468,7 +491,7 @@ pub(crate) unsafe fn concat2(a: *const Str, b: *const Str) -> Result<Value, Conv
         if la + lb > MAX_LEN {
             return Err(ConvError::TooLong);
         }
-        let s = alloc(la + lb, is_wide(a) || is_wide(b));
+        let s = try_alloc(la + lb, is_wide(a) || is_wide(b)).ok_or(ConvError::TooLong)?;
         write(s, 0, units(a));
         write(s, la, units(b));
         Ok(Value::string(s as *const Header))
@@ -502,7 +525,7 @@ pub(crate) unsafe fn append(a: *mut Str, b: *const Str) -> Result<Value, ConvErr
             (*a).hdr.rc += 1;
             return Ok(Value::string(a as *const Header));
         }
-        let s = alloc_growable(n, wide);
+        let s = try_alloc_growable(n, wide).ok_or(ConvError::TooLong)?;
         write(s, 0, units(a));
         write(s, la, units(b));
         Ok(Value::string(s as *const Header))
@@ -540,7 +563,7 @@ pub(crate) unsafe fn concat(parts: &[Value]) -> Result<Value, ConvError> {
         if n > MAX_LEN {
             return Err(ConvError::TooLong);
         }
-        let s = alloc(n, wide);
+        let s = try_alloc(n, wide).ok_or(ConvError::TooLong)?;
         let mut at = 0;
         for &p in parts {
             write(s, at, units(p.ptr()));

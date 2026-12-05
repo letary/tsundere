@@ -86,17 +86,22 @@ fn name_text(k: Value) -> String {
 #[inline(always)]
 pub(super) unsafe fn op_newpriv(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let key = new_name(*s.pc.add(1));
-        set(reg(s, a(i)), Value::symbol(key));
+        let name = check!(s, new_name(s.vm, *s.pc.add(1)));
+        set(reg(s, a(i)), name);
         s.pc = s.pc.add(len(O::NewPriv));
         Ctl::Next
     }
 }
 
+/// A new private name (a symbol), or `EXCEPTION`: the RangeError of a symbol table that is full
+/// (`rt::new_private_symbol`).
 #[inline(never)]
-fn new_name(atom: u32) -> u32 {
+unsafe fn new_name(vm: *mut Vm, atom: u32) -> Value {
     let units: Vec<u16> = rt::atom_name(atom).encode_utf16().collect();
-    rt::new_private_symbol(&units)
+    match rt::new_private_symbol(&units) {
+        Some(key) => Value::symbol(key),
+        None => unsafe { rt::throw_symbols_full(vm) },
+    }
 }
 
 /// `DefPriv A B C` + mode: R[A] (an object: the instance being made, or a class) gets the
@@ -118,8 +123,10 @@ unsafe fn def_priv(vm: *mut Vm, o: Value, v: Value, k: Value, mode: u32) -> Valu
         let Some(key) = private_key(k) else {
             return (*vm).throw_type_error("Cannot define a private member: its name is no private name");
         };
+        // The compiler defines them on `this` in a class's `%init` and on the class itself;
+        // bytecode of another's (a file the verifier accepts) may name any register.
         if !o.is_object() {
-            crate::vm::fatal("internal error: a private name defined on a primitive");
+            return (*vm).throw_type_error(&format!("Cannot define private member {} on {}", text(key), describe(o)));
         }
         let obj = o.ptr::<Obj>();
         if (*(*obj).shape).find(key).is_some() {

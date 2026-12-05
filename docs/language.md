@@ -1,0 +1,244 @@
+# The language
+
+What of TypeScript and JavaScript the engine runs, where it differs from the standard, and the
+typed subset it compiles to unboxed numbers.
+
+The authoritative list of what is left out, what throws and why is
+[`crates/vm/src/limits.rs`](../crates/vm/src/limits.rs) (in the crate's documentation:
+[`tsundere_vm::limits`](https://docs.rs/tsundere-vm/latest/tsundere_vm/limits/)). This page
+summarises it; where the two disagree, `limits.rs` is right and this page is a bug.
+
+## A program
+
+- **One script.** A source whose name ends in `.ts` is parsed as TypeScript, any other as
+  JavaScript (SWC; `crates/compiler/src/compile/mod.rs`). There are no modules: `import`,
+  `export`, `import()`, `import.meta` and top-level `await` are compile errors. A bundler links
+  the program first (an IIFE bundle, or its SWC tree through the `bundler` feature: "Types from a
+  bundler" below). A bundle that is one function called on the spot, `(() => { ... })()`, is
+  compiled as the top level (`compile/wrapper.rs`), so its names are module slots and not
+  registers.
+- **Always strict.** `with`, legacy octal literals and duplicate parameter names are compile
+  errors; `this` of a plain call is `undefined`; `arguments` is a strict function's (unmapped).
+- **Names are resolved when compiled.** Top-level declarations are module slots (`GetMod` /
+  `SetMod`). A name nothing declares is read from the global object when it runs (`GetGlobal`,
+  a ReferenceError if absent), so a host's functions are found; *assigning* such a name is a
+  compile error: write `globalThis.x = v`.
+- **No code from text at run time.** `eval(text)`, `Function(text)` and `new Function(...)` throw
+  an `Error`. The host compiles text (`Context::eval`), and may offer that to JS as a function.
+- **Errors ahead of time.** A parse error, a form the compiler does not have, a broken type rule,
+  an assignment to a `const`, a name declared twice in one scope: `Error::Compile` with
+  `<file>:<line>:<column>: <what>`, and nothing runs. The compiler also refuses a function that
+  needs more than 250 registers or captures more than 255 variables.
+
+Globals the engine adds to JavaScript's: `print` (writes its arguments to stdout), `now`
+(milliseconds since its first call) and `gc` (runs the cycle collector, returns the cells it
+freed). Everything a browser or Node adds (`setTimeout`, `queueMicrotask`, `TextEncoder`,
+`fetch`, `URL`, `process`, ...) is absent; the host defines what its programs need as native
+functions ([embedding.md](embedding.md)). `console` has `log`, `error`, `warn`, `info` and
+`debug`.
+
+## What runs
+
+The language as ES2025 defines it in strict mode, with its builtins: classes (fields, private
+names and methods, static blocks, accessors, `super`), generators, async functions and async
+generators, `for await`, destructuring, spread and rest, optional chaining, `??` and the logical
+assignments, labels, tagged templates and `String.raw`, BigInt, symbols, `Proxy` and `Reflect`,
+`Map` / `Set` (with the ES2025 set methods), `WeakMap` / `WeakSet`, `WeakRef`, promises,
+iterators and the iterator helpers, the typed arrays (the BigInt ones included), `DataView`,
+`Date`, `JSON`, `Math`, the URI functions and regular expressions with the whole ES2025 syntax
+(lookbehind, named groups, modifiers, the `v` flag; `crates/regexp`). The test262 pass rate of
+that scope is in the [README](../README.md#conformance).
+
+TypeScript: type annotations, interfaces, type aliases, generics, overloads, abstract classes,
+`as`, `satisfies`, `!` and every `declare` form are erased. Compile errors: `enum` and
+`namespace` (unless `declare`d), decorators, parameter properties, `accessor` fields; `using`
+does not parse.
+
+## Where it differs
+
+Each of these is in `limits.rs` with what to do instead, except where a source file is named.
+
+| What | What the program meets |
+|---|---|
+| `Intl`, `SharedArrayBuffer`, `Atomics`, Temporal, `ShadowRealm`, `Float16Array`, `Array.fromAsync`, resizable buffers and `transfer`, `structuredClone`, `RegExp.escape`, `RegExp.$1` & co., `FinalizationRegistry`, `__defineGetter__` & co. | absent (`typeof` is `"undefined"`); locale methods give the plain texts |
+| `debugger` | a compile error |
+| a function's source text | `String(f)` is `function () { [native code] }` |
+| `Object.prototype.__proto__` | reads and sets the prototype, but is no own property (no descriptor, not listed) |
+| `console.log` of an object | its ToString (`[object Object]`), not Node's inspector |
+| `Date` | local time is UTC; `Date.parse` takes the ISO format and what `toString` / `toUTCString` write |
+| `Math.random` | a fixed seed (replace it from the host or JS) |
+| a recursion through native frames (an own accessor, a conversion's `valueOf`, `call` / `apply` / `bind`, a builtin's callback) | a RangeError after about 350 levels with the default native stack budget; plain calls recurse past 100,000 |
+| an accessor or non-default attributes on an array element, a `length` made read-only alone | a TypeError, "... is not supported by this engine" |
+| more than 2^24 holes added at once, an array of 2^31 - 2^16 elements, an `i32` counter stepped past 2^31 - 1, more than 2^31 symbols | a RangeError, "... is not supported by this engine" |
+| a function that reads a `let` / `const` of the module or of an enclosing function before its declaration ran | `undefined`, not a ReferenceError (a read in the binding's own function throws; `compile/scope.rs`) |
+| a `let` / `const` declared directly in a `case` clause that a jump skipped | `undefined` when read, not a ReferenceError (`compile/switch.rs`) |
+| `this` at a script's top level | `undefined` (use `globalThis`) |
+| `new String("ab")[0]` | `undefined`: a `String` wrapper has no index properties |
+| a proxy | only the `get`, `set`, `has`, `deleteProperty`, `apply` and `construct` traps are called; listing keys, prototypes, attributes and closing are the target's (`crates/core/src/proxy.rs`); the invariants on trap results are not checked |
+| a `WeakRef`'s target | gone as soon as its last strong reference is, not at the end of the job (`crates/core/src/weak.rs`) |
+| an array literal with both a spread and a hole (`[...a, , b]`) | a compile error (`compile/spread.rs`) |
+| an error's message | names the value (`5 is not a function`) where V8 names the expression |
+
+A size the system refuses (a buffer, an array's elements, a string) is the RangeError other
+engines raise; nothing a program does ends the process ([embedding.md](embedding.md), "When
+things go wrong").
+
+## Declared types
+
+Two types the engine understands, `f64` and `i32`, which to TypeScript are aliases of `number`
+(`type f64 = number`), so the same source type-checks with `tsc` and runs in a browser. `number`
+stays dynamic: code that declares neither is neither checked nor slowed.
+
+- **Where.** On a `let` / `const`, a parameter, a function's result; a class's fields only in a
+  struct class (below). A `.ts` source needs no declaration of the names; a project that
+  type-checks with `tsc` declares them (`type f64 = number`, `declare function f64(x: unknown):
+  f64`, `interface Struct {}`), which the engine accepts and ignores.
+- **Proved, never guarded.** A typed variable, parameter or result holds that representation on
+  every path: a raw double, or an int32. The compiler accepts a flow into a typed place only from
+  a literal that fits, another typed place, arithmetic on typed values, a typed function's result
+  or a gate; anything else is a compile error that names the fix (`` `n` is f64, but this value
+  is dynamic: convert it with f64(x) ``). `i32` widens to `f64` implicitly; nothing narrows.
+- **The gates** `f64(x)` and `i32(x)` are the only run-time conversions: `+x` and `x | 0`, with
+  JS's ToNumber (a string parsed, an object's `valueOf` run), so they never fail.
+- **Arithmetic.** `+ - * / %` on typed operands is an `f64`, as JS computes in doubles. An `i32`
+  result needs a wrap, `i32(a + b)`, or a proof that it stays in the int32 range: the counter
+  proof below, or `a + b` / `a - b` / `a * b` of int32s whose ranges the compiler bounds. Never a
+  silent wrap. A bitwise operator converts an `f64` operand as JS does (ToInt32), so `x | 0` of an
+  `f64` is an `i32`. `&&` and `||` are dynamic; `c ? a : b` is typed when both branches are.
+- **Typed functions.** A function with typed parameters or result is a module-level declaration,
+  called directly by name with exactly its parameters (`CallT`), never used as a value, and every
+  path of it returns. Its signature is `Proto::sig`.
+- **Soundness needs two more rules**, enforced where they are kept: a typed binding is never read
+  before its declaration ran (`compile/scope.rs`), and a typed cell or module slot starts as a
+  zero of its type (an inner function may read it first).
+- **Not typed:** generators and async functions declare no typed parameters or result; a typed
+  variable is no pattern target, loop head, logical assignment's target or `var`; a typed
+  function takes plain parameters only (no defaults, patterns or rest) and no spread.
+
+The rules live in `crates/compiler/src/compile/typed.rs` (its header lists them);
+`crates/compiler/tests/typed.rs` guards the rejections. The bytecode verifier re-derives every
+typed operand from the bytecode alone ([bytecode.md](bytecode.md)), so a module from anywhere
+cannot break the representation the typed instructions read.
+
+## Functions called as values
+
+A method, an arrow, a function expression or a nested function may also declare `f64` / `i32`
+parameters and results (`compile/objects.rs`, `gated`). No call of one can be checked, so each
+typed parameter is a gate at its entry (`ToF64` / `ToI32`), and the result is held to its type.
+The deviation this accepts: a value that is no number is converted at the entry, earlier than
+the untyped text would (`tests/cases/typed-methods-gates.ts` prints each case).
+
+## Struct classes
+
+A class that `implements Struct` (an empty interface) and declares its fields `f64` / `i32` has
+one layout for life ([objects.md](objects.md), "Struct instances"): each field an inline slot
+that always holds a number of its kind, a field without an initialiser 0 until written.
+
+- **Every store converts**, from any code (`v.x = "2.5"` stores 2.5; an `i32` field takes 1.9 as
+  1), as a `Float64Array` element's does.
+- **The layout is closed:** adding a property, deleting a field, redefining one as an accessor
+  or setting the prototype is a TypeError. `freeze` and the like move the instance to an
+  ordinary shape (its slots still numbers), which no typed read matches any more.
+- **Reference fields:** a field declared with a hint (`pos: Vec3`, `m: f64[]`, a typed array)
+  is a slot of any value, never converted, `undefined` until written; it predicts what it holds.
+- **The rules** (compile errors in a module as written): every field `f64`, `i32` or a hint,
+  under a plain name; the class extends nothing and nothing extends it; no `delete` of a field
+  and no assignment to `C.prototype.m` where the compiler sees them. The prototype is closed
+  once its members are defined (`ClassClose`), so a method found on it stays the one found.
+
+## Dense arrays
+
+`f64[]` / `i32[]` (also `Array<f64>`, `readonly f64[]`) on a variable, a field or a result says
+the place holds a dense array: numbers of one kind, stored as that kind, no holes. To a program
+it is an ordinary array (`Array.isArray`, iteration, JSON, every method).
+
+- **Stores into such a place make the array dense in place** (`ToDense`), with no copy: a
+  literal, `new Array(n)` (n zeros, not n holes), what `slice` or `map` returned. A parameter so
+  declared is a prediction only: the caller's array stays the caller's.
+- **Every store converts** (`+x`, `x | 0`), from any code: an element write, `push`,
+  `Reflect.set`, `defineProperty` of a value.
+- **No holes:** a write past the end that would leave a gap, `length` made longer and `delete`
+  of an element are TypeErrors (`Cannot write index 5 of an f64[] array of length 3: a dense
+  array has no holes`); `delete a[i]` and a few other visible cases are compile errors. `pop`,
+  `shift`, `splice` and a shorter `length` work.
+- `freeze`, `seal` and `preventExtensions` turn it into an ordinary closed array for good.
+
+The accepted deviations are only these: a non-number stored becomes a number, a hole is a
+TypeError, `new Array(n)` reads 0 where JS reads `undefined` (`tests/cases/dense-strict.ts`).
+The runtime side is `crates/core/src/dense.rs`.
+
+**Typed arrays** declared by their class (`Float32Array`, `Uint8ClampedArray`, ...) are
+predicted the same way and read and written by the guarded element instructions below; the
+BigInt arrays are not hints.
+
+## Inference
+
+An author writes types at declarations only. A `let` / `const` that declares none, in a
+function, with no closure capturing it, is typed by what flows into it; so is a module-level
+`const` (or a `let` nothing writes) that a typed value initialises (`compile/infer.rs`). It is on
+for TypeScript and a bundler's tree, off for JavaScript text, and never makes an error: what it
+cannot type stays dynamic.
+
+- **Exact flows** (a typed value, a tree of guarded reads, `Math.f(...)`, a method of a
+  predicted instance declared to return a number, a branch narrowed by `typeof v === "number"`)
+  type the variable as they are.
+- **A converted flow** is a lone read of a field or an element (`const x = a[i]`): the variable
+  holds `+x` where the text holds `x`. That differs only for `undefined`, so such a variable is
+  typed only when no use of it can tell (`infer.rs`, `Use`, has the table: arithmetic and
+  comparisons cannot; `??`, `typeof`, `=== undefined`, a call's argument can).
+- **Converting reads** (`compile/convert.rs`): a guarded read whose value flows into a typed
+  local converts on a miss, as a gate would, and goes on in typed code, so typed code spans
+  statements. An element is one instruction, `GetNumF` (`+a[i]` whatever `a` is), a field alone
+  `GetFieldNF` / `GetFieldNW`; a field with a default and a `length` take a *stub*, the read as
+  written placed after the statement.
+- Integer arithmetic that no range keeps in int32 stays dynamic (the generic instructions keep
+  an int32 while it fits), so an index computed from int32s stays an int32 key.
+
+The one accepted deviation: a non-number in a place declared to hold numbers is converted when
+it is read into an inferred local, earlier than the text converts it
+(`tests/cases/infer-strict.ts`).
+
+## The counter proof
+
+A loop counter `i` of type `i32` (declared or inferred), tested `i < E`, `i <= E`, `i > E` or
+`i >= E` and stepped by `i++` / `i += k` (or down), `k` a positive literal, keeps its step in int32
+when the bound's range allows it (`compile/counter.rs` has the table). A `length` is below
+`MAX_LENGTH` (2^31 - 2^16) for an array, a typed array and a string; an array-like's `length` is
+whatever the program says, and a proved step that overflows anyway is a RangeError at the step.
+Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i32` too.
+
+## How typed code is compiled
+
+- **Predictions** (`compile/structs.rs`): a variable, parameter or result declared with a struct
+  class, a dense array, a typed array, `Vec3[]` or an ordinary class whose fields carry hints;
+  `new C(...)`; `this` in the class's methods. A prediction is a hint, never a type.
+- **Guarded reads:** `p.x` of a predicted struct is `GetFieldF` / `GetFieldW`: the receiver's
+  shape compared with the one the instruction caches, the slot read raw, a jump on a miss.
+  Elements are `GetElemF` / `GetElemW`, `GetTypedF` / `GetTypedW`, a length `GetLenW`; the outer
+  read of `this.vel.x` is `GetFieldV` / `GetElemV`, which misses wherever program code could run.
+- **Regions:** a tree of typed operations whose leaves are guarded reads, literals and typed
+  variables is compiled twice, typed and as written; every miss jumps to the start of the second
+  copy. Nothing before the last guard has an effect, so a program whose annotations lied computes
+  exactly what its untyped text computes.
+- **Guarded writes:** `SetFieldF` / `SetFieldW`, `SetElemF` / `SetElemW`, `SetTypedF` /
+  `SetTypedW`; with nothing guarded in the value, `SetNumF` / `SetNumW` (no miss, the generic
+  write as the slow path).
+- **Element gates:** `f64(a[i])` is one instruction, `GetNumF` (`GetNumFI` with a small index), and
+  consecutive gates of one array into consecutive registers grow into `GetNumsF` (a `Mat4`'s
+  sixteen reads).
+- **`new` without its call** (`NewStruct`, `compile/fresh.rs`): a struct class whose constructor
+  only stores its arguments into fields is made at the `new` with no frame, missing to the `new`
+  as written when the callee is not that class.
+- **Dense where made** (`compile/fresh.rs`): an array literal passed to a known function or class
+  that stores it into a dense place is made dense right after it is made.
+
+## Types from a bundler
+
+A bundler strips TypeScript's syntax before it links and minifies, so it hands the types over
+beside its tree, as a table keyed by where each node starts (`compile/table.rs`,
+`TypeTable`); `tsundere_vm::bundler::bytecode_tree` compiles the tree with it. Each entry is held
+to every rule an annotation is. The compile is *lenient*: an entry the minified tree breaks is
+dropped (compiled untyped) and the tree compiled again, so types never fail a build. Gates under
+the minifier's names are recognised by their declaration (`return +x` / `return x | 0`). The
+author's errors come from `bundler::check`, which compiles each module as written, strictly, and
+reports every error at its place.

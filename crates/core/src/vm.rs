@@ -13,7 +13,7 @@ use crate::opcode::{Op, enc_abc};
 use crate::realm;
 use crate::rt::{self, intern, object_shape};
 use crate::value::Value;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 /// A compiled function.
 pub struct Proto {
@@ -83,12 +83,15 @@ pub struct Proto {
     /// Its index in its module, which a stack without debug information names it by. Set when the
     /// module is loaded.
     pub(crate) index: u32,
-    /// The declared types of a typed function (ARCHITECTURE.md, "11. Types"): what its typed
+    /// Its module's slot types (`Module::slot_types`), from when the module is loaded: what the JIT
+    /// reads to know the typed function a call through a typed slot calls. Empty before.
+    pub(crate) slot_types: *const [SlotTy],
+    /// The declared types of a typed function (docs/language.md, "Declared types"): what its typed
     /// parameters hold on entry and what it returns. None for any other function. Its closures
     /// are called only directly, through the module slot that holds it (`SlotTy::Fn`), with
     /// exactly these arguments: the verifier proves both sides of that contract.
     pub sig: Option<Sig>,
-    /// A struct class's constructor (ARCHITECTURE.md, "Struct classes"): its fields, each a name
+    /// A struct class's constructor (docs/language.md, "Struct classes"): its fields, each a name
     /// and a kind (`F64` / `I32`), in slot order. `new` gives its instances the struct shape of
     /// these fields (`shape::struct_shape`), every slot a zero of its kind. Empty for any other
     /// function.
@@ -163,7 +166,7 @@ impl Proto {
     /// emits it for the module this proto becomes part of: every register operand below `nregs`,
     /// every constant index inside `k`, every function index and module slot one of that module,
     /// every jump inside `code`, `upvals` naming cells of the creating frame or closure, and the
-    /// frame rules of ARCHITECTURE.md §8 kept. `verify::verify` proves all of that of a module
+    /// frame rules (docs/interpreter.md, "Frames") kept. `verify::verify` proves all of that of a module
     /// (its contract lists it), so for a module made with `Module::verified` only this is the
     /// caller's to keep: each heap value in `k` is a live string whose count the proto takes over
     /// (it releases them when dropped).
@@ -204,6 +207,7 @@ impl Proto {
             positions: Vec::new(),
             real_name: None,
             index: 0,
+            slot_types: &[],
             sig: None,
             struct_fields: Box::new([]),
         }
@@ -290,6 +294,12 @@ impl Proto {
         }
     }
 
+    /// The type of slot `slot` of its module, once the module is loaded.
+    pub fn slot_type(&self, slot: usize) -> Option<SlotTy> {
+        // SAFETY: the module's slot types live as long as its functions (`Vm::load`).
+        unsafe { (&(*self.slot_types)).get(slot).copied() }
+    }
+
     /// What a closure's `k` points at: the constants, after the module's words.
     fn frame_constants(&self) -> *const Value {
         debug_assert!(!self.frame_k.is_empty(), "a closure of a module that was not loaded");
@@ -348,7 +358,7 @@ impl Module {
     /// indices into `protos` and their module slots indices into `slots`, whose first names are
     /// the globals in the order the VM fills them; `slot_types` has one entry per slot. `main` is
     /// the top-level code's index. `verify::verify` proves the rest of what the interpreter
-    /// assumes of the bytecode (ARCHITECTURE.md, "The bytecode verifier").
+    /// assumes of the bytecode (docs/bytecode.md, "The verifier").
     pub unsafe fn new(protos: Vec<Proto>, main: usize, slots: Vec<String>, slot_types: Vec<SlotTy>) -> Module {
         assert!(main < protos.len(), "the module's main function is not one of its functions");
         assert!(slot_types.len() == slots.len(), "a module slot without a type");
@@ -415,8 +425,9 @@ const STACK_SLOTS: usize = 1 << 20;
 /// Past the budget either raises JS's stack-overflow RangeError (`rt::stack_exhausted`). A level of
 /// a recursion through `map` takes about 0.7 KB on x64 Windows, so this allows about 350 levels.
 /// It leaves 768 KB of a 1 MB main thread (Windows, the default) for what runs between two checks
-/// (a native's own frame, the JIT compiling a function) and half of a 512 KB thread (macOS's
-/// secondary threads). `Vm::set_stack_budget` changes it for a host that knows its thread.
+/// (a native's own frame; the JIT compiles on a stack of its own where this one is short,
+/// `tsundere-jit`'s `COMPILE_STACK`) and half of a 512 KB thread (macOS's secondary threads).
+/// `Vm::set_stack_budget` changes it for a host that knows its thread.
 pub const DEFAULT_STACK_BUDGET: usize = 256 << 10;
 
 /// What describes a native function's call to `Cx`: written by the interpreter before it calls
@@ -608,9 +619,14 @@ impl Vm {
     }
 
     /// `run_module` for a host that wants the values: what the top-level code returned
-    /// (undefined), or the exception no handler caught; either is owned by the caller.
+    /// (undefined), or the exception no handler caught; either is owned by the caller. A module
+    /// the verifier rejects (`TSUN_VERIFY=1`) is an Error with the reason, nothing of it run.
     pub(crate) fn eval_module(&mut self, module: Module) -> Result<Value, Value> {
-        let protos = self.load(module);
+        check_broken();
+        let protos = match self.load(module) {
+            Ok(p) => p,
+            Err(why) => return Err(error::new_error(error::Kind::Error, Some(crate::string::from_str(&why)))),
+        };
         let main = unsafe { new_closure(protos, core::ptr::null_mut()) };
         // SAFETY: `main` is the closure just made, alive until the release below. A host that
         // evaluates from inside one of its functions (a bundle that starts another) runs it above
@@ -631,20 +647,23 @@ impl Vm {
 
     /// Loads a module without running it: its functions linked to its slots, as `run_module`
     /// leaves them before the top-level code runs. For a tool that compiles every function ahead
-    /// of time (`tsun-dev verify --jit`); nothing of the module runs.
-    pub fn load_module(&mut self, module: Module) -> &mut [Proto] {
-        self.load(module);
+    /// of time (`tsun-dev verify --jit`); nothing of the module runs. `Err` for a module the
+    /// verifier rejects (`TSUN_VERIFY=1`).
+    pub fn load_module(&mut self, module: Module) -> Result<&mut [Proto], String> {
+        self.load(module)?;
         let loaded = self.modules.last_mut().unwrap();
-        &mut loaded.module.protos
+        Ok(&mut loaded.module.protos)
     }
 
-    /// `eval_module` up to its top-level code: the module loaded and linked, its main function.
-    fn load(&mut self, module: Module) -> *mut Proto {
-        // `TSUN_VERIFY=1`: no module runs that the verifier does not accept.
+    /// `eval_module` up to its top-level code: the module loaded and linked, its main function;
+    /// `Err` with the reason for a module the verifier rejects (`TSUN_VERIFY=1`).
+    fn load(&mut self, module: Module) -> Result<*mut Proto, String> {
+        // `TSUN_VERIFY=1`: no module runs that the verifier does not accept; the host gets the
+        // reason (`eval_module`'s error).
         if crate::verify::enabled()
             && let Err(e) = crate::verify::verify(&module)
         {
-            fatal(&format!("bytecode verification failed: {e}"));
+            return Err(format!("bytecode verification failed: {e}"));
         }
         // The compiler resolved the globals to the first slots by name; the slots are filled in
         // the realm's order, so the two must be the same list. A global's slot holds whatever the
@@ -654,9 +673,9 @@ impl Vm {
             module.slots.len() >= names.len() && module.slots.iter().zip(&names).all(|(s, n)| s == n),
             "the module was compiled for other globals than this VM's realm"
         );
-        if module.slot_types[..names.len()].iter().any(|t| *t != SlotTy::Dyn) {
-            fatal("a module whose global slot is typed");
-        }
+        // The bytecode reader refuses such a file and the compiler never makes one: a module
+        // made by hand.
+        assert!(module.slot_types[..names.len()].iter().all(|t| *t == SlotTy::Dyn), "a module whose global slot is typed");
         // A typed slot holds a zero of its type from the start, so a typed read finds one
         // whatever runs first.
         let mut slots: Vec<Value> = module.slot_types.iter().map(|t| t.initial()).collect();
@@ -691,12 +710,14 @@ impl Vm {
         let slots = loaded.slots.as_mut_ptr();
         let protos = loaded.module.protos.as_mut_ptr();
         let context = loaded.context;
+        let types: *const [SlotTy] = loaded.module.slot_types.as_slice();
         for (i, p) in loaded.module.protos.iter_mut().enumerate() {
             p.index = i as u32;
+            p.slot_types = types;
             p.link(slots, protos, context);
             p.literals_in_realm();
         }
-        unsafe { protos.add(loaded.module.main) }
+        Ok(unsafe { protos.add(loaded.module.main) })
     }
 
     /// The modules of contexts the host has freed: each one's index and the addresses its
@@ -798,6 +819,7 @@ impl Vm {
     /// `f` and every argument are live values of this VM (`Value::from_bits`), kept alive by the
     /// caller for the call.
     pub unsafe fn call(&mut self, f: Value, args: &[Value]) -> Result<Value, Value> {
+        check_broken();
         assert!(self.nesting == 0, "Vm::call from the host while the VM runs");
         unsafe { (*rt::rt()).stack_limit = rt::stack_position().saturating_sub(self.stack_budget) };
         let bottom = self.stack.as_mut_ptr();
@@ -835,6 +857,7 @@ impl Vm {
     /// after it (as `enter_in` leaves one at the host's level); a job of a context the host has
     /// freed since is dropped: its values are released, nothing runs (`Ok`).
     pub(crate) fn run_job(&mut self) -> Option<Result<(), Value>> {
+        check_broken();
         assert!(self.nesting == 0, "a job run while the VM runs");
         let (f, args, context) = self.jobs.pop_front()?;
         if !self.context_live(context) {
@@ -856,7 +879,9 @@ impl Vm {
                     interp::set(this.add(1 + i), v);
                 }
                 self.nesting += 1;
+                let running = Running;
                 let r = interp::call_native(self, f, this, n);
+                running.end();
                 self.nesting -= 1;
                 (*rt::rt()).stack_limit = 0;
                 for i in 0..=n {
@@ -960,7 +985,9 @@ impl Vm {
             incref(self.host_closure);
             interp::set(top, self.host_closure);
             self.nesting += 1;
+            let running = Running;
             let r = Value(interp::run(st));
+            running.end();
             self.nesting -= 1;
             // The frame released its registers when it returned, moved them out when it
             // yielded, and the unwinder released them when it threw.
@@ -997,7 +1024,9 @@ impl Vm {
             self.nesting += 1;
             let st = St { pc: code, base, k: core::ptr::null(), vm: self };
             // The host's own call or `new`: the callee runs in its context.
+            let running = Running;
             let r = if self.host_call { self.run_from_host(st, window[crate::opcode::a(*code)]) } else { Value(interp::run(st)) };
+            running.end();
             self.nesting -= 1;
             // A JS callee released its window (this and the arguments) when it returned or
             // unwound; a native one leaves them, and an exception leaves the callee in place.
@@ -1021,6 +1050,12 @@ impl Vm {
 /// until there is a cycle collector). A closure that outlives it (in a cycle) is never called.
 impl Drop for Vm {
     fn drop(&mut self) {
+        // A broken VM's heap is not walked nor released: a run a panic left may have left a cell
+        // half made. What it holds stays allocated, and so does its claim on the process
+        // (`VM_LIVE`): no other VM is made over its runtime state.
+        if is_broken() {
+            return;
+        }
         for m in self.modules.iter_mut() {
             for v in m.slots.iter_mut() {
                 let old = core::mem::replace(v, Value::UNDEFINED);
@@ -1097,8 +1132,9 @@ pub(crate) unsafe fn new_closure(p: *mut Proto, base: *mut Value) -> Value {
 
 fn new_closure_raw(code: *const u32, k: *const Value, nparams: u8, nregs: u8, nup: usize, proto: *const Proto) -> Value {
     // The count lives in a header byte, which is also how the release finds the cell's size.
+    // The compiler refuses more (a compile error), and so does the verifier.
     if nup > u8::MAX as usize {
-        error::unsupported("a function that captures more than 255 variables");
+        internal_error("internal error: a function that captures more than 255 variables");
     }
     unsafe {
         let c = rt::alloc_cell(CLOSURE_HEAD + 8 * nup) as *mut Closure;
@@ -1165,12 +1201,113 @@ pub(crate) fn new_object_proto(proto: *mut Obj, props: &[(&str, Value)]) -> Valu
     }
 }
 
-/// Ends the process: for the engine's own failures (out of memory, an internal error) and, through
-/// `error::unsupported`, what is not supported yet. Anything a program can cause in JS is an
-/// exception instead (`error.rs`).
+// ---------------------------------------------------------------------------------------------
+// Internal errors
+//
+// Nothing a program does ends the process or panics: it is an exception (`error.rs`). What is
+// left is the engine's own bug, or a host that broke a rule of the embedding API that the API
+// cannot express (a context used after nothing of it was left, a bytecode instruction the verifier
+// should have refused): `internal_error`, a Rust panic, which a host built with `panic =
+// "unwind"` can catch at its call into the engine, and which aborts across the C API (no unwinding
+// passes `extern "C"`). A panic that leaves an interpreter run (an internal error, or any other
+// panic of the engine's own code: an `expect` of a builtin's) leaves that run's frames behind,
+// with their counts, and the VM in the middle of what it did: from then on the engine is broken
+// (`BROKEN`). Every entry into it panics, dropping the VM frees nothing (`Vm::drop`), and no other
+// VM can be made in the process: its runtime state is the broken one's. A host that must go on
+// runs nothing of the engine again (a game reports the bug and exits; a server restarts the
+// process).
+
+/// The engine is broken: an internal error happened, or a panic left an interpreter run.
+static BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the engine is broken (`BROKEN`): an internal error happened in this process.
+pub fn is_broken() -> bool {
+    BROKEN.load(Ordering::Relaxed)
+}
+
+/// An internal error: the engine is broken from now on (`BROKEN`), and this panics with `msg`.
 #[cold]
 #[inline(never)]
-pub fn fatal(msg: &str) -> ! {
-    eprintln!("tsun: error: {msg}");
-    std::process::exit(1)
+#[track_caller]
+pub fn internal_error(msg: &str) -> ! {
+    BROKEN.store(true, Ordering::Relaxed);
+    panic!("{msg}")
+}
+
+/// What every entry into the VM asks first: a panic when the engine is broken.
+#[inline(always)]
+pub(crate) fn check_broken() {
+    if BROKEN.load(Ordering::Relaxed) {
+        refuse_broken();
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn refuse_broken() -> ! {
+    panic!("the engine was left broken by an internal error (a bug of the engine's): it cannot be used again in this process")
+}
+
+/// Held while an interpreter run is in progress (`run_at`, `run_frame`, `run_job`): dropped only
+/// when a panic unwinds the run, which then marks the engine broken (`BROKEN`). A run that
+/// returns forgets it, so it costs nothing (and with `panic = "abort"` it is never dropped).
+pub(crate) struct Running;
+
+impl Running {
+    #[inline(always)]
+    pub(crate) fn end(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for Running {
+    #[cold]
+    fn drop(&mut self) {
+        BROKEN.store(true, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Out of memory
+//
+// A request whose size a program chose (a buffer, an array's elements growing, a string built or
+// joined) asks the system in a way that can fail, and its failure is the RangeError JS engines
+// raise ("Array buffer allocation failed", "Invalid string length", `object::Grow::Memory`): the
+// operation is left undone and the program may catch it. Everything else the engine allocates is
+// small and in the middle of an operation (a cell of the heap's pages, an object's slots, a shape,
+// a block of elements of a size class), where no exception can be raised without leaving the
+// operation half done: that failure is `out_of_memory`, the host's handler and then the end of
+// the process, as for Rust's own allocations (and for those the builtins make through Rust's
+// collections, which fail as Rust's do: `std::alloc::handle_alloc_error`).
+
+/// The host's handler (`set_out_of_memory_handler`), a `fn(usize)`; null for none.
+static OUT_OF_MEMORY: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Sets the function the engine calls when the system refuses it memory it cannot go on without
+/// (`out_of_memory`), with the size of the request in bytes; `None` removes it. One for the
+/// process, as the engine is. It runs on the thread that allocated, in the middle of the
+/// engine's operation: it must not enter the engine, and it should not allocate much. It may
+/// report, save the host's own state and end the process its way (`std::process::exit`); when it
+/// returns, or panics, the process aborts.
+pub fn set_out_of_memory_handler(handler: Option<fn(usize)>) {
+    OUT_OF_MEMORY.store(handler.map_or(core::ptr::null_mut(), |f| f as *mut ()), Ordering::Release);
+}
+
+/// The system refused `bytes` the engine cannot go on without: the host's handler
+/// (`set_out_of_memory_handler`), then the process ends as on Rust's own allocation failure
+/// (`std::alloc::handle_alloc_error`: an alloc error hook the host set, else a message and an
+/// abort). Never unwinds: the operation that asked is half done.
+#[cold]
+#[inline(never)]
+pub fn out_of_memory(bytes: usize) -> ! {
+    let p = OUT_OF_MEMORY.load(Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: only `set_out_of_memory_handler` stores here, a `fn(usize)`.
+        let f = unsafe { core::mem::transmute::<*mut (), fn(usize)>(p) };
+        if std::panic::catch_unwind(move || f(bytes)).is_err() {
+            std::process::abort();
+        }
+    }
+    std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(bytes.max(1), 8).unwrap_or(std::alloc::Layout::new::<u64>()))
 }

@@ -28,6 +28,9 @@
 //!   a call does nothing and says `CALL_LEAVE`: compiled code leaves to the interpreter at the
 //!   call, which makes it without a native frame, so a deep recursion through compiled code
 //!   goes on interpreted instead of running out of native stack.
+//! - **Direct calls** (`Site`, `fill_site`, `finish_up`): compiled code that enters its callee's
+//!   compiled code itself, on a frame above its registers, asks the VM only to record which
+//!   callee a site can enter, and to finish a callee whose code left to the interpreter.
 
 use super::{Ctl, St, set};
 use crate::object::{Array, Closure, Header, JIT_DONE, JIT_THROW, KIND_ARRAY, KIND_CLOSURE, KIND_NATIVE, Native, Obj, Object, incref_if_heap, inline_slots};
@@ -393,6 +396,7 @@ pub const fn steppable(op: Op) -> bool {
         op,
         Halt | Call
             | CallM
+            | CallT
             | CallSpread
             | Ret
             | RetUndef
@@ -580,9 +584,9 @@ fn native_stack_low() -> bool {
     rt::stack_position() < unsafe { (*rt::rt()).stack_limit } + NATIVE_RESERVE
 }
 
-/// `Call A B` / `CallM A B` at `pc`, the window at R[A] stored by compiled code: the result lands in
-/// R[A] (`CALL_DONE`), or the exception is pending (`CALL_THREW`), or nothing happened
-/// (`CALL_LEAVE`).
+/// `Call A B` / `CallM A B` / `CallT A Bx` at `pc`, the window at R[A] stored by compiled code (but
+/// `CallT`'s callee, which this reads from its slot): the result lands in R[A] (`CALL_DONE`), or
+/// the exception is pending (`CALL_THREW`), or nothing happened (`CALL_LEAVE`).
 pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
     unsafe {
         if native_stack_low() {
@@ -590,10 +594,16 @@ pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> 
         }
         let i = *pc;
         let fp = base.add(a(i));
-        if (i & 0xff) as u8 == Op::Call as u8 {
-            set(fp.add(3), Value::UNDEFINED);
-        }
-        let nargs = b(i);
+        let op = (i & 0xff) as u8;
+        let nargs = if op == Op::CallT as u8 {
+            let cl = (*base.sub(3)).ptr::<Closure>();
+            super::calls::callt_window((*cl).k, fp, i)
+        } else {
+            if op == Op::Call as u8 {
+                set(fp.add(3), Value::UNDEFINED);
+            }
+            b(i)
+        };
         let f = *fp;
         if !f.is_object() {
             super::calls::not_callable(vm, f);
@@ -678,9 +688,11 @@ unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> 
         set(fp.add(2), Value::raw_ptr(base));
         if let Some(entry) = (*cl).entry {
             let r = entry(nb, vm);
-            // It returned itself: the rest of the window is the caller's to release.
-            if r & JIT_DONE != 0 {
+            // It returned itself: the rest of the window, and the slot's count on the callee, are
+            // the caller's to release.
+            if r & JIT_DONE != 0 && r != crate::object::JIT_LEAVE {
                 super::calls::release_window_inline(nb, nparams, nregs, nargs, base);
+                crate::object::decref(Value::object(cl as *const Header));
                 return CALL_DONE;
             }
             return entered(vm, fp, r);
@@ -707,6 +719,8 @@ unsafe fn run_nested(s: St) -> u32 {
 #[inline(always)]
 unsafe fn entered(vm: *mut Vm, fp: *mut Value, r: u32) -> u32 {
     unsafe {
+        // Nothing done: the interpreter runs the frame from its first instruction.
+        let r = if r == crate::object::JIT_LEAVE { 0 } else { r };
         let cl = (*fp).ptr::<Closure>();
         let mut s = St { pc: (*cl).code.add((r & !JIT_THROW) as usize), base: fp.add(3), k: (*cl).k, vm };
         if r & JIT_THROW != 0 {
@@ -755,6 +769,120 @@ pub fn module_proto(p: &Proto, f: usize) -> *const Proto {
 /// can do: finished as `call` would have (`entered`).
 pub unsafe extern "C" fn finish(vm: *mut Vm, base: *mut Value, pc: *const u32, r: u32) -> u32 {
     unsafe { entered(vm, base.add(a(*pc)), r) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Direct calls: compiled code entering a compiled callee itself
+
+/// A call site of compiled code that may enter its callee's compiled code itself (codegen.rs,
+/// "Calls"): its cache (the entry of the callee it last entered directly, which the next call
+/// compares its callee's with), and its arguments. Lives as long as the code.
+#[repr(C)]
+pub struct Site {
+    pub seen: usize,
+    pub nargs: usize,
+}
+
+/// `Site::seen` before the site's first call: no entry's address (code is aligned), and not 0,
+/// which a closure without compiled code has.
+pub const SITE_EMPTY: usize = 1;
+/// `Site::seen` once the site's first callee was one no direct call enters (a native function, a
+/// function without compiled code, one whose parameters are not the call's arguments), or for a
+/// site whose callee is known: the site goes to the VM without looking at its callee again.
+pub const SITE_NEVER: usize = 3;
+
+/// The cache of `site` (`Site`) after its guard missed on the callee `f`: `f`'s entry when a direct
+/// call can enter it (`direct_entry`), `SITE_NEVER` when the site's first callee is one it cannot
+/// (a site that entered one directly keeps it). The call then goes through the VM (`call`).
+///
+/// # Safety
+///
+/// `site` is a compiled call's; `f` a live value.
+pub unsafe extern "C" fn fill_site(site: *mut Site, f: u64) {
+    unsafe {
+        match direct_entry(Value(f), (*site).nargs) {
+            Some(e) => (*site).seen = e,
+            None if (*site).seen == SITE_EMPTY => (*site).seen = SITE_NEVER,
+            None => {}
+        }
+    }
+}
+
+/// The entry a direct call of `f` with `nargs` arguments enters: `f`'s compiled code when `f` is a
+/// closure of a function that takes exactly `nargs` parameters (none to fill, none to gather, no
+/// argument past them to release) and makes its returns itself (not a generator or an async
+/// function); `None` for anything else, which the VM's call makes.
+///
+/// # Safety
+///
+/// `f` is a live value.
+pub unsafe fn direct_entry(f: Value, nargs: usize) -> Option<usize> {
+    unsafe {
+        if !f.is_object() || (*f.ptr::<Header>()).kind != KIND_CLOSURE {
+            return None;
+        }
+        let cl = f.ptr::<Closure>();
+        let p = (*cl).proto;
+        let entry = (*cl).entry?;
+        let plain = !p.is_null() && !(*p).rest && (*p).flags & (crate::func::GENERATOR | crate::func::ASYNC) == 0;
+        (plain && (*cl).obj.hdr.a as usize == nargs).then_some(entry as usize)
+    }
+}
+
+/// A direct call's callee (codegen.rs, "Direct calls"), whose frame compiled code built above its
+/// own registers at `up` (the callee slot holding the callee without a count of its own, the links
+/// not written), did not make its return itself: its code returned `r`, an instruction to go on
+/// at or one that raised. The frame becomes one the interpreter can run and unwind (the links: it
+/// returns to `JIT_RET`; the slot's count, which its return or the unwinder gives back) and the
+/// call is finished as `call` finishes one (`entered`): the result in the slot at `up`
+/// (`CALL_DONE`), or the exception pending (`CALL_THREW`).
+pub unsafe extern "C" fn finish_up(vm: *mut Vm, base: *mut Value, up: *mut Value, r: u32) -> u32 {
+    unsafe {
+        incref_if_heap(*up);
+        // Above the caller's registers: the slots hold nothing to release.
+        *up.add(1) = Value::raw_ptr(&raw const super::base::JIT_RET[0]);
+        *up.add(2) = Value::raw_ptr(base);
+        entered(vm, up, r)
+    }
+}
+
+/// The counters of the `profile` feature a call of JS by compiled code adds one to (`profile.rs`:
+/// JS calls, and those made by compiled code); `None` in any other build.
+pub fn profile_counters() -> Option<[*mut u64; 2]> {
+    #[cfg(feature = "profile")]
+    {
+        Some([crate::profile::JS.as_ptr(), crate::profile::COMPILED.as_ptr()])
+    }
+    #[cfg(not(feature = "profile"))]
+    None
+}
+
+/// The function `f` of `p`'s module is a typed function, which a module slot of type `Fn(f)`
+/// holds: the slot `slot` of `p`'s module, when it is one (`SlotTy::Fn`). The verifier proves that
+/// such a slot holds a closure of `f` or undefined, so a call through it calls `f`.
+pub fn slot_function(p: &Proto, slot: usize) -> Option<*mut Proto> {
+    match p.slot_type(slot)? {
+        crate::vm::SlotTy::Fn(f) => Some(module_proto(p, f as usize) as *mut Proto),
+        _ => None,
+    }
+}
+
+/// Whether `JIT_COMPILE` was asked for `p` yet, and the entry it gave.
+pub fn compiled(p: &Proto) -> (bool, Option<crate::object::JitEntry>) {
+    (p.jit_tried, p.jit_entry)
+}
+
+/// Records that `p` is compiled (or cannot be): what `JIT_COMPILE` gives the first closure of `p`
+/// when the JIT compiled `p` before it (a typed function its compiled callers call directly).
+///
+/// # Safety
+///
+/// `p` is a live proto no closure of which exists yet (`jit_tried` false).
+pub unsafe fn set_compiled(p: *mut Proto, entry: Option<crate::object::JitEntry>) {
+    unsafe {
+        (*p).jit_tried = true;
+        (*p).jit_entry = entry;
+    }
 }
 
 /// Frees the cell of `v`, whose last count compiled code has just given back (`decref`'s other

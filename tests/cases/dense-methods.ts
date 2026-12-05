@@ -1,4 +1,4 @@
-// Dense arrays (ARCHITECTURE.md, "Dense arrays"): an array stored into a place declared `f64[]` /
+// Dense arrays (docs/language.md, "Dense arrays"): an array stored into a place declared `f64[]` /
 // `i32[]` becomes dense, and is an ordinary array for everything a program can observe: every
 // mutating and non-mutating method of Array.prototype, `length`, iteration, spread, JSON,
 // `Array.isArray`, `instanceof`, keys and descriptors. Numbers only here, so node prints the same.

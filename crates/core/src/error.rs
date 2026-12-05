@@ -11,9 +11,15 @@
 //! Raising: a slow path makes a value the pending exception (`Vm::exception`, owned) and returns
 //! `Value::EXCEPTION`; the opcode that called it unwinds (`interp/throw.rs`). A native function
 //! raises through `Cx` and returns `Err(Throw)`, which the interpreter turns into `EXCEPTION`
-//! (`native.rs`). `fatal` stays for the engine's own failures (out of memory, an internal
-//! error) and, through `unsupported`, for what is not supported yet: there the program ends
-//! instead of seeing an error that JS would not raise.
+//! (`native.rs`).
+//!
+//! What a program asks for that this engine cannot represent (an accessor as an array's element,
+//! a sparse array of millions of holes) raises too: a TypeError, or a RangeError for a size past
+//! the engine's limits, whose message says what is not supported (`unsupported`). The program goes
+//! on only if it catches it: a visible difference, never a behaviour JS does not have. Nothing a
+//! program does ends the process. The engine's own failures are no exception: an internal error
+//! (a bug of the engine's, or a host that broke a rule of the embedding API) is a Rust panic, and
+//! memory the system refuses for the engine's own bookkeeping is `vm::out_of_memory`.
 
 use crate::js::Js;
 use crate::object::{
@@ -23,7 +29,7 @@ use crate::realm::{self, INSTANCE_SLOTS};
 use crate::rt;
 use crate::string::{self, ConvError, convert};
 use crate::value::Value;
-use crate::vm::{Vm, fatal};
+use crate::vm::Vm;
 
 /// The error kinds the VM and the builtins raise, which a realm provides a prototype for
 /// (`Intrinsic::ErrorPrototype`). The first five are required (the VM raises them); `Eval` and
@@ -126,6 +132,14 @@ impl Vm {
         self.throw_error(Kind::Range, msg)
     }
 
+    /// Raises the TypeError of something a program asked for that this engine does not support
+    /// (`unsupported`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn throw_unsupported(&mut self, what: &str) -> Value {
+        self.throw_type_error(&unsupported(what))
+    }
+
     /// Raises the RangeError of a failed conversion or concatenation.
     #[cold]
     #[inline(never)]
@@ -146,21 +160,22 @@ impl Vm {
     }
 }
 
-/// What the program asked for is not supported by this engine yet: the program ends. Not an
-/// exception, so that no program goes on with a behaviour JS does not have.
+/// The message of the error a program gets when it asks for `what`, which this engine does not
+/// support: `<what> is not supported by this engine`. A TypeError's where JS would have done it
+/// (`Vm::throw_unsupported`), a RangeError's where it is a size past the engine's limits.
 #[cold]
-#[inline(never)]
-pub fn unsupported(what: &str) -> ! {
-    fatal(&format!("{what} is not supported yet"))
+pub fn unsupported(what: &str) -> String {
+    format!("{what} is not supported by this engine")
 }
 
 /// A closure cell met where a JS value is expected: a register that still holds one was read by
-/// an instruction other than the cell opcodes, which is a compiler bug. Ending here keeps the
-/// cell from being read as an object (its `value` field would be taken for a shape pointer).
+/// an instruction other than the cell opcodes, which is a compiler bug (the verifier proves that
+/// no bytecode it accepts does it). An internal error here keeps the cell from being read as an
+/// object (its `value` field would be taken for a shape pointer).
 #[cold]
 #[inline(never)]
 pub(crate) fn cell_leak() -> ! {
-    fatal("internal error: a closure cell was used as a value")
+    crate::vm::internal_error("internal error: a closure cell was used as a value")
 }
 
 /// A value in a message, the way V8 quotes it after a noun ("on string 'abc'"): its text, cut

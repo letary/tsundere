@@ -149,6 +149,16 @@ impl Walker<'_> {
                 out.raise = Self::call_raise(st, a, handler);
                 Self::clobber(st, a, result);
             }
+            // `GetMod A Bx` of a typed function's slot and its `Call` with exactly its parameters.
+            CallT => {
+                let SlotTy::Fn(f) = self.m.slot_types[bx(i)] else {
+                    return Err(format!("calls slot {}, which holds no typed function", bx(i)));
+                };
+                st.regs[a] = Kind::TypedFn(f);
+                let result = self.call_args(st, a, self.m.protos[f as usize].nparams as usize)?;
+                out.raise = Self::call_raise(st, a, handler);
+                Self::clobber(st, a, result);
+            }
             CallSpread => {
                 self.mode(b, 1, "B")?;
                 self.range(a, 5, "the call window")?;

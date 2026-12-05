@@ -1,4 +1,4 @@
-// Wider predictions (ARCHITECTURE.md, "Dense arrays", "Member receivers"): an element of an array
+// Wider predictions (docs/language.md, "How typed code is compiled"): an element of an array
 // declared `Vec3[]` is predicted a Vec3, so `pos[i].x` is a guarded read; a field a class (struct
 // or not) or an object type declares with a struct class or `f64[]` predicts what it holds, so
 // `this.vel.x` and `this.m[0]` are too: the receiver is read in the region with no code run

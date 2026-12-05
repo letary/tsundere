@@ -1,6 +1,6 @@
-//! tsundere-jit: compiles functions with typed code to machine code with Cranelift (ARCHITECTURE.md,
-//! "JIT"). `tsundere-vm`'s `run`, `tsundere-capi`'s `tsun_new` and `tsun-dev` install [`compile`] as
-//! `tsundere_core::vm::JIT_COMPILE` (their `dere` feature).
+//! tsundere-jit: compiles functions with typed code to machine code with Cranelift
+//! (docs/jit.md). `tsundere-vm`'s `run`, `tsundere-capi`'s `tsun_new` and `tsun-dev` install
+//! [`compile`] as `tsundere_core::vm::JIT_COMPILE` (their `dere` feature).
 //!
 //! Internal to `tsundere-vm`, the tsundere engine's library: published only because it needs
 //! this crate. No stability: anything here may change in any release. Use `tsundere-vm`.
@@ -16,10 +16,13 @@
 //! has what each class is; `tsundere_core::interp::jit` the VM's side: steps, the property and
 //! call paths), and leaves:
 //!
-//! - at a `Ret` / `RetUndef`, having made the return itself (`JIT_DONE`): the result in the
-//!   callee slot, the registers it may have left a heap value in released (`Plan::heap`), the
-//!   rest of the window its caller's (`calls::release_window`); a function with a rest parameter,
-//!   a generator or an async function stores the result and leaves the return to `op_ret`;
+//! - at a `Ret` / `RetUndef`, having made the return itself (`JIT_DONE`): the result written over
+//!   the callee in its slot (the slot's count on the callee is the caller's to give back), the
+//!   registers it may have left a heap value in released (`Plan::heap`), the rest of the window
+//!   its caller's (`calls::release_window`); a function with a rest parameter, a generator or an
+//!   async function stores the result and leaves the return to `op_ret`;
+//! - before anything, when it calls its callees' compiled code itself and the stack has no room for
+//!   that (`JIT_LEAVE`): the interpreter runs the frame;
 //! - with an exception an instruction raised (`JIT_THROW`), in a step, a slow path or a callee;
 //! - before an instruction no step may run (a generator's, `Throw`, a spread call), at a proved loop
 //!   step that overflows (the interpreter reports it), and at a call or an accessor when the native
@@ -27,6 +30,10 @@
 //!
 //! What may be a heap value is written to the frame at once with its count; compiled code holds
 //! nothing else but numbers and primitives (plan.rs, "Representations"; codegen.rs, "The frame").
+//!
+//! A call whose callee is a closure with compiled code it can enter enters it from compiled code,
+//! on a frame built above the caller's registers (codegen.rs, `call_up`; docs/jit.md, "Calls");
+//! every other callee is called through the VM.
 //!
 //! What is compiled: a function whose code reachable from pc 0 is at least a tenth typed
 //! instructions (plan.rs, `analyze`). Under the typed opcodes' contract an operand of a `..F` /
@@ -59,7 +66,7 @@ use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Module, default_libcall_names};
 use tsundere_core::object::JitEntry;
-use tsundere_core::vm::{Proto, fatal};
+use tsundere_core::vm::Proto;
 use tsundere_core::{Value, interp, number};
 use std::cell::RefCell;
 use std::time::Instant;
@@ -70,7 +77,7 @@ use std::time::Instant;
 ///
 /// `p` is a live proto of the running module; the VM asks once per proto.
 pub unsafe fn compile(p: *mut Proto) -> Option<JitEntry> {
-    unsafe { report(p) }.entry
+    unsafe { compile_in(p, true) }.entry
 }
 
 /// What compiling a function gave: its entry, or why there is none; its typed instructions, and
@@ -91,6 +98,13 @@ pub struct Report {
 ///
 /// As `compile`: `p` is a live proto of a loaded module.
 pub unsafe fn report(p: *mut Proto) -> Report {
+    unsafe { compile_in(p, false) }
+}
+
+/// `compile` (`record`: the typed functions its calls call, compiled first, are recorded on their
+/// protos, as `JIT_COMPILE` would) or `report` (nothing recorded: every function is compiled on its
+/// own).
+unsafe fn compile_in(p: *mut Proto, record: bool) -> Report {
     JIT.with(|j| {
         let mut j = j.borrow_mut();
         let jit = j.get_or_insert_with(|| {
@@ -103,10 +117,16 @@ pub unsafe fn report(p: *mut Proto) -> Report {
                 .ok()
         });
         match jit.as_mut() {
-            Some(jit) => jit.compile(unsafe { &*p }),
+            Some(jit) => jit.compile(unsafe { &*p }, record),
             None => Report { entry: None, typed: 0, typed_compiled: 0, bytes: 0, ms: 0.0, refused: Some("no Cranelift on this host".into()) },
         }
     })
+}
+
+/// The name of the function of the VM at `addr`, which compiled code calls as a symbol of the
+/// module, resolved to the address (`Jit::new`).
+fn symbol(addr: usize) -> String {
+    format!("vm_{addr:x}")
 }
 
 /// An environment switch is on: set, and not `0`.
@@ -224,7 +244,22 @@ struct Jit {
     fuel: Option<codegen::Fuel>,
     log: bool,
     clif: bool,
+    /// How many callees' compiles the one under way is inside (`EAGER_DEPTH`).
+    depth: usize,
 }
+
+/// The most callees compiled ahead of their caller one inside another.
+const EAGER_DEPTH: usize = 4;
+
+/// Cranelift's compile runs on a stack of `COMPILE_STACK` bytes of its own when the caller's has
+/// less than `COMPILE_RED_ZONE` left. Its rewriting recurses (up to 5 levels, `REWRITE_LIMIT` in
+/// its egraph), and a build of it without LTO gives each level a frame of about 370 KB on x64
+/// (`constructor_simplify`, generated code; measured on Linux): a function's compile can need 2
+/// MB, which a 1 MB main thread (Windows) does not have even near the bottom of its stack
+/// (`tsundere-vm`'s doctests, which link without LTO, overflowed in 21 of 37 under
+/// `TSUN_DERE_ALL=1`). With LTO a level is about 13 KB.
+const COMPILE_RED_ZONE: usize = 2560 << 10;
+const COMPILE_STACK: usize = 4 << 20;
 
 impl Jit {
     fn new() -> Result<Jit, String> {
@@ -232,13 +267,15 @@ impl Jit {
         // thread's guard page needs (Windows commits the stack page by page; a large function's
         // spill slots can pass one).
         let flags = [("opt_level", "speed"), ("enable_probestack", "true"), ("probestack_strategy", "inline"), ("log2_min_function_alignment", "6")];
-        let jb = JITBuilder::with_flags(&flags, default_libcall_names()).map_err(|e| e.to_string())?;
+        let mut jb = JITBuilder::with_flags(&flags, default_libcall_names()).map_err(|e| e.to_string())?;
+        // The functions of the VM compiled code calls, by the names `symbol` gives their addresses.
+        jb.symbol_lookup_fn(Box::new(|name| name.strip_prefix("vm_").and_then(|h| usize::from_str_radix(h, 16).ok()).map(|a| a as *const u8)));
         let module = JITModule::new(jb);
         let mut ctx = module.make_context();
         let clif = env("TSUN_DERE_CLIF");
         ctx.set_disasm(clif);
         let fuel = std::env::var("TSUN_DERE_FUEL").ok().map(|v| {
-            let n = v.parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fatal("TSUN_DERE_FUEL: not a positive integer"));
+            let n = v.parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| panic!("TSUN_DERE_FUEL: not a positive integer"));
             unsafe { FUEL = n };
             codegen::Fuel { counter: &raw mut FUEL, reset: n, guards: &raw mut GUARDS }
         });
@@ -249,6 +286,7 @@ impl Jit {
             fuel,
             log: env("TSUN_DERE_LOG") || clif,
             clif,
+            depth: 0,
         })
     }
 
@@ -262,7 +300,7 @@ impl Jit {
         r
     }
 
-    fn compile(&mut self, p: &Proto) -> Report {
+    fn compile(&mut self, p: &Proto, record: bool) -> Report {
         let t0 = Instant::now();
         let mut r = Report { entry: None, typed: plan::typed_in(p), typed_compiled: 0, bytes: 0, ms: 0.0, refused: None };
         // `TSUN_DERE_SKIP=a,b`: these functions stay interpreted (to price one function's code).
@@ -282,6 +320,23 @@ impl Jit {
                 return r;
             }
         };
+        // The typed functions its calls call that no closure was made of yet (declared further on
+        // in the module): compiled first, so that a call enters their code at an address known
+        // here (codegen.rs, `static_entry`). Each is recorded tried before it is compiled, so a
+        // recursion through them compiles each once; a few levels deep at most.
+        if record && self.depth < EAGER_DEPTH {
+            let mut callees: Vec<*mut Proto> = plan.direct.values().filter_map(|d| d.callee).filter(|&f| !core::ptr::eq(f, p) && !interp::jit::compiled(unsafe { &*f }).0).collect();
+            callees.sort_unstable();
+            callees.dedup();
+            for f in callees {
+                // SAFETY: a function of the module no closure of which exists (not tried).
+                unsafe { interp::jit::set_compiled(f, None) };
+                self.depth += 1;
+                let entry = self.compile(unsafe { &*f }, true).entry;
+                self.depth -= 1;
+                unsafe { interp::jit::set_compiled(f, entry) };
+            }
+        }
         let t1 = Instant::now();
         // `JitEntry`: (base, vm) -> the instruction index.
         let mut sig = self.module.make_signature();
@@ -303,12 +358,15 @@ impl Jit {
             cos: h_cos as *const () as usize,
         };
         let config = self.module.target_config();
+        // The function's own code, which a typed function's call of itself enters directly.
+        let self_ref = self.module.declare_func_in_func(id, &mut self.ctx.func);
         {
             let b = cranelift_frontend::FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
-            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv).run(config);
+            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv, Some(self_ref), &mut self.module).run(config);
         }
         let t2 = Instant::now();
-        if let Err(e) = self.module.define_function(id, &mut self.ctx) {
+        let (module, ctx) = (&mut self.module, &mut self.ctx);
+        if let Err(e) = stacker::maybe_grow(COMPILE_RED_ZONE, COMPILE_STACK, || module.define_function(id, ctx)) {
             return self.refused(p, e, r);
         }
         if self.clif {

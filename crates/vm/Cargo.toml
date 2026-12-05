@@ -74,3 +74,11 @@ required-features = ["compiler"]
 [[test]]
 name = "shared_new"
 required-features = ["compiler"]
+
+[[test]]
+name = "survives"
+required-features = ["compiler"]
+
+[[test]]
+name = "memory"
+required-features = ["compiler"]

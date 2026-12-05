@@ -270,16 +270,16 @@ pub struct Realm {
     /// What starts an async function's call: given the call's frame as a generator object (its
     /// one argument), it returns the promise the call evaluates to and drives the generator,
     /// each `await` a step (`AsyncStart`, `interp/generator.rs`). `None`: a realm without
-    /// promises, where calling an async function ends the program.
+    /// promises, where calling an async function throws a TypeError that says so.
     pub async_start: Option<NativeFn>,
     /// What starts an async generator function's call: given the call's frame as a generator
     /// object and the prototype of the object to make (the function's `prototype`, or
     /// `AsyncGeneratorPrototype`), it returns the async generator object, which drives the
-    /// frame (`AsyncStart`, `interp/generator.rs`). `None`: calling one ends the program.
+    /// frame (`AsyncStart`, `interp/generator.rs`). `None`: calling one throws a TypeError.
     pub async_generator_start: Option<NativeFn>,
     /// CreateAsyncFromSyncIterator: given a sync iterator and its `next`, the async iterator
     /// that `for await` and an async generator's `yield*` step instead (`interp/iter_async.rs`).
-    /// `None`: doing either over a sync iterable ends the program.
+    /// `None`: doing either over a sync iterable throws a TypeError.
     pub async_from_sync: Option<NativeFn>,
 }
 

@@ -4,7 +4,7 @@
 
 use super::{Ctl, Op, St};
 use crate::value::Value;
-use crate::vm::{Vm, fatal};
+use crate::vm::{Vm, internal_error};
 
 type Handler = extern "rust-preserve-none" fn(*const u32, *mut Value, *const Value, *mut Vm, u32) -> u64;
 
@@ -34,8 +34,9 @@ macro_rules! tail_dispatch {
 
 for_each_op!(tail_dispatch);
 
+/// A byte that names no opcode, which the verifier refuses and the compiler never writes.
 extern "rust-preserve-none" fn bad(_: *const u32, _: *mut Value, _: *const Value, _: *mut Vm, _: u32) -> u64 {
-    fatal("invalid opcode")
+    internal_error("internal error: an invalid opcode")
 }
 
 /// Runs until `Halt`; returns the bits of the value it leaves.

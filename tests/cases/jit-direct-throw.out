@@ -1,0 +1,10 @@
+level1 caught RangeError at typedThrow (jit-direct-throw.ts:25:16) | at level2 (jit-direct-throw.ts:30:39) | at level1 (jit-direct-throw.ts:35:5)
+level1 caught SyntaxError at viaNative (jit-direct-throw.ts:21:16) | at typedThrow (jit-direct-throw.ts:26:3) | at level2 (jit-direct-throw.ts:30:39) | at level1 (jit-direct-throw.ts:35:5)
+level1 caught TypeError at thrower (jit-direct-throw.ts:16:5) | at typedThrow (jit-direct-throw.ts:26:3) | at level2 (jit-direct-throw.ts:30:39) | at level1 (jit-direct-throw.ts:35:5)
+9 -1 -1 -1
+outside RangeError at typedThrow (jit-direct-throw.ts:25:16) | at level2 (jit-direct-throw.ts:30:39) | at jit-direct-throw.ts:43:3
+-3
+RangeError Maximum call stack size exceeded RangeError Maximum call stack size exceeded
+RangeError true
+true true
+4 9

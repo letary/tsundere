@@ -143,6 +143,15 @@ static tsun_value eval_value(const char* expr) {
   tsun_release(g);
   return r;
 }
+/* The out-of-memory handler: what a host does there (report, save its own state, exit). */
+static int out_of_memory_calls = 0;
+static void on_out_of_memory(size_t bytes) {
+  (void)bytes;
+  out_of_memory_calls++;
+  fputs("the engine is out of memory\n", stderr);
+  exit(3);
+}
+
 /* The rejections the host heard of: "u:<reason>" unhandled, "h" handled later. */
 static char rejections[256];
 static const void* rejected_promise;
@@ -398,6 +407,28 @@ int main(void) {
   tsun_release(node);
   CHECK(finalized_objects == 2);
   CHECK(finalized_functions == 0);
+
+  /* What the engine cannot represent is an exception the host gets, never the end of the process,
+   * and the VM runs on: an accessor as an array's element (TypeError), a sparse array of millions
+   * of holes (RangeError), a buffer past the longest (RangeError). */
+  static const char* const refused[][2] = {
+    { "Object.defineProperty([], 0, { get() { return 1; } })", "TypeError" },
+    { "const holes = []; holes[50000000] = 1", "RangeError" },
+    { "new ArrayBuffer(2 ** 52)", "RangeError" },
+  };
+  for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+    CHECK(eval(refused[i][0]) == TSUN_EXCEPTION);
+    thrown = tsun_take_exception(vm);
+    CHECK(tsun_is_error(thrown) && strcmp(text_owned(get(thrown, "name")), refused[i][1]) == 0);
+    tsun_release(thrown);
+    CHECK(num(eval_value("[1, 2, 3].length")) == 3);
+  }
+  CHECK(num(eval_value("Array.prototype.pop.call({ length: 2, 0: 5, 1: 7 })")) == 7);
+  /* The out-of-memory handler: set and removed (no request of these comes to it). */
+  tsun_set_out_of_memory_handler(on_out_of_memory);
+  CHECK(num(eval_value("new Uint8Array(1 << 20).length")) == (1 << 20));
+  tsun_set_out_of_memory_handler(NULL);
+  CHECK(out_of_memory_calls == 0);
 
   tsun_release(host);
   tsun_release(global);

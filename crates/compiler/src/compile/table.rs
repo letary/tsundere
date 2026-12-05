@@ -96,7 +96,7 @@ impl TypedArray {
 
 /// What a place is predicted to hold, besides an instance of a struct class (those are
 /// `TypeTable::predictions`): a hint, never a type. The compiler guards what it reads by it, and a
-/// place declared `f64[]` / `i32[]` converts the array stored into it (ARCHITECTURE.md, "Dense
+/// place declared `f64[]` / `i32[]` converts the array stored into it (docs/language.md, "Dense
 /// arrays"). A class is named by where its `Class` node starts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hint {
@@ -123,8 +123,9 @@ pub enum Hint {
 /// class's node (a `Class`). The linker and the minifier keep those places when they rename, move
 /// or rewrite a node, as they keep the places the real names are found by, so an entry finds its
 /// node in the bundle's tree; one whose node is gone is not used. An entry is held to the rules an
-/// annotation is held to (ARCHITECTURE.md, "Types"): in the bundle's tree what no longer holds is
-/// dropped (`bytecode_tree`), in the modules as written it is the program's error (`check`).
+/// annotation is held to (docs/language.md, "Declared types"): in the bundle's tree what no
+/// longer holds is dropped (`bytecode_tree`), in the modules as written it is the program's error
+/// (`check`).
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
     /// A variable's or a parameter's number type, by where its name starts.
@@ -135,7 +136,7 @@ pub struct TypeTable {
     /// function declared there converts as that gate does, when its body is the gate's JS form
     /// (`return +x`, `return x | 0`).
     pub gates: HashMap<BytePos, NumType>,
-    /// The struct classes (a class that implements the SDK's `Struct`: ARCHITECTURE.md, "Struct
+    /// The struct classes (a class that implements the SDK's `Struct`: docs/language.md, "Struct
     /// classes"), by where each one's `Class` node starts: its instance fields in their order, each
     /// with its declared number type (`None`: neither `f64` nor `i32`, which the rules refuse).
     pub structs: HashMap<BytePos, Vec<(String, Option<NumType>)>>,

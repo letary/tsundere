@@ -5,9 +5,10 @@
 //! spec's steps around them: ToPropertyDescriptor and FromPropertyDescriptor, the conversions,
 //! the messages. `Reflect` (`reflect.rs`) shares the descriptor steps.
 //!
-//! Where the VM cannot represent what is asked, the program ends (`unsupported`): an array
-//! cannot be frozen, sealed or made non-extensible, nor its `length` read-only, nor an element
-//! anything but writable, enumerable and configurable.
+//! Where the VM cannot represent what is asked, it is a TypeError that says so (`Cx::define_property`):
+//! an array's `length` made read-only alone (a whole array is frozen, sealed or made
+//! non-extensible), an element anything but writable, enumerable and configurable, an accessor as
+//! an element.
 
 use crate::{message_text, to_object};
 use tsundere_core::native::{Args, Cx, Descriptor, Handle, Integrity, Throw};

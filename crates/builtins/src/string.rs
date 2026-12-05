@@ -1,6 +1,6 @@
-//! `String`: the constructor (`String(x)` is ToString; `new String(x)` would make a wrapper
-//! object, which the VM does not have: it ends the program), `String.fromCharCode` and
-//! `String.fromCodePoint`, and `String.prototype`. The methods that read a string (access,
+//! `String`: the constructor (`String(x)` is ToString; `new String(x)` makes a wrapper object,
+//! `wrapper.rs`), `String.fromCharCode`, `String.fromCodePoint` and `String.raw`, and
+//! `String.prototype`. The methods that read a string (access,
 //! search, comparison) are here; the ones that build a new string from it are in
 //! `string_edit.rs`.
 //!

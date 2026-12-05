@@ -7,11 +7,15 @@
 //!   [`compile`](crate::compile) or [`Context::eval`](crate::Context::eval), nothing run;
 //! - **something absent or different**: `typeof Intl` is `"undefined"`, `toLocaleString` gives
 //!   `toString`'s text;
-//! - for a few forms the engine cannot represent yet, **the end of the process**: `tsun: error:
-//!   <what> is not supported yet` on stderr and exit status 1, from inside the host's call. Not
-//!   an exception, so that no program goes on with a behaviour JS does not have; a host cannot
-//!   catch it. They are marked *(ends the process)* below, and gathered in "Forms that end the
-//!   process".
+//! - for a few forms the engine cannot represent yet, **an error that says so**, thrown where the
+//!   program asks for it: a TypeError (a RangeError for a size past the engine's limits) whose
+//!   message is `<what> is not supported by this engine`. The program goes on only if it catches
+//!   it, a visible difference rather than a behaviour JS does not have; uncaught, it is the
+//!   host's [`Error::Thrown`](crate::Error::Thrown) like any other. They are marked *(throws)*
+//!   below, and gathered in "Forms that throw".
+//!
+//! Nothing a program does ends the process or panics. What can is the engine's own business:
+//! "Memory" and "Internal errors" below.
 //!
 //! # Left out of the language on purpose
 //!
@@ -46,10 +50,11 @@
 //!   TypeScript or the bundler lower decorators and `using`; the rest the host provides if it needs
 //!   it. These are the features the conformance run leaves out (the repository's
 //!   `tests/test262.ts`, `OUT_OF_SCOPE`).
-//! - **`Object.prototype.__proto__`**: reading or assigning an inherited `__proto__`, or `"__proto__"
-//!   in o` *(ends the process)*. An accessor there would keep every property add from being
-//!   cached. `{ __proto__: p }` in a literal sets the prototype as in JS. *Instead*:
-//!   `Object.getPrototypeOf` / `Object.setPrototypeOf`.
+//! - **`Object.prototype.__proto__`** reads and sets the prototype as in JS (`"__proto__" in o`
+//!   too), but it is no property of `Object.prototype`'s own: no descriptor
+//!   (`Object.getOwnPropertyDescriptor` gives undefined), not listed, `hasOwnProperty` false, and
+//!   deleting it changes nothing. An accessor there would keep every property add from being
+//!   cached. `{ __proto__: p }` in a literal sets the prototype as in JS.
 //! - **`debugger`** is a compile error. *Instead*: strip it (bundlers can).
 //! - **A function's source text**: `String(f)` is `function () { [native code] }`: the engine
 //!   keeps bytecode, not text.
@@ -61,8 +66,8 @@
 //!   programs need as native functions ([`Context::function`](crate::Context::function)); a timer
 //!   is the host's loop calling a [`Callback`](crate::Callback).
 //! - **`console` and objects**: an object prints as its ToString (`[object Object]`, an array's
-//!   join), not as Node's inspector shows it; `%o`, `%O` and `%j` *(end the process)*. *Instead*:
-//!   `JSON.stringify`.
+//!   join), not as Node's inspector shows it, and so do `%o` and `%O` (a string unquoted);
+//!   `%j` is Node's (`JSON.stringify`, `[Circular]` for a cycle). *Instead*: `JSON.stringify`.
 //! - **`Date`**: local time is UTC (no host supplies a time zone yet), and `Date.parse` takes the
 //!   ISO format and what `toString` / `toUTCString` write, NaN for anything else.
 //! - **`Math.random`** starts from a fixed seed: every run draws the same sequence (a reproducible
@@ -81,10 +86,10 @@
 //! Inside what the engine means to cover (test262 passes 94.2 % of that scope), what still fails:
 //!
 //! - **Arrays**: an accessor as an element, an element that is not writable, enumerable and
-//!   configurable, a `length` made read-only on its own, an array as a `WeakMap` key or `WeakSet`
-//!   value *(each ends the process)*. Freezing, sealing and `preventExtensions` of a whole array
-//!   work; holes work. `Array.prototype` is a plain object (`Array.isArray(Array.prototype)` is
-//!   false).
+//!   configurable, a `length` made read-only on its own *(each throws a TypeError)*; more than
+//!   2^24 holes added by one write or `length` *(throws a RangeError)*. Freezing, sealing and
+//!   `preventExtensions` of a whole array work; holes work. `Array.prototype` is a plain object
+//!   (`Array.isArray(Array.prototype)` is false).
 //! - **The temporal dead zone across functions**: a function that runs before the declaration of
 //!   a module-level `let` / `const` it reads gets `undefined`, not a ReferenceError (a read in the
 //!   binding's own function throws).
@@ -97,16 +102,66 @@
 //!
 //! The repository's regression cases marked `@skip` are these, one each, with node's answer.
 //!
-//! # Forms that end the process
+//! # Forms that throw
 //!
-//! Each prints `tsun: error: <what> is not supported yet` and exits with status 1: the
-//! inherited `__proto__` accessor; an accessor as an array element, an element's attributes other
-//! than the defaults, a read-only `length` of its own or a `length` defined; an array as a
-//! `WeakMap` key; `console.log`'s `%o`, `%O`, `%j`; a function that captures more than 255
-//! variables; more than 16 million holes added to an array at once, an array of 2^31 - 2^16
-//! elements or more, more than 2^31 symbols. The engine also ends the process when memory runs out
-//! (`tsun: error: out of memory`). *What to do*: a host that runs programs nobody vetted runs them
-//! in a child process.
+//! Each throws where the program asks for it, with the message `<what> is not supported by this
+//! engine`:
+//!
+//! - a TypeError: an accessor as an array's element, an array's element given attributes other
+//!   than the defaults, an array's `length` made read-only alone (`Object.defineProperty`,
+//!   `Object.defineProperties`, `Reflect.defineProperty`); in a realm without promises (an
+//!   embedder's own realm, not this crate's), an async function's call and `for await` over a
+//!   sync iterable;
+//! - a RangeError: more than 2^24 holes added to an array at once (`a[n] = v` far past the end, a
+//!   long `length`, `new Array(n)`); an array of 2^31 - 2^16 elements or more; an `i32` loop
+//!   counter tested against a `length` that steps past 2^31 - 1 (an object's `length` the program
+//!   made that large; in JS the counter would go on as a number); more than 2^31 symbols.
+//!
+//! The compiler refuses what it can see ahead: a function that captures more than 255 variables,
+//! or that needs more than 250 registers, is a compile error that says so.
+//!
+//! # Memory
+//!
+//! - **A size a program chooses** that the system refuses is the RangeError JS engines raise,
+//!   with the operation left undone: a buffer's bytes (`new ArrayBuffer(n)`, `new
+//!   Float64Array(n)`: "Array buffer allocation failed"), an array's elements grown past the
+//!   memory ("Array allocation failed: out of memory", the array as it was), a string built or
+//!   joined (`repeat`, `join`, `+`, `JSON.stringify`: "Invalid string length").
+//! - **The engine's own allocations** are small and made in the middle of an operation (a page
+//!   of the heap, an object's slots, a shape): when the system refuses one, no exception can be
+//!   raised without leaving the operation half done. The engine calls the host's handler
+//!   ([`Engine::on_out_of_memory`](crate::Engine::on_out_of_memory)), which may report and end
+//!   the process its own way; after it, or without one, the process ends as on any Rust
+//!   allocation failure (`std::alloc::handle_alloc_error`: an alloc error hook the host set, or
+//!   a message and an abort). An allocation the builtins make through Rust's collections (a
+//!   `Map`'s table, an array a builtin collects before it makes it) fails that way directly.
+//! - **No limit of its own**: the engine collects cycles but refuses no request the system grants,
+//!   per context or per engine. *Instead*: programs nobody vetted run in a child process with the
+//!   operating system's limits (the repository's `tsun-dev`, built with its `mem-limit` feature,
+//!   ends past `TSUN_MAX_MB` through a global allocator: the way a host does it too).
+//!
+//! # Internal errors
+//!
+//! A bug of the engine's (an invalid opcode reached, a closure cell read as a value), or a host
+//! that broke a rule of the API the types cannot express (a C context handle used after nothing
+//! of its context was left), is a Rust panic with what went wrong as its message: what a Rust host
+//! expects of a bug. A panic that leaves the interpreter while JS runs leaves frames and counts
+//! behind it, so from then on the engine is broken: every call into it panics ("the engine was
+//! left broken by an internal error"), dropping it frees nothing, and no other engine can be made
+//! in the process ([`Error::EngineExists`](crate::Error::EngineExists)). Values the host still
+//! holds may be dropped.
+//!
+//! - **Through this API**, in a host built with `panic = "unwind"`, the panic reaches the host's
+//!   call into the engine (`Context::eval`, `Value::call`, ...), where `catch_unwind` takes it: a
+//!   host that must go on reports it and runs nothing of the engine again (a game exits, a server
+//!   restarts its process). A native function's frame cannot pass it on (the engine calls it
+//!   through `extern "C"`), so an internal error in the JS a native function called back into
+//!   aborts the process. With `panic = "abort"` (this workspace's release profile) any panic
+//!   aborts at once.
+//! - **Through the C API** a panic never crosses `extern "C"`: an internal error aborts the
+//!   process, after its message on stderr.
+//! - A native function's own panic is no internal error: it is carried through the JS below it
+//!   as an `Error` and resumed at the host's call (the crate's front page, "What keeps it sound").
 //!
 //! # Limits of the embedding
 //!
@@ -118,12 +173,9 @@
 //!   another thread whole ([`Engine::adopt_thread`](crate::Engine::adopt_thread),
 //!   [`Handover`](crate::Handover)), or turn by turn with the shared engine. Compiling or loading a
 //!   file on a thread that does not run the engine waits for it.
-//! - **No memory or time limit** per context or per engine: a loop that never ends runs until the
-//!   process is stopped, and the engine collects cycles but never refuses memory (it ends the
-//!   process when the system does). *Instead*: programs nobody vetted run in a child process with
-//!   the operating system's limits (the repository's `tsun-dev`, built with its `mem-limit`
-//!   feature, ends past `TSUN_MAX_MB` through a global allocator: the way a host does it too).
-//!   The only budget is the native stack's ([`Engine::set_stack_budget`](crate::Engine::set_stack_budget)).
+//! - **No time limit** per context or per engine: a loop that never ends runs until the process is
+//!   stopped. *Instead*: programs nobody vetted run in a child process. The only budget is the
+//!   native stack's ([`Engine::set_stack_budget`](crate::Engine::set_stack_budget)).
 //! - **A bytecode file belongs to its engine**: an engine of another minor version, or another
 //!   opcode table, refuses it ([`Program::from_bytes`](crate::Program::from_bytes)); compile with
 //!   the version that runs it.

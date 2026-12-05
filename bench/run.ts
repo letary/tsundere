@@ -8,7 +8,7 @@
 // Engines:
 //   tsun        target/release/tsun-dev.exe (this project)
 //   tsun-typed  target/release/tsun-dev.exe on bench/typed/<name>.ts: the same program with
-//              declared f64 / i32 types (ARCHITECTURE.md, "Types"); only the programs that have one
+//              declared f64 / i32 types (docs/language.md, "Declared types"); only the programs that have one
 //   tsun-jit    target/jit/release/tsun-dev.exe (--features dere) on the same typed programs
 //   tsun-loop   target/loop/release/tsun-dev.exe (--features loop-dispatch, if built)
 //   tsun-noic   target/noic/release/tsun-dev.exe (--features no-ic, if built)

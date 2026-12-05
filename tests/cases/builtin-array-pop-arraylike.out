@@ -1,0 +1,7 @@
+c 2 false 0,1,length
+undefined 0 length
+x 1 number
+2 get length, get 1, delete 1, set length=1
+TypeError
+undefined undefined
+TypeError

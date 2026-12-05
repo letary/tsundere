@@ -136,8 +136,8 @@ impl Walker<'_> {
                 self.i32(st, c)?;
                 st.regs[a] = Kind::I32;
             }
-            // A step the compiler proved cannot overflow: one that does ends the program
-            // (`int_overflow`), which the verifier cannot rule out and need not.
+            // A step the compiler proved cannot overflow: one that does is a RangeError at the
+            // step (`interp/typed.rs`), which the verifier cannot rule out and need not.
             AddIW | SubIW => {
                 self.i32(st, b)?;
                 st.regs[a] = Kind::I32;

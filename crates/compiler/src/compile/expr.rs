@@ -787,9 +787,10 @@ impl Compiler {
                 true
             }
             other => {
-                match &typed {
-                    Some((slot, _)) => self.load_var(w, Resolved::Slot(*slot))?,
-                    None => self.expr_to(other, w)?,
+                // A typed function's call reads its slot itself (`CallT`), whose closure is there
+                // from before any code of the program runs: the order cannot be seen.
+                if typed.is_none() {
+                    self.expr_to(other, w)?;
                 }
                 false
             }
@@ -811,7 +812,10 @@ impl Compiler {
                 }
             }
         }
-        self.emit(enc_abc(if method { Op::CallM } else { Op::Call }, w as u32, n as u32, 0));
+        match &typed {
+            Some((slot, _)) if !method => self.emit(enc_abx(Op::CallT, w as u32, *slot as u32)),
+            _ => self.emit(enc_abc(if method { Op::CallM } else { Op::Call }, w as u32, n as u32, 0)),
+        };
         if let Some(d) = dst {
             self.mov(d, w);
         }

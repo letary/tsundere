@@ -1386,9 +1386,9 @@ impl FunctionOptions {
 
     /// The function is a leaf: it promises not to enter the engine while its closure runs (no
     /// value made, nothing called, no context made or dropped), and the engine holds it to that
-    /// (an entry panics). What compiled code may call with no exit path (ARCHITECTURE.md, "Direct
-    /// calls of typed natives"). Its arguments are converted and its result made outside the
-    /// promise, as for any typed function.
+    /// (an entry panics). What compiled code could call with no exit path (the repository's
+    /// docs/jit.md, "Typed native functions": not built). Its arguments are converted and its
+    /// result made outside the promise, as for any typed function.
     pub const fn leaf(self) -> FunctionOptions {
         FunctionOptions { leaf: true, ..self }
     }

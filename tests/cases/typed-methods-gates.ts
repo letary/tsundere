@@ -1,4 +1,4 @@
-// @engine: a typed parameter of a function called as a value is a gate at its entry (ARCHITECTURE.md, "Inference"): a value that is no number is converted there, earlier than the text converts it
+// @engine: a typed parameter of a function called as a value is a gate at its entry (docs/language.md, "Functions called as values"): a value that is no number is converted there, earlier than the text converts it
 // What a typed parameter of a method, an arrow or a nested function does with what TypeScript
 // would refuse (the accepted deviation): `+x` / `x | 0` at the entry. A string is a number from
 // then on ("5" + 1 is 6, not "51"), an object's `valueOf` runs once at the entry (not where the

@@ -1,6 +1,7 @@
 //! Calls: of a JS function (a jump to its first instruction, no native recursion), of a native
-//! one (`natives.rs`), of a bound function (nested, `func.rs`), the return, `new` (and `NewStruct`,
-//! the `new` of a struct class whose constructor only stores its arguments) and `instanceof`.
+//! one (`natives.rs`), of a bound function (nested, `func.rs`), of a typed function through its
+//! slot (`CallT`), the return, `new` (and `NewStruct`, the `new` of a struct class whose
+//! constructor only stores its arguments) and `instanceof`.
 //!
 //! `new` of a JS function is a call too: `New` makes the object (unless the constructor is a
 //! derived class's, whose `this` comes from `super(...)`) and enters the constructor's frame as a
@@ -35,6 +36,34 @@ pub(super) unsafe fn op_call(s: &mut St, i: u32) -> Ctl {
 #[inline(always)]
 pub(super) unsafe fn op_callm(s: &mut St, i: u32) -> Ctl {
     unsafe { call(s, reg(s, a(i)), b(i)) }
+}
+
+/// `CallT A Bx`: the call of the typed function module slot Bx holds (`SlotTy::Fn`), with
+/// exactly its parameters from R[A+4] (the verifier proves both): `GetMod A Bx` and `Call A n` in
+/// one instruction, the slot read when the arguments are (it holds the function's closure, or
+/// undefined, from before any code of the program runs to the end of its context, so the order
+/// cannot be seen). The callee is written to R[A] as `GetMod` writes it; the result replaces it.
+#[inline(always)]
+pub(super) unsafe fn op_callt(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let fp = reg(s, a(i));
+        let nargs = callt_window(s.k, fp, i);
+        call(s, fp, nargs)
+    }
+}
+
+/// `CallT`'s window at `fp` made a call's: the callee read from its slot, `this` undefined; the
+/// number of arguments, the function's parameters (none when the slot holds no closure, which the
+/// call raises at).
+#[inline(always)]
+pub(super) unsafe fn callt_window(k: *const Value, fp: *mut Value, i: u32) -> usize {
+    unsafe {
+        let f = *super::base::module_slots(k).add(crate::opcode::bx(i));
+        incref_if_heap(f);
+        set(fp, f);
+        set(fp.add(3), Value::UNDEFINED);
+        if f.is_object() && (*f.ptr::<Header>()).kind == KIND_CLOSURE { (*f.ptr::<Closure>()).obj.hdr.a as usize } else { 0 }
+    }
 }
 
 /// The call of the window at `fp` with `nargs` arguments in it: `CallM`'s body, which
@@ -93,8 +122,16 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
         s.pc = match (*cl).entry {
             Some(entry) => {
                 let r = entry(nb, s.vm);
+                // Nothing done (`JIT_LEAVE`): the interpreter runs the frame from the start.
+                if r == crate::object::JIT_LEAVE {
+                    s.pc = (*cl).code;
+                    return Ctl::Next;
+                }
                 if r & JIT_DONE != 0 {
+                    // The result is in the callee slot; the count the slot had on the callee is
+                    // given back here (`JIT_DONE`).
                     release_window(nb, nparams, nregs, nargs, caller);
+                    decref(Value::object(cl as *const Header));
                     s.base = caller;
                     s.k = caller_k;
                     s.pc = ret;

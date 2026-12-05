@@ -337,7 +337,7 @@ const executors = allExecutors.filter((e) => !execOnly || execOnly.includes(e.na
 const present = executors.filter((e) => existsSync(e.exe));
 for (const e of executors) if (!present.includes(e)) console.log(`skipping ${e.name}: ${e.exe} not found`);
 if (present.length === 0) {
-  console.log("no executor binary found: nothing was tested (build them: ARCHITECTURE.md, \"Layout\")");
+  console.log("no executor binary found: nothing was tested (build them: README.md, \"Working on the engine\")");
   process.exit(1);
 }
 {

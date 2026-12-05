@@ -3,7 +3,6 @@
 //! VM's (`own.rs`, `property.rs`, the interpreter's `delete`); these are the doors to them.
 
 use super::{Class, Cx, Handle, Key, KeyRef, Name, Throw};
-use crate::error::unsupported;
 use crate::interp;
 use crate::object::{Header, KIND_OBJECT, incref_if_heap, is_function_kind};
 use crate::own;
@@ -23,17 +22,21 @@ fn holds_properties(o: &Handle) -> bool {
 
 impl Cx {
     /// CreateNonEnumerableDataProperty(o, name, v) on a plain object or a function (an error's
-    /// constructor makes its `message` with it). Ends the program (`unsupported`) for an array.
-    /// Nothing is checked: the object is one the builtin made, or the name an internal one
-    /// (`Name::internal`, `new_internal_name`), which a closed object still takes.
+    /// constructor makes its `message` with it), or under an internal name on an object of any
+    /// kind (an array, a typed array, a proxy: a `WeakMap`'s entry on its key), where it is a
+    /// named property of the object's own as a private field is (`interp/private.rs`). Nothing is
+    /// checked: the object is one the builtin made, or the name an internal one (`Name::internal`,
+    /// `new_internal_name`), which a closed object still takes. Panics for a primitive (the
+    /// builtin's bug: it checks first).
     pub fn define_hidden(&mut self, o: &Handle, name: impl Key, v: &Handle) {
-        if !holds_properties(o) {
-            unsupported("a non-enumerable property on something other than a plain object or a function");
-        }
+        assert!(o.is_object(), "define_hidden on a primitive");
         let atom = match name.key() {
             KeyRef::Text(t) => intern(t),
             KeyRef::Atom(atom) => atom,
         };
+        // Of an array, a typed array or a proxy only an internal name: anything else would be a
+        // property a program sees, which those kinds keep elsewhere (elements, a trap).
+        debug_assert!(holds_properties(o) || crate::rt::is_internal_key(atom), "define_hidden of a program's name on an exotic object");
         unsafe { define(o.raw().ptr(), atom, v.raw(), Def::Data, HIDDEN) }
     }
 
@@ -49,16 +52,19 @@ impl Cx {
     /// whose objects each need a key of their own keeps one per object (a `WeakMap` keeps its
     /// entries on their keys under it, `Cx::define_hidden`). No listing of keys shows it. It is
     /// never freed, as no symbol is: a program that makes such objects without end grows the
-    /// symbol table.
-    pub fn new_internal_name(&mut self) -> Name {
-        Name(crate::rt::new_internal_symbol())
+    /// symbol table, and past 2^31 - 1 symbols this is a RangeError.
+    pub fn new_internal_name(&mut self) -> Result<Name, Throw> {
+        match crate::rt::new_internal_symbol() {
+            Some(key) => Ok(Name(key)),
+            None => Err(self.symbols_full()),
+        }
     }
 
     /// Removes `o`'s own property `name` (one a builtin made with `define_hidden`) without
-    /// running anything: whether it had one. Anything but a plain object or a function has no
-    /// such property.
+    /// running anything: whether it had one. A primitive has no such property, nor has an array,
+    /// a typed array or a proxy one under a program's name.
     pub fn delete_hidden(&mut self, o: &Handle, name: Name) -> bool {
-        if !holds_properties(o) {
+        if !o.is_object() || (!holds_properties(o) && !crate::rt::is_internal_key(name.0)) {
             return false;
         }
         let obj = o.raw().ptr::<crate::object::Obj>();
@@ -74,10 +80,10 @@ impl Cx {
     /// CreateDataPropertyOrThrow(o, ToPropertyKey(key), v): an own, enumerable data property,
     /// defined without running a setter, also one inherited (`JSON.parse`, `Object.fromEntries`
     /// need this, not a Set); a TypeError over a property that is not configurable or on an
-    /// object that is not extensible. On an array an index at or below its length is its
-    /// element; past it, a hole the VM cannot make (`unsupported`); its `length` cannot be
-    /// defined this way (`unsupported`); another name is a property of the array's own (a
-    /// match's `index`).
+    /// object that is not extensible. On an array an index is its element (past the length, with
+    /// holes between, as `set_index`); its `length` cannot be defined this way (a TypeError that
+    /// says so, `error::unsupported`); another name is a property of the array's own (a match's
+    /// `index`).
     pub fn create_data_property(&mut self, o: &Handle, key: &Handle, v: &Handle) -> Result<(), Throw> {
         if o.is_array() {
             if let Some(i) = convert::array_index(key.raw()) {
@@ -91,7 +97,7 @@ impl Cx {
         if o.is_array() {
             // A key that converted to an index or to `length` is no name of the shape's.
             if atom == crate::rt::ATOM_LENGTH {
-                unsupported("defining an array's `length`");
+                return Err(self.unsupported("CreateDataProperty of an array's `length`"));
             }
             if let Some(i) = convert::index_of_units(crate::string::Units::Narrow(crate::rt::atom_wtf8(atom))) {
                 let k = Handle::integer(i as i64);
@@ -208,22 +214,20 @@ impl Cx {
 
     /// CreateDataProperty(o, name, v) under a name that is no index and not `length`: an own,
     /// enumerable data property of a plain object, a function or an array, defined without
-    /// running a setter (a match result's `index`, its `groups`' names). Ends the program
-    /// (`unsupported`) for anything else.
+    /// running a setter (a match result's `index`, its `groups`' names), on an object the builtin
+    /// made. Panics for anything else (the builtin's bug).
     pub fn define_data(&mut self, o: &Handle, name: impl Key, v: &Handle) {
-        if !holds_properties(o) && !o.is_array() {
-            unsupported("a property defined on something other than an object, a function or an array");
-        }
+        assert!(holds_properties(o) || o.is_array(), "define_data on something other than an object, a function or an array");
         let atom = match name.key() {
             KeyRef::Text(t) => intern(t),
             KeyRef::Atom(atom) => atom,
         };
-        if o.is_array()
-            && (atom == crate::rt::ATOM_LENGTH
-                || convert::index_of_units(crate::string::Units::Narrow(crate::rt::atom_wtf8(atom))).is_some())
-        {
-            unsupported("define_data of an array's index or `length`");
-        }
+        assert!(
+            !(o.is_array()
+                && (atom == crate::rt::ATOM_LENGTH
+                    || convert::index_of_units(crate::string::Units::Narrow(crate::rt::atom_wtf8(atom))).is_some())),
+            "define_data of an array's index or `length`"
+        );
         unsafe { define(o.raw().ptr(), atom, v.raw(), Def::Data, 0) }
     }
 }

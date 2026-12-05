@@ -1,4 +1,4 @@
-// Guarded typed-array elements (ARCHITECTURE.md, "Dense arrays"): a place declared with a typed
+// Guarded typed-array elements (docs/language.md, "Dense arrays"): a place declared with a typed
 // array's class predicts it, so `t[i]` in typed code reads the element as its type has it (a double,
 // or an int32 for the integer types that fit one) and a write converts as the element type does:
 // Uint8ClampedArray clamps and rounds to even, the integer types wrap, Float32Array rounds to a

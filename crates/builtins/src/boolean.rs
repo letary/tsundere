@@ -1,6 +1,6 @@
 //! `Boolean`: the constructor (`Boolean(x)` is ToBoolean) and `Boolean.prototype`, where a
-//! boolean receiver finds `toString` and `valueOf`. `new Boolean(x)` would make a wrapper object,
-//! which the VM does not have: it ends the program.
+//! boolean receiver finds `toString` and `valueOf`. `new Boolean(x)` makes a wrapper object
+//! (`wrapper.rs`).
 
 use tsundere_core::native::{Args, Class, Cx, Handle, Intrinsic, Table, Throw};
 

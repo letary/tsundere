@@ -1,4 +1,4 @@
-// @engine: a converted read of an inferred local converts a value that is no number earlier than the text would (ARCHITECTURE.md, "Inference"): the deviations from JS a program that lies to its types meets
+// @engine: a converted read of an inferred local converts a value that is no number earlier than the text would (docs/language.md, "Inference"): the deviations from JS a program that lies to its types meets
 // The one accepted deviation of inference: on a miss, a guarded read whose value flows into an
 // inferred local converts it (`+x`) at the read. A value that is no number in a place declared
 // to hold numbers, which only a program that lied to TypeScript puts there, is converted earlier

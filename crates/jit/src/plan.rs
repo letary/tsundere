@@ -224,6 +224,18 @@ pub struct Intrinsic {
     pub native: usize,
 }
 
+/// A call compiled code may make itself, entering the callee's compiled code with no call of the
+/// VM (codegen.rs, `call_up`): `Call` / `CallM` / `CallT` with no `Math` function or typed array's
+/// builtin to try first. `callee`: the typed function the call calls (`Proto::sig`): `CallT`'s, or
+/// a `Call`'s whose callee was read in the same block from the module slot that holds it
+/// (`SlotTy::Fn`, which the verifier proves holds a closure of that function or undefined); `ret`
+/// its result's type. For any other call the callee is tested against what the site entered last.
+#[derive(Clone, Copy, Debug)]
+pub struct Direct {
+    pub callee: Option<*mut Proto>,
+    pub ret: Ty,
+}
+
 /// A call of a typed array's builtin compiled code makes in a form of its own (`Plan::natives`):
 /// only a hint, from the name the callee was read as or the value its module slot holds when the
 /// function is compiled; at run time the callee must have the builtin's `Native::f`, and the
@@ -544,7 +556,7 @@ fn classify(w: u32, p: &Proto) -> Class {
         Op::JNLeK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Le, true, false, true)),
         Op::JNGtK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Lt, true, true, true)),
         Op::JNGeK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Le, true, true, true)),
-        Op::Call | Op::CallM => Call,
+        Op::Call | Op::CallM | Op::CallT => Call,
         Op::New | Op::NewSelf => New,
         Op::NewStruct => NewStruct,
         op if steppable(op) => Step,
@@ -605,6 +617,20 @@ pub struct Ins {
     pub class: Class,
     /// The jump target (pc) of a jump, a conditional jump, a guarded access's miss, a step's.
     pub target: Option<usize>,
+    /// A call of a typed function (`Plan::direct`): the type of its result, which R[A] holds after
+    /// it in that representation (a double, an int32) instead of the frame's.
+    pub call_ret: Option<Ty>,
+}
+
+/// The arguments of the call `w` (`Call`, `CallM`, `CallT`, `New`, `NewSelf`): B, or the
+/// parameters of the typed function `CallT` calls.
+pub fn call_args(w: u32, p: &Proto) -> usize {
+    if opcode::op_of(w) == Op::CallT {
+        // SAFETY: a function of the module, which lives as long as `p`.
+        tsundere_core::interp::jit::slot_function(p, opcode::bx(w)).map_or(0, |f| unsafe { (*f).nparams as usize })
+    } else {
+        opcode::b(w)
+    }
 }
 
 impl Ins {
@@ -672,6 +698,8 @@ pub struct Plan {
     pub intrinsics: HashMap<usize, Intrinsic>,
     /// The calls of typed arrays' builtins made in a form of their own (`natives`), by pc.
     pub natives: HashMap<usize, NativeCall>,
+    /// The calls compiled code makes itself (`Direct`), by pc.
+    pub direct: HashMap<usize, Direct>,
     /// The registers whose typed array, if they hold one, compiled code tests once, at its entry
     /// (`invariant_receivers`).
     pub invariant: Vec<usize>,
@@ -760,6 +788,9 @@ pub fn typed_in(p: &Proto) -> usize {
     n
 }
 
+/// The most instructions a typed function compiled whatever its typed share has (`analyze`).
+const SMALL_TYPED: usize = 24;
+
 pub fn analyze(p: &Proto) -> Result<Plan, String> {
     let code = &p.code;
     let nregs = p.nregs as usize;
@@ -778,7 +809,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         if !matches!(class, Class::Exit | Class::Ret | Class::RetUndef) {
             target = jump_target(code, pc, op)?;
         }
-        let ins = Ins { pc, w, class, target };
+        let ins = Ins { pc, w, class, target, call_ret: None };
         if let Some(t) = target {
             leaders.push(t);
             work.push(t);
@@ -811,7 +842,12 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     let typed = ins.iter().filter(|i| i.class.typed()).count() + stores + news + runs;
     // A struct class's constructor is compiled whatever it does: its paths are short and every
     // `new` of the class that is no `NewStruct` runs one (`new Mat4(buf)`'s copy, `new Vec3(v)`).
-    if std::env::var_os("TSUN_DERE_ALL").is_none() && p.struct_fields.is_empty() {
+    // So is a small typed function (`Proto::sig`): its callers are typed code, which calls it
+    // directly when both are compiled (codegen.rs, "Direct calls"), where a call into an
+    // interpreted callee is a nested run of the interpreter (`return 1.5` of an `f64` function:
+    // 220 instructions a call from a compiled loop, against 30 or so).
+    let small_typed = p.sig.as_ref().is_some_and(|s| s.typed()) && ins.len() <= SMALL_TYPED;
+    if std::env::var_os("TSUN_DERE_ALL").is_none() && p.struct_fields.is_empty() && !small_typed {
         if typed == 0 {
             return Err("no typed opcode".to_string());
         }
@@ -854,9 +890,26 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     }
     let live = liveness(p)?;
     let own_ret = !p.rest && p.flags & (tsundere_core::func::GENERATOR | tsundere_core::func::ASYNC) == 0;
-    let mut plan = Plan { ins, starts, block_at, entry, block_in: Vec::new(), live, intrinsics: HashMap::new(), natives: HashMap::new(), invariant: Vec::new(), own_ret, heap: Regs::default() };
+    let mut plan = Plan {
+        ins,
+        starts,
+        block_at,
+        entry,
+        block_in: Vec::new(),
+        live,
+        intrinsics: HashMap::new(),
+        natives: HashMap::new(),
+        direct: HashMap::new(),
+        invariant: Vec::new(),
+        own_ret,
+        heap: Regs::default(),
+    };
     plan.intrinsics = intrinsics(&plan, p);
     plan.natives = natives(&plan, p);
+    plan.direct = direct_calls(&plan, p);
+    for i in plan.ins.iter_mut() {
+        i.call_ret = plan.direct.get(&i.pc).filter(|d| d.callee.is_some() && d.ret != Ty::Dyn).map(|d| d.ret);
+    }
     plan.invariant = invariant_receivers(&plan, p);
 
     // Forward dataflow to a fixpoint, without checks: reads are verified on the final states.
@@ -918,8 +971,13 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
             heap_regs(&mut plan.heap, i, &st, p);
         }
     }
+    // `this` and the parameters, which arrive in the frame; a typed function's typed parameter
+    // holds a number (its callers are checked), which needs no release.
     for r in 0..=(p.nparams as usize).min(nregs.saturating_sub(1)) {
-        plan.heap.add(r);
+        let typed = r > 0 && p.sig.as_ref().is_some_and(|s| s.params.get(r - 1).is_some_and(|t| *t != Ty::Dyn));
+        if !typed {
+            plan.heap.add(r);
+        }
     }
     Ok(plan)
 }
@@ -1259,7 +1317,7 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
         Class::Call | Class::New => {
             // The window: the callee, the links, `this`, the arguments.
             let a = reg(i.a())?;
-            reg(a + 3 + i.b().saturating_sub(1))?;
+            reg(a + 3 + call_args(i.w, p).saturating_sub(1))?;
             // Everything above the callee slot is dead after a call (the compiler's rule):
             // a JS callee released its window.
             for r in a + 1..nregs {
@@ -1267,7 +1325,13 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
                 st.init[r] = false;
                 st.some[r] = false;
             }
-            write(st, a, Rep::Frame)?;
+            // A typed function's result (`Ins::call_ret`) is held as its type.
+            let rep = match i.call_ret {
+                Some(Ty::F64) => Rep::Float,
+                Some(Ty::I32) => Rep::Int,
+                _ => Rep::Frame,
+            };
+            write(st, a, rep)?;
             if i.class == Class::New {
                 write(st, reg(i.c())?, Rep::Frame)?;
             }
@@ -1381,6 +1445,8 @@ fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::TypeOf => both(&[b], &[a]),
         Class::LooseEq { .. } => both(&[a, b], &[]),
         Class::Cmp(j) => both(&if j.k { vec![a] } else { vec![a, b] }, &[]),
+        // `CallT` writes its callee and `this` itself.
+        Class::Call if opcode::op_of(w) == Op::CallT => both(&(a + 4..a + 4 + call_args(w, p)).collect::<Vec<_>>(), &[a]),
         Class::Call => both(&window(b), &[a]),
         Class::New => both(&window(b), &[a, c]),
         Class::NewStruct => {
@@ -1474,6 +1540,22 @@ pub fn liveness(p: &Proto) -> Result<HashMap<usize, Regs>, String> {
     Ok(live)
 }
 
+/// Whether any instruction of `p` may read `this` (R[0]): one that reads it, or one that may read
+/// any register (a step the rules do not list, an exit: the interpreter after it). A direct call of
+/// a function that cannot leaves the slot as it is (`codegen.rs`, `direct`).
+pub fn reads_this(p: &Proto) -> bool {
+    let nregs = p.nregs as usize;
+    let mut pc = 0;
+    while pc < p.code.len() {
+        let w = p.code[pc];
+        if use_def(w, p, nregs).uses.has(0) {
+            return true;
+        }
+        pc += opcode::len(opcode::op_of(w));
+    }
+    false
+}
+
 /// The registers that hold what they held at the entry wherever compiled code runs: `this` and the
 /// parameters (which arrive in the frame) that no instruction compiled code executes writes. A
 /// step that may write any register, and a call or `new` whose window holds the register (it is
@@ -1555,24 +1637,62 @@ fn natives(plan: &Plan, p: &Proto) -> HashMap<usize, NativeCall> {
     out
 }
 
-/// The calls whose callee was read, in the same block, as a property named like a `Math` function
-/// this compiler computes itself (`MathFn`), with as many arguments as it takes. Only a hint: at
-/// run time the callee must be the builtin itself (its `Native::f`), or the call is made.
+/// The calls compiled code makes itself (`Direct`): every `Call` and `CallM` but those of a `Math`
+/// function or a typed array's builtin compiled code tries first (`intrinsics`, `natives`). A call
+/// whose callee the block read last from a typed function's module slot calls that function.
+fn direct_calls(plan: &Plan, p: &Proto) -> HashMap<usize, Direct> {
+    let mut out = HashMap::new();
+    for bi in 0..plan.starts.len() {
+        let r = plan.range(bi);
+        for n in r.clone() {
+            let i = &plan.ins[n];
+            if i.class != Class::Call || plan.intrinsics.contains_key(&i.pc) || plan.natives.contains_key(&i.pc) {
+                continue;
+            }
+            let mut d = Direct { callee: None, ret: Ty::Dyn };
+            // SAFETY (both): a function of the module, which lives as long as `p`.
+            if i.op() == Op::CallT
+                && let Some(f) = tsundere_core::interp::jit::slot_function(p, opcode::bx(i.w))
+                && let Some(sig) = unsafe { (*f).sig.as_ref() }
+            {
+                d = Direct { callee: Some(f), ret: sig.ret };
+            } else if i.op() == Op::Call
+                && let Some(def) = def_before(plan, p, r.clone(), n, i.a())
+                && def.class == Class::GetMod
+                && def.a() == i.a()
+                && let Some(f) = tsundere_core::interp::jit::slot_function(p, opcode::bx(def.w))
+                && let Some(sig) = unsafe { (*f).sig.as_ref() }
+                && sig.params.len() == i.b()
+            {
+                d = Direct { callee: Some(f), ret: sig.ret };
+            }
+            out.insert(i.pc, d);
+        }
+    }
+    out
+}
+
+/// The calls whose callee was read as a property named like a `Math` function this compiler
+/// computes itself (`MathFn`), with as many arguments as it takes: the last instruction before the
+/// call that writes the callee, in its block or, when none there does, before it in the code
+/// (`Math.sqrt(...)` of a struct method, whose argument's reads have a miss path between). Only a
+/// hint: at run time the callee must be the builtin itself (its `Native::f`), or the call is made.
 fn intrinsics(plan: &Plan, p: &Proto) -> HashMap<usize, Intrinsic> {
     let mut out = HashMap::new();
     for bi in 0..plan.starts.len() {
         let r = plan.range(bi);
         for n in r.clone() {
             let i = &plan.ins[n];
-            if i.class != Class::Call {
+            // `CallT` reads no callee from R[A].
+            if !matches!(i.op(), Op::Call | Op::CallM) {
                 continue;
             }
-            // The last instruction of the block before the call that writes the callee.
             let a = i.a();
-            let Some(def) = plan.ins[r.start..n].iter().rev().find(|j| {
+            let writes = |j: &&Ins| {
                 let ud = use_def(j.w, p, p.nregs as usize);
-                ud.def_fall.has(a) || (ud.uses == Regs::all(p.nregs as usize))
-            }) else {
+                ud.def_fall.has(a) || ud.def_jump.has(a) || (ud.uses == Regs::all(p.nregs as usize))
+            };
+            let Some(def) = plan.ins[..n].iter().rev().find(writes) else {
                 continue;
             };
             if def.class != Class::GetProp || def.a() != a {

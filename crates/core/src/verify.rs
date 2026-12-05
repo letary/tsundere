@@ -103,7 +103,9 @@
 //! - A typed function (`Proto::sig`) is called only with exactly its parameters, each of its type,
 //!   and returns its type on every path: its closure is no value (only `SetMod` into the slot of
 //!   its type `SlotTy::Fn`, a `Move`, the callee of `Call` / `CallM`; never `LoadCallee` inside
-//!   it), so every call of it is one of those, checked. Proved.
+//!   it), so every call of it is one of those, checked; `CallT` reads its callee from a slot of
+//!   type `SlotTy::Fn` itself (a slot of another type is refused) and is checked as that `GetMod`
+//!   and its `Call`. Proved.
 //! - `NewObj` / `NewArr` move their values out (the registers hold undefined after).
 //! - An iterator's two registers are the pair `IterInit` made: an array with an int32 position
 //!   is the only pair `step` reads as an `Array`. Only `IterInit` makes either kind, a copy of
@@ -117,9 +119,10 @@
 //!
 //! - A call window's callee slot is the result after the call; its two links and everything
 //!   above the window are clobbered by the call (the callee's frame, a native's nested runs
-//!   from `Vm::native.top`): nothing above A is read before it is written again. That is §8's
-//!   "everything above a call window is dead" as a property of the caller. Proved. `New`'s
-//!   object register is below its window, and written on every path (`calls::construct`; a
+//!   from `Vm::native.top`): nothing above A is read before it is written again. That is the
+//!   frame rule "everything above a call window is dead" (docs/interpreter.md, "Frames") as a
+//!   property of the caller. Proved. `New`'s object register is below its window, and written
+//!   on every path (`calls::construct`; a
 //!   native or bound constructor's path did not write it before the verifier).
 //! - `Yield`, `Resume` and `ResumeRaw` run only in a frame a generator resumed (`running` reads
 //!   the generator from the pseudo-frame's link): after `GenStart` / `AsyncStart`, which run
@@ -143,7 +146,7 @@
 //!   (`NewSelf`), and a native constructor takes its instance's prototype from it as from an
 //!   object (`func::native_instance`). A register's being a copy of another is no kind:
 //!   `construct` tests it, one compare when it is the callee (the fuzzer found this one: see
-//!   ARCHITECTURE.md).
+//!   docs/bytecode.md, "The fuzzer").
 //! - `NewStruct`'s callee is a closure of the constructor it names (`calls::new_struct` compares
 //!   the closure's proto, else it misses), and a number field's argument a number. Its words are
 //!   proved (`structure.rs`): the constructor a base class's of a struct of at most eight fields,
@@ -151,7 +154,8 @@
 //!   moves into its field), only a reference field making an array dense; its window like
 //!   `NewSelf`'s, and spent after it as after a call (`flow.rs`).
 //! - `DefProp`'s receiver is an object: a class's fields are defined on `this` in `%init`, which
-//!   gets it from its caller (`define::def_prop`).
+//!   gets it from its caller (`define::def_prop`); so is `DefPriv`'s (`private::def_priv`: a
+//!   TypeError otherwise).
 //! - `GetSuper`'s and `SuperBase`'s home object is an object, and so is the base `GetRecv` and
 //!   `SetRecv` are given: they come from a binding of the class or the object literal (a cell).
 //! - A private name (`GetPriv`, `SetPriv`, `CheckPriv`, `DefPriv`, `HasPriv`) is a symbol no
@@ -167,8 +171,9 @@
 //!   runtime's tables, which is sound in the process that compiled the module. The bytecode
 //!   file names atoms and literal shapes through tables of its own (texts, key lists) that the
 //!   reader interns and builds.
-//! - `AddIW` / `SubIW`, a loop counter's step the compiler proved: an overflow ends the program
-//!   (`int_overflow`); the verifier does not redo the range proof (no memory is at stake).
+//! - `AddIW` / `SubIW`, a loop counter's step the compiler proved: an overflow is a RangeError at
+//!   the step (`interp/typed.rs`); the verifier does not redo the range proof (no memory is at
+//!   stake).
 
 mod flow;
 mod kind;

@@ -1,4 +1,4 @@
-// @skip: unsupported: wrapper objects do not exist, so `new String(x)` ends the program (fatal "new String (a String wrapper object) is not supported yet"), and so do `new Number` and `new Boolean`; all executors
+// @skip: a String wrapper has no index properties (crates/builtins/src/wrapper.rs): `new String("ab")[1]` is undefined where node gives "b", so the first line prints `undefined` in its fourth place; `new Number` and `new Boolean` are right; all executors
 // `new String(x)` makes a String object: typeof "object", its value through valueOf, its units
 // as indices, and string methods through its prototype.
 const s = new String("ab");

@@ -8,4 +8,4 @@ objects with shapes and inline caches, the register bytecode and its interpreter
 file (`bytecode.rs`) and the verifier every module passes before it runs (`verify.rs`), and the
 native contract the builtins are written against (`native.rs`).
 
-How it is built and why: the repository's [ARCHITECTURE.md](https://github.com/letary/tsundere/blob/main/ARCHITECTURE.md).
+How it is built and why: the repository's [docs/](https://github.com/letary/tsundere/tree/main/docs) (values, objects, bytecode, the interpreter).

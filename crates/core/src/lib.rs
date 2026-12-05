@@ -1,4 +1,4 @@
-//! tsundere-core: values, heap objects, bytecode and the interpreter. See ARCHITECTURE.md at the root.
+//! tsundere-core: values, heap objects, bytecode and the interpreter. See the repository's docs/.
 //!
 //! Internal to `tsundere-vm`, the tsundere engine's library: published only because it needs
 //! this crate. No stability: anything here may change in any release. Use `tsundere-vm`.
@@ -54,9 +54,9 @@ mod weak;
 pub use value::Value;
 pub use trace::{Pos, Source};
 
-/// Every array, typed array and string is shorter than this (2^31 - 2^16): an array grown past it
-/// ends the program (`object::array_grow`), a buffer is at most `typedarray::MAX_BYTES`, a string
-/// at most `string::MAX_LEN`. So a loop counter tested against a `length` steps by up to 2^16
+/// Every array, typed array and string is shorter than this (2^31 - 2^16): growing an array past
+/// it is a RangeError (`object::Grow`), a buffer is at most `typedarray::MAX_BYTES`, a string at
+/// most `string::MAX_LEN`. So a loop counter tested against a `length` steps by up to 2^16
 /// without leaving the int32 range (the compiler's counter proof).
 pub const MAX_LENGTH: u32 = (1 << 31) - (1 << 16);
 pub use vm::{Handler, Module, Proto, Sig, SlotTy, Ty, Vm};

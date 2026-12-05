@@ -7,7 +7,7 @@
 //! builtin; the rest is out of line.
 
 use super::{Class, Handle, Key, KeyRef, Name, Throw};
-use crate::error::{INVALID_STRING_LENGTH, Kind, STACK_OVERFLOW, new_error, unsupported};
+use crate::error::{INVALID_STRING_LENGTH, Kind, STACK_OVERFLOW, new_error};
 use crate::func;
 use crate::interp;
 use crate::js::Js;
@@ -140,11 +140,12 @@ impl Cx {
 
     /// A new ArrayBuffer of `len` zero bytes (at most `MAX_BYTES`), an instance of `class`
     /// itself whatever is being constructed (a typed array's constructor makes its buffer with
-    /// this: the new target is the typed array's, not the buffer's).
-    pub fn array_buffer(&mut self, class: &'static Class, len: usize) -> Handle {
+    /// this: the new target is the typed array's, not the buffer's). V8's RangeError ("Array
+    /// buffer allocation failed") when the system refuses the bytes.
+    pub fn array_buffer(&mut self, class: &'static Class, len: usize) -> Result<Handle, Throw> {
+        let Some(buffer) = crate::typedarray::buffer(len) else { return Err(self.range_error(crate::typedarray::ALLOCATION_FAILED)) };
         let own = self.class_prototype(class);
-        let data = Box::new(crate::typedarray::buffer(len));
-        Handle::from_raw(unsafe { crate::func::host_instance(own.raw(), Value::UNDEFINED, data) })
+        Ok(Handle::from_raw(unsafe { crate::func::host_instance(own.raw(), Value::UNDEFINED, Box::new(buffer)) }))
     }
 
     /// The length in bytes of `buffer`, when it is an ArrayBuffer.
@@ -163,10 +164,14 @@ impl Cx {
     /// A new typed array of `len` zero elements of `elem` (at most `MAX_BYTES` of them), an
     /// instance of `class` (the realm's class of `elem`) whose bytes are its own: in its cell when
     /// they fit, its buffer made when the program asks for it (`typedarray.rs`); else over a new
-    /// ArrayBuffer of the realm's.
-    pub fn new_typed_array(&mut self, class: &'static Class, elem: super::Elem, len: usize) -> Handle {
+    /// ArrayBuffer of the realm's. V8's RangeError ("Array buffer allocation failed") when the
+    /// system refuses the bytes.
+    pub fn new_typed_array(&mut self, class: &'static Class, elem: super::Elem, len: usize) -> Result<Handle, Throw> {
         let shape = crate::realm::typed_shape(class, elem);
-        Handle::from_raw(unsafe { crate::typedarray::fresh(shape, elem, len) })
+        match unsafe { crate::typedarray::fresh(shape, elem, len) } {
+            Some(t) => Ok(Handle::from_raw(t)),
+            None => Err(self.range_error(crate::typedarray::ALLOCATION_FAILED)),
+        }
     }
 
     /// The element type and the length of `v`, when it is a typed array.
@@ -345,13 +350,24 @@ impl Cx {
         Handle::from_raw(unsafe { func::bound(native.raw(), Value::UNDEFINED, raw, intern(name), length as f64) })
     }
 
-    /// A new symbol, with the description `description` (a string) or none. It is never freed.
-    pub fn symbol(&mut self, description: Option<&Handle>) -> Handle {
+    /// A new symbol, with the description `description` (a string) or none. It is never freed:
+    /// past 2^31 - 1 symbols, a RangeError.
+    pub fn symbol(&mut self, description: Option<&Handle>) -> Result<Handle, Throw> {
         let units: Option<Vec<u16>> = description.and_then(|d| d.as_units()).map(|u| match u {
             crate::string::Units::Narrow(b) => b.iter().map(|x| *x as u16).collect(),
             crate::string::Units::Wide(w) => w.to_vec(),
         });
-        Handle::from_raw(Value::symbol(crate::rt::new_symbol(units.as_deref())))
+        match crate::rt::new_symbol(units.as_deref()) {
+            Some(key) => Ok(Handle::from_raw(Value::symbol(key))),
+            None => Err(self.symbols_full()),
+        }
+    }
+
+    /// The RangeError of a symbol table with no room left (`rt::add_symbol`).
+    #[cold]
+    pub(super) fn symbols_full(&mut self) -> Throw {
+        unsafe { rt::throw_symbols_full(self.vm()) };
+        Throw::pending()
     }
 
     /// A symbol's description (a string), or undefined when it has none or `sym` is no symbol.
@@ -374,13 +390,16 @@ impl Cx {
     }
 
     /// `Symbol.for(key)`: the registry's symbol for the string `key`, made with `key` as its
-    /// description the first time. Panics when `key` is no string (ToString is the builtin's
-    /// step).
-    pub fn symbol_for(&mut self, key: &Handle) -> Handle {
+    /// description the first time (a RangeError past 2^31 - 1 symbols). Panics when `key` is no
+    /// string (ToString is the builtin's step).
+    pub fn symbol_for(&mut self, key: &Handle) -> Result<Handle, Throw> {
         let u = key.as_units().expect("Symbol.for of a string");
         let units: Vec<u16> = (0..u.len()).map(|i| u.at(i)).collect();
         let atom = unsafe { string::atom_of(key.raw().ptr()) };
-        Handle::from_raw(Value::symbol(rt::symbol_for(atom, &units)))
+        match rt::symbol_for(atom, &units) {
+            Some(key) => Ok(Handle::from_raw(Value::symbol(key))),
+            None => Err(self.symbols_full()),
+        }
     }
 
     /// `Symbol.keyFor(sym)`: the string the registry has `sym` under, undefined when it is not
@@ -430,12 +449,15 @@ impl Cx {
 
     /// A Latin-1 string of `len` units that `fill` writes into (they start zeroed): a result
     /// whose length is known up front is built where it will live, with no builder to copy from.
-    /// A RangeError past the string length limit.
+    /// A RangeError past the string length limit, or when the system refuses the memory.
     pub fn latin1_string(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) -> Result<Handle, Throw> {
         if len > MAX_LEN {
             return Err(self.range_error(INVALID_STRING_LENGTH));
         }
-        Ok(Handle::from_raw(string::with_latin1(len, fill)))
+        match string::with_latin1(len, fill) {
+            Some(s) => Ok(Handle::from_raw(s)),
+            None => Err(self.range_error(INVALID_STRING_LENGTH)),
+        }
     }
 
     /// An array of these values (their references move into it).
@@ -707,7 +729,9 @@ impl Cx {
                     match crate::dense::kind(a) {
                         None => {
                             for v in values {
-                                array_push(a, v.clone().into_raw());
+                                if let Err(e) = array_push(a, v.clone().into_raw()) {
+                                    return Err(self.grow_error(e));
+                                }
                             }
                             return Ok((*a).len as u64);
                         }
@@ -715,7 +739,9 @@ impl Cx {
                         // converted by the generic path, which can run code.
                         Some(kind) if values.iter().all(|v| v.raw().to_f64().is_some()) => {
                             for v in values {
-                                array_push(a, crate::structs::value_of_kind(kind, v.raw()).unwrap());
+                                if let Err(e) = array_push(a, crate::structs::value_of_kind(kind, v.raw()).unwrap()) {
+                                    return Err(self.grow_error(e));
+                                }
                             }
                             return Ok((*a).len as u64);
                         }
@@ -725,6 +751,14 @@ impl Cx {
             }
         }
         self.push_slow(o, values)
+    }
+
+    /// The RangeError of an array that could not grow (`object::Grow`).
+    #[cold]
+    #[inline(never)]
+    fn grow_error(&mut self, e: crate::object::Grow) -> Throw {
+        unsafe { e.throw(self.vm()) };
+        Throw::pending()
     }
 
     #[cold]
@@ -749,11 +783,11 @@ impl Cx {
         Ok(len)
     }
 
-    /// Removes an array's last element and returns it (undefined when it is empty). Only on an
-    /// array; another object's last index is a `delete` (`Cx::delete`).
+    /// Removes an array's last element and returns it (undefined when it is empty). Another
+    /// object takes `Array.prototype.pop`'s steps (`pop_generic`).
     pub fn pop(&mut self, o: &Handle) -> Result<Handle, Throw> {
         if !o.is_array() {
-            unsupported("Array.prototype.pop on something other than an array");
+            return self.pop_generic(o);
         }
         unsafe {
             let a = o.raw().ptr::<crate::object::Array>();
@@ -778,6 +812,24 @@ impl Cx {
             // The element leaves the array with its reference, which the handle now owns.
             Ok(Handle::from_raw(crate::object::array_pop(a)))
         }
+    }
+
+    /// `Array.prototype.pop` on an object that is no array (an array-like): its last index read,
+    /// then deleted (DeletePropertyOrThrow), then `length` set one less; `length` set to 0 and
+    /// undefined when it had none.
+    #[cold]
+    #[inline(never)]
+    fn pop_generic(&mut self, o: &Handle) -> Result<Handle, Throw> {
+        let len = self.length_of_array_like(o)?;
+        if len == 0 {
+            self.set(o, Name::LENGTH, &Handle::int(0))?;
+            return Ok(Handle::undefined());
+        }
+        let last = Handle::integer(len as i64 - 1);
+        let v = self.get_key(o, &last)?;
+        self.delete(o, &last)?;
+        self.set(o, Name::LENGTH, &last)?;
+        Ok(v)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -856,6 +908,16 @@ impl Cx {
     #[inline(never)]
     pub fn range_error(&mut self, msg: &str) -> Throw {
         self.error(Kind::Range, msg)
+    }
+
+    /// Throws the TypeError of what a program asked for that this engine does not support:
+    /// `<what> is not supported by this engine` (`error::unsupported`). The program goes on only
+    /// if it catches it.
+    #[cold]
+    #[inline(never)]
+    pub fn unsupported(&mut self, what: &str) -> Throw {
+        self.0.throw_unsupported(what);
+        Throw::pending()
     }
 
     /// The RangeError of a failed conversion.

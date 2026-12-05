@@ -188,7 +188,8 @@ unsafe fn dict_delete(o: *mut Obj, shape: *mut Shape, slot: usize) {
                 (*obj).extra = core::ptr::null_mut();
             }
             if m > cap {
-                (*obj).extra = checked(alloc(values_layout(extra_cap(m - cap))) as *mut Value);
+                let layout = values_layout(extra_cap(m - cap));
+                (*obj).extra = checked(alloc(layout) as *mut Value, layout.size());
             }
             for (i, v) in values.into_iter().enumerate() {
                 *slot_ptr(o, i) = v;
@@ -231,13 +232,11 @@ pub(crate) unsafe fn add(o: *mut Obj, atom: u32, v: Value, flags: u8) {
             let obj = o as *mut Object;
             let n = slot - cap;
             if n == 0 {
-                (*obj).extra = checked(alloc(values_layout(extra_cap(1))) as *mut Value);
+                let layout = values_layout(extra_cap(1));
+                (*obj).extra = checked(alloc(layout) as *mut Value, layout.size());
             } else if extra_cap(n + 1) != extra_cap(n) {
-                (*obj).extra = checked(realloc(
-                    (*obj).extra as *mut u8,
-                    values_layout(extra_cap(n)),
-                    values_layout(extra_cap(n + 1)).size(),
-                ) as *mut Value);
+                let size = values_layout(extra_cap(n + 1)).size();
+                (*obj).extra = checked(realloc((*obj).extra as *mut u8, values_layout(extra_cap(n)), size) as *mut Value, size);
             }
             *(*obj).extra.add(n) = v;
         }
@@ -392,7 +391,8 @@ pub(crate) unsafe fn delete_slot(o: *mut Obj, slot: usize) {
             (*obj).extra = core::ptr::null_mut();
         }
         if n - 1 > cap {
-            (*obj).extra = checked(alloc(values_layout(extra_cap(n - 1 - cap))) as *mut Value);
+            let layout = values_layout(extra_cap(n - 1 - cap));
+            (*obj).extra = checked(alloc(layout) as *mut Value, layout.size());
         }
         reshape(o, Shape::without(shape, slot));
         for (i, v) in values.into_iter().enumerate() {
@@ -410,7 +410,8 @@ pub(crate) unsafe fn delete_slot(o: *mut Obj, slot: usize) {
 
 /// HasProperty(o, atom) on an object: an own property or one up the prototype chain; an array's
 /// elements and `length`; a function's `length`, `name` and (a constructor's) `prototype`, which
-/// exist from its start even where the VM makes them on first read.
+/// exist from its start even where the VM makes them on first read; `Object.prototype`'s
+/// `__proto__` accessor, which has no slot (`interp/props.rs`).
 pub(crate) unsafe fn has_property(o: *mut Obj, atom: u32) -> bool {
     unsafe {
         let kind = (*o).hdr.kind;
@@ -433,7 +434,7 @@ pub(crate) unsafe fn has_property(o: *mut Obj, atom: u32) -> bool {
         }
         let found = lookup(o, atom).is_some();
         if !found && atom == rt::ATOM_PROTO {
-            crate::interp::no_proto_accessor();
+            return crate::realm::inherits_object_prototype(o);
         }
         found
     }

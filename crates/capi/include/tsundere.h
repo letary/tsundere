@@ -26,6 +26,13 @@
  * Failure: a function that returns a value returns `TSUN_EXCEPTION` when JS threw, and the thrown
  * value is pending in the VM until `tsun_take_exception`. `TSUN_EXCEPTION` is not a value: it is
  * never passed to a function here. A function that returns `int` returns -1 for a throw.
+ *
+ * Nothing a program does ends the process: what the engine cannot represent (an accessor as an
+ * array's element, a sparse array of millions of holes) throws an error that says so, and a buffer,
+ * an array or a string the system has no memory for is a RangeError. What ends it is the engine's
+ * own: memory refused for its own small allocations (`tsun_set_out_of_memory_handler`, then an
+ * abort), and an internal error (a bug of the engine's, or a handle used past its context's end):
+ * a panic, which cannot cross this API, so the process aborts after its message on stderr.
  */
 #ifndef TSUNDERE_H
 #define TSUNDERE_H
@@ -110,6 +117,16 @@ tsun_context* tsun_function_context(tsun_context* ctx, tsun_value f);
 /** The native stack JS may use below the host's call into the VM, in bytes. It is measured from each
  *  of the host's outermost calls, on the thread that makes it. */
 void tsun_set_stack_budget(tsun_context* ctx, size_t bytes);
+/** What the engine calls when the system refuses it memory it cannot go on without, with the size of
+ *  the request in bytes (NULL removes it): a small allocation in the middle of an operation, where
+ *  no exception can be raised without leaving the operation half done. A size a program chose never
+ *  comes here: a buffer, an array's elements or a string the system refuses is a RangeError the
+ *  program can catch. One handler for the process; it may be set before `tsun_new`. It runs on the
+ *  VM's thread inside the VM's operation: it must not call into the VM. It may report, save what the
+ *  host must not lose and end the process its own way (`exit`); when it returns, the process aborts
+ *  (after a message on stderr). */
+typedef void (*tsun_out_of_memory)(size_t bytes);
+void tsun_set_out_of_memory_handler(tsun_out_of_memory handler);
 /** The VM continues on the calling thread: a host that made it on one thread and goes on with it on
  *  another (a VR host's XR thread) calls this once on the new thread, before any other call there.
  *  The thread that used the VM until now is not inside a call into it, and what it did happens

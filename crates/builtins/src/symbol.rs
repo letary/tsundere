@@ -58,17 +58,17 @@ pub fn symbol(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> 
     }
     let d = args.get(0);
     if d.is_undefined() {
-        return Ok(cx.symbol(None));
+        return cx.symbol(None);
     }
     let d = cx.to_string(d)?;
-    Ok(cx.symbol(Some(&d)))
+    cx.symbol(Some(&d))
 }
 
 /// `Symbol.for(key)`: the registry's symbol for ToString(key), made on first use with that
 /// description.
 pub fn symbol_for(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
     let key = cx.to_string(args.get(0))?;
-    Ok(cx.symbol_for(&key))
+    cx.symbol_for(&key)
 }
 
 /// `Symbol.keyFor(sym)`: the key `sym` is registered under, undefined for a symbol not made by

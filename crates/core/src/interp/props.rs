@@ -28,10 +28,19 @@
 //! `name` come from its header and its `Proto` or table entry, a native constructor's
 //! `prototype` is a field of the native, a constructor closure's `prototype` is made on first
 //! read (`func.rs`). Also here: `NewObj`, an object literal with its final shape.
+//!
+//! `__proto__`: JS has an accessor of that name on `Object.prototype`, which no slot holds here
+//! (one there would keep every add to a plain object from being cached: an add must prove that no
+//! setter up the chain takes the name, `Shape::chain_blocks_add`). Its getter and setter run where
+//! a lookup of `__proto__` finds no property of that name and an `Object.prototype` (of any
+//! context, `realm::OBJECT_PROTOTYPE`) is on the receiver's chain: a read gives the receiver's
+//! prototype (`proto_get`), a write sets it (`proto_set`), `in` finds it. What JS has besides is
+//! not there: it is no own property of `Object.prototype` (no descriptor, not listed,
+//! `hasOwnProperty` false), and deleting it changes nothing. An own `__proto__` (from JSON.parse,
+//! a computed key) is an ordinary property, as in JS.
 
 pub(super) use super::named::{get_named, get_primitive, set_named, set_other};
 use super::{Ctl, St, poly, reg, set};
-use crate::error::unsupported;
 use crate::func;
 use crate::js::Js;
 use crate::object::{
@@ -360,25 +369,59 @@ fn absent_cacheable(atom: u32) -> bool {
         && crate::typedarray::numeric_atom(atom).is_none()
 }
 
-/// What a property that nothing has reads as: undefined, except a constructor closure's
-/// `prototype`, which is made now (`func::make_prototype`).
+/// What a property that nothing on `o`'s chain has reads as for `receiver` (`o` itself, or the
+/// primitive whose prototype it is): undefined, except a constructor closure's `prototype`,
+/// which is made now (`func::make_prototype`), and `__proto__`, JS's accessor (`proto_get`).
 #[inline(always)]
-pub(super) unsafe fn missing(o: *mut Obj, kind: u8, atom: u32) -> Value {
+pub(super) unsafe fn missing(o: *mut Obj, kind: u8, atom: u32, receiver: Value) -> Value {
     if kind == KIND_CLOSURE && atom == ATOM_PROTOTYPE {
         return unsafe { func::make_prototype(o) };
     }
     if atom == ATOM_PROTO {
-        no_proto_accessor();
+        return unsafe { proto_get(o, receiver) };
     }
     Value::UNDEFINED
 }
 
-/// `o.__proto__` read or assigned where JS finds Object.prototype's accessor, which the realm
-/// does not define. Where the object has an own `__proto__` (from JSON.parse, a computed key), it is
-/// an ordinary property.
+/// `receiver.__proto__` where no property of that name was found on the chain from `o`: the
+/// getter of `Object.prototype.__proto__`, the receiver's prototype (null for none), when an
+/// `Object.prototype` is on that chain; undefined otherwise (`Object.create(null)`). Owned.
 #[cold]
-pub(crate) fn no_proto_accessor() -> ! {
-    unsupported("`__proto__` (Object.prototype's accessor)")
+#[inline(never)]
+pub(crate) unsafe fn proto_get(o: *mut Obj, receiver: Value) -> Value {
+    unsafe {
+        if !crate::realm::inherits_object_prototype(o) {
+            return Value::UNDEFINED;
+        }
+        crate::own::prototype_of(receiver).unwrap_or(Value::NULL)
+    }
+}
+
+/// `x.__proto__ = v` where no property of that name was found on `x`'s chain and none there is
+/// read-only or an accessor: the setter of `Object.prototype.__proto__` when an
+/// `Object.prototype` is on the chain (`Some`: `UNDEFINED`, or `EXCEPTION` for the TypeError of
+/// a prototype the object refuses, V8's messages); `None` when there is none, where the name is
+/// an ordinary one. A `v` that is neither an object nor null changes nothing, and nor does a
+/// primitive `x` (it has no prototype of its own to set).
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn proto_set(js: Js, holder: *mut Obj, x: Value, v: Value) -> Option<Value> {
+    unsafe {
+        if !crate::realm::inherits_object_prototype(holder) {
+            return None;
+        }
+        if !x.is_object() || !(v.is_object() || v == Value::NULL) {
+            return Some(Value::UNDEFINED);
+        }
+        use crate::closing::ProtoRefused;
+        let msg = match crate::closing::set_prototype(x, v) {
+            None => return Some(Value::UNDEFINED),
+            Some(ProtoRefused::NotExtensible) => format!("{} is not extensible", crate::property::object_tag(x)),
+            Some(ProtoRefused::Cycle) => "Cyclic __proto__ value".to_string(),
+            Some(ProtoRefused::Immutable) => "Immutable prototype object 'Object.prototype' cannot have their prototype set".to_string(),
+        };
+        Some(js.type_error(&msg))
+    }
 }
 
 /// The generic lookup. Returns an owned value (or `EXCEPTION`) and caches what it proved for the
@@ -451,7 +494,7 @@ pub(super) unsafe fn get_prop_slow(vm: *mut Vm, base: *mut Value, pc: *mut u32, 
         if absent_cacheable(atom) {
             site.chain(O::GetPropProto, poly::GET_CHAIN, &raw const ABSENT as usize, 0);
         }
-        missing(o, kind, atom)
+        missing(o, kind, atom, x)
     }
 }
 

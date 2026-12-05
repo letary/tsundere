@@ -510,7 +510,9 @@ unsafe fn set_element(js: Js, arr: *mut Array, n: u32, v: Value) -> Value {
             }
         }
         incref_if_heap(v);
-        crate::object::array_set(arr, n, v);
+        if let Err(e) = crate::object::array_set(arr, n, v) {
+            return e.throw(js.vm);
+        }
         Value::UNDEFINED
     }
 }
@@ -557,8 +559,10 @@ unsafe fn set_array_length(js: Js, arr: *mut Array, v: Value) -> Value {
         if len > (*arr).len && crate::dense::kind(arr).is_some() {
             return crate::dense::hole(js.vm, arr, &format!("set the length to {len}"));
         }
-        if len > (*arr).len {
-            crate::object::array_extend(arr, len);
+        if len > (*arr).len
+            && let Err(e) = crate::object::array_extend(arr, len)
+        {
+            return e.throw(js.vm);
         }
         while (*arr).len > len {
             // The element leaves the array: nothing reads it again, so it can go now (its release

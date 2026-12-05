@@ -342,7 +342,7 @@ unsafe fn alloc_bump(class: usize) -> *mut u8 {
             if (*heap).chunk.is_null() || (*heap).chunk.add(PAGE) > (*heap).chunk_end {
                 let chunk = chunk_alloc();
                 if chunk.is_null() {
-                    crate::vm::fatal("out of memory");
+                    crate::vm::out_of_memory(CHUNK);
                 }
                 (*heap).chunk = chunk;
                 (*heap).chunk_end = chunk.add(CHUNK);
@@ -475,10 +475,18 @@ unsafe fn unlist_large(p: *mut u8) {
     }
 }
 
-/// A string's cell: it holds no reference, so a large one is not listed.
+/// A string's cell (or a BigInt's): it holds no reference, so a large one is not listed.
 #[inline(always)]
 pub(crate) unsafe fn alloc_string(size: usize) -> *mut u8 {
     unsafe { if size <= MAX_SMALL { alloc(size) } else { alloc_large(size) } }
+}
+
+/// `alloc_string`, but null when the system refuses a large block: a string a program builds
+/// (`string::try_alloc`), whose maker raises JS's RangeError for it. A cell of the size classes
+/// is the heap's (`out_of_memory` when its page cannot be had).
+#[inline(always)]
+pub(crate) unsafe fn try_alloc_string(size: usize) -> *mut u8 {
+    unsafe { if size <= MAX_SMALL { alloc(size) } else { try_alloc_large(size) } }
 }
 
 #[inline(always)]
@@ -496,12 +504,22 @@ pub(crate) unsafe fn free_string(p: *mut u8, size: usize) {
 #[inline(never)]
 unsafe fn alloc_large(size: usize) -> *mut u8 {
     unsafe {
-        if cfg!(feature = "stats") {
-            ALLOCS += 1;
-        }
-        let p = large_alloc(size);
+        let p = try_alloc_large(size);
         if p.is_null() {
-            crate::vm::fatal("out of memory");
+            crate::vm::out_of_memory(size);
+        }
+        p
+    }
+}
+
+/// A block of the system's of `size` bytes, null when it refuses it.
+#[cold]
+#[inline(never)]
+unsafe fn try_alloc_large(size: usize) -> *mut u8 {
+    unsafe {
+        let p = large_alloc(size);
+        if cfg!(feature = "stats") && !p.is_null() {
+            ALLOCS += 1;
         }
         p
     }
@@ -981,34 +999,45 @@ fn symbols() -> *mut Symbols {
     }
 }
 
-/// A new symbol's key.
-pub(crate) fn new_symbol(description: Option<&[u16]>) -> u32 {
+/// A new symbol's key; `None` once the table is full (`add_symbol`).
+pub(crate) fn new_symbol(description: Option<&[u16]>) -> Option<u32> {
     add_symbol(description.map(|d| d.into()), false)
 }
 
 /// A new symbol's key that no program can spell (`is_internal_key`): never a program's value,
-/// never listed, so it needs no description. Never freed, as no symbol is.
-pub(crate) fn new_internal_symbol() -> u32 {
+/// never listed, so it needs no description. Never freed, as no symbol is. `None` once the table
+/// is full.
+pub(crate) fn new_internal_symbol() -> Option<u32> {
     add_symbol(None, true)
 }
 
 /// A new private name's key (`interp/private.rs`): internal as `new_internal_symbol`'s, with a
-/// description that only the VM's messages show (`#x`, or the class's name for a brand).
-pub(crate) fn new_private_symbol(description: &[u16]) -> u32 {
+/// description that only the VM's messages show (`#x`, or the class's name for a brand). `None`
+/// once the table is full.
+pub(crate) fn new_private_symbol(description: &[u16]) -> Option<u32> {
     add_symbol(Some(description.into()), true)
 }
 
-fn add_symbol(description: Option<Box<[u16]>>, internal: bool) -> u32 {
+/// A symbol's key is its index with `SYMBOL_BIT` set, so the table holds 2^31 - 1 of them: past
+/// that a new symbol is `None`, which its maker raises as a RangeError (`throw_symbols_full`).
+fn add_symbol(description: Option<Box<[u16]>>, internal: bool) -> Option<u32> {
     unsafe {
         let t = symbols();
         let n = (*t).descriptions.len() as u32;
         if n >= SYMBOL_BIT - 1 {
-            crate::error::unsupported("more than 2^31 symbols");
+            return None;
         }
         (*t).descriptions.push(description);
         (*t).internal.push(internal);
-        SYMBOL_BIT | n
+        Some(SYMBOL_BIT | n)
     }
+}
+
+/// The RangeError of a symbol the full table has no room for (`add_symbol`); `EXCEPTION`.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn throw_symbols_full(vm: *mut crate::vm::Vm) -> Value {
+    unsafe { (*vm).throw_range_error(&crate::error::unsupported("more than 2^31 symbols")) }
 }
 
 /// A symbol's description (`None`: it has none).
@@ -1021,17 +1050,18 @@ pub(crate) fn symbol_text(key: u32) -> String {
     format!("Symbol({})", String::from_utf16_lossy(&symbol_description(key).unwrap_or_default()))
 }
 
-/// `Symbol.for(name)`: the registry's symbol for the name with atom `name`, made on first use.
-pub(crate) fn symbol_for(name: u32, description: &[u16]) -> u32 {
+/// `Symbol.for(name)`: the registry's symbol for the name with atom `name`, made on first use;
+/// `None` when it is new and the table is full.
+pub(crate) fn symbol_for(name: u32, description: &[u16]) -> Option<u32> {
     unsafe {
         if let Some(k) = (*symbols()).registry.get(&name) {
-            return *k;
+            return Some(*k);
         }
-        let k = new_symbol(Some(description));
+        let k = new_symbol(Some(description))?;
         let t = symbols();
         (*t).registry.insert(name, k);
         (*t).registered.insert(k, name);
-        k
+        Some(k)
     }
 }
 

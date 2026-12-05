@@ -1,4 +1,4 @@
-//! Arrays made dense where they are made (ARCHITECTURE.md, "Dense arrays", "Dense where made"): an
+//! Arrays made dense where they are made (docs/language.md, "How typed code is compiled"): an
 //! array literal passed to a function or a constructor that is known at the call and stores the
 //! parameter into a place declared `f64[]` / `i32[]` before anything else names it is made dense
 //! right after the literal (`ToDense`), so the `ToDense` of that place finds it of its kind and

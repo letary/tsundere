@@ -220,7 +220,7 @@ unsafe fn async_start(vm: *mut Vm, base: *mut Value, pc: *const u32, live: usize
         let realm = crate::realm::realm();
         let driver = if generator { realm.async_generator_start } else { realm.async_start };
         let Some(driver) = driver else {
-            crate::error::unsupported("an async function in a realm without promises");
+            return (*vm).throw_unsupported("an async function in a realm without promises");
         };
         // Above the frame, whose registers are about to be empty: the driver's `this` and its
         // arguments.

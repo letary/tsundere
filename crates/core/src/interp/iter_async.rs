@@ -117,7 +117,9 @@ unsafe fn init(js: Js, it: *mut Value) -> Value {
                 return next;
             }
             let Some(wrap) = crate::realm::realm().async_from_sync else {
-                crate::error::unsupported("`for await` over a sync iterable in a realm without promises");
+                decref(si);
+                decref_if_heap(next);
+                return (*js.vm).throw_unsupported("`for await` over a sync iterable in a realm without promises");
             };
             let w = call_hook(js, wrap, &[si, next]);
             decref(si);

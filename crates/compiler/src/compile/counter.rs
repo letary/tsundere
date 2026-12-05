@@ -19,8 +19,8 @@
 //!
 //! A `length` is below `tsundere_core::MAX_LENGTH` (2^31 - 2^16) for an array, a typed array and a
 //! string, the engine's limit; for any other object it is what the program says, and a counter that
-//! passes 2^31 - 1 behind such a bound ends the program at the step (`int_overflow`), as an
-//! overflowing proved step always has.
+//! passes 2^31 - 1 behind such a bound is a RangeError at the step (`interp/typed.rs`), as an
+//! overflowing proved step always is.
 //!
 //! While its loop is compiled a proved counter has a range (`Local::inf.range`): from its start
 //! (the initialiser of a `for` head's declaration, else the int32 range) to the bound and the

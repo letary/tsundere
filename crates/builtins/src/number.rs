@@ -1,9 +1,9 @@
 //! `Number`: the constructor (`Number(x)` is ToNumber), its functions and constants, and
-//! `Number.prototype`, where a number receiver finds its methods. `new Number(x)` would make a
-//! wrapper object, which the VM does not have: it ends the program.
+//! `Number.prototype`, where a number receiver finds its methods. `new Number(x)` makes a wrapper
+//! object (`wrapper.rs`).
 //!
-//! The methods take the number from `this` (thisNumberValue: a number, since there are no
-//! wrappers) and format it with `number_format`, which matches V8's output digit for digit.
+//! The methods take the number from `this` (thisNumberValue: a number, or the one a wrapper
+//! carries) and format it with `number_format`, which matches V8's output digit for digit.
 
 use crate::global;
 use crate::number_format::{self, Decimal};

@@ -1131,6 +1131,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "libm",
+ "stacker",
  "tsundere-core",
 ]
 

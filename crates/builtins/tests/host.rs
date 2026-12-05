@@ -159,3 +159,56 @@ fn compiling_on_several_threads() {
     assert_eq!(vm.run_module(compile(&TEST_REALM, "record(1 + 1);")), Ok(()));
     assert_eq!(seen(), ["2"]);
 }
+
+/// A realm without promises (`async_start` and `async_generator_start` left out): an async
+/// function's call is a TypeError the program can catch, at the call, and the VM runs on.
+#[test]
+fn async_functions_in_a_realm_without_promises() {
+    let mut vm = Vm::new(&TEST_REALM);
+    let m = compile(
+        &TEST_REALM,
+        "async function f() { return 1; }
+         async function* g() { yield 1; }
+         try { f(); } catch (e) { record(e.name, e.message); }
+         try { g(); } catch (e) { record(e.name); }
+         record('after');",
+    );
+    assert_eq!(vm.run_module(m), Ok(()));
+    assert_eq!(seen(), ["TypeError", "an async function in a realm without promises is not supported by this engine", "TypeError", "after"]);
+    assert_eq!(vm.run_module(compile(&TEST_REALM, "record(1 + 1);")), Ok(()));
+    assert_eq!(seen(), ["2"]);
+}
+
+/// A realm with async functions but no CreateAsyncFromSyncIterator (`async_from_sync` left out):
+/// `for await` over a sync iterable is a TypeError where it starts, which the async function
+/// catches; one over an async iterable runs.
+#[test]
+fn for_await_in_a_realm_without_async_from_sync() {
+    let r = &tsundere_builtins::REALM;
+    let realm: &'static Realm = Box::leak(Box::new(Realm {
+        globals: r.globals,
+        prototypes: r.prototypes,
+        async_start: r.async_start,
+        async_generator_start: r.async_generator_start,
+        async_from_sync: None,
+    }));
+    let mut vm = Vm::new(realm);
+    let m = compile(
+        realm,
+        "globalThis.seen = [];
+         async function f() {
+           try { for await (const x of [1, 2]) seen.push(x); } catch (e) { seen.push(e.name + ': ' + e.message); }
+           const it = { [Symbol.asyncIterator]() { let n = 0; return { next: () => Promise.resolve({ value: n, done: n++ > 0 }) }; } };
+           for await (const x of it) seen.push('async ' + x);
+         }
+         f();",
+    );
+    assert_eq!(vm.run_module(m), Ok(()));
+    assert_eq!(vm.run_jobs(), Ok(()));
+    // What the program saw, as the text of an error a second module throws.
+    let read = compile(realm, "throw new Error(globalThis.seen.join('; '));");
+    assert_eq!(
+        vm.run_module(read),
+        Err("Error: TypeError: `for await` over a sync iterable in a realm without promises is not supported by this engine; async 0".to_string())
+    );
+}

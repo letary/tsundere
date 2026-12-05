@@ -11,11 +11,11 @@
 // template's value, a slot's type, a signature), verifying each; every change the verifier accepts is then run in a process
 // of its own (`tsun-dev fuzz-run`), under the time limit and `TSUN_MAX_MB`, at most `--jobs` at a time.
 //
-// A run that ends is fine whatever it computed: exit 0, an uncaught exception (1), the engine's
-// own fatal exit (1, "tsun: error: ..."), the memory limit (3), the time limit. Anything else (an
-// access violation, an abort, a Rust panic, a stack overflow) is a crash: a hole in the verifier,
-// listed with the case, the seed and the change (`tsun-dev fuzz-show <case> <seed>` prints the changed
-// bytecode).
+// A run that ends is fine whatever it computed: exit 0, an uncaught exception (1), the tool's own
+// exit (1, "tsun: error: ...": the engine out of memory), the memory limit (3), the time limit.
+// Anything else (an access violation, an abort, a Rust panic: an internal error, a stack overflow)
+// is a crash: a hole in the verifier, listed with the case, the seed and the change (`tsun-dev
+// fuzz-show <case> <seed>` prints the changed bytecode).
 
 import { readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";

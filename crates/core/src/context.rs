@@ -31,7 +31,7 @@
 //!   of `map`, a reaction a job calls): what the builtins make while the function runs (an array,
 //!   a closure, an error the VM raises) is the caller's. The difference from JS that is left,
 //!   where a function always carries its realm: the test on every call costs about five
-//!   instructions of an interpreted call (2% of `fib`) and four of a compiled one (ARCHITECTURE.md,
+//!   instructions of an interpreted call (2% of `fib`) and four of a compiled one (docs/embedding.md,
 //!   "Contexts"), and the host this is for calls across contexts at its entries only.
 //!
 //! What a context's state answers is the current context's (the builtins' iterators and
@@ -111,8 +111,10 @@ impl Vm {
             return;
         }
         assert!((context as usize) < self.contexts.len(), "no such context");
+        // A context is reclaimed once nothing of it is left: an entry that names it is a host's
+        // that broke the API (a C context handle used past it).
         if self.contexts[context as usize].reclaimed {
-            crate::vm::fatal("a context used after it was freed and nothing of it was left");
+            crate::vm::internal_error("a context used after it was freed and nothing of it was left");
         }
         unsafe {
             // The current one's state goes to its place, the other's comes from its own.
@@ -125,6 +127,7 @@ impl Vm {
     /// A new context of the VM's realm: its own prototypes, global bindings and global object.
     /// The current context stays the current one.
     pub fn new_context(&mut self) -> u32 {
+        crate::vm::check_broken();
         let realm: &'static Realm = realm::realm();
         let back = self.current;
         let id = self.contexts.len() as u32;
@@ -140,6 +143,11 @@ impl Vm {
     /// Frees a context: see the module comment for what goes and what stays. Not the context whose
     /// code is running (the host frees a context after it has left it).
     pub fn free_context(&mut self, context: u32) {
+        // A broken VM is left as it is (`vm.rs`, "Internal errors"): a host's handle of a context
+        // may still be dropped.
+        if crate::vm::is_broken() {
+            return;
+        }
         let w = context as usize;
         assert!(w < self.contexts.len(), "no such context");
         if !self.contexts[w].live {
