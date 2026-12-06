@@ -50,7 +50,8 @@
 //! `jit-all` executors of the test net); `TSUN_DERE_COUNT=1` counts, at each site, how often
 //! compiled code asks the VM to run an instruction (a step, a call, a property's slow path) or
 //! leaves, and prints the busiest sites when the process ends; `TSUN_DERE_SKIP=a,b` leaves the
-//! functions of those names interpreted (to price one function's code); `TSUN_DERE_PERFMAP=1` names
+//! functions of those names interpreted (to price one function's code); `TSUN_DERE_COLD=0` compiles
+//! the misses of the guards on declared structs too (plan, `cold`); `TSUN_DERE_PERFMAP=1` names
 //! each compiled function's code in `perf-<pid>.map` in the temporary directory (Linux `perf`
 //! names samples in compiled code from it); `TSUN_DERE_FUEL=n` is a
 //! test mode: compiled code counts the boundaries between the instructions it executes,

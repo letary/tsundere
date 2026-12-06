@@ -29,10 +29,10 @@ eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has not
 | fib | 259 | 69.8 | 537 | 382 | 51.5 | 14.1 |
 | particles | 152 | 64.3 | 418 | 360 | 16.0 | 9.78 |
 | mat4 | 96.9 | 51.7 | 313 | 283 | 8.50 | 3.75 |
-| mat4struct | 172 | 109 | 538 | 377 | 15.9 | 2.99 |
-| vecmath | 167 | 128 | 760 | 340 | 16.9 | 2.09 |
-| nbody | 224 | 149 | 677 | 346 | 30.5 | 3.09 |
-| raysphere | 72.7 | 68.5 | 261 | 135 | 10.7 | 1.18 |
+| mat4struct | 172 | 90.5 | 538 | 377 | 15.9 | 2.99 |
+| vecmath | 167 | 110 | 760 | 340 | 16.9 | 2.09 |
+| nbody | 224 | 128 | 677 | 346 | 30.5 | 3.09 |
+| raysphere | 72.7 | 60.2 | 261 | 135 | 10.7 | 1.18 |
 | array | 89.7 | | 220 | 138 | 19.3 | 4.38 |
 | classes | 185 | | 526 | 234 | 14.6 | 2.66 |
 | collections | 96.9 | | 218 | 127 | 67.2 | 45.6 |
@@ -46,7 +46,7 @@ What the numbers say:
 
 - **Against the interpreters, `tsun` wins.** It is 1.4 to 4.6 times as fast as QuickJS on every
   program, and faster than V8's interpreter on all but `concat` and `regexp`.
-- **`tsun-dere` is 1.1 to 5.7 times `tsun`** where the types are declared: most on loops of
+- **`tsun-dere` is 1.2 to 5.7 times `tsun`** where the types are declared: most on loops of
   arithmetic (`mandelbrot`, `intloop`), least where every operation makes a new vector
   (`vecmath`, `nbody`, `raysphere`: the objects are still allocated, the methods still called;
   "Through a bundler", below, is the same code with them gone).
@@ -54,7 +54,7 @@ What the numbers say:
 - **Code that declares nothing is interpreted**, with the JIT or without. There V8's JIT is
   1.3 to 13 times as fast as `tsun` (and slower on `table`).
 - **V8's JIT is ahead of `tsun-dere`** on every typed program but `mandelbrot` (about equal): by
-  1.4 times on `fib`, 4 on `particles`, 7.6 on `vecmath`.
+  1.4 times on `fib`, 4 on `particles`, 6.5 on `vecmath`.
 - **Native code** is 1.2 (`mandelbrot`) to 70 times as fast as tsundere's best.
 
 What each program stresses: `mandelbrot`, `intloop`, `fib` arithmetic, loops and calls;
@@ -75,25 +75,25 @@ writes for the same bundle). Best of 7, the checksums the same.
 
 | | tsun | tsun, chisel | tsun-dere | tsun-dere, chisel | v8-jitless, chisel | v8 | v8, chisel | native |
 |---|---|---|---|---|---|---|---|---|
-| vecmath | 167 | 38.9 | 128 | 26.9 | 108 | 16.9 | 5.9 | 2.09 |
-| nbody | 224 | 78.3 | 149 | 47.9 | 171 | 30.5 | 6.9 | 3.09 |
-| raysphere | 72.7 | 22.2 | 68.5 | 16.0 | 56.4 | 10.7 | 8.6 | 1.18 |
-| mat4struct | 172 | 135 | 109 | 76.2 | 295 | 15.9 | 14.0 | 2.99 |
+| vecmath | 167 | 38.9 | 110 | 24.1 | 108 | 16.9 | 5.9 | 2.09 |
+| nbody | 224 | 78.3 | 128 | 41.1 | 171 | 30.5 | 6.9 | 3.09 |
+| raysphere | 72.7 | 22.2 | 60.2 | 15.2 | 56.4 | 10.7 | 8.6 | 1.18 |
+| mat4struct | 172 | 135 | 90.5 | 64.5 | 295 | 15.9 | 14.0 | 2.99 |
 
 - With the objects gone, `tsun` alone is faster than `tsun-dere` was with them: 39 ms against
-  128 on `vecmath`. What was slow was the allocation and the calls, not the arithmetic.
+  110 on `vecmath`. What was slow was the allocation and the calls, not the arithmetic.
 - V8 gains from the same bundle (it removes most of those objects itself, not all), so it stays
-  ahead of `tsun-dere` on a first run: by 2 to 7 times here. Against V8's interpreter `tsun` is 2 to 2.8 times
+  ahead of `tsun-dere` on a first run: by 1.8 to 6 times here. Against V8's interpreter `tsun` is 2 to 2.8 times
   as fast on the same code.
 - `mat4struct` gains least: a matrix of sixteen fields returned from every multiply mostly
   escapes.
 - **`tsun-dere`'s column pays for its compile**, and here that is much of it: `raysphere`'s
-  `render` alone takes 8 ms to compile, in a program that then runs 4. `main` run a second time,
+  `render` alone takes 7 ms to compile, in a program that then runs 4. `main` run a second time,
   with nothing left to compile: `vecmath` 12.9 ms, `nbody` 26.3, `raysphere` 3.9, `mat4struct`
   34.4 (`tsun`: 39.6, 79.5, 22.2, 135). That is what a program that runs for longer than a blink
   gets: 2 to 4 times V8's time on the bundle, and on `raysphere` under half of it.
 - `native` is where this ends: in Rust a vector is a value that is never allocated, which is what
-  the bundler makes of it here. It is 2 to 7 times as fast as V8 on the bundle, 13 to 25 times
+  the bundler makes of it here. It is 2 to 7 times as fast as V8 on the bundle, 11 to 22 times
   `tsun-dere`.
 - chisel here is its main branch of this date, ahead of its last release.
 

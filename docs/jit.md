@@ -143,6 +143,13 @@ frame or boxed; a register no instruction reads before writing it is dead and no
 - **Guarded field reads** compare the receiver's shape with the instruction's cache word, read
   from the code at run time (the cache is empty when the function is compiled); a miss calls the
   handler, which proves the new shape and caches it, or takes the miss jump.
+- **The miss of a guard on a declared struct is not compiled.** A `GetField*` or a `NewStruct`
+  tests what the source declares, and its miss is the expression as written: generic code, a copy
+  of every guarded expression, which a program that keeps its declarations never runs. Compiled
+  code leaves there (one block per miss, where the registers are stored once) and the interpreter
+  finishes that call. `Mat4.mul`, sixteen sums of four products: 189 KB of machine code and 26 ms
+  of compiling with its misses, 79 KB and 14.5 ms without. The misses of element reads (a hole, an
+  index past the end) are what a correct program does, and stay compiled.
 - **Dense and typed array elements** test the array's kind, element type and the index inline. A
   register that holds the same value throughout (`this` or a parameter no executed instruction
   writes) and is a typed array at the entry has its kind, element type, data pointer and length
@@ -313,6 +320,7 @@ instruction cache coherent).
 | `TSUN_DERE_CLIF=1` | also print the optimised IR and the machine code |
 | `TSUN_DERE_COUNT=1` | count, at each site, the steps, calls, slow paths and exits, and print the busiest at exit |
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
+| `TSUN_DERE_COLD=0` | compile the misses of the guards on declared structs too (a comparison) |
 | `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
 | `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |

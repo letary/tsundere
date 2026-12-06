@@ -588,6 +588,20 @@ thread_local! {
 /// The most instructions a typed function compiled whatever its typed share has (`analyze`).
 const SMALL_TYPED: usize = 24;
 
+/// Whether the miss of a guarded instruction of this class is left to the interpreter.
+///
+/// The guard of a `GetField*` or a `NewStruct` tests what the source declares (the value is the
+/// struct, the class is the one the module made), and its miss is the access as written: generic
+/// code, a copy of every guarded expression of the function, which a program that keeps its
+/// declarations never runs. Compiled, a generic instruction is some 400 bytes of machine code. So
+/// compiled code leaves at the miss, and the interpreter runs the rest of that call: about as fast
+/// as that code ran compiled, since it has no typed instruction. The misses of element accesses
+/// (a hole, an index past the end) are part of what a correct program does, and stay compiled.
+/// `TSUN_DERE_COLD=0` compiles these too (to price them).
+fn cold(class: Class) -> bool {
+    matches!(class, Class::GetField(_) | Class::NewStruct) && std::env::var_os("TSUN_DERE_COLD").is_none_or(|v| v != "0")
+}
+
 pub fn analyze(p: &Proto) -> Result<Plan, String> {
     let code = &p.code;
     let nregs = p.nregs as usize;
@@ -595,6 +609,8 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     let mut found: HashMap<usize, Ins> = HashMap::new();
     let mut leaders = vec![0usize];
     let mut work = vec![0usize];
+    // The misses left to the interpreter (`cold`), which the walk does not follow.
+    let mut misses: Vec<usize> = Vec::new();
     while let Some(pc) = work.pop() {
         if found.contains_key(&pc) {
             continue;
@@ -615,7 +631,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         let ins = Ins { pc, w, class, target, call_ret: None };
         if let Some(t) = target {
             leaders.push(t);
-            work.push(t);
+            if cold(class) { misses.push(t) } else { work.push(t) }
         }
         if ins.falls() {
             let next = ins.next();
@@ -625,6 +641,13 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
             work.push(next);
         }
         found.insert(pc, ins);
+    }
+    // A miss no other path reaches is one block that leaves: every guard of the expression jumps
+    // to it, so its registers are stored once.
+    for pc in misses {
+        let Some(&w) = code.get(pc) else { return Err(format!("control reaches pc {pc}, past the end")) };
+        let w = opcode::generic(w);
+        found.entry(pc).or_insert(Ins { pc, w, class: Class::Exit, target: None, call_ret: None });
     }
     let mut ins: Vec<Ins> = found.into_values().collect();
     ins.sort_by_key(|i| i.pc);
