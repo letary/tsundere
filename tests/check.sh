@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The checks of a change, in three levels (README.md, "Checking a change"):
+# The checks of a change, in three levels (CONTRIBUTING.md, "Checking a change"):
 #
 #   tests/check.sh quick|accept|release [--t262-base <file>] [--fuzz] [--fuzz-sample N]
 #                                       [--fuzz-jobs N] [--no-bench]

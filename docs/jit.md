@@ -41,8 +41,8 @@ compiled code; closures made before take the code at their next call.
 - `TSUN_DERE_ALL=1`: every function at its first call.
 
 Compiled where the closure was made, as before, every typed function of a program was compiled
-before `main` ran, those never called too; [benchmarks.md](benchmarks.md), "Outside the timed
-part", has what that cost and what this saves. A compiled caller's call site that meets a closure
+before `main` ran, those never called too; `bun bench/compare.ts` prints what each run spends
+outside `main`, which is where that cost was. A compiled caller's call site that meets a closure
 the JIT still waits for calls it through the VM, which counts the call, and enters its code
 directly once it has some (`vmj::fill_site` leaves the site unfilled; a polymorphic site does not
 enter `lazy_entry`, whose `JIT_LEAVE` would make the caller leave its compiled code).
@@ -74,7 +74,7 @@ three such calls, four typed instructions and an import's typed call: 1509 compi
 interpreted). Called from compiled code, such a function runs faster compiled (521 against 595):
 the rule gives that up so that no caller finds it slower than the interpreter. A call of a small
 function is not counted: it is compiled for its callers once this one calls it. `TSUN_DERE_ALL=1` compiles every
-function anyway, which the test net uses: [benchmarks.md](benchmarks.md) has what that costs.
+function anyway, which the test net uses.
 
 A typed function that a compiled function calls directly and that is not compiled yet (declared
 further on, or waiting for its calls) is compiled first, up to four levels deep (`EAGER_DEPTH`),

@@ -701,13 +701,13 @@
 //!
 //! | | untyped | typed, interpreted | typed, compiled (`dere`) | node (V8's JIT) |
 //! |---|---|---|---|---|
-//! | Mandelbrot (`f64` locals) | 154.2 | 85.2 | 13.8 | 13.5 |
-//! | N-body over a `Body` struct class (`f64` locals) | 95.6 | 86.1 | 24.2 | 6.3 |
-//! | a `Mat4` (`m: f64[]`): invert, invert, translate, determinant | 123.2 | 96.8 | 69.0 | 6 |
-//! | 1,000 vectors × 300 steps of method calls, `Vec3` a struct class | 180 | 90 | | |
+//! | `mandelbrot`: doubles in nested loops | 152 | 84.2 | 14.8 | 13.5 |
+//! | `intloop`: integer loops, an array by index | 115 | 113 | 25.1 | 13.7 |
+//! | `particles`: 4000 particles of two `Vec3` struct fields, in place | 205 | 152 | 64.3 | 16.0 |
+//! | `vecmath`: a `Vec3` struct class, a new vector per operation | 209 | 167 | 128 | 16.9 |
 //!
-//! Integer loops gain little interpreted (an int32 pair is already one test: 117.1 to 113.5 ms)
-//! and much compiled (21.5). On arm64 (Android), typed Mandelbrot runs in 175 ms interpreted and 42
+//! Integer loops gain little interpreted (an int32 pair is already one test: 115 to 113 ms)
+//! and much compiled (25). On arm64 (Android), typed Mandelbrot runs in 175 ms interpreted and 42
 //! compiled. Untyped code runs about as fast compiled as interpreted, so the JIT compiles only a
 //! function whose code is at least a tenth typed instructions.
 //!

@@ -17,8 +17,8 @@ wraps the bodies twice ([bytecode.md](bytecode.md), "The opcode table"):
   (`explicit_tail_calls`).
 - **`loop { match }`** (the `loop-dispatch` feature of `tsundere-core`): the same bodies as the
   arms of one function, for a target without tail calls and for comparison. One function holding
-  every opcode is at the mercy of the register allocator; [benchmarks.md](benchmarks.md) has what
-  it costs.
+  every opcode is at the mercy of the register allocator: `bun bench/run.ts` times it beside the
+  tail calls (on arm64 it was slower on every program, by up to 1.8 times on `fib`).
 
 The rules every body follows (the module comment of `interp/mod.rs`):
 
