@@ -381,15 +381,16 @@ impl Compiler {
             if self.conv_expr(e, dst)? {
                 return Ok(());
             }
-        } else if let Some(t) = self.region_ty(e).filter(|_| self.region_worth(e)) {
-            return self.region(e, dst, Ty::Dyn, t);
         } else if self.num_tree(e) {
-            // Arithmetic on properties declared numbers (`convert::num_prop`): a converting tree,
-            // its value left as a value.
+            // Arithmetic on numbers by their declarations (`convert::num_tree`: properties
+            // declared numbers, a struct's number fields): a converting tree, its value left as
+            // a value.
             self.conv_view = true;
             let r = self.expr_to(e, dst);
             self.conv_view = false;
             return r;
+        } else if let Some(t) = self.region_ty(e).filter(|_| self.region_worth(e)) {
+            return self.region(e, dst, Ty::Dyn, t);
         } else {
             self.note_lone_read(e);
         }

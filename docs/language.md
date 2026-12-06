@@ -279,6 +279,15 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
   variables is compiled twice, typed and as written; every miss jumps to the start of the second
   copy. Nothing before the last guard has an effect, so a program whose annotations lied computes
   exactly what its untyped text computes.
+- **Arithmetic on a struct's fields is no region.** `+ - * / %` and unary `-` whose value goes
+  to no typed place (`new Mat4(b.m0 * a.m0 + b.m1 * a.m4, ...)`) is a converting tree, as
+  arithmetic on hinted properties is ("Number hints"): each field is read by `GetFieldNF` /
+  `GetFieldNW`, whose miss is the instruction's own slow path (the read as written, then `+x`),
+  so there is no second copy. `Mat4.mul` as regions was 1781 words of bytecode, 629 as a tree;
+  compiled, 189 KB of machine code and 61. The deviation is the hints': an object that passes for
+  the struct with a string in a number field adds where the text joins, and a BigInt there is a
+  TypeError. What stays a region: a tree in a generator or an async function, a field with a
+  default or read through a helper alone (`p.x ?? d`), a bitwise tree of `i32` fields, a gate's.
 - **Guarded writes:** `SetFieldF` / `SetFieldW`, `SetElemF` / `SetElemW`, `SetTypedF` /
   `SetTypedW`; with nothing guarded in the value, `SetNumF` / `SetNumW` (no miss, the generic
   write as the slow path).

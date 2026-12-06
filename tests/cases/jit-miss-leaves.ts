@@ -3,8 +3,9 @@
 // miss (a sum in a loop, the arguments already made, the first operands of the expression) as they
 // were. Legal TypeScript: a plain object of the struct's shape passes for it. The loops make each
 // function compiled at its first call; `mix` and `dot` are entered directly from compiled code.
-// The guarded expressions with a miss as written are the arguments of `mix`'s `new` (its values
-// go to parameters that declare no f64); a read whose value is declared converts instead (`sum`).
+// The guards with a miss as written are `mix`'s: the `new` itself, and a field with a default
+// (`c.y ?? 7`, a value); arithmetic on fields is converting reads, whose miss is the
+// instruction's own (`sum`, `mix`'s other arguments: a string in a number field is its number).
 
 class Vec3 implements Struct {
   x: f64
@@ -20,9 +21,9 @@ class Vec3 implements Struct {
   }
 }
 
-// Each argument is a guarded expression; `c` is read by the second and the third only.
+// `c` is read by the second and the third arguments only.
 function mix(a: Vec3, b: Vec3, c: Vec3): Vec3 {
-  return new Vec3(a.x + b.x * 2, a.y * c.y + b.y, b.z - c.z * a.z)
+  return new Vec3(a.x + b.x * 2, c.y ?? 7, b.z - c.z * a.z + a.y + b.y)
 }
 
 function mixes(list: Vec3[], w: Vec3): f64 {

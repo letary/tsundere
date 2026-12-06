@@ -29,7 +29,7 @@ eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has not
 | fib | 259 | 69.8 | 537 | 382 | 51.5 | 14.1 |
 | particles | 152 | 64.3 | 418 | 360 | 16.0 | 9.78 |
 | mat4 | 96.9 | 51.7 | 313 | 283 | 8.50 | 3.75 |
-| mat4struct | 172 | 90.5 | 538 | 377 | 15.9 | 2.99 |
+| mat4struct | 172 | 82.7 | 538 | 377 | 15.9 | 2.99 |
 | vecmath | 167 | 110 | 760 | 340 | 16.9 | 2.09 |
 | nbody | 224 | 128 | 677 | 346 | 30.5 | 3.09 |
 | raysphere | 72.7 | 60.2 | 261 | 135 | 10.7 | 1.18 |
@@ -78,7 +78,7 @@ writes for the same bundle). Best of 7, the checksums the same.
 | vecmath | 167 | 38.9 | 110 | 24.1 | 108 | 16.9 | 5.9 | 2.09 |
 | nbody | 224 | 78.3 | 128 | 41.1 | 171 | 30.5 | 6.9 | 3.09 |
 | raysphere | 72.7 | 22.2 | 60.2 | 15.2 | 56.4 | 10.7 | 8.6 | 1.18 |
-| mat4struct | 172 | 135 | 90.5 | 64.5 | 295 | 15.9 | 14.0 | 2.99 |
+| mat4struct | 172 | 135 | 82.7 | 58.9 | 295 | 15.9 | 14.0 | 2.99 |
 
 - With the objects gone, `tsun` alone is faster than `tsun-dere` was with them: 39 ms against
   110 on `vecmath`. What was slow was the allocation and the calls, not the arithmetic.
@@ -93,7 +93,7 @@ writes for the same bundle). Best of 7, the checksums the same.
   34.4 (`tsun`: 39.6, 79.5, 22.2, 135). That is what a program that runs for longer than a blink
   gets: 2 to 4 times V8's time on the bundle, and on `raysphere` under half of it.
 - `native` is where this ends: in Rust a vector is a value that is never allocated, which is what
-  the bundler makes of it here. It is 2 to 7 times as fast as V8 on the bundle, 11 to 22 times
+  the bundler makes of it here. It is 2 to 7 times as fast as V8 on the bundle, 11 to 20 times
   `tsun-dere`.
 - chisel here is its main branch of this date, ahead of its last release.
 

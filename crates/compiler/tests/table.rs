@@ -440,9 +440,11 @@ fn a_struct_tree_runs_as_its_untyped_text() {
     strip_structs(&mut tree, &mut types);
     let typed = run(&tree, &cm, &types);
     let untyped = run(&tree, &cm, &TypeTable::default());
-    // node's, for the untyped text; the struct's last three differ by design.
+    // node's, for the untyped text; the struct's last three differ by design, and so does the
+    // sum with `odd`, whose `x` is a string where the struct declares a number: arithmetic on a
+    // struct's fields reads them as numbers (6, where the text joins "15").
     assert_eq!(untyped, "5 7 11 6 8.602325267042627 15 19 7 3 7 added 9 string");
-    assert_eq!(typed, "5 7 11 6 8.602325267042627 15 19 7 3 7 true 9 number");
+    assert_eq!(typed, "5 7 11 6 8.602325267042627 6 19 7 3 7 true 9 number");
     // A field the table types as neither: the class stays ordinary.
     let at = *types.structs.keys().next().unwrap();
     types.structs.get_mut(&at).unwrap()[2].1 = None;

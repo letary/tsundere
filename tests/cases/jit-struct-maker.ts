@@ -67,7 +67,8 @@ for (const k of kinds) print(show(sub(base, k)), show(scale(k, 2)));
 // The struct converts what it is made of; the reads find the new shapes.
 const made = sub(new Vec3("4" as any, true as any, null as any), new Vec3(1, 1, 1));
 print(show(made), made instanceof Vec3);
-// A receiver that throws: a getter, a BigInt's mix, a missing receiver.
+// A receiver that throws: a getter, a BigInt (the read converts: the field is declared a
+// number), a missing receiver.
 const throwing: any = {
   get x(): number {
     throw new RangeError("no x");

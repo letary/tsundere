@@ -99,11 +99,17 @@ impl Compiler {
         matches!(self.pred_of(&m.obj), Pred::Obj(i) if self.structs.objs[i].nums.contains(f.sym.as_str()))
     }
 
-    /// Whether `e`, whose value goes to no typed place, is arithmetic that reads a property declared
-    /// a number (`num_prop`) and is typed once its reads convert: compiled as a converting tree.
+    /// Whether `e`, whose value goes to no typed place, is arithmetic that reads a number by its
+    /// declaration (a property declared one, `num_prop`; a number field of a predicted struct,
+    /// `guard_of`) and is typed once its reads convert: compiled as a converting tree.
     /// Its operands are numbers by their declarations, and arithmetic converts each anyway, so the
     /// tree computes what the text does; without it such code (`this.x + this.vx * dt`) would stay
-    /// generic, a read at a time. Not in the copy of a region that is the code as written.
+    /// generic, a read at a time, and a struct's (`new Mat4(b.m0 * a.m0 + ..., ...)`) would be a
+    /// region: typed code and a copy of each expression as written for the guards' misses, where
+    /// a converting read's miss is the instruction's own slow path. What differs from the text is
+    /// what the declarations rule out (docs/language.md, "Number hints"): an object that passes
+    /// for the struct with a string or a BigInt in a number field (`+` adds where it would join).
+    /// Not in the copy of a region that is the code as written.
     pub(super) fn num_tree(&mut self, e: &Expr) -> bool {
         if self.conv_view || self.spec.is_some() || self.no_spec || !self.may_convert() {
             return false;
@@ -113,7 +119,7 @@ impl Compiler {
             Expr::Unary(u) => u.op == UnaryOp::Minus,
             _ => false,
         };
-        if !arith || !self.has_num_prop(e) {
+        if !arith || !(self.has_num_prop(e) || self.has_field_read(e)) {
             return false;
         }
         self.conv_view = true;
@@ -139,6 +145,18 @@ impl Compiler {
         let typed = self.ety(&b.left) != super::typed::ETy::Dyn && self.ety(&b.right) != super::typed::ETy::Dyn;
         self.conv_view = false;
         typed
+    }
+
+    /// Whether a leaf of the arithmetic `e` is a guarded read of a predicted struct's number field.
+    fn has_field_read(&self, e: &Expr) -> bool {
+        if self.guard_of(e).is_some() {
+            return true;
+        }
+        match unparen(e) {
+            Expr::Bin(b) => self.has_field_read(&b.left) || self.has_field_read(&b.right),
+            Expr::Unary(u) => self.has_field_read(&u.arg),
+            _ => false,
+        }
     }
 
     pub(super) fn has_num_prop(&self, e: &Expr) -> bool {
