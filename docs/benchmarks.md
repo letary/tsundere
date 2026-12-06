@@ -86,7 +86,12 @@ writes for the same bundle). Best of 7, the checksums the same.
   ahead of `tsun-dere`: by 4 to 7 times here. Against V8's interpreter `tsun` is 2 to 2.8 times
   as fast on the same code.
 - `mat4struct` gains least: a matrix of sixteen fields returned from every multiply mostly
-  escapes. On `raysphere` `tsun-dere` is slower than `tsun`: the compile, in a 29 ms program.
+  escapes.
+- **`tsun-dere`'s column pays for its compile**, and here that is most of it: `raysphere`'s
+  `render` alone takes 21 ms to compile (95 KB of machine code), in a program that then runs 9.
+  `main` run a second time, with nothing left to compile: `vecmath` 12.7 ms, `nbody` 26.3,
+  `raysphere` 8.8, `mat4struct` 35.4 (`tsun`: 39.6, 80.0, 28.6, 135). That is 1 to 4 times V8 on
+  the bundle, and what a program that runs for longer than a blink gets.
 - `native` is where this ends: in Rust a vector is a value that is never allocated, which is what
   the bundler makes of it here. It is 2 to 7 times as fast as V8 on the bundle, 13 to 30 times
   `tsun-dere`.
