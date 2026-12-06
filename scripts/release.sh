@@ -88,8 +88,19 @@ else
 fi
 
 # Each crate as crates.io will get it, built from its archive against the others' archives.
+# Cargo takes a registry's crate of a version it has unpacked or compiled before as unchanged, so
+# what an earlier packaging of this version left would stand in for this one's archives (a crate
+# then fails against a tsundere-core of some days ago, or passes against it). So the archives are
+# built in a directory of their own, emptied first, and the copies cargo unpacked of them are
+# dropped.
 say "packaging (each crate is built from its archive):"
-cargo package --workspace >target/release-package.log 2>&1 || die "a crate does not build from its archive: target/release-package.log"
+rm -rf target/release-package
+for crate in $CRATES; do
+  for stale in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-*/"$crate-$version"; do
+    [ -d "$stale" ] && rm -rf "$stale"
+  done
+done
+CARGO_TARGET_DIR=target/release-package cargo package --workspace >target/release-package.log 2>&1 || die "a crate does not build from its archive: target/release-package.log"
 
 for crate in $CRATES; do
   if [ "$(published "$crate")" = "$version" ]; then
