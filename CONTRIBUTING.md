@@ -80,7 +80,9 @@ reports the totals. `bun tests/test262-diff.ts <before> <after>` compares two re
 ## Releasing
 
 `bash scripts/release.sh [version] [--dry-run]` publishes the six crates to crates.io, each after
-the ones it depends on, from a clean `main` that GitHub has: it runs the acceptance check, builds
-every crate from the archive crates.io will get, publishes, then tags the commit (`v0.1.0`) and
-pushes the tag. `--dry-run` does all the checks and publishes nothing. A version is published once;
+the ones it depends on, from a clean `main` that GitHub has: it runs the quick check (`--full`:
+the acceptance instead; `--no-check`: none), builds every crate from the archive crates.io will
+get, publishes, then tags the commit (`v0.1.0`) and pushes the tag. It compiles on half the
+machine's threads (`--jobs N` for another count). `--dry-run` does all the checks and publishes
+nothing. A version is published once;
 a change of the bytecode file's format is the next minor version (the README, "Versions").

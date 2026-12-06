@@ -4,11 +4,17 @@
 #   bash scripts/release.sh             releases the version Cargo.toml has
 #   bash scripts/release.sh 0.2.0       sets the version first (Cargo.toml, Cargo.lock; one commit)
 #   bash scripts/release.sh --dry-run   checks everything and says what it would do
-#   bash scripts/release.sh --no-check  leaves out the acceptance run (tests/check.sh accept)
+#   bash scripts/release.sh --full      runs the whole acceptance (tests/check.sh accept: every
+#                                       build, the unit tests, test262) instead of the quick check
+#   bash scripts/release.sh --no-check  runs no check of the code at all
+#   bash scripts/release.sh --jobs N    compiles on N threads (half the machine's when not given,
+#                                       so that the machine stays usable; a build is that slower)
 #
 # It makes sure of what a release by hand gets wrong: the tree is clean, the branch is main, the
 # commit is the one GitHub's main has (it pushes main when it is behind), the tag is new, the
-# acceptance run passes, and every crate builds from the archive crates.io will get. Then the
+# quick check passes (tests/check.sh quick, a minute or two: the two builds and every case of the
+# net on them; the acceptance is run while the work is done, and here with --full), and every
+# crate builds from the archive crates.io will get. Then the
 # crates are published one by one, each after the ones it depends on (`CRATES`), the tag is put
 # on that very commit and pushed, and a GitHub release is made when `gh` is installed.
 #
@@ -23,15 +29,23 @@ cd "$(dirname "$0")/.."
 # published: `publish = false`.)
 CRATES="tsundere-regexp tsundere-core tsundere-compiler tsundere-builtins tsundere-jit tsundere-vm"
 
-version=""; dry=0; check=1
+version=""; dry=0; check=quick; jobs=""; want_jobs=0
 for a in "$@"; do
+  if [ "$want_jobs" = 1 ]; then jobs="$a"; want_jobs=0; continue; fi
   case "$a" in
     --dry-run) dry=1 ;;
-    --no-check) check=0 ;;
+    --jobs) want_jobs=1 ;;
+    --full) check=accept ;;
+    --no-check) check="" ;;
     -*) echo "unknown option $a" >&2; exit 2 ;;
     *) version="${a#v}" ;;
   esac
 done
+cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)
+[ -n "$jobs" ] || jobs=$((cores / 2))
+{ [[ "$jobs" =~ ^[0-9]+$ ]] && [ "$jobs" -ge 1 ]; } || { echo "--jobs takes a number of threads" >&2; exit 2; }
+# The check runs two builds at once, each on its threads.
+export TSUN_JOBS=$(((jobs + 1) / 2))
 say() { printf '%s\n' "$*"; }
 die() { printf 'release: %s\n' "$*" >&2; exit 1; }
 run() { if [ "$dry" = 1 ]; then say "  would run: $*"; else "$@"; fi; }
@@ -80,11 +94,11 @@ published() { cargo search --limit 1 "$1" 2>/dev/null | sed -n "s/^$1 = \"\([^\"
 
 say "releasing $tag at $(git rev-parse --short HEAD): $(git log -1 --format=%s)"
 
-if [ "$check" = 1 ]; then
-  say "the acceptance run (tests/check.sh accept):"
-  bash tests/check.sh accept || die "the acceptance run failed: target/check/ has each step's log"
+if [ -n "$check" ]; then
+  say "the check (tests/check.sh $check):"
+  bash tests/check.sh "$check" || die "the check failed: target/check/ has each step's log"
 else
-  say "the acceptance run is left out (--no-check)"
+  say "no check of the code is run (--no-check)"
 fi
 
 # Each crate as crates.io will get it, built from its archive against the others' archives.
@@ -100,14 +114,14 @@ for crate in $CRATES; do
     [ -d "$stale" ] && rm -rf "$stale"
   done
 done
-CARGO_TARGET_DIR=target/release-package cargo package --workspace >target/release-package.log 2>&1 || die "a crate does not build from its archive: target/release-package.log"
+CARGO_TARGET_DIR=target/release-package cargo package --workspace -j "$jobs" >target/release-package.log 2>&1 || die "a crate does not build from its archive: target/release-package.log"
 
 for crate in $CRATES; do
   if [ "$(published "$crate")" = "$version" ]; then
     say "$crate $version is on crates.io already"
   else
     say "publishing $crate $version"
-    run cargo publish -p "$crate"
+    run cargo publish -j "$jobs" -p "$crate"
   fi
 done
 

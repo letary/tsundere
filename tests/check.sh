@@ -71,7 +71,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 if [ "$level" = release ]; then profile=release; else profile=check-fast; fi
 export TSUN_CARGO_PROFILE=$profile
 test262=${TSUN_TEST262:-../test262}
-threads=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)
+# TSUN_JOBS=n: as if the machine had n threads (a release run on a machine in use).
+threads=${TSUN_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)}
 
 logs=target/check
 mkdir -p "$logs"
