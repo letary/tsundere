@@ -147,6 +147,10 @@ function f(v: number, c: C) { return v * c.g }";
 fn a_math_call_is_one_instruction_and_a_math_constant_a_number() {
     // `Math.f(x)` of the realm's `Math`: `MathF`, the call as written after it for the miss.
     typed("function f(x: number, y: number) { return Math.abs(x) + Math.max(x, y) }", "f", &["MathF", "GetProp", "CallM"], &[]);
+    // `x.charCodeAt(i)`: `StrCodeAt` after the receiver and the argument, the method's read and
+    // its call as written after it for the miss; not with another count of arguments.
+    typed("function f(s: string, i: number) { return s.charCodeAt(i) }", "f", &["StrCodeAt", "GetProp", "CallM"], &[]);
+    typed("function f(s: string) { return s.charCodeAt() + s.charCodeAt(1, 2) }", "f", &["CallM"], &["StrCodeAt"]);
     // Not a function `MathF` has, nor another count of arguments.
     typed("function f(x: number) { return Math.clz32(x) + Math.max(x, 1, 2) + Math.abs() }", "f", &["CallM"], &["MathF"]);
     // A constant of `Math` and arithmetic of constants: the number, in a typed place too.

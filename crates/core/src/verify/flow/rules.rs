@@ -641,6 +641,17 @@ impl Walker<'_> {
                 hit.regs[a] = Kind::Val;
                 out.jump = Jump::Own(hit);
             }
+            // `s.charCodeAt(i)` of the window's receiver and argument (`interp/strcode.rs`): both
+            // read as values; R[A] is the unit, an int32, where it jumps, as it was where it falls
+            // into the call as written. Nothing is raised.
+            StrCodeAt => {
+                self.range(a, 5, "the window")?;
+                self.val(st, a + 3)?;
+                self.val(st, a + 4)?;
+                let mut hit = st.clone();
+                hit.regs[a] = Kind::I32;
+                out.jump = Jump::Own(hit);
+            }
             GetLenW => {
                 self.val(st, b)?;
                 let miss = st.clone();

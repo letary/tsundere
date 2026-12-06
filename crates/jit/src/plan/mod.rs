@@ -347,6 +347,9 @@ pub enum Class {
     /// `MathF`: compiled code never computes it there: it goes on to the call as written, whose
     /// callee it knows by its function (`intrinsics`), so the jump is never taken.
     MathF,
+    /// `StrCodeAt`: the receiver and the index given to the VM's `str_code_at` as values (it runs
+    /// no code and reads no frame); the unit an int32 on the jump's edge, else the call as written.
+    StrCode,
     /// `GetPropN`: the cached shape and a number in the slot inline, the slow path a step, a
     /// double after.
     GetPropNum,
@@ -429,6 +432,7 @@ impl Class {
                 | Class::GetPropNum
                 | Class::SetNum { .. }
                 | Class::CallI { .. }
+                | Class::StrCode
         )
     }
 }
@@ -1216,6 +1220,14 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
         }
         Class::Jmp | Class::RetUndef | Class::Exit => {}
         // The jump's edge, which compiled code does not take: R[A] the frame's.
+        // The jump's edge has the unit in R[A]; the other the call as written.
+        Class::StrCode => {
+            load(st, i.a() + 3)?;
+            load(st, i.a() + 4)?;
+            let mut hit = st.clone();
+            write(&mut hit, i.a(), Rep::Int)?;
+            return Ok(Some(hit));
+        }
         Class::MathF => {
             for r in i.a() + 4..i.a() + 4 + i.b() {
                 load(st, r)?;

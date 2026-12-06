@@ -233,3 +233,10 @@ pub fn module_proto(p: &Proto, f: usize) -> *const Proto {
 pub unsafe extern "C" fn finish(vm: *mut Vm, base: *mut Value, pc: *const u32, r: u32) -> u32 {
     unsafe { entered(vm, base.add(a(*pc)), r) }
 }
+
+/// `StrCodeAt`'s work for compiled code (`strcode::code_at`): the unit the number `ix` names in
+/// the string `x` when `String.prototype.charCodeAt` is the realm's, else -1 (the call as written
+/// is to be made). Runs no code of the program and reads no frame.
+pub unsafe extern "C" fn str_code_at(x: u64, ix: u64) -> i32 {
+    unsafe { crate::interp::strcode::code_at(Value(x), Value(ix)).unwrap_or(-1) }
+}

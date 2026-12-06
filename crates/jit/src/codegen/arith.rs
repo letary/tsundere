@@ -414,4 +414,23 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(join);
         self.branch(taken, false);
     }
+
+    /// `StrCodeAt`: the VM's `str_code_at` on the receiver and the index as values; a unit is an
+    /// int32 in R[A] and the jump, anything else the call as written.
+    pub(super) fn str_code(&mut self, i: &Ins, edges: &Edges) {
+        let x = self.bits(i.a() + 3);
+        let ix = self.bits(i.a() + 4);
+        let r = self.call_fn(vmj::str_code_at as *const () as usize, &[I64, I64], Some(I32), &[x, ix]).unwrap();
+        let miss = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+        let (hitb, missb) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(miss, missb, &[], hitb, &[]);
+        let (fall, target) = self.succs();
+        let before = self.reps.clone();
+        self.b.switch_to_block(hitb);
+        self.set(i.a(), Rep::Int, r);
+        self.goto_as(target, edges.1.as_ref().unwrap());
+        self.reps = before;
+        self.b.switch_to_block(missb);
+        self.goto_as(fall, &edges.0);
+    }
 }

@@ -116,6 +116,7 @@ pub(super) fn classify(w: u32, p: &Proto) -> Class {
         Op::GetFieldNW => GetFieldNum { int: true },
         Op::GetPropN => GetPropNum,
         Op::MathF => MathF,
+        Op::StrCodeAt => StrCode,
         Op::GetNumF => GetNum { int: false, imm: false },
         Op::GetNumFI => GetNum { int: false, imm: true },
         Op::GetNumW => GetNum { int: true, imm: false },
@@ -194,6 +195,7 @@ pub fn effects(w: u32) -> Effects {
         | GetElemF | GetElemW | GetElemV | GetTypedF | GetTypedW | GetNumF | GetNumW => e(&[b, c], &[a]),
         GetNumsF | GetElems => e(&[b], &range(a, (c >> 4) + 1)),
         MathF => e(&range(a + 4, b), &[a]),
+        StrCodeAt => e(&[a + 3, a + 4], &[a]),
         Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
         | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW | GetPropN => e(&[b], &[a]),
         JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread

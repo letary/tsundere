@@ -106,6 +106,9 @@ pub(crate) struct State {
     /// What a `MathF` instruction proves its call against (`interp/math.rs`): made with the
     /// globals, empty without them.
     pub(crate) math: crate::interp::math::Table,
+    /// What a `StrCodeAt` instruction proves its call against (`interp/strcode.rs`): made with
+    /// the globals, empty without them.
+    pub(crate) strcode: crate::interp::strcode::Table,
 }
 
 impl State {
@@ -128,6 +131,7 @@ impl State {
         iter_result: core::ptr::null_mut(),
         fn_shapes: [core::ptr::null_mut(); 3],
         math: crate::interp::math::Table::EMPTY,
+        strcode: crate::interp::strcode::Table::EMPTY,
     };
 
     /// Drops the global bindings and the global object: a context the host has freed
@@ -137,6 +141,7 @@ impl State {
     pub(crate) fn release_globals(&mut self) {
         self.math = crate::interp::math::Table::EMPTY;
         unsafe {
+            self.strcode.release();
             decref_if_heap(core::mem::replace(&mut self.global_this, Value::UNDEFINED));
             for v in core::mem::take(&mut self.globals) {
                 decref_if_heap(v);
@@ -408,6 +413,9 @@ pub(crate) fn release() {
     unsafe {
         let st = &raw mut STATE;
         let owned = core::mem::take(&mut (*st).owned);
+        // What the instructions knew the realm's functions by: the objects go.
+        (*st).math = crate::interp::math::Table::EMPTY;
+        (*st).strcode.release();
         for f in core::mem::replace(&mut (*st).iterators, [Value::UNDEFINED; 2]) {
             decref_if_heap(f);
         }
@@ -730,6 +738,9 @@ pub(crate) fn globals() -> Vec<Value> {
             if let Some(i) = realm().globals.iter().position(|g| matches!(g, Global::Object("Math", _))) {
                 (*st).math = crate::interp::math::Table::of((&(*st).globals)[i], i, realm().math);
             }
+            // `String.prototype.charCodeAt` as made: what `StrCodeAt` knows it by.
+            (*st).strcode.release();
+            (*st).strcode = crate::interp::strcode::Table::of(string_prototype());
             (*rt::rt()).hooks = hooks;
         }
         let values = (*st).globals.clone();

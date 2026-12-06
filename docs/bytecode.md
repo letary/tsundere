@@ -35,6 +35,7 @@ Conventions of the names, which the table keeps:
 | `GetFieldNF`, `GetFieldNW`, `GetPropN` | a read and `+x` of it in one instruction: a struct's field, a property declared `number` ([language.md](language.md), "Number hints") |
 | `GetProp*`, `SetProp*` | a property access with its 7-word cache; the generic form rewrites itself |
 | `MathF` | `Math.f(x)` computed in place, with the offset of the code after the call as written ("Math calls", below) |
+| `StrCodeAt` | `s.charCodeAt(i)` taken in place, with the offset of the code after the call as written ("String calls", below) |
 | `Get...F` / `Set...F` (`GetFieldF`, `GetElemF`, ...) | a guarded typed access with a miss jump ([language.md](language.md)) |
 
 A function is a `Proto` (`crates/core/src/vm.rs`): its code, constants, register and parameter
@@ -85,6 +86,32 @@ specification) in a module that never binds or assigns a `Math`, and folds arith
 constants: `Math.PI * 2 * x` multiplies by one constant, `x * (Math.PI / 180)` is typed code with
 no read (`x * Math.PI * 2` stays two multiplications: the text multiplies `x` first). `Math.PI *
 x` took 3.3 ns over the same with a literal; it takes what the literal takes.
+
+### String calls
+
+`s.charCodeAt(i)` is the same shape for a method of a value: the receiver and the argument, then
+`StrCodeAt`, then the method's read and its call as written:
+
+```text
+<the receiver into w+3, the argument into w+4>
+StrCodeAt w  -> done
+GetProp   w, w+3, .charCodeAt
+CallM     w, 1
+done:
+```
+
+`StrCodeAt` puts the unit in R[w] (an int32) and jumps to `done` when the receiver is a string,
+`String.prototype.charCodeAt` is still the function the realm put there, and the argument is a
+number that names a unit; else it does nothing, and the call is made: another receiver, a method
+replaced or deleted, an index past the end (NaN), an argument to convert. A string has no
+property of its own but its units and `length`, so the prototype's slot is the whole proof, read
+when the instruction runs (`interp/strcode.rs`). Compiled code calls the same test with the two
+values (it reads no frame). One thing differs from the text, as with `MathF`: the method is
+looked at after the argument is evaluated.
+
+x64, ns a turn of a hash loop (`h = (h * 31 + s.charCodeAt(i)) | 0`), as written and with the
+instruction: interpreted 19.4 and 11.2, compiled 15.3 and 6.5 (the loop without the call: 10.6
+and 3.6).
 
 ## The opcode table
 

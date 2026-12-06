@@ -101,6 +101,7 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         }
         Class::Ret => both(&[a], &[]),
         Class::Jmp | Class::RetUndef => both(&[], &[]),
+        Class::StrCode => UseDef { uses: set(&[a + 3, a + 4]), def_fall: Regs::default(), def_jump: set(&[a]) },
         Class::MathF => UseDef { uses: set(&(a + 4..a + 4 + b).collect::<Vec<_>>()), def_fall: Regs::default(), def_jump: set(&[a]) },
         Class::Step => {
             let e = effects(w);

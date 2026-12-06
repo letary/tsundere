@@ -178,6 +178,17 @@ pub(crate) unsafe fn len(s: *const Str) -> usize {
     unsafe { (*s).len as usize }
 }
 
+/// The unit at `i`, when the string has one there.
+#[inline(always)]
+pub(crate) unsafe fn unit_at(s: *const Str, i: u32) -> Option<u16> {
+    unsafe {
+        if i >= (*s).len {
+            return None;
+        }
+        Some(if is_wide(s) { *(data(s) as *const u16).add(i as usize) } else { *data(s).add(i as usize) as u16 })
+    }
+}
+
 /// The units, borrowed for as long as the caller keeps the string alive.
 #[inline]
 pub(crate) unsafe fn units<'a>(s: *const Str) -> Units<'a> {

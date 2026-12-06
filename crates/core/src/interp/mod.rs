@@ -207,6 +207,7 @@ mod fields;
 mod iter;
 mod iter_async;
 pub(crate) mod math;
+pub(crate) mod strcode;
 mod natives;
 mod numbers;
 mod generator;
@@ -485,6 +486,7 @@ macro_rules! for_each_op {
             CallI(2, abx(Reg, Slot).aux(Aux::Mode)) => calls::op_calli,
             GetPropN(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_getpropn,
             MathF(2, abc(Reg, Count, Mode).aux(Aux::Jump)) => math::op_mathf,
+            StrCodeAt(2, abc(Reg, No, No).aux(Aux::Jump)) => strcode::op_strcodeat,
         }
     };
 }

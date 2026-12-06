@@ -941,6 +941,7 @@ impl<'a> Gen<'a> {
                 let s = self.plan.block_at[&i.target.unwrap()];
                 self.goto(s);
             }
+            Class::StrCode => self.str_code(i, edges),
             // The call as written follows, and computes what the instruction would.
             Class::MathF => {
                 let (fall, _) = self.succs();

@@ -845,9 +845,17 @@ impl Compiler {
         // `Math.f(...)` of the realm's `Math`, a function `MathF` has: the instruction after the
         // arguments, which jumps over the call as written when it computed the result.
         let math = if typed.is_none() { self.math_call(callee, n) } else { None };
+        // `x.charCodeAt(i)`: the receiver and the argument, then `StrCodeAt`, which jumps over the
+        // method's read and its call when the receiver is a string and it took the unit itself.
+        let code_at = typed.is_none() && math.is_none() && n == 1 && matches!(unparen(callee), Expr::Member(m) if matches!(&m.prop, MemberProp::Ident(f) if f.sym == "charCodeAt"));
         let method = match unparen(callee) {
             // (`Math` itself is read where the call is made: after `MathF`.)
             Expr::Member(_) if math.is_some() => true,
+            // (The method is read where the call is made: after `StrCodeAt`.)
+            Expr::Member(mem) if code_at => {
+                self.expr_to(&mem.obj, w + 3)?;
+                true
+            }
             Expr::Member(mem) => {
                 self.expr_to(&mem.obj, w + 3)?;
                 self.get_member(w, w + 3, &mem.prop)?;
@@ -892,6 +900,15 @@ impl Compiler {
                 self.expr_to(&mem.obj, w + 3)?;
                 self.get_prop(w, w + 3, atom);
                 self.emit(enc_abc(Op::CallM, w as u32, n as u32, 0));
+                let done = self.here();
+                self.patch(Patch::Aux(hit), done)?;
+            }
+            _ if code_at => {
+                let hit = self.emit(enc_abc(Op::StrCodeAt, w as u32, 0, 0));
+                self.emit(0);
+                let Expr::Member(mem) = unparen(callee) else { unreachable!("a method's call") };
+                self.get_member(w, w + 3, &mem.prop)?;
+                self.emit(enc_abc(Op::CallM, w as u32, 1, 0));
                 let done = self.here();
                 self.patch(Patch::Aux(hit), done)?;
             }
