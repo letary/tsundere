@@ -81,6 +81,23 @@ pub unsafe fn compile(p: *mut Proto) -> Option<JitEntry> {
     unsafe { compile_in(p, true) }.entry
 }
 
+/// Installed as `JIT_COMPILE_CALLEE`: the compiled entry of `p`, a function `compile` left
+/// interpreted that compiled code calls, when it is small (`plan::SMALL_CALLEE`): compiled whatever
+/// its instructions are, for its callers to enter directly.
+///
+/// # Safety
+///
+/// As `compile`.
+pub unsafe fn compile_callee(p: *mut Proto) -> Option<JitEntry> {
+    if !plan::small_callee(unsafe { &*p }) {
+        return None;
+    }
+    let before = plan::FORCED.replace(p);
+    let entry = unsafe { compile_in(p, true) }.entry;
+    plan::FORCED.set(before);
+    entry
+}
+
 /// Installed as `JIT_WAIT`: how many calls of `p` the VM counts before it asks `compile`
 /// (`tsundere_core::vm::JIT_WAIT`). A function `plan::analyze` would refuse for sure (no typed
 /// instruction: `plan::may_compile`) is never compiled (`JIT_NEVER`). One with a loop is compiled at

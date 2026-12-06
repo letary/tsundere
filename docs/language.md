@@ -90,7 +90,8 @@ things go wrong").
 
 Two types the engine understands, `f64` and `i32`, which to TypeScript are aliases of `number`
 (`type f64 = number`), so the same source type-checks with `tsc` and runs in a browser. `number`
-stays dynamic: code that declares neither is neither checked nor slowed.
+is no type: a place declared so holds any value, and code that declares neither is not checked.
+It is a hint ("Number hints", below).
 
 - **Where.** On a `let` / `const`, a parameter, a function's result; a class's fields only in a
   struct class (below). A `.ts` source needs no declaration of the names; a project that
@@ -204,6 +205,42 @@ The one accepted deviation: a non-number in a place declared to hold numbers is 
 it is read into an inferred local, earlier than the text converts it
 (`tests/cases/infer-strict.ts`).
 
+## Number hints
+
+`number` says what TypeScript checked and the engine cannot prove, so it types nothing, but it is
+read: a variable, a parameter or a result declared `number`, a property of an object type or an
+interface, a field of an ordinary class (`hp: number`, `hp = 100`; `f64` / `i32` there too, which
+are types only in a struct class), `number | undefined` and an optional property alike. A hint
+never fails a compile.
+
+- **What it does.** Arithmetic (`+ - * / %`, unary `-`) that reads a property hinted so off an
+  object predicted to have it (`this.hp`, `hit.amount`, `cfg.gravity`: "How typed code is
+  compiled") is a converting tree: each such read is the read as written and then `+x` (`ToF64`),
+  the operations typed. A hinted variable or a call of a function declared to return a number is
+  read the same way in such a tree, and flows into a typed place without a gate (`const g: f64 =
+  cfg.gravity`). A variable such a read starts is typed by the inference's rule: only where no
+  use can tell `x` from `+x`.
+- **What it costs a program whose declarations hold:** nothing it can see. `-`, `*`, `/`, `%`
+  convert their operands themselves, so the tree computes what the text computes whatever the
+  place holds (`undefined` is NaN either way).
+- **The deviation.** A place declared a number that holds a string, added with `+`: the text
+  joins strings, the tree adds numbers (`"4" + 1` is `"41"`, `+"4" + 1` is 5). An object there is
+  converted where it is read, before the operands after it are. TypeScript's declaration is
+  trusted, as a prediction is; a program that goes around it (`as any`, data nobody validated)
+  goes around it here (`tests/cases/number-hints.ts` prints each case, checked against node's
+  output for the program whose declarations hold).
+- **Why, and for whom.** Game code keeps its numbers in ordinary objects (`this.x + this.vx *
+  dt`): without the hint every operation there was generic. x64, ns a call, before and with the
+  hints: a method that moves a body along three axes, compiled 27 and 17, interpreted 27 and 34;
+  the squared distance of two bodies, compiled 29 and 14, interpreted 29 and 30; a function over
+  a configuration object, compiled 24 and 13, interpreted 25 and 29. Compiled code gains because
+  the conversions are a tag test each and the operations run in machine registers; the
+  interpreter loses because each conversion is an instruction of its own (a read and its
+  conversion in one instruction would end that: not built). So a bundler hands the hints over
+  only where it is asked to (chisel's `number_hints`), for hosts that compile. A struct class
+  with `f64` fields is faster than either (12 compiled, 26 interpreted): its reads take no
+  conversion and no property lookup.
+
 ## The counter proof
 
 A loop counter `i` of type `i32` (declared or inferred), tested `i < E`, `i <= E`, `i > E` or
@@ -216,8 +253,9 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
 ## How typed code is compiled
 
 - **Predictions** (`compile/structs.rs`): a variable, parameter or result declared with a struct
-  class, a dense array, a typed array, `Vec3[]` or an ordinary class whose fields carry hints;
-  `new C(...)`; `this` in the class's methods. A prediction is a hint, never a type.
+  class, a dense array, a typed array, `Vec3[]`, an object type or an ordinary class whose fields
+  carry hints (a number's among them: "Number hints"); `new C(...)`; `this` in the class's
+  methods. A prediction is a hint, never a type.
 - **Guarded reads:** `p.x` of a predicted struct is `GetFieldF` / `GetFieldW`: the receiver's
   shape compared with the one the instruction caches, the slot read raw, a jump on a miss.
   Elements are `GetElemF` / `GetElemW`, `GetTypedF` / `GetTypedW`, a length `GetLenW`; the outer

@@ -22,7 +22,7 @@ fn rejects(src: &str, msg: &str) {
 #[test]
 fn rejects_unproven_flows() {
     // A dynamic value into a typed place.
-    rejects("function f(x: number): f64 { return x; }", "dynamic: convert it with f64(x)");
+    rejects("function f(x: unknown): f64 { return x; }", "dynamic: convert it with f64(x)");
     rejects("function f(x) { const y: f64 = x; }", "dynamic: convert it with f64(x)");
     rejects("function f(x: f64) {} f(JSON.parse('2'));", "dynamic: convert it with f64(x)");
     // f64 into i32.
@@ -77,7 +77,7 @@ fn rejects_typed_targets_of_the_new_forms() {
     rejects("function f(n: i32) { for (let i: i32 = 0; i < n; i++) { { let j = 0; i++; } } }", "can overflow");
     rejects("function f(n: i32) { let i: i32 = 0; while (i < n) { n > 1 && (i++, n); } }", "can overflow");
     // `?:` and a comma expression: a branch, or the last part, of another type.
-    rejects("function f(c: i32, a: f64, b: number): f64 { return c > 0 ? a : b; }", "dynamic: convert it with f64(x)");
+    rejects("function f(c: i32, a: f64, b: unknown): f64 { return c > 0 ? a : b; }", "dynamic: convert it with f64(x)");
     rejects("function f(c: i32, a: f64): i32 { return c > 0 ? c : a; }", "convert it with i32(x)");
     rejects("function f(c: i32): i32 { return (c, 1.5); }", "not an int32");
     rejects("function f(c: i32, o): f64 { return (c, o.x); }", "dynamic: convert it with f64(x)");

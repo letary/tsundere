@@ -63,7 +63,7 @@ impl Compiler {
 
     /// The kind a guarded read `e` is read as in a converting tree (see the module comment).
     pub(super) fn conv_read_ty(&self, e: &Expr) -> Option<Ty> {
-        if self.guard_of(e).is_some() {
+        if self.guard_of(e).is_some() || self.num_read(e) {
             return Some(Ty::F64);
         }
         self.elem_of(e).map(|g| if g.index.is_none() { Ty::I32 } else { Ty::F64 })
@@ -72,7 +72,62 @@ impl Compiler {
     /// Whether `e` is a lone read that converts on a miss what a legal program can hold there (a
     /// field or an element: `undefined` from a hole, a property a tuple lacks), not a `length`.
     pub(super) fn converting_read(&self, e: &Expr) -> bool {
-        self.guard_of(e).is_some() || self.elem_of(e).is_some_and(|g| g.index.is_some())
+        self.guard_of(e).is_some() || self.num_read(e) || self.elem_of(e).is_some_and(|g| g.index.is_some())
+    }
+
+    /// Whether `e` reads a number by its declaration (`Hint::Number`): a property (`num_prop`), a
+    /// variable or a parameter declared `number`, a call of a function or a method declared to
+    /// return one. The value as written, then `+x`, in a converting tree only.
+    pub(super) fn num_read(&self, e: &Expr) -> bool {
+        match unparen(e) {
+            Expr::Member(_) => self.num_prop(e),
+            Expr::Ident(id) => self.var_ty(id.sym.as_str()) == Ty::Dyn && self.pred_of(e) == Pred::Num,
+            Expr::Call(c) => c.args.iter().all(|a| a.spread.is_none()) && self.pred_of(e) == Pred::Num,
+            _ => false,
+        }
+    }
+
+    /// Whether `e` reads a property declared a number (`Hint::Number`: `number` on a property of an
+    /// object type or on a field of an ordinary class) off an object predicted to be of that type:
+    /// `this.hp`, `hit.amount`. No shape says what the property holds, so the read is the read as
+    /// written and then `+x` (`ToF64`), in a converting tree only: arithmetic converts its operand
+    /// anyway, and a variable such a read starts is typed only where no use can tell `x` from `+x`
+    /// (`infer`).
+    pub(super) fn num_prop(&self, e: &Expr) -> bool {
+        let Expr::Member(m) = unparen(e) else { return false };
+        let MemberProp::Ident(f) = &m.prop else { return false };
+        matches!(self.pred_of(&m.obj), Pred::Obj(i) if self.structs.objs[i].nums.contains(f.sym.as_str()))
+    }
+
+    /// Whether `e`, whose value goes to no typed place, is arithmetic that reads a property declared
+    /// a number (`num_prop`) and is typed once its reads convert: compiled as a converting tree.
+    /// Its operands are numbers by their declarations, and arithmetic converts each anyway, so the
+    /// tree computes what the text does; without it such code (`this.x + this.vx * dt`) would stay
+    /// generic, a read at a time. Not in the copy of a region that is the code as written.
+    pub(super) fn num_tree(&mut self, e: &Expr) -> bool {
+        if self.conv_view || self.spec.is_some() || self.no_spec || !self.may_convert() {
+            return false;
+        }
+        let arith = match unparen(e) {
+            Expr::Bin(b) => matches!(b.op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod),
+            Expr::Unary(u) => u.op == UnaryOp::Minus,
+            _ => false,
+        };
+        if !arith || !self.has_num_prop(e) {
+            return false;
+        }
+        self.conv_view = true;
+        let typed = self.ety(e) != super::typed::ETy::Dyn;
+        self.conv_view = false;
+        typed
+    }
+
+    fn has_num_prop(&self, e: &Expr) -> bool {
+        match unparen(e) {
+            Expr::Bin(b) => self.has_num_prop(&b.left) || self.has_num_prop(&b.right),
+            Expr::Unary(u) => self.has_num_prop(&u.arg),
+            e => self.num_prop(e),
+        }
     }
 
     /// The type of the result of `e` when it is a call whose result is a number (see the module
@@ -128,6 +183,19 @@ impl Compiler {
             let (recv, index) = (g.recv, g.index);
             self.conv_elem(recv, index, dst, e.span())?;
             self.structs.elem_reads += 1;
+            self.structs.conv_reads += 1;
+            return Ok(true);
+        }
+        if self.num_read(e) {
+            let m = self.mark();
+            let r = self.alloc(1, e.span())?;
+            // The read as written (its receiver is no typed tree), then the conversion.
+            let was = core::mem::replace(&mut self.conv_view, false);
+            let done = self.expr_to(e, r);
+            self.conv_view = was;
+            done?;
+            self.emit(enc_abc(Op::ToF64, dst as u32, r as u32, 0));
+            self.release(m);
             self.structs.conv_reads += 1;
             return Ok(true);
         }

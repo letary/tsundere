@@ -110,6 +110,10 @@ pub(crate) struct Closure {
     pub proto: *const Proto,
     /// Compiled code for the function, when a JIT made some.
     pub entry: Option<JitEntry>,
+    /// The code a call compiled code makes enters: `entry`, or the function's code compiled for
+    /// its compiled callers only (`interp::jit::callee_compile`), which the interpreter's calls
+    /// do not enter.
+    pub direct: Option<JitEntry>,
 }
 
 /// Compiled code of a function. It is called with the function's frame already built, exactly as

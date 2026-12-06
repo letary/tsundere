@@ -336,15 +336,27 @@ fn strip_structs(tree: &mut Module, types: &mut TypeTable) {
     struct Strip<'a, F: Fn(&TsTypeAnn) -> Option<swc_common::BytePos>>(&'a mut TypeTable, F);
     impl<F: Fn(&TsTypeAnn) -> Option<swc_common::BytePos>> VisitMut for Strip<'_, F> {
         fn visit_mut_binding_ident(&mut self, b: &mut BindingIdent) {
-            if let Some(c) = b.type_ann.take().as_deref().and_then(&self.1) {
+            let t = b.type_ann.take();
+            if let Some(c) = t.as_deref().and_then(&self.1) {
                 self.0.predictions.insert(b.id.span.lo, c);
+            } else if t.as_deref().is_some_and(number) {
+                self.0.hints.insert(b.id.span.lo, tsundere_compiler::Hint::Number);
             }
         }
         fn visit_mut_function(&mut self, f: &mut Function) {
-            if let Some(c) = f.return_type.take().as_deref().and_then(&self.1) {
+            let t = f.return_type.take();
+            if let Some(c) = t.as_deref().and_then(&self.1) {
                 self.0.result_predictions.insert(f.span.lo, c);
+            } else if t.as_deref().is_some_and(number) {
+                self.0.result_hints.insert(f.span.lo, tsundere_compiler::Hint::Number);
             }
             f.visit_mut_children_with(self);
+        }
+        fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
+            if a.return_type.take().as_deref().is_some_and(number) {
+                self.0.result_hints.insert(a.span.lo, tsundere_compiler::Hint::Number);
+            }
+            a.visit_mut_children_with(self);
         }
         fn visit_mut_class(&mut self, c: &mut Class) {
             c.implements.clear();
@@ -360,6 +372,11 @@ fn strip_structs(tree: &mut Module, types: &mut TypeTable) {
         types.structs.insert(*at, fields.clone());
     }
     tree.visit_mut_with(&mut Strip(types, class_of));
+}
+
+/// `number`: a bundler hands a place declared so over as a hint (`Hint::Number`).
+fn number(t: &TsTypeAnn) -> bool {
+    matches!(&*t.type_ann, TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsNumberKeyword)
 }
 
 /// The SDK's style of vector math, a struct class with its helper and a union alias.

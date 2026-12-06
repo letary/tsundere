@@ -113,6 +113,10 @@ pub enum Hint {
     StructArray(BytePos),
     /// A typed array of the element type: `Float32Array`.
     TypedArray(TypedArray),
+    /// A number: a property of an object type or a field of an ordinary class declared `number`
+    /// (or `f64` / `i32`, which are types only in a struct class). Only a property's hint: a read
+    /// of it off a predicted object is a converting read (docs/language.md, "Inference").
+    Number,
 }
 
 /// The declared types a bundler hands over with its tree (`bytecode_tree`, `check`): what the

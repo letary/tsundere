@@ -47,6 +47,10 @@ pub struct Proto {
     /// function's closures have `interp::jit::lazy_entry` as their compiled code.
     pub(crate) jit_wait: u32,
     pub(crate) jit_calls: u32,
+    /// `JIT_COMPILE_CALLEE` was asked for the function (`interp::jit::callee_compile`), and the
+    /// code it gave: what the function's compiled callers enter (`Closure::direct`).
+    pub(crate) jit_callee_tried: bool,
+    pub(crate) jit_callee: Option<JitEntry>,
     /// The constants as a frame sees them: the module's slots and functions and the function's
     /// array templates in the three words in front (raw pointers, which read as doubles), the
     /// context the module was loaded in in the fourth (a small integer's bits: `context_of_k`),
@@ -206,6 +210,8 @@ impl Proto {
             jit_tried: false,
             jit_wait: 0,
             jit_calls: 0,
+            jit_callee_tried: false,
+            jit_callee: None,
             frame_k: Vec::new(),
             flags: 0,
             inst_slots: 0,
@@ -387,6 +393,16 @@ pub static mut JIT_COMPILE: Option<unsafe fn(*mut Proto) -> Option<JitEntry>> = 
 /// calls (`interp::jit::lazy_entry` counts them), never (`JIT_NEVER`: it would not compile it), or
 /// at once (0, as without this).
 pub static mut JIT_WAIT: Option<unsafe fn(*const Proto) -> u32> = None;
+
+/// The JIT again, for a function it left interpreted (no typed code, or too little of it) that
+/// compiled code calls: asked once, at the function's `JIT_CALLEE_CALLS`th call from compiled code
+/// (`interp::jit::callee_compile`). It compiles a small function whatever its instructions are, so that
+/// compiled callers enter it directly, where a call of an interpreted function is a nested run of
+/// the interpreter.
+pub static mut JIT_COMPILE_CALLEE: Option<unsafe fn(*mut Proto) -> Option<JitEntry>> = None;
+
+/// The calls from compiled code after which `JIT_COMPILE_CALLEE` is asked.
+pub const JIT_CALLEE_CALLS: u32 = 2;
 
 /// `JIT_WAIT`'s answer for a function the JIT would not compile.
 pub const JIT_NEVER: u32 = u32::MAX;
@@ -1227,7 +1243,9 @@ pub(crate) unsafe fn new_closure(p: *mut Proto, base: *mut Value) -> Value {
         // A rest parameter's count is `REST`, which sends every call through the cold path.
         let nparams = if (*p).rest { interp::REST } else { (*p).nparams };
         let v = new_closure_raw((*p).code.as_mut_ptr(), (*p).frame_constants(), nparams, (*p).nregs, n, p);
-        (*v.ptr::<Closure>()).entry = closure_entry(p);
+        let entry = closure_entry(p);
+        (*v.ptr::<Closure>()).entry = entry;
+        (*v.ptr::<Closure>()).direct = entry.or((*p).jit_callee);
         // A generator or async function inherits from its kind's prototype
         // (%GeneratorFunction.prototype%, ...), which the realm keeps as long as the VM.
         if (*p).flags & (crate::func::GENERATOR | crate::func::ASYNC) != 0 {
@@ -1274,6 +1292,7 @@ fn new_closure_raw(code: *const u32, k: *const Value, nparams: u8, nregs: u8, nu
             k,
             proto,
             entry: None,
+            direct: None,
         });
         Value::object(c as *const Header)
     }

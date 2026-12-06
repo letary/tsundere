@@ -237,8 +237,11 @@ impl Compiler {
         let e = unparen(e);
         if let Expr::Ident(id) = e {
             self.check_use(id.sym.as_str(), id.span)?;
+            // A variable declared `number` in a converting tree is read converted
+            // (`convert::num_read`), into a register of its own.
             if let Some(Resolved::Reg(r)) = self.resolve(id.sym.as_str())
                 && !self.in_tdz(id.sym.as_str())
+                && !(self.conv_view && self.num_read(e))
             {
                 return Ok(r);
             }
@@ -267,6 +270,8 @@ impl Compiler {
             && let Some(Resolved::Reg(r)) = self.resolve(id.sym.as_str())
             && !self.in_tdz(id.sym.as_str())
             && later.iter().any(|x| assigns_to(x, id.sym.as_str()))
+            // (A variable declared `number` in a converting tree is converted into a temporary.)
+            && !(self.conv_view && self.num_read(e))
         {
             self.check_use(id.sym.as_str(), id.span)?;
             let t = self.alloc(1, e.span())?;
@@ -337,6 +342,13 @@ impl Compiler {
             }
         } else if let Some(t) = self.region_ty(e).filter(|_| self.region_worth(e)) {
             return self.region(e, dst, Ty::Dyn, t);
+        } else if self.num_tree(e) {
+            // Arithmetic on properties declared numbers (`convert::num_prop`): a converting tree,
+            // its value left as a value.
+            self.conv_view = true;
+            let r = self.expr_to(e, dst);
+            self.conv_view = false;
+            return r;
         } else {
             self.note_lone_read(e);
         }
@@ -593,8 +605,10 @@ impl Compiler {
             Expr::Unary(u) => matches!(u.op, UnaryOp::Minus | UnaryOp::Tilde) && typed(),
             Expr::Cond(_) | Expr::Seq(_) => typed(),
             Expr::Ident(_) | Expr::Lit(Lit::Num(_)) => true,
-            Expr::Call(c) => self.gate(c).is_some() || self.numeric_call(e).is_some() || self.guard_of(e).is_some(),
-            Expr::Member(_) => self.guard_of(e).is_some() || self.elem_of(e).is_some(),
+            // A host import's typed call stays one: its type here counted its arguments as the
+            // tree reads them (converted), so they are compiled in the tree (`host_call`).
+            Expr::Call(c) => self.gate(c).is_some() || self.numeric_call(e).is_some() || self.guard_of(e).is_some() || self.num_read(e) || self.host_call_ty(c).is_some_and(|t| t != Ty::Dyn),
+            Expr::Member(_) => self.guard_of(e).is_some() || self.elem_of(e).is_some() || self.num_prop(e),
             _ => false,
         }
     }

@@ -104,6 +104,10 @@ pub(super) enum Pred {
     Obj(usize),
     /// A class (not a struct) whose instances are `Obj(i)`.
     ObjClass(usize),
+    /// A number by its declaration (`Hint::Number`: a variable, a parameter or a result declared
+    /// `number`): read as one in a converting tree (`convert::num_read`). No type: the place
+    /// holds any value.
+    Num,
 }
 
 /// A struct class of this compile.
@@ -122,6 +126,9 @@ pub(super) struct StructInfo {
 /// hints, or an object of an annotated type.
 pub(super) struct ObjInfo {
     fields: Vec<(String, Pred)>,
+    /// The properties declared numbers (`Hint::Number`): read as numbers in a converting tree
+    /// (`convert::num_prop`).
+    pub(super) nums: HashSet<String>,
     /// A class's instance methods (their results' predictions).
     pub(super) methods: HashMap<String, BytePos>,
 }
@@ -224,17 +231,20 @@ impl Structs {
                 Some(s) => Pred::Inst(*s),
                 None => self.class_obj.get(p).map_or(Pred::None, |i| Pred::Obj(*i)),
             },
-            Hint::Object(fields) => {
-                let fields: Vec<(String, Pred)> = fields.iter().map(|(n, h)| (n.clone(), self.pred_of_hint(h))).filter(|(_, p)| *p != Pred::None).collect();
-                if fields.is_empty() {
+            Hint::Object(props) => {
+                let nums: HashSet<String> = props.iter().filter(|(_, h)| *h == Hint::Number).map(|(n, _)| n.clone()).collect();
+                let fields: Vec<(String, Pred)> = props.iter().map(|(n, h)| (n.clone(), self.pred_of_hint(h))).filter(|(_, p)| !matches!(p, Pred::None | Pred::Num)).collect();
+                if fields.is_empty() && nums.is_empty() {
                     return Pred::None;
                 }
-                self.objs.push(ObjInfo { fields, methods: HashMap::new() });
+                self.objs.push(ObjInfo { fields, nums, methods: HashMap::new() });
                 Pred::Obj(self.objs.len() - 1)
             }
             Hint::DenseArray(k) => Pred::Dense(k.ty(), false),
             Hint::StructArray(p) => self.at.get(p).map_or(Pred::None, |s| Pred::Elems(*s)),
             Hint::TypedArray(t) => Pred::Typed(*t),
+            // A property's is kept by name (`ObjInfo::nums`).
+            Hint::Number => Pred::Num,
         }
     }
 }
@@ -468,8 +478,35 @@ impl Annotations<'_> {
     }
 
     fn object(&self, fields: &[(String, TsType)], depth: usize) -> Option<Hint> {
-        let fields: Vec<(String, Hint)> = fields.iter().filter_map(|(n, t)| Some((n.clone(), self.hint(t, depth)?))).collect();
+        let fields: Vec<(String, Hint)> = fields.iter().filter_map(|(n, t)| Some((n.clone(), self.field_hint(t, depth)?))).collect();
         (!fields.is_empty()).then_some(Hint::Object(fields))
+    }
+
+    /// The hint of a property or a field declared `t`: a number (`Hint::Number`), else `hint`.
+    fn field_hint(&self, t: &TsType, depth: usize) -> Option<Hint> {
+        if self.number(t, depth) { Some(Hint::Number) } else { self.hint(t, depth) }
+    }
+
+    /// Whether `t` is a number and nothing else: `number`, `f64` / `i32`, an alias of one, or a
+    /// union of numbers with `undefined` / `null` (an optional property: read in arithmetic,
+    /// `undefined` is NaN converted or not).
+    fn number(&self, t: &TsType, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match t {
+            TsType::TsKeywordType(k) => k.kind == TsKeywordTypeKind::TsNumberKeyword,
+            TsType::TsParenthesizedType(p) => self.number(&p.type_ann, depth + 1),
+            TsType::TsTypeRef(r) if r.type_params.is_none() => match &r.type_name {
+                TsEntityName::Ident(id) => matches!(id.sym.as_str(), "f64" | "i32") || self.aliases.get(id.sym.as_str()).is_some_and(|a| self.number(a, depth + 1)),
+                _ => false,
+            },
+            TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) => {
+                let nil = |m: &TsType| matches!(m, TsType::TsKeywordType(k) if matches!(k.kind, TsKeywordTypeKind::TsUndefinedKeyword | TsKeywordTypeKind::TsNullKeyword));
+                u.types.iter().any(|m| self.number(m, depth + 1)) && u.types.iter().all(|m| nil(m) || self.number(m, depth + 1))
+            }
+            _ => false,
+        }
     }
 }
 
@@ -478,11 +515,21 @@ impl Annotations<'_> {
 /// number] | number[]` is a `Vec3`).
 pub(super) fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
     let (inst, other): (Vec<Hint>, Vec<Hint>) = hints.into_iter().partition(|h| matches!(h, Hint::Struct(_) | Hint::Class(_) | Hint::Object(_)));
+    // An object type that says only which properties are numbers (`{ x: number; m: number }`)
+    // yields to a class beside it: `P | { x: number; m: number }` is a `P`, as it was before
+    // numbers were hints.
+    let (plain, inst): (Vec<Hint>, Vec<Hint>) = inst.into_iter().partition(|h| matches!(h, Hint::Object(ps) if ps.iter().all(|(_, h)| *h == Hint::Number)));
     let one = |mut v: Vec<Hint>| {
         v.dedup();
         (v.len() == 1).then(|| v.pop().unwrap())
     };
-    if !inst.is_empty() { one(inst) } else { one(other) }
+    if !inst.is_empty() {
+        one(inst)
+    } else if !plain.is_empty() {
+        one(plain)
+    } else {
+        one(other)
+    }
 }
 
 /// A property signature of an object type or an interface with a plain name and a type.
@@ -495,14 +542,14 @@ fn prop_signature(m: &TsTypeElement) -> Option<(String, TsType)> {
 impl Visit for Annotations<'_> {
     fn visit_binding_ident(&mut self, b: &BindingIdent) {
         if let Some(t) = &b.type_ann
-            && let Some(h) = self.hint(&t.type_ann, 0)
+            && let Some(h) = self.field_hint(&t.type_ann, 0)
         {
             self.bindings.push((b.id.span.lo, h));
         }
     }
     fn visit_function(&mut self, f: &Function) {
         if let Some(t) = &f.return_type
-            && let Some(h) = self.hint(&t.type_ann, 0)
+            && let Some(h) = self.field_hint(&t.type_ann, 0)
         {
             self.results.push((f.span.lo, h));
         }
@@ -510,7 +557,7 @@ impl Visit for Annotations<'_> {
     }
     fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
         if let Some(t) = &a.return_type
-            && let Some(h) = self.hint(&t.type_ann, 0)
+            && let Some(h) = self.field_hint(&t.type_ann, 0)
         {
             self.results.push((a.span.lo, h));
         }
@@ -582,7 +629,7 @@ impl Compiler {
             }
             let hints: Vec<(String, Hint)> = match table.field_hints.get(&c.pos) {
                 Some(f) => f.clone(),
-                None => c.typed.iter().filter_map(|(n, t)| Some((n.clone(), read.hint(t, 0)?))).collect(),
+                None => c.typed.iter().filter_map(|(n, t)| Some((n.clone(), read.field_hint(t, 0)?))).collect(),
             };
             if !hints.is_empty() {
                 class_hints.push((c.pos, hints));
@@ -591,13 +638,14 @@ impl Compiler {
         // Their objects first (a field may name another such class), then the fields' predictions.
         for (pos, _) in &class_hints {
             let methods = classes.0.iter().find(|c| c.pos == *pos).map(|c| c.methods.clone()).unwrap_or_default();
-            s.objs.push(ObjInfo { fields: Vec::new(), methods });
+            s.objs.push(ObjInfo { fields: Vec::new(), nums: HashSet::new(), methods });
             s.class_obj.insert(*pos, s.objs.len() - 1);
         }
         for (pos, hints) in &class_hints {
-            let fields = hints.iter().map(|(n, h)| (n.clone(), s.pred_of_hint(h))).filter(|(_, p)| *p != Pred::None).collect();
+            let fields = hints.iter().map(|(n, h)| (n.clone(), s.pred_of_hint(h))).filter(|(_, p)| !matches!(p, Pred::None | Pred::Num)).collect();
             let i = s.class_obj[pos];
             s.objs[i].fields = fields;
+            s.objs[i].nums = hints.iter().filter(|(_, h)| *h == Hint::Number).map(|(n, _)| n.clone()).collect();
             if self.table.mode == Mode::Lenient && table.field_hints.contains_key(pos) {
                 s.hinted.insert(*pos);
             }
@@ -616,7 +664,7 @@ impl Compiler {
                 if let Some(f) = info.fields.iter_mut().find(|(n, k)| *n == name && k.is_none()) {
                     f.1 = Some(Ty::Dyn);
                 }
-                if p != Pred::None {
+                if !matches!(p, Pred::None | Pred::Num) {
                     info.refs.insert(name, p);
                 }
             }

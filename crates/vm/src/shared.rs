@@ -194,6 +194,9 @@ fn install_jit() {
             unsafe {
                 tsundere_core::vm::JIT_COMPILE = Some(tsundere_jit::compile);
                 tsundere_core::vm::JIT_WAIT = Some(tsundere_jit::wait);
+                if std::env::var("TSUN_DERE_CALLEES").as_deref() != Ok("0") {
+                    tsundere_core::vm::JIT_COMPILE_CALLEE = Some(tsundere_jit::compile_callee);
+                }
             }
         }
     });

@@ -625,7 +625,10 @@ mod limit {
 
     fn charge(size: usize) {
         if USED.fetch_add(size, Ordering::Relaxed) + size > MAX.load(Ordering::Relaxed) {
-            // No allocation from here: the message is static.
+            // The limit is lifted first: the message is static, but the first use of stderr
+            // allocates its lock on macOS (and what `exit` runs may allocate anywhere), and that
+            // allocation would come back here and write again, until the stack ran out.
+            MAX.store(usize::MAX, Ordering::Relaxed);
             use std::io::Write;
             let _ = std::io::stderr().write_all(b"tsun: over the memory limit (TSUN_MAX_MB)\n");
             std::process::exit(3);

@@ -105,7 +105,7 @@ pub mod layout {
     /// flags and the instance it last made (`Proto::inst_*`), a shape's prototype and its mark.
     pub const CLOSURE_PROTO: i32 = offset_of!(Closure, proto) as i32;
     pub const CLOSURE_CODE: i32 = offset_of!(Closure, code) as i32;
-    pub const CLOSURE_ENTRY: i32 = offset_of!(Closure, entry) as i32;
+    pub const CLOSURE_DIRECT: i32 = offset_of!(Closure, direct) as i32;
     /// `Header::b` (a closure's register count) and `Header::a` (its parameter count).
     pub const HDR_B: i32 = offset_of!(Header, b) as i32;
     pub const VM_STACK_END: i32 = offset_of!(crate::vm::Vm, stack_end) as i32;
@@ -822,7 +822,10 @@ unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> 
         }
         set(fp.add(1), Value::raw_ptr(&raw const super::base::JIT_RET[0]));
         set(fp.add(2), Value::raw_ptr(base));
-        if let Some(entry) = (*cl).entry {
+        if (*cl).direct.is_none() {
+            callee_compile(cl as *mut Closure, nargs);
+        }
+        if let Some(entry) = (*cl).direct {
             let r = entry(nb, vm);
             // It returned itself: the rest of the window, and the slot's count on the callee, are
             // the caller's to release.
@@ -961,10 +964,67 @@ pub unsafe extern "C" fn fill_site(site: *mut Site, f: u64) {
             Some(e) if (*site).seen == SITE_EMPTY => (*site).seen = e,
             Some(e) if (*site).seen != e && (*site).seen >= SITE_OFF => (*site).seen = SITE_POLY,
             Some(_) => {}
-            None if (*site).seen == SITE_EMPTY && !waiting(Value(f)) => (*site).seen = SITE_NEVER,
+            None if (*site).seen == SITE_EMPTY && !waiting(Value(f)) && !callee_pending(Value(f), (*site).nargs) => (*site).seen = SITE_NEVER,
             None => {}
         }
     }
+}
+
+/// Whether `f`, called with `nargs` arguments from compiled code, is a closure without code of a
+/// function the JIT left interpreted that `JIT_COMPILE_CALLEE` may still compile: one a direct call
+/// could enter (its parameters the arguments, no rest parameter, no generator or async function).
+/// The VM's call counts it (`callee_compile`), and a site that met it stays as it is.
+unsafe fn callee_pending(f: Value, nargs: usize) -> bool {
+    unsafe {
+        if !f.is_object() || (*f.ptr::<Header>()).kind != KIND_CLOSURE {
+            return false;
+        }
+        let cl = f.ptr::<Closure>();
+        let p = (*cl).proto;
+        !p.is_null() && (*cl).direct.is_none() && (*p).jit_tried && !(*p).jit_callee_tried && callee_direct(&*p) && (*cl).obj.hdr.a as usize == nargs
+    }
+}
+
+/// The closure `cl`, which has no code a compiled caller enters (`Closure::direct`), entered with
+/// `nargs` arguments by a call compiled code makes through the VM (`enter`: a call, an accessor): a
+/// function the JIT left interpreted (no typed code, or too little) is counted, and at
+/// `JIT_CALLEE_CALLS` the JIT is asked to compile it for its compiled callers
+/// (`JIT_COMPILE_CALLEE`: a small function, whatever its instructions). The closure, and any other
+/// of the function met later, takes the code as its `direct`; a call site then enters it itself
+/// (`direct_entry`). The interpreter's calls read `Closure::entry`, which stays empty: interpreted,
+/// such a function runs as fast, without the cost of entering and leaving compiled code (`(v) =>
+/// v.x ?? v[0]` from an interpreted loop: 18.2 ns interpreted, 19.8 through its compiled code).
+#[cold]
+unsafe fn callee_compile(cl: *mut Closure, nargs: usize) {
+    unsafe {
+        let p = (*cl).proto as *mut Proto;
+        if p.is_null() || !(*p).jit_tried {
+            return;
+        }
+        if (*p).jit_callee_tried {
+            (*cl).direct = (*p).jit_callee;
+            return;
+        }
+        let compile = crate::vm::JIT_COMPILE_CALLEE;
+        let (true, Some(compile)) = ((*p).jit_entry.is_none() && callee_direct(&*p) && (*cl).obj.hdr.a as usize == nargs, compile) else { return };
+        (*p).jit_calls = (*p).jit_calls.saturating_add(1);
+        if (*p).jit_calls < crate::vm::JIT_CALLEE_CALLS {
+            return;
+        }
+        (*p).jit_callee_tried = true;
+        (*p).jit_callee = compile(p);
+        (*cl).direct = (*p).jit_callee;
+    }
+}
+
+/// Whether compiled code's calls of `p`, which the JIT left interpreted, enter code compiled for
+/// them, or may still get it compiled (`callee_compile`): the planner does not count such a call
+/// as a nested run of the interpreter.
+pub fn callee_direct(p: &Proto) -> bool {
+    // SAFETY: written once, before any VM runs.
+    let hook = unsafe { crate::vm::JIT_COMPILE_CALLEE };
+    let plain = !p.rest && p.flags & (crate::func::GENERATOR | crate::func::ASYNC) == 0;
+    hook.is_some() && plain && (!p.jit_callee_tried || p.jit_callee.is_some())
 }
 
 /// Whether `f` is a closure whose function the JIT waits to compile (`lazy_entry`).
@@ -1002,6 +1062,7 @@ pub unsafe extern "C" fn lazy_entry(base: *mut Value, vm: *mut Vm) -> u32 {
             (*p).jit_entry = compile.and_then(|c| c(p));
         }
         (*cl).entry = (*p).jit_entry;
+        (*cl).direct = (*p).jit_entry;
         match (*p).jit_entry {
             Some(e) => e(base, vm),
             None => crate::object::JIT_LEAVE,
@@ -1024,13 +1085,18 @@ pub unsafe fn direct_entry(f: Value, nargs: usize) -> Option<usize> {
         }
         let cl = f.ptr::<Closure>();
         let p = (*cl).proto;
-        let mut entry = (*cl).entry?;
+        // A closure made before its function was compiled for its callers (`callee_compile`).
+        if (*cl).direct.is_none() && !p.is_null() {
+            (*cl).direct = (*p).jit_callee;
+        }
+        let mut entry = (*cl).direct?;
         // A closure made while the JIT waited: the function's code once it has some.
         if entry as usize == lazy_entry as *const () as usize {
             if !(*p).jit_tried {
                 return None;
             }
             (*cl).entry = (*p).jit_entry;
+            (*cl).direct = (*p).jit_entry;
             entry = (*p).jit_entry?;
         }
         let plain = !p.is_null() && !(*p).rest && (*p).flags & (crate::func::GENERATOR | crate::func::ASYNC) == 0;

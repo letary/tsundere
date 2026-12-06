@@ -3957,7 +3957,7 @@ impl<'a> Gen<'a> {
             s.b.ins().brif(ok, b, &[], slow, &[]);
             s.b.switch_to_block(b);
         };
-        let entry = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_ENTRY);
+        let entry = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_DIRECT);
         let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, entry, 0);
         let some = self.guard(some);
         next(self, some);
@@ -4802,7 +4802,7 @@ impl<'a> Gen<'a> {
                 let kind = self.b.ins().uload8(I32, mem(), fp, layout::KIND);
                 let closure = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::CLOSURE as i64);
                 to_fill(self, closure);
-                let entry = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_ENTRY);
+                let entry = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_DIRECT);
                 let same = self.b.ins().icmp(IntCC::Equal, entry, seen);
                 // A polymorphic site (`SITE_POLY`) tests the callee as `vmj::direct_entry` does:
                 // compiled code, the call's arguments as its parameters, no generator or async

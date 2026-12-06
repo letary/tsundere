@@ -887,11 +887,36 @@ fn interpreted_calls(ins: &[Ins], p: &Proto) -> usize {
         let Some(f) = (unsafe { tsundere_core::interp::jit::closure_function(tsundere_core::interp::jit::module_slot_value(p, opcode::bx(def.w))) }) else { continue };
         let f = unsafe { &*f };
         let refused = matches!(tsundere_core::interp::jit::compiled(f), (true, None));
-        if refused || !may_compile(f) {
+        // A small one is compiled for its callers once this one calls it (`compile_callee`).
+        let later = tsundere_core::interp::jit::callee_direct(f) && small_callee(f);
+        if (refused || !may_compile(f)) && !later {
             n += 1;
         }
     }
     n
+}
+
+/// The most instructions of a function compiled for its compiled callers whatever they are
+/// (`compile_callee`): an untyped helper (`(v) => v.x ?? v[0]`), which a compiled caller then enters
+/// directly, where its call of an interpreted function is a nested run of the interpreter.
+pub const SMALL_CALLEE: usize = 32;
+
+thread_local! {
+    /// The function `compile_callee` compiles now: `analyze` takes it whatever its typed share.
+    pub static FORCED: std::cell::Cell<*const Proto> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Whether `p` has at most `SMALL_CALLEE` instructions.
+pub fn small_callee(p: &Proto) -> bool {
+    let (mut n, mut pc) = (0, 0);
+    while pc < p.code.len() {
+        n += 1;
+        if n > SMALL_CALLEE {
+            return false;
+        }
+        pc += opcode::len(opcode::op_of(opcode::generic(p.code[pc])));
+    }
+    true
 }
 
 /// The most instructions a typed function compiled whatever its typed share has (`analyze`).
@@ -962,7 +987,8 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     // Vec3)` is called from typed code too, which then enters it directly (bench/typed/nbody.ts:
     // its two calls per pair of bodies through the VM, 173 ms; compiled, 152).
     let small_typed = (p.sig.as_ref().is_some_and(|s| s.typed()) || news > 0) && ins.len() <= SMALL_TYPED;
-    if std::env::var_os("TSUN_DERE_ALL").is_none() && p.struct_fields.is_empty() && !small_typed {
+    let forced = FORCED.get() == p as *const Proto;
+    if std::env::var_os("TSUN_DERE_ALL").is_none() && p.struct_fields.is_empty() && !small_typed && !forced {
         if typed == 0 {
             return Err("no typed opcode".to_string());
         }

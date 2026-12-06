@@ -33,6 +33,11 @@ compiled code; closures made before take the code at their next call.
   as start-up code is, is not compiled at all.
 - A function with no instruction the plan counts as typed (`plan::may_compile`: below) is never
   asked about, and its closures have no code.
+- **A small function the JIT left interpreted, when compiled code calls it**
+  (`JIT_COMPILE_CALLEE`, `vmj::callee_compile`): at its second call from compiled code (a call, a
+  method, an inherited getter or setter), a function of at most 32 instructions
+  (`plan::SMALL_CALLEE`) is compiled whatever its instructions are, for those callers only. See
+  "Functions compiled for their callers" below.
 - `TSUN_DERE_ALL=1`: every function at its first call.
 
 Compiled where the closure was made, as before, every typed function of a program was compiled
@@ -67,7 +72,8 @@ the interpreter's own call (`helper(v) { const x: f64 = f64(cx(v)) }` of an unty
 from an interpreted loop: 689 instructions an iteration compiled, 629 interpreted; a setter with
 three such calls, four typed instructions and an import's typed call: 1509 compiled, 1549
 interpreted). Called from compiled code, such a function runs faster compiled (521 against 595):
-the rule gives that up so that no caller finds it slower than the interpreter. `TSUN_DERE_ALL=1` compiles every
+the rule gives that up so that no caller finds it slower than the interpreter. A call of a small
+function is not counted: it is compiled for its callers once this one calls it. `TSUN_DERE_ALL=1` compiles every
 function anyway, which the test net uses: [benchmarks.md](benchmarks.md) has what that costs.
 
 A typed function that a compiled function calls directly and that is not compiled yet (declared
@@ -226,6 +232,27 @@ callee has compiled code the site can enter enters it from compiled code, with n
   the call's arguments, and the `Math` functions and typed-array builtins compiled code computes
   itself.
 
+**Functions compiled for their callers.** An untyped helper (`const cx = (v) => v.x ?? v[0]`), a
+getter (`get id() { return this._h.id }`) or a small method has no typed instruction, so the JIT
+never compiles it by itself, and a call of it from compiled code was a nested run of the
+interpreter. Now the VM's call from compiled code (`vmj::enter`, which a call site, a method call
+and an accessor all pass through) counts the calls of a closure that has no code; at the second
+(`JIT_CALLEE_CALLS`) it asks `JIT_COMPILE_CALLEE`, which compiles the function when it has at most
+32 instructions, no rest parameter, and is no generator or async function. The code goes to
+`Proto::jit_callee` and to **`Closure::direct`**, the word a compiled call site's guard reads
+(`direct` is `entry` for a function compiled the ordinary way). `Closure::entry`, which the
+interpreter's call reads, stays empty: interpreted callers go on interpreting the function, which
+for untyped code is as fast and has no entry and return to pay for (`cx` from an interpreted loop:
+18.2 ns interpreted, 19.8 ns through its compiled code). A site that met such a callee while it
+was counted stays unfilled and records the code at the next call; other closures of the function
+take the code when a site or the VM's call meets them.
+
+Measured (Windows x64, ns): a typed function that reads three components through three untyped
+helpers, called from a typed loop, 47 before and 34 now (the interpreter: 44); from an untyped
+loop 51 and 45; a typed loop that reads two untyped getters, calls an untyped method and writes
+an untyped setter, 49 and 36 (the interpreter: 40). The interpreter's own calls of the same
+helpers: unchanged.
+
 **Returns** (`ret_done`): every return of a function jumps to one block that writes the result over
 the callee and releases the registers compiled code may have left a heap value in (`Plan::heap`),
 instead of the interpreter's loop over the whole frame. The caller releases what else the
@@ -286,6 +313,7 @@ instruction cache coherent).
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
 | `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
+| `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |
 | `TSUN_DERE_PERFMAP=1` | name compiled code in `perf-<pid>.map` in the temporary directory (Linux `perf`) |
 | `TSUN_DERE_FUEL=n` | test mode: compiled code counts instruction boundaries process-wide and exits at every nth; every third guard takes its slow path, and every third direct call goes through the VM |
