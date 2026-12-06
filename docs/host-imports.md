@@ -47,7 +47,7 @@ or none, and whether it is optional. Each import is the type of exactly one modu
 `SlotTy::Host(i)`.
 
 In a bytecode file the table is the **host section**, right after the preamble and readable
-without the rest (`bytecode.rs`, its module comment): `tsundere_vm::file::imports`,
+without the rest (`bytecode`, its module comment): `tsundere_vm::file::imports`,
 `Program::imports` and the C API's `tsun_bytecode_imports` list what a program needs before
 anything is loaded, so a host can leave an engine the program does not use unstarted. The slot
 table names an import's slot as type 4 and its index. The format's `VERSION` is 9 (the layout
@@ -181,7 +181,7 @@ result's representation, is checked at run time (`op_calli`, below). What it get
   its signature) is a TypeError, and never reaches a typed register.
 - **Compiled code** knows the function when it is compiled (the link put it in the slot, and the
   slot holds it or, once its context is freed, undefined), so the guard is one test of the slot
-  for an object, and the fast entry and its data are constants (`codegen.rs`, `call_import`;
+  for an object, and the fast entry and its data are constants (`codegen`, `call_import`;
   `host_fast`): no load or test of the callee's descriptor. A plain call whose callee the block
   read from an import's slot gets the same (`plan::Direct::host`). The one test stays because a
   freed context's closure may still run with its slot undefined. An optional import costs its
@@ -195,7 +195,7 @@ result's representation, is checked at run time (`op_calli`, below). What it get
 A typed call (`CallI`) of a function whose signature has a raw entry (`Signature::raw`: `r
 raw(data, status, a1, ..., an)`, which `tsundere-vm` makes for a typed function of numbers and
 booleans, and a C host may give `tsun_function_typed`) is made by compiled code with the numbers
-in machine registers (`codegen.rs`, `raw_import`): no argument window, no boxing, no fast entry.
+in machine registers (`codegen`, `raw_import`): no argument window, no boxing, no fast entry.
 
 - **Arguments** are made from their typed registers as the host's own conversion makes them: a
   double as it is or cut to a single (`fdemote`, Rust's `as f32`), to a 64-bit integer saturating
@@ -275,12 +275,12 @@ Nanoseconds per iteration, the same example timed (best of 7 rounds; a loop that
 ## Source
 
 - `crates/core/src/imports.rs`: the table, `matches`, the bridges, `Vm::link`, `LinkError`; `vm.rs`
-  (`load`, `NotRun`, `SlotTy::Host`, `Proto::import_of`); `bytecode.rs` (the host section);
+  (`load`, `NotRun`, `SlotTy::Host`, `Proto::import_of`); `bytecode` (the host section);
   `verify.rs`, `verify/flow/rules.rs` (`CallI`); `interp/calls.rs` (`op_calli`, `untyped_args`);
-  `interp/jit.rs` (`import_target`, `calli_result`).
+  `interp/jit` (`import_target`, `calli_result`).
 - `crates/compiler/src/compile/host.rs`: the imports, the ambient declarations, `HostImports`,
   the typed call.
-- `crates/jit/src/plan.rs` (`Class::CallI`, `Direct::host`), `codegen.rs` (`call_import`,
+- `crates/jit/src/plan/` (`Class::CallI`, `Direct::host`), `codegen` (`call_import`,
   `host_fast`, `typed_result`).
 - `crates/vm/src/bridge.rs` (`Bridge`, `Context::link`), `lib.rs` (`file::imports`, `bundler`);
   `crates/capi/src/lib.rs` (`tsun_function_typed`, `tsun_bridge_*`, `tsun_bytecode_imports`,

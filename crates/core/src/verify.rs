@@ -176,7 +176,7 @@
 //! # Trusted (the residual risk)
 //!
 //! - A string constant's pointer is a live string the `Proto` owns (`Proto::new`'s contract):
-//!   constants are values, not data. The bytecode file (`bytecode.rs`) gives them as data (the
+//!   constants are values, not data. The bytecode file (`bytecode`) gives them as data (the
 //!   units) and its reader makes the cells: nothing of this is left to a file.
 //! - Atoms and `NewObj`'s shape are this process's: the verifier checks them against the
 //!   runtime's tables, which is sound in the process that compiled the module. The bytecode

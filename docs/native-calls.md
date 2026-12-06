@@ -119,12 +119,12 @@ and its flow rules list it with the VM's own opcodes. C of `Call` / `CallM` is a
 load; `CALL_POLY` is written only by the interpreter. `CallH` trusts nothing about its site: its
 handler tests the callee on every call, so a quickened word proves nothing the verifier must check.
 A reader that plans from code the interpreter may have rewritten decodes `opcode::generic(w)`
-(a `CallH` as its `Call` / `CallM`, C cleared): the JIT's `plan.rs` does; `vmj::call` reads the
+(a `CallH` as its `Call` / `CallM`, C cleared): the JIT's `plan` does; `vmj::call` reads the
 `CallH` byte itself.
 
 ## Compiled code
 
-A `Call` / `CallM` in `Plan::direct` (`codegen.rs`, `call_up`) whose result is untyped tries the
+A `Call` / `CallM` in `Plan::direct` (`codegen`, `call_up`) whose result is untyped tries the
 fast entry where it would call through the VM (`host_call`). The direct-call site word
 (`vmj::Site::seen`) has these states: `SITE_EMPTY` (9, no call yet), an entry's address,
 `SITE_POLY` (11, entries of several functions: [jit.md](jit.md), "Calls"), `SITE_NEVER` (3, no
@@ -239,9 +239,9 @@ the generic free and, for a struct, the lookup of its class in the context's lis
   `callh_native`, `unquicken`, `CALLH_M`, `CALL_POLY`; `interp/mod.rs` the table.
 - `crates/core/src/opcode.rs` `generic`; `verify/structure.rs` `not_at_load`;
   `verify/flow/rules.rs`.
-- `crates/core/src/interp/jit.rs`: `layout::NATIVE_HOST` / `HOSTFN_FAST` / `HOSTFN_DATA`,
-  `SITE_*`, `native_hook`, `call`; `crates/jit/src/codegen.rs` `host_call`, `direct`, `call_up`;
-  `plan.rs` (`opcode::generic` where it reads code).
+- `crates/core/src/interp/jit`: `layout::NATIVE_HOST` / `HOSTFN_FAST` / `HOSTFN_DATA`,
+  `SITE_*`, `native_hook`, `call`; `crates/jit/src/codegen/` `host_call`, `direct`, `call_up`;
+  `plan` (`opcode::generic` where it reads code).
 - Tests: `tests/cases/host-*` (tsun-dev's `TSUN_HOST=1` functions, `crates/dev/src/main.rs`,
   checked against a JS model of them under node; `host-view-detach` is this engine's own output);
   `crates/vm/tests/typed.rs` (`views_by_the_fast_entry`: the lending rules, panics included).

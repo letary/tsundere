@@ -1,6 +1,10 @@
 //! What compiled code executes of a function, and the representation of every register at each
 //! block's entry.
 //!
+//! (In files: this one has the plan's types, `analyze` and the representations' dataflow (`step`);
+//! `classify.rs` what each instruction is, `policy.rs` what is compiled and when, `liveness.rs`
+//! the register sets and liveness, `sites.rs` what the plan finds at its call sites.)
+//!
 //! Compiled code runs from pc 0 until it leaves (see the crate header): the code it covers is
 //! what is reachable from pc 0 without passing an instruction it leaves at. Those instructions
 //! (`Class::Exit`, and the returns) end their block and have no successor. Every other
@@ -52,6 +56,16 @@ use tsundere_core::interp::jit::{Elem, steppable};
 use tsundere_core::opcode::{self, Aux, Op};
 use tsundere_core::vm::{Proto, Ty};
 use std::collections::HashMap;
+
+mod classify;
+mod liveness;
+mod policy;
+mod sites;
+
+pub use self::classify::*;
+pub use self::liveness::*;
+pub use self::policy::*;
+use self::sites::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rep {
@@ -225,7 +239,7 @@ pub struct Intrinsic {
 }
 
 /// A call compiled code may make itself, entering the callee's compiled code with no call of the
-/// VM (codegen.rs, `call_up`): `Call` / `CallM` / `CallT` with no `Math` function or typed array's
+/// VM (codegen, `call_up`): `Call` / `CallM` / `CallT` with no `Math` function or typed array's
 /// builtin to try first. `callee`: the typed function the call calls (`Proto::sig`): `CallT`'s, or
 /// a `Call`'s whose callee was read in the same block from the module slot that holds it
 /// (`SlotTy::Fn`, which the verifier proves holds a closure of that function or undefined); `ret`
@@ -236,7 +250,7 @@ pub struct Direct {
     pub ret: Ty,
     /// The host function a `Call`'s callee is when the block read it last from an import's slot
     /// (`SlotTy::Host`): the slot holds it or undefined, so its fast entry is called with one
-    /// test (codegen.rs, `call_up`).
+    /// test (codegen, `call_up`).
     pub host: Option<tsundere_core::interp::jit::HostTarget>,
 }
 
@@ -376,7 +390,7 @@ pub enum Class {
     NewStruct,
     /// `CallI`: a host function the module imports, called with its `n` arguments in their
     /// representations, its result in `rep`'s (`imports::Rep`'s number): the function's fast entry
-    /// from compiled code (codegen.rs, `call_import`).
+    /// from compiled code (codegen, `call_import`).
     CallI { n: u8, rep: u8 },
     /// Any other instruction whose handler stays on its frame: run through it.
     Step,
@@ -412,221 +426,9 @@ impl Class {
     }
 }
 
-/// The class of the instruction `w`. Matched by name: opcode numbers may change.
-fn classify(w: u32, p: &Proto) -> Class {
-    use Class::*;
-    let j = |cc, k, swap, neg| Jcc { cc, k, swap, neg };
-    match opcode::op_of(w) {
-        Op::AddF => F(FOp::Add, Rhs::Reg),
-        Op::AddKF => F(FOp::Add, Rhs::K),
-        Op::SubF => F(FOp::Sub, Rhs::Reg),
-        Op::SubKF => F(FOp::Sub, Rhs::K),
-        Op::MulF => F(FOp::Mul, Rhs::Reg),
-        Op::MulKF => F(FOp::Mul, Rhs::K),
-        Op::DivF => F(FOp::Div, Rhs::Reg),
-        Op::DivKF => F(FOp::Div, Rhs::K),
-        Op::ModF => F(FOp::Mod, Rhs::Reg),
-        Op::ModKF => F(FOp::Mod, Rhs::K),
-        Op::AddIW => W(WOp::AddChecked, Rhs::Imm),
-        Op::SubIW => W(WOp::SubChecked, Rhs::Imm),
-        Op::AddWrap => W(WOp::AddWrap, Rhs::Reg),
-        Op::SubWrap => W(WOp::SubWrap, Rhs::Reg),
-        Op::MulWrap => W(WOp::MulWrap, Rhs::Reg),
-        Op::DivW => W(WOp::Div, Rhs::Reg),
-        Op::UShrW => W(WOp::UShr, Rhs::Reg),
-        Op::BitAndW => W(WOp::And, Rhs::Reg),
-        Op::BitOrW => W(WOp::Or, Rhs::Reg),
-        Op::BitXorW => W(WOp::Xor, Rhs::Reg),
-        Op::ShlW => W(WOp::Shl, Rhs::Reg),
-        Op::ShrW => W(WOp::Shr, Rhs::Reg),
-        Op::WToF => WToF,
-        Op::ToF64 => ToF64,
-        Op::ToI32 => ToI32,
-        // `JN..` is the negation (a NaN operand takes the jump); `JGtK x k` is `k < x`.
-        Op::JLtF => JF(j(Cc::Lt, false, false, false)),
-        Op::JLeF => JF(j(Cc::Le, false, false, false)),
-        Op::JNLtF => JF(j(Cc::Lt, false, false, true)),
-        Op::JNLeF => JF(j(Cc::Le, false, false, true)),
-        Op::JEqF => JF(j(Cc::Eq, false, false, false)),
-        Op::JNeF => JF(j(Cc::Eq, false, false, true)),
-        Op::JLtKF => JF(j(Cc::Lt, true, false, false)),
-        Op::JLeKF => JF(j(Cc::Le, true, false, false)),
-        Op::JGtKF => JF(j(Cc::Lt, true, true, false)),
-        Op::JGeKF => JF(j(Cc::Le, true, true, false)),
-        Op::JNLtKF => JF(j(Cc::Lt, true, false, true)),
-        Op::JNLeKF => JF(j(Cc::Le, true, false, true)),
-        Op::JNGtKF => JF(j(Cc::Lt, true, true, true)),
-        Op::JNGeKF => JF(j(Cc::Le, true, true, true)),
-        Op::JEqKF => JF(j(Cc::Eq, true, false, false)),
-        Op::JNeKF => JF(j(Cc::Eq, true, false, true)),
-        Op::JLtW => JW(j(Cc::Lt, false, false, false)),
-        Op::JLeW => JW(j(Cc::Le, false, false, false)),
-        Op::JNLtW => JW(j(Cc::Lt, false, false, true)),
-        Op::JNLeW => JW(j(Cc::Le, false, false, true)),
-        Op::JEqW => JW(j(Cc::Eq, false, false, false)),
-        Op::JNeW => JW(j(Cc::Eq, false, false, true)),
-        Op::JLtKW => JW(j(Cc::Lt, true, false, false)),
-        Op::JLeKW => JW(j(Cc::Le, true, false, false)),
-        Op::JGtKW => JW(j(Cc::Lt, true, true, false)),
-        Op::JGeKW => JW(j(Cc::Le, true, true, false)),
-        Op::JNLtKW => JW(j(Cc::Lt, true, false, true)),
-        Op::JNLeKW => JW(j(Cc::Le, true, false, true)),
-        Op::JNGtKW => JW(j(Cc::Lt, true, true, true)),
-        Op::JNGeKW => JW(j(Cc::Le, true, true, true)),
-        Op::JEqKW => JW(j(Cc::Eq, true, false, false)),
-        Op::JNeKW => JW(j(Cc::Eq, true, false, true)),
-        Op::Jmp => Jmp,
-        Op::Move => Move,
-        Op::LoadI => LoadI,
-        Op::LoadK => match p.k.get(opcode::bx(w)) {
-            Some(v) if v.to_f64().is_some() => LoadK,
-            Some(_) => LoadKRef,
-            None => Exit,
-        },
-        Op::LoadPrim => LoadPrim,
-        Op::Ret => Ret,
-        Op::RetUndef => RetUndef,
-        Op::GetMod => GetMod,
-        Op::SetMod => SetMod,
-        Op::GetUp => GetUp,
-        Op::SetUp => SetUp,
-        Op::GetCell => GetCell,
-        Op::SetCell => SetCell,
-        Op::JmpIf => Truthy { neg: false },
-        Op::JmpIfNot => Truthy { neg: true },
-        Op::JmpNil => Nil { neg: false },
-        Op::JmpNotNil => Nil { neg: true },
-        Op::JTypeOf => TypeIs { neg: false },
-        Op::JNTypeOf => TypeIs { neg: true },
-        Op::JEq => Eq { k: false, neg: false },
-        Op::JNe => Eq { k: false, neg: true },
-        Op::JEqK => Eq { k: true, neg: false },
-        Op::JNeK => Eq { k: true, neg: true },
-        Op::NewEnd => NewEnd,
-        // A site rewrites itself within its family (`props.rs`): the class is the family's.
-        Op::GetProp | Op::GetPropOwn | Op::GetPropProto | Op::GetPropExtra | Op::GetArrLen | Op::GetPropGetter | Op::GetPropPoly => GetProp,
-        Op::SetProp | Op::SetPropOwn | Op::SetPropExtra | Op::SetPropAdd | Op::SetPropSetter | Op::SetPropPoly | Op::SetPropNum => SetProp,
-        Op::GetFieldF => GetField(Kind::F),
-        Op::GetFieldW => GetField(Kind::W),
-        Op::GetFieldV => GetField(Kind::V),
-        Op::SetFieldF => SetField(Kind::F),
-        Op::SetFieldW => SetField(Kind::W),
-        Op::GetElemF => GetDense(Kind::F),
-        Op::GetElemW => GetDense(Kind::W),
-        Op::GetElemV => GetDense(Kind::V),
-        Op::SetElemF => SetDense(Kind::F),
-        Op::SetElemW => SetDense(Kind::W),
-        Op::GetTypedF => GetTyped(Kind::F),
-        Op::GetTypedW => GetTyped(Kind::W),
-        Op::SetTypedF => SetTyped(Kind::F),
-        Op::SetTypedW => SetTyped(Kind::W),
-        Op::GetLenW => LenW,
-        Op::GetFieldNF => GetFieldNum { int: false },
-        Op::GetFieldNW => GetFieldNum { int: true },
-        Op::GetNumF => GetNum { int: false, imm: false },
-        Op::GetNumFI => GetNum { int: false, imm: true },
-        Op::GetNumW => GetNum { int: true, imm: false },
-        Op::GetNumWI => GetNum { int: true, imm: true },
-        Op::GetNumsF => GetNums,
-        Op::GetElems => GetElems,
-        Op::SetNumF => SetNum { int: false },
-        Op::SetNumW => SetNum { int: true },
-        Op::GetElem => GetElem { imm: false },
-        Op::GetElemI => GetElem { imm: true },
-        Op::SetElem => SetElem,
-        Op::Add => Arith(AOp::Add, Rhs::Reg),
-        Op::AddK if p.k.get(opcode::c(w)).is_some_and(|v| v.to_f64().is_some()) => Arith(AOp::Add, Rhs::K),
-        Op::AddI => Arith(AOp::Add, Rhs::Imm),
-        Op::Sub => Arith(AOp::Sub, Rhs::Reg),
-        Op::SubK if p.k.get(opcode::c(w)).is_some_and(|v| v.to_f64().is_some()) => Arith(AOp::Sub, Rhs::K),
-        Op::SubI => Arith(AOp::Sub, Rhs::Imm),
-        // `++` / `--`: `SubI` on numbers; a string or a BigInt is the handler's.
-        Op::Incr => Arith(AOp::Sub, Rhs::Imm),
-        Op::Mul => Arith(AOp::Mul, Rhs::Reg),
-        Op::MulK if p.k.get(opcode::c(w)).is_some_and(|v| v.to_f64().is_some()) => Arith(AOp::Mul, Rhs::K),
-        Op::Div => Arith(AOp::Div, Rhs::Reg),
-        Op::DivK if p.k.get(opcode::c(w)).is_some_and(|v| v.to_f64().is_some()) => Arith(AOp::Div, Rhs::K),
-        Op::NewArr => NewArr,
-        Op::NewObj => NewObj,
-        Op::NewArrK => NewArrK,
-        Op::NewTarget => NewTarget,
-        Op::TypeOf => TypeOf,
-        Op::GetGlobal => GetGlobal,
-        Op::JLooseEq => LooseEq { neg: false },
-        Op::JLooseNe => LooseEq { neg: true },
-        Op::ToDense => ToDense,
-        Op::Neg => Neg,
-        Op::JLt => Cmp(j(Cc::Lt, false, false, false)),
-        Op::JLe => Cmp(j(Cc::Le, false, false, false)),
-        Op::JNLt => Cmp(j(Cc::Lt, false, false, true)),
-        Op::JNLe => Cmp(j(Cc::Le, false, false, true)),
-        Op::JLtK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Lt, true, false, false)),
-        Op::JLeK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Le, true, false, false)),
-        Op::JGtK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Lt, true, true, false)),
-        Op::JGeK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Le, true, true, false)),
-        Op::JNLtK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Lt, true, false, true)),
-        Op::JNLeK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Le, true, false, true)),
-        Op::JNGtK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Lt, true, true, true)),
-        Op::JNGeK if p.k.get(opcode::b(w)).is_some_and(|v| v.to_f64().is_some()) => Cmp(j(Cc::Le, true, true, true)),
-        Op::Call | Op::CallM | Op::CallT => Call,
-        Op::New | Op::NewSelf => New,
-        Op::NewStruct => NewStruct,
-        // An import whose signature is a typed call's, which the verifier holds the call to.
-        Op::CallI => match p.import_of(opcode::bx(w)).and_then(|f| f.sig.as_ref()).and_then(|s| s.typed()) {
-            Some((args, rep)) => CallI { n: args.len() as u8, rep: rep as u8 },
-            None => Exit,
-        },
-        op if steppable(op) => Step,
-        _ => Exit,
-    }
-}
 
-/// The registers an instruction run by the VM (a step, a slow path, a call) reads and writes:
-/// what compiled code stores before it and treats as the frame's after it. `all`: any register.
-pub struct Effects {
-    pub reads: Vec<usize>,
-    pub writes: Vec<usize>,
-    pub all: bool,
-}
 
-/// The effects of the instruction `w`, from its opcode (`verify/flow/values.rs` and
-/// `verify/flow/rules.rs` have the same rules). An opcode not listed may read and write anything.
-pub fn effects(w: u32) -> Effects {
-    use Op::*;
-    let (a, b, c) = (opcode::a(w), opcode::b(w), opcode::c(w));
-    let e = |reads: &[usize], writes: &[usize]| Effects { reads: reads.to_vec(), writes: writes.to_vec(), all: false };
-    let range = |from: usize, n: usize| (from..from + n).collect::<Vec<_>>();
-    match opcode::op_of(w) {
-        Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | UShr | InstanceOf | In | GetElem | DelElem
-        | GetElemF | GetElemW | GetElemV | GetTypedF | GetTypedW | GetNumF | GetNumW => e(&[b, c], &[a]),
-        GetNumsF | GetElems => e(&[b], &range(a, (c >> 4) + 1)),
-        Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
-        | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW => e(&[b], &[a]),
-        JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread
-        | DefProp | CopyProps | SetCell => e(&[a, b], &[]),
-        SetElem | SetTypedF | SetTypedW | SetNumF | SetNumW => e(&[a, b, c], &[]),
-        JLtK | JLeK | JGtK | JGeK | JNLtK | JNLeK | JNGtK | JNGeK | JEqK | JNeK | JmpIf | JmpIfNot | JmpNil | JmpNotNil | ReqObj
-        | ToDense | SetUp | SetMod | JTypeOf | JNTypeOf => e(&[a], &[]),
-        NewArrK | GetGlobal | NewCell | GetUp | GetMod | LoadPrim | LoadI | LoadK | NewTarget | LoadCallee => e(&[], &[a]),
-        // The cells it captures are heap values, which the frame holds.
-        Closure => e(&[], &[a]),
-        StrCat => e(&range(b, c), &[a]),
-        NewObj | NewArr => {
-            let mut writes = range(b, c);
-            writes.push(a);
-            e(&range(b, c), &writes)
-        }
-        ObjRest => e(&range(b, 1 + c), &[a]),
-        NewEnd => e(&[a, c], &[a, c]),
-        Move => e(&[b], &[a]),
-        _ => Effects { reads: vec![], writes: vec![], all: true },
-    }
-}
 
-/// The name of the opcode of `w`.
-pub fn op_name(w: u32) -> &'static str {
-    OP_NAMES[opcode::op_of(w) as usize]
-}
 
 pub struct Ins {
     pub pc: usize,
@@ -639,18 +441,6 @@ pub struct Ins {
     pub call_ret: Option<Ty>,
 }
 
-/// The arguments of the call `w` (`Call`, `CallM`, `CallT`, `New`, `NewSelf`): B, or the
-/// parameters of the typed function `CallT` calls.
-pub fn call_args(w: u32, p: &Proto) -> usize {
-    if opcode::op_of(w) == Op::CallT {
-        // SAFETY: a function of the module, which lives as long as `p`.
-        tsundere_core::interp::jit::slot_function(p, opcode::bx(w)).map_or(0, |f| unsafe { (*f).nparams as usize })
-    } else if let Class::CallI { n, .. } = classify(w, p) {
-        n as usize
-    } else {
-        opcode::b(w)
-    }
-}
 
 impl Ins {
     pub fn a(&self) -> usize {
@@ -681,25 +471,6 @@ impl Ins {
     }
 }
 
-/// The jump target of the instruction at `pc`, if it has one: the offset in its AUX word (a
-/// conditional jump's, a guarded element access's miss) or its last word (a field's miss), from
-/// the next instruction; `Jmp`'s in the word itself.
-fn jump_target(code: &[u32], pc: usize, op: Op) -> Result<Option<usize>, String> {
-    let next = pc + opcode::len(op);
-    let word = |at: usize| code.get(at).copied().ok_or_else(|| format!("truncated instruction at pc {pc}"));
-    let to = |off: isize| -> Result<Option<usize>, String> {
-        let t = next as isize + off;
-        if t < 0 { Err(format!("pc {pc} jumps before the code")) } else { Ok(Some(t as usize)) }
-    };
-    if op == Op::Jmp {
-        return to(opcode::sj(code[pc]));
-    }
-    match opcode::form(op).aux {
-        Aux::Jump => to(word(pc + 1)? as i32 as isize),
-        Aux::Field | Aux::Struct => to(word(next - 1)? as i32 as isize),
-        _ => Ok(None),
-    }
-}
 
 /// The code compiled code covers, cut into blocks, with the state at each block's entry.
 pub struct Plan {
@@ -795,129 +566,17 @@ impl Plan {
     }
 }
 
-/// The typed instructions of the function, reachable or not.
-pub fn typed_in(p: &Proto) -> usize {
-    let mut n = 0;
-    let mut pc = 0;
-    while pc < p.code.len() {
-        let w = opcode::generic(p.code[pc]);
-        n += classify(w, p).typed() as usize;
-        pc += opcode::len(opcode::op_of(w));
-    }
-    n
-}
 
-/// Whether `analyze` may compile `p`, by a look at its instructions that makes no plan: an
-/// instruction that counts as typed there, a struct class's constructor, a typed function. Only a
-/// function of none of these is refused for sure ("no typed opcode"), and never waited for.
-pub fn may_compile(p: &Proto) -> bool {
-    if !p.struct_fields.is_empty() || p.sig.as_ref().is_some_and(|s| s.typed()) {
-        return true;
-    }
-    let mut pc = 0;
-    while pc < p.code.len() {
-        let w = opcode::generic(p.code[pc]);
-        let op = opcode::op_of(w);
-        if classify(w, p).typed() || matches!(op, Op::NewStruct | Op::GetElems) {
-            return true;
-        }
-        pc += opcode::len(op);
-    }
-    false
-}
 
-/// Whether some instruction of `p` jumps back to itself or before it: a loop, which compiled code
-/// can only run when it is entered at the function's start (there is no entry into compiled code
-/// in the middle of a function).
-pub fn has_loop(p: &Proto) -> bool {
-    let mut pc = 0;
-    while pc < p.code.len() {
-        let w = opcode::generic(p.code[pc]);
-        let op = opcode::op_of(w);
-        if let Ok(Some(t)) = jump_target(&p.code, pc, op)
-            && t <= pc
-        {
-            return true;
-        }
-        pc += opcode::len(op);
-    }
-    false
-}
 
-/// What compiled code saves of the interpreter's instructions, in typed instructions' worth (about
-/// 8 instructions each, x64): a host import's typed call (`CallI`, about 190: 246 interpreted, 55
-/// by its raw entry), and what a call of a function that stays interpreted costs it (a nested run
-/// of the interpreter, about 60 more than the interpreter's call): `analyze`, `interpreted_calls`.
-const CALLI_WORTH: usize = 24;
-const NESTED_COST: usize = 8;
 
-/// The calls among `ins` (in pc order) that will run the interpreter nested: a `Call` whose callee
-/// the instructions before it in its block read from a module slot that holds, when the function
-/// is compiled, a closure of a function the JIT does not compile (`may_compile` false, or refused
-/// already). Only the calls before the function's first branch, which every call of it makes: one
-/// on a path of a branch may be the path a program never takes (a setter's `typeof v ===
-/// "number"` with the helpers' calls in its other branch). None in a function with a loop: a loop
-/// compiled saves more of the interpreter's work than its typed instructions say (its moves,
-/// reads and jumps inline), and it ran faster compiled with a call of an interpreted function in
-/// it (an empty one: 287 instructions an iteration, 324 interpreted). Only a hint for the
-/// planner, as `natives` is: the slot may hold another later.
-fn interpreted_calls(ins: &[Ins], p: &Proto) -> usize {
-    let nregs = p.nregs as usize;
-    if ins.iter().any(|i| i.target.is_some_and(|t| t <= i.pc)) {
-        return 0;
-    }
-    let branch = |i: &Ins| {
-        matches!(
-            i.class,
-            Class::Jmp | Class::JF(_) | Class::JW(_) | Class::Truthy { .. } | Class::Nil { .. } | Class::TypeIs { .. } | Class::Eq { .. } | Class::Cmp(_) | Class::LooseEq { .. }
-        ) || (i.class == Class::Step && i.target.is_some())
-    };
-    let first_branch = ins.iter().position(branch).unwrap_or(ins.len());
-    let mut n = 0;
-    for (k, i) in ins.iter().enumerate() {
-        if i.op() != Op::Call || k >= first_branch {
-            continue;
-        }
-        let a = i.a();
-        let Some(def) = ins[..k].iter().rev().take_while(|j| !j.ends_block()).find(|j| use_def(j.w, p, nregs).def_fall.has(a)) else { continue };
-        if def.class != Class::GetMod || def.a() != a {
-            continue;
-        }
-        // SAFETY: the slot's value is alive while the module is; a closure's function is.
-        let Some(f) = (unsafe { tsundere_core::interp::jit::closure_function(tsundere_core::interp::jit::module_slot_value(p, opcode::bx(def.w))) }) else { continue };
-        let f = unsafe { &*f };
-        let refused = matches!(tsundere_core::interp::jit::compiled(f), (true, None));
-        // A small one is compiled for its callers once this one calls it (`compile_callee`).
-        let later = tsundere_core::interp::jit::callee_direct(f) && small_callee(f);
-        if (refused || !may_compile(f)) && !later {
-            n += 1;
-        }
-    }
-    n
-}
 
-/// The most instructions of a function compiled for its compiled callers whatever they are
-/// (`compile_callee`): an untyped helper (`(v) => v.x ?? v[0]`), which a compiled caller then enters
-/// directly, where its call of an interpreted function is a nested run of the interpreter.
-pub const SMALL_CALLEE: usize = 32;
 
 thread_local! {
     /// The function `compile_callee` compiles now: `analyze` takes it whatever its typed share.
     pub static FORCED: std::cell::Cell<*const Proto> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
-/// Whether `p` has at most `SMALL_CALLEE` instructions.
-pub fn small_callee(p: &Proto) -> bool {
-    let (mut n, mut pc) = (0, 0);
-    while pc < p.code.len() {
-        n += 1;
-        if n > SMALL_CALLEE {
-            return false;
-        }
-        pc += opcode::len(opcode::op_of(opcode::generic(p.code[pc])));
-    }
-    true
-}
 
 /// The most instructions a typed function compiled whatever its typed share has (`analyze`).
 const SMALL_TYPED: usize = 24;
@@ -980,7 +639,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     // A struct class's constructor is compiled whatever it does: its paths are short and every
     // `new` of the class that is no `NewStruct` runs one (`new Mat4(buf)`'s copy, `new Vec3(v)`).
     // So is a small typed function (`Proto::sig`): its callers are typed code, which calls it
-    // directly when both are compiled (codegen.rs, "Direct calls"), where a call into an
+    // directly when both are compiled (codegen, "Direct calls"), where a call into an
     // interpreted callee is a nested run of the interpreter (`return 1.5` of an `f64` function:
     // 220 instructions a call from a compiled loop, against 30 or so). So is a small function that
     // makes a struct (a `NewStruct`), whatever its parameters say: a vector's `sub(a: Vec3, b:
@@ -1031,7 +690,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     let arrived: Vec<bool> = (0..nregs).map(|r| r <= p.nparams as usize).collect();
     let mut entry = State { rep: vec![Rep::Frame; nregs], init: arrived.clone(), some: arrived };
     // A typed function's typed parameters hold a double or an int32 (its callers are checked:
-    // `Proto::sig`): compiled code reads them so at its entry (`codegen.rs`, `run`).
+    // `Proto::sig`): compiled code reads them so at its entry (`codegen`, `run`).
     if let Some(sig) = &p.sig {
         for (j, t) in sig.params.iter().enumerate() {
             if 1 + j < nregs {
@@ -1184,7 +843,7 @@ enum Want {
 
 /// The transfer function: updates the state for one instruction to the state on its fall-through
 /// edge, and returns the state on its jump edge when that one differs. With `check`, also verifies
-/// its reads and constants. Code generation follows it exactly (`codegen.rs` asserts that it
+/// its reads and constants. Code generation follows it exactly (`codegen` asserts that it
 /// does).
 pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<State>, String> {
     let nregs = st.rep.len();
@@ -1533,363 +1192,14 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
 // -------------------------------------------------------------------------------------------------
 // Liveness
 
-/// A set of registers (a frame has at most 256).
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub struct Regs([u64; 4]);
 
-impl Regs {
-    pub fn has(&self, r: usize) -> bool {
-        r < 256 && self.0[r / 64] & (1 << (r % 64)) != 0
-    }
-    fn add(&mut self, r: usize) {
-        if r < 256 {
-            self.0[r / 64] |= 1 << (r % 64);
-        }
-    }
-    fn remove(&mut self, r: usize) {
-        if r < 256 {
-            self.0[r / 64] &= !(1 << (r % 64));
-        }
-    }
-    fn union(&mut self, o: &Regs) {
-        for k in 0..4 {
-            self.0[k] |= o.0[k];
-        }
-    }
-    fn all(n: usize) -> Regs {
-        let mut r = Regs::default();
-        for i in 0..n {
-            r.add(i);
-        }
-        r
-    }
-}
 
-/// What an instruction reads, and what it writes on its fall-through edge and on its jump edge
-/// (an instruction that writes only on one edge, a guarded read, writes nothing on the other).
-struct UseDef {
-    uses: Regs,
-    def_fall: Regs,
-    def_jump: Regs,
-}
 
-fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
-    let (a, b, c) = (opcode::a(w), opcode::b(w), opcode::c(w));
-    let set = |rs: &[usize]| {
-        let mut s = Regs::default();
-        for &r in rs {
-            s.add(r);
-        }
-        s
-    };
-    let both = |uses: &[usize], defs: &[usize]| UseDef { uses: set(uses), def_fall: set(defs), def_jump: set(defs) };
-    let fall_only = |uses: &[usize], defs: &[usize]| UseDef { uses: set(uses), def_fall: set(defs), def_jump: Regs::default() };
-    let window = |n: usize| {
-        let mut v = vec![a];
-        v.extend(a + 3..a + 4 + n);
-        v
-    };
-    match classify(w, p) {
-        Class::F(_, rhs) | Class::W(_, rhs) => both(&if rhs == Rhs::Reg { vec![b, c] } else { vec![b] }, &[a]),
-        Class::WToF | Class::ToF64 | Class::ToI32 | Class::Move | Class::GetCell | Class::GetProp | Class::LenW => match classify(w, p) {
-            Class::LenW => fall_only(&[b], &[a]),
-            _ => both(&[b], &[a]),
-        },
-        Class::JF(j) | Class::JW(j) => both(&if j.k { vec![a] } else { vec![a, b] }, &[]),
-        Class::LoadI | Class::LoadK | Class::LoadKRef | Class::LoadPrim | Class::GetMod | Class::GetUp | Class::GetGlobal => both(&[], &[a]),
-        Class::SetMod | Class::SetUp | Class::Truthy { .. } | Class::Nil { .. } | Class::TypeIs { .. } => both(&[a], &[]),
-        Class::SetCell | Class::SetProp => both(&[a, b], &[]),
-        Class::Eq { k, .. } => both(&if k { vec![a] } else { vec![a, b] }, &[]),
-        Class::NewEnd => both(&[a, c], &[a, c]),
-        Class::GetField(_) => fall_only(&[b], &[a]),
-        Class::SetField(_) => both(&[a, b], &[]),
-        Class::GetDense(_) | Class::GetTyped(_) => fall_only(&[b, c], &[a]),
-        Class::SetDense(_) | Class::SetTyped(_) | Class::SetElem | Class::SetNum { .. } => both(&[a, b, c], &[]),
-        Class::GetNum { imm, .. } | Class::GetElem { imm } => both(&if imm { vec![b] } else { vec![b, c] }, &[a]),
-        Class::GetFieldNum { .. } => both(&[b], &[a]),
-        Class::GetNums | Class::GetElems => both(&[b], &(a..a + (c >> 4) + 1).collect::<Vec<_>>()),
-        Class::Arith(_, rhs) => both(&if rhs == Rhs::Reg { vec![b, c] } else { vec![b] }, &[a]),
-        Class::Neg => both(&[b], &[a]),
-        Class::NewArr | Class::NewObj => {
-            let mut defs: Vec<usize> = (b..b + c).collect();
-            defs.push(a);
-            both(&(b..b + c).collect::<Vec<_>>(), &defs)
-        }
-        Class::ToDense => both(&[a], &[]),
-        Class::NewTarget | Class::NewArrK => both(&[], &[a]),
-        Class::TypeOf => both(&[b], &[a]),
-        Class::LooseEq { .. } => both(&[a, b], &[]),
-        Class::Cmp(j) => both(&if j.k { vec![a] } else { vec![a, b] }, &[]),
-        // `CallT` writes its callee and `this` itself.
-        Class::Call if opcode::op_of(w) == Op::CallT => both(&(a + 4..a + 4 + call_args(w, p)).collect::<Vec<_>>(), &[a]),
-        Class::CallI { n, .. } => both(&(a + 4..a + 4 + n as usize).collect::<Vec<_>>(), &[a]),
-        Class::Call => both(&window(b), &[a]),
-        Class::New => both(&window(b), &[a, c]),
-        Class::NewStruct => {
-            let mut uses = vec![a];
-            uses.extend(a + 4..a + 4 + b);
-            fall_only(&uses, &[c])
-        }
-        Class::Ret => both(&[a], &[]),
-        Class::Jmp | Class::RetUndef => both(&[], &[]),
-        Class::Step => {
-            let e = effects(w);
-            if e.all {
-                UseDef { uses: Regs::all(nregs), def_fall: Regs::default(), def_jump: Regs::default() }
-            } else if jump_target_of(w) {
-                fall_only(&e.reads, &[])
-            } else {
-                both(&e.reads, &e.writes)
-            }
-        }
-        // What leaves may be followed by anything the interpreter does.
-        Class::Exit => UseDef { uses: Regs::all(nregs), def_fall: Regs::default(), def_jump: Regs::default() },
-    }
-}
 
-/// The opcode of `w` has a jump edge.
-fn jump_target_of(w: u32) -> bool {
-    let op = opcode::op_of(w);
-    op == Op::Jmp || matches!(opcode::form(op).aux, Aux::Jump | Aux::Field | Aux::Struct)
-}
 
-/// The registers live before each instruction of the function (every instruction, not only the
-/// ones compiled code runs: after an exit the interpreter runs the rest), by pc. A register is
-/// live where some path from there reads it before writing it; an instruction inside a `try`
-/// may go to its handler, which writes the exception's register. An instruction the rules do not
-/// know reads every register.
-pub fn liveness(p: &Proto) -> Result<HashMap<usize, Regs>, String> {
-    let code = &p.code;
-    let nregs = p.nregs as usize;
-    let mut pcs = Vec::new();
-    let mut pc = 0;
-    while pc < code.len() {
-        pcs.push(pc);
-        pc += opcode::len(opcode::op_of(code[pc]));
-    }
-    let info: Vec<(UseDef, Option<usize>, Option<usize>)> = pcs
-        .iter()
-        .map(|&pc| {
-            let w = opcode::generic(code[pc]);
-            let op = opcode::op_of(w);
-            let ud = use_def(w, p, nregs);
-            let class = classify(w, p);
-            let ends = matches!(class, Class::Jmp | Class::Ret | Class::RetUndef) || matches!(op, Op::Throw | Op::Halt);
-            let fall = (!ends).then(|| pc + opcode::len(op));
-            let jump = jump_target(code, pc, op).ok().flatten();
-            (ud, fall, jump)
-        })
-        .collect();
-    let mut live: HashMap<usize, Regs> = pcs.iter().map(|&pc| (pc, Regs::default())).collect();
-    loop {
-        let mut changed = false;
-        for (n, &pc) in pcs.iter().enumerate().rev() {
-            let (ud, fall, jump) = &info[n];
-            let mut out = ud.uses;
-            let edge = |to: Option<usize>, defs: &Regs, out: &mut Regs| {
-                if let Some(to) = to
-                    && let Some(l) = live.get(&to)
-                {
-                    let mut l = *l;
-                    for k in 0..4 {
-                        l.0[k] &= !defs.0[k];
-                    }
-                    out.union(&l);
-                }
-            };
-            edge(*fall, &ud.def_fall, &mut out);
-            edge(*jump, &ud.def_jump, &mut out);
-            for h in p.handlers.iter().filter(|h| (h.start as usize) <= pc && pc < h.end as usize) {
-                let mut l = live.get(&(h.target as usize)).copied().unwrap_or_default();
-                l.remove(h.reg as usize);
-                out.union(&l);
-            }
-            if live[&pc] != out {
-                live.insert(pc, out);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    Ok(live)
-}
 
-/// Whether any instruction of `p` may read `this` (R[0]): one that reads it, or one that may read
-/// any register (a step the rules do not list, an exit: the interpreter after it). A direct call of
-/// a function that cannot leaves the slot as it is (`codegen.rs`, `direct`).
-pub fn reads_this(p: &Proto) -> bool {
-    let nregs = p.nregs as usize;
-    let mut pc = 0;
-    while pc < p.code.len() {
-        let w = opcode::generic(p.code[pc]);
-        if use_def(w, p, nregs).uses.has(0) {
-            return true;
-        }
-        pc += opcode::len(opcode::op_of(w));
-    }
-    false
-}
 
-/// The registers that hold what they held at the entry wherever compiled code runs: `this` and the
-/// parameters (which arrive in the frame) that no instruction compiled code executes writes. A
-/// step that may write any register, and a call or `new` whose window holds the register (it is
-/// dead after them), count as writes; an instruction compiled code leaves at does not (the
-/// interpreter runs it, and compiled code never resumes in that activation). Of those, the ones an
-/// element access reads as its array. A typed array's kind, element type, data and length never
-/// change while it lives (no buffer moves, shrinks or detaches: `typedarray.rs`), so what compiled
-/// code finds of such a register at its entry holds throughout (codegen.rs, `facts`): the image
-/// loops' arrays are parameters, tested once instead of at every access.
-fn invariant_receivers(plan: &Plan, p: &Proto) -> Vec<usize> {
-    let nregs = p.nregs as usize;
-    let mut written = Regs::default();
-    let mut recv = Regs::default();
-    for i in &plan.ins {
-        match i.class {
-            Class::Exit | Class::Ret | Class::RetUndef => continue,
-            Class::Call | Class::New | Class::NewStruct | Class::CallI { .. } => (i.a()..nregs).for_each(|r| written.add(r)),
-            Class::Step if effects(i.w).all => return Vec::new(),
-            Class::GetTyped(_) | Class::GetNum { .. } | Class::GetElem { .. } => recv.add(i.b()),
-            Class::SetTyped(_) | Class::SetNum { .. } | Class::SetElem => recv.add(i.a()),
-            _ => {}
-        }
-        let ud = use_def(i.w, p, nregs);
-        written.union(&ud.def_fall);
-        written.union(&ud.def_jump);
-    }
-    (0..=p.nparams as usize).filter(|&r| r < nregs && recv.has(r) && !written.has(r)).collect()
-}
 
-/// The last instruction of the block's range `r` before `n` that writes R[`reg`] (or may write any
-/// register), if it is the one that does.
-fn def_before<'a>(plan: &'a Plan, p: &Proto, r: core::ops::Range<usize>, n: usize, reg: usize) -> Option<&'a Ins> {
-    plan.ins[r.start..n].iter().rev().find(|j| {
-        let ud = use_def(j.w, p, p.nregs as usize);
-        ud.def_fall.has(reg) || (ud.uses == Regs::all(p.nregs as usize))
-    })
-}
 
-/// The calls of typed arrays' builtins compiled code makes in a form of its own (`NativeCall`): a
-/// `CallM` of one argument whose callee was read in the same block as a property named `from` or
-/// `set`, a `NewSelf` of one argument whose callee was read from a module slot that holds one of
-/// the realm's typed arrays' constructors now.
-fn natives(plan: &Plan, p: &Proto) -> HashMap<usize, NativeCall> {
-    use tsundere_core::interp::jit::{Builtin, builtin_function, module_slot_value, native_function, typed_constructor_elem};
-    let mut out = HashMap::new();
-    for bi in 0..plan.starts.len() {
-        let r = plan.range(bi);
-        for n in r.clone() {
-            let i = &plan.ins[n];
-            if i.b() != 1 || !matches!(i.op(), Op::CallM | Op::NewSelf) {
-                continue;
-            }
-            let Some(def) = def_before(plan, p, r.clone(), n, i.a()) else { continue };
-            if def.a() != i.a() {
-                continue;
-            }
-            if i.op() == Op::CallM && def.class == Class::GetProp {
-                let call = match tsundere_core::interp::jit::atom_name(p.code[def.pc + 1]).as_str() {
-                    "from" => match (builtin_function(Builtin::TypedFrom), builtin_function(Builtin::ArrayFrom)) {
-                        (None, None) => continue,
-                        (t, a) => NativeCall::From(t.unwrap_or(0), a.unwrap_or(0)),
-                    },
-                    "set" => match builtin_function(Builtin::TypedSet) {
-                        Some(f) => NativeCall::Set(f),
-                        None => continue,
-                    },
-                    _ => continue,
-                };
-                out.insert(i.pc, call);
-            } else if i.op() == Op::NewSelf && def.class == Class::GetMod {
-                // SAFETY: the slot's value is alive while the module is.
-                let Some(f) = (unsafe { native_function(module_slot_value(p, opcode::bx(def.w))) }) else { continue };
-                let Some(elem) = typed_constructor_elem(f) else { continue };
-                let len = def_before(plan, p, r.clone(), n, i.a() + 4).filter(|d| d.class == Class::LoadI && d.a() == i.a() + 4).map(|d| opcode::sbx(d.w));
-                out.insert(i.pc, NativeCall::NewTyped { f, elem, len });
-            }
-        }
-    }
-    out
-}
 
-/// The calls compiled code makes itself (`Direct`): every `Call` and `CallM` but those of a `Math`
-/// function or a typed array's builtin compiled code tries first (`intrinsics`, `natives`). A call
-/// whose callee the block read last from a typed function's module slot calls that function.
-fn direct_calls(plan: &Plan, p: &Proto) -> HashMap<usize, Direct> {
-    let mut out = HashMap::new();
-    for bi in 0..plan.starts.len() {
-        let r = plan.range(bi);
-        for n in r.clone() {
-            let i = &plan.ins[n];
-            if i.class != Class::Call || plan.intrinsics.contains_key(&i.pc) || plan.natives.contains_key(&i.pc) {
-                continue;
-            }
-            let mut d = Direct { callee: None, ret: Ty::Dyn, host: None };
-            // SAFETY (both): a function of the module, which lives as long as `p`.
-            if i.op() == Op::CallT
-                && let Some(f) = tsundere_core::interp::jit::slot_function(p, opcode::bx(i.w))
-                && let Some(sig) = unsafe { (*f).sig.as_ref() }
-            {
-                d = Direct { callee: Some(f), ret: sig.ret, host: None };
-            } else if i.op() == Op::Call
-                && let Some(def) = def_before(plan, p, r.clone(), n, i.a())
-                && def.class == Class::GetMod
-                && def.a() == i.a()
-                && let Some(f) = tsundere_core::interp::jit::slot_function(p, opcode::bx(def.w))
-                && let Some(sig) = unsafe { (*f).sig.as_ref() }
-                && sig.params.len() == i.b()
-            {
-                d = Direct { callee: Some(f), ret: sig.ret, host: None };
-            } else if i.op() == Op::Call
-                && let Some(def) = def_before(plan, p, r.clone(), n, i.a())
-                && def.class == Class::GetMod
-                && def.a() == i.a()
-                && let Some(t) = tsundere_core::interp::jit::import_target(p, opcode::bx(def.w))
-            {
-                d.host = Some(t);
-            }
-            out.insert(i.pc, d);
-        }
-    }
-    out
-}
 
-/// The calls whose callee was read as a property named like a `Math` function this compiler
-/// computes itself (`MathFn`), with as many arguments as it takes: the last instruction before the
-/// call that writes the callee, in its block or, when none there does, before it in the code
-/// (`Math.sqrt(...)` of a struct method, whose argument's reads have a miss path between). Only a
-/// hint: at run time the callee must be the builtin itself (its `Native::f`), or the call is made.
-fn intrinsics(plan: &Plan, p: &Proto) -> HashMap<usize, Intrinsic> {
-    let mut out = HashMap::new();
-    for bi in 0..plan.starts.len() {
-        let r = plan.range(bi);
-        for n in r.clone() {
-            let i = &plan.ins[n];
-            // `CallT` reads no callee from R[A].
-            if !matches!(i.op(), Op::Call | Op::CallM) {
-                continue;
-            }
-            let a = i.a();
-            let writes = |j: &&Ins| {
-                let ud = use_def(j.w, p, p.nregs as usize);
-                ud.def_fall.has(a) || ud.def_jump.has(a) || (ud.uses == Regs::all(p.nregs as usize))
-            };
-            let Some(def) = plan.ins[..n].iter().rev().find(writes) else {
-                continue;
-            };
-            if def.class != Class::GetProp || def.a() != a {
-                continue;
-            }
-            let name = tsundere_core::interp::jit::atom_name(p.code[def.pc + 1]);
-            let Some(f) = MathFn::of(&name) else { continue };
-            if f.arity() != i.b() {
-                continue;
-            }
-            if let Some(native) = tsundere_core::interp::jit::math_function(&name) {
-                out.insert(i.pc, Intrinsic { f, native });
-            }
-        }
-    }
-    out
-}

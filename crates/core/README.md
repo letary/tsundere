@@ -5,7 +5,7 @@
 
 The engine's core: NaN-boxed values, reference counting with a cycle collector, atoms,
 objects with shapes and inline caches, the register bytecode and its interpreter, the bytecode
-file (`bytecode.rs`) and the verifier every module passes before it runs (`verify.rs`), and the
+file (`bytecode`) and the verifier every module passes before it runs (`verify.rs`), and the
 native contract the builtins are written against (`native.rs`).
 
 How it is built and why: the repository's [docs/](https://github.com/letary/tsundere/tree/main/docs) (values, objects, bytecode, the interpreter).

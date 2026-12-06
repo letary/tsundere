@@ -252,7 +252,7 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
 
 ## How typed code is compiled
 
-- **Predictions** (`compile/structs.rs`): a variable, parameter or result declared with a struct
+- **Predictions** (`compile/structs`): a variable, parameter or result declared with a struct
   class, a dense array, a typed array, `Vec3[]`, an object type or an ordinary class whose fields
   carry hints (a number's among them: "Number hints"); `new C(...)`; `this` in the class's
   methods. A prediction is a hint, never a type.

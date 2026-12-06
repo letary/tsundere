@@ -29,7 +29,7 @@ profile = []
 # The bytecode mutator of the verifier's fuzzer (`fuzz.rs`, `tests/verify-fuzz.ts`).
 fuzz = []
 # What the JIT (crates/jit) calls and reads: the interpreter's handlers as steps, the property and
-# call paths compiled code takes, the layout it reads inline (`interp/jit.rs`).
+# call paths compiled code takes, the layout it reads inline (`interp/jit`).
 jit = []
 
 [dependencies]

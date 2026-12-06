@@ -3,8 +3,8 @@
 `crates/jit` (`tsundere-jit`) compiles functions with typed code to machine code with Cranelift.
 It is linked only by the `dere` feature of `tsundere-vm`, `tsundere-capi` and `tsun-dev`, which
 install `tsundere_jit::compile` as `tsundere_core::vm::JIT_COMPILE` once, unless `TSUN_DERE=0`.
-The crate's header (`src/lib.rs`), `src/plan.rs` and `src/codegen.rs` have the details; the VM's
-side is `crates/core/src/interp/jit.rs`.
+The crate's header (`src/lib.rs`), `src/plan/` and `src/codegen/` have the details; the VM's
+side is `crates/core/src/interp/jit`.
 
 The rules it is built by:
 
@@ -102,7 +102,7 @@ instruction where the interpreter continues that frame, possibly with a flag:
 instruction: typed arithmetic, moves, constants, module slots, captured variables, jumps and
 comparisons inline; property and element accesses with an inline fast path and the VM's slow
 path; calls and allocations; and any other instruction whose handler stays on its frame through
-that handler, a *step* (`STEPS[op](pc, base, vm)`, `interp/jit.rs`). It leaves only:
+that handler, a *step* (`STEPS[op](pc, base, vm)`, `interp/jit`). It leaves only:
 
 - at a return;
 - with an exception an instruction, a step, a slow path or a callee raised;
@@ -125,7 +125,7 @@ unwinder sees `Vm::jit_step_base` and leaves the state as it is.
 ## Representations
 
 Each register is an SSA variable, and a forward dataflow knows its representation at every
-instruction (`plan.rs`, "Representations"): `Frame` (the frame holds it), `Loaded` (also read into
+instruction (`plan`, "Representations"): `Frame` (the frame holds it), `Loaded` (also read into
 a variable), or a compiled `Int`, `Float` or `Boxed` (the bits of a number or a primitive) whose
 frame slot is stale.
 
@@ -167,7 +167,7 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   `sign`, `min` / `max` of two, and `sin` / `cos` through the builtins' own `libm`, computed inline
   when the callee is that builtin (its `Native::f`, so what a program does to `Math` cannot fool
   it) and the arguments are numbers: the builtin's result to the bit. Anything else makes the call.
-- **Allocation** (`codegen.rs`, "Allocation"): array and object literals, `new` of a class whose
+- **Allocation** (`codegen`, "Allocation"): array and object literals, `new` of a class whose
   constructor caches its instance shape, `NewStruct`, and `new T(n)` of a typed array take a cell
   off the heap's free list in machine code, and call the VM only when the list is empty. A literal
   that the next instruction makes dense is made dense at once.
@@ -184,7 +184,7 @@ when the native stack is within 64 KB of the budget (`NATIVE_RESERVE`) a call do
 (`CALL_LEAVE`) and compiled code exits to the interpreter at it: a deep recursion through compiled
 functions continues interpreted.
 
-**Direct calls** (`codegen.rs`, `call_up` and `direct`): a `Call`, `CallM` or `CallT` whose
+**Direct calls** (`codegen`, `call_up` and `direct`): a `Call`, `CallM` or `CallT` whose
 callee has compiled code the site can enter enters it from compiled code, with no call of the VM.
 
 - **The frame is built above the caller's registers**, at `base + nregs`, not on the window the

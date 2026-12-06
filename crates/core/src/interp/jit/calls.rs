@@ -1,0 +1,235 @@
+//! Calls compiled code makes through the VM: the callee run on the window the caller built, to
+//! its end.
+
+use super::*;
+
+// ---------------------------------------------------------------------------------------------
+// Calls
+
+/// What `call` and `construct` report.
+pub const CALL_DONE: u32 = 0;
+pub const CALL_THREW: u32 = 1;
+pub const CALL_LEAVE: u32 = 2;
+
+/// The native stack a call from compiled code leaves above the VM's budget: past it, compiled code
+/// leaves its calls to the interpreter (`CALL_LEAVE`), whose own nested runs then still have this
+/// much before JS's stack-overflow RangeError.
+pub(super) const NATIVE_RESERVE: usize = 64 << 10;
+
+#[inline(always)]
+pub(super) fn native_stack_low() -> bool {
+    rt::stack_position() < unsafe { (*rt::rt()).stack_limit } + NATIVE_RESERVE
+}
+
+/// `Call A B` / `CallM A B` / `CallT A Bx` at `pc` (or the `CallH` the interpreter made of a `Call`
+/// or a `CallM`), the window at R[A] stored by compiled code (but `CallT`'s callee, which this
+/// reads from its slot): the result lands in R[A] (`CALL_DONE`), or the exception is pending
+/// (`CALL_THREW`), or nothing happened (`CALL_LEAVE`).
+pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
+        if native_stack_low() {
+            return CALL_LEAVE;
+        }
+        let i = *pc;
+        let fp = base.add(a(i));
+        let op = (i & 0xff) as u8;
+        let nargs = if op == Op::CallT as u8 {
+            let cl = (*base.sub(3)).ptr::<Closure>();
+            crate::interp::calls::callt_window((*cl).k, fp, i)
+        } else {
+            // A `Call`, or the `CallH` the interpreter made of one (`opcode::generic`).
+            if op == Op::Call as u8 || (op == Op::CallH as u8 && c(i) as u32 & crate::interp::CALLH_M == 0) {
+                set(fp.add(3), Value::UNDEFINED);
+            }
+            b(i)
+        };
+        let f = *fp;
+        if !f.is_object() {
+            crate::interp::calls::not_callable(vm, f);
+            return CALL_THREW;
+        }
+        let h = f.ptr::<Header>();
+        let r = match (*h).kind {
+            KIND_CLOSURE => return enter(vm, base, fp, nargs),
+            KIND_NATIVE => crate::interp::natives::call_native(vm, (*(h as *const Native)).f, fp.add(3), nargs),
+            _ => crate::interp::calls::call_other(vm, fp, nargs),
+        };
+        if r == Value::EXCEPTION {
+            return CALL_THREW;
+        }
+        set(fp, r);
+        CALL_DONE
+    }
+}
+
+/// What compiled code calls before a host function's fast entry it calls itself (`codegen`,
+/// "Calls of host functions"), in the builds that count or stress (`profile`, `stats`): what
+/// `call_native` and the interpreter's `CallH` do first. `None` in any other build.
+pub fn native_hook() -> Option<unsafe extern "C" fn(*mut Vm)> {
+    #[cfg(any(feature = "profile", feature = "stats"))]
+    {
+        unsafe extern "C" fn hook(vm: *mut Vm) {
+            let _ = vm;
+            #[cfg(feature = "profile")]
+            crate::profile::count(&crate::profile::NATIVE);
+            #[cfg(feature = "stats")]
+            unsafe {
+                crate::gc::stress(vm)
+            };
+        }
+        Some(hook)
+    }
+    #[cfg(not(any(feature = "profile", feature = "stats")))]
+    None
+}
+
+/// `New A B C` / `NewSelf A B C` at `pc`: as `call`, the result in R[A] (and the object made for a
+/// JS constructor in R[C], for the `NewEnd` after it).
+pub unsafe extern "C" fn construct(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
+        if native_stack_low() {
+            return CALL_LEAVE;
+        }
+        let i = *pc;
+        let fp = base.add(a(i));
+        if (i & 0xff) as u8 == Op::NewSelf as u8 {
+            let f = *fp;
+            incref_if_heap(f);
+            set(fp.add(3), f);
+        }
+        let r = crate::interp::calls::construct(vm, fp, b(i), base.add(c(i)));
+        if r == Value::EXCEPTION {
+            return CALL_THREW;
+        }
+        if r == crate::interp::calls::ENTER {
+            return enter(vm, base, fp, b(i));
+        }
+        set(fp, r);
+        CALL_DONE
+    }
+}
+
+/// `New A B C` / `NewSelf` at `pc` after compiled code made the instance itself (`Proto::inst_*`):
+/// R[C] and `this` (R[A+3]) hold it, `Vm::new_target` holds the new target when the constructor
+/// takes it: the constructor in R[A] is entered as `construct` would, the result as `construct`'s.
+/// `CALL_LEAVE` when the native stack is low (nothing was entered: the interpreter's `New` makes
+/// the instance again, and what compiled code made is released by its stores).
+pub unsafe extern "C" fn enter_new(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
+        if native_stack_low() {
+            return CALL_LEAVE;
+        }
+        let i = *pc;
+        enter(vm, base, base.add(a(i)), b(i))
+    }
+}
+
+/// Enters the closure in the window at `fp` (of the frame at `base`) as `calls::enter` does, with
+/// `JIT_RET` as its return address, and runs it to its end.
+pub(super) unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> u32 {
+    unsafe {
+        #[cfg(feature = "profile")]
+        {
+            crate::profile::count(&crate::profile::JS);
+            crate::profile::count(&crate::profile::COMPILED);
+        }
+        let cl = (*fp).ptr::<Closure>();
+        let nb = fp.add(3);
+        let nparams = (*cl).obj.hdr.a as usize;
+        let nregs = (*cl).obj.hdr.b as usize;
+        if nb as usize + nregs * size_of::<Value>() > (*vm).stack_end as usize {
+            crate::interp::calls::stack_overflow(vm);
+            return CALL_THREW;
+        }
+        if nargs < nparams {
+            crate::interp::calls::fill_missing(cl, nb.add(1), nargs, nparams);
+        }
+        set(fp.add(1), Value::raw_ptr(&raw const crate::interp::base::JIT_RET[0]));
+        set(fp.add(2), Value::raw_ptr(base));
+        if (*cl).direct.is_none() {
+            callee_compile(cl as *mut Closure, nargs);
+        }
+        if let Some(entry) = (*cl).direct {
+            let r = entry(nb, vm);
+            // It returned itself: the rest of the window, and the slot's count on the callee, are
+            // the caller's to release.
+            if r & JIT_DONE != 0 && r != crate::object::JIT_LEAVE {
+                crate::interp::calls::release_window_inline(nb, nparams, nregs, nargs, base);
+                crate::object::decref(Value::object(cl as *const Header));
+                return CALL_DONE;
+            }
+            return entered(vm, fp, r);
+        }
+        run_nested(St { pc: (*cl).code, base: nb, k: (*cl).k, vm })
+    }
+}
+
+/// The interpreter on the callee's frame `s` until it returns to `JIT_RET`.
+#[inline(always)]
+pub(super) unsafe fn run_nested(s: St) -> u32 {
+    unsafe {
+        let vm = s.vm;
+        (*vm).nesting += 1;
+        let r = crate::interp::run(s);
+        (*vm).nesting -= 1;
+        if r == Value::EXCEPTION.0 { CALL_THREW } else { CALL_DONE }
+    }
+}
+
+/// The rest of a call whose callee (the closure in the window at `fp`) ran compiled code that
+/// returned `r` (`JitEntry`): its return when the code got there, else the interpreter from the
+/// instruction it left at, or the unwinding of what it raised.
+#[inline(always)]
+pub(super) unsafe fn entered(vm: *mut Vm, fp: *mut Value, r: u32) -> u32 {
+    unsafe {
+        // Nothing done: the interpreter runs the frame from its first instruction.
+        let r = if r == crate::object::JIT_LEAVE { 0 } else { r };
+        let cl = (*fp).ptr::<Closure>();
+        let mut s = St { pc: (*cl).code.add((r & !JIT_THROW) as usize), base: fp.add(3), k: (*cl).k, vm };
+        if r & JIT_THROW != 0 {
+            s = crate::interp::throw::unwind(s);
+        } else {
+            // Compiled code that got to its return: the return is done here.
+            let w = *s.pc;
+            if (w & 0xff) as u8 == Op::Ret as u8 {
+                let _ = crate::interp::calls::op_ret(&mut s, w);
+                return CALL_DONE;
+            }
+            if (w & 0xff) as u8 == Op::RetUndef as u8 {
+                let _ = crate::interp::calls::op_retundef(&mut s, w);
+                return CALL_DONE;
+            }
+        }
+        run_nested(s)
+    }
+}
+
+/// `NewStruct` at `pc` (`calls::new_struct`), the window at R[A] and R[C] stored by compiled code:
+/// 1 when it made the instance into R[C] (what the fields took moved out of the window), 0 when it
+/// missed (nothing changed). Runs no code of the program.
+pub unsafe extern "C" fn new_struct(base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
+        let cl = (*base.sub(3)).ptr::<Closure>();
+        let i = *pc;
+        crate::interp::calls::new_struct((*cl).k, base.add(a(i)), pc, base.add(c(i))) as u32
+    }
+}
+
+/// What a struct's field of `kind` starts as (`structs::zero`): the bits compiled code stores into
+/// a new instance's slot that `NewStruct` gives no argument.
+pub fn field_zero(kind: Ty) -> u64 {
+    crate::structs::zero(kind).0
+}
+
+/// The function `f` of the module of `p` (`NewStruct`'s constructor): compiled code compares a
+/// closure's proto with it.
+pub fn module_proto(p: &Proto, f: usize) -> *const Proto {
+    unsafe { (p.frame_k[1].0 as *const Proto).add(f) }
+}
+
+/// A call compiled code made itself (the window at R[A] of the instruction at `pc`, its callee
+/// entered at its compiled code, which returned `r`) that did not end at a return compiled code
+/// can do: finished as `call` would have (`entered`).
+pub unsafe extern "C" fn finish(vm: *mut Vm, base: *mut Value, pc: *const u32, r: u32) -> u32 {
+    unsafe { entered(vm, base.add(a(*pc)), r) }
+}

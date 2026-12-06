@@ -67,7 +67,7 @@ changes the file's fingerprint (below).
 
 ## The bytecode file
 
-A compiled module as bytes: `crates/core/src/bytecode.rs` (`write`, `read`; the exact layout is
+A compiled module as bytes: `crates/core/src/bytecode/` (`write`, `read`; the exact layout is
 its module comment). `tsundere_vm::compile` and `tsun-dev compile app.js -o app.tsb` write one;
 `Program::from_bytes` and the C API's `tsun_eval` (on bytes that start with a 0 byte) load one.
 
@@ -112,7 +112,7 @@ debug          the rest of the file, optional: sources, positions, real names
 
 A file belongs to the engine that wrote it. Its header carries:
 
-- **`VERSION`** (`bytecode.rs`, 9 at this commit): changed by hand when the layout changes, or
+- **`VERSION`** (`bytecode`, 9 at this commit): changed by hand when the layout changes, or
   when an opcode keeps its name and form but not its meaning;
 - **the opcode table's fingerprint** (`bytecode::opcodes`): an FNV-1a hash of every opcode's name,
   length and form, in order. Adding, removing, reordering or reshaping an opcode changes it with

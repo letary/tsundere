@@ -211,7 +211,7 @@ pub(crate) const LENT: u8 = 2;
 /// (the module comment): it holds no value, the heap walk passes over it, the buffer frees it.
 pub(crate) const KIND_BYTES: u8 = 12;
 
-/// Where compiled code finds a typed array's data and its length (`interp/jit.rs`).
+/// Where compiled code finds a typed array's data and its length (`interp/jit`).
 #[cfg(feature = "jit")]
 pub(crate) const DATA_OFFSET: usize = core::mem::offset_of!(Typed, data);
 #[cfg(feature = "jit")]

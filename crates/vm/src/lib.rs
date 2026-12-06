@@ -914,7 +914,7 @@ pub fn compile(code: &str, name: &str) -> Result<Program, Error<'static>> {
 
 /// The bytecode file: what is in one, read without running it.
 ///
-/// The layout belongs to one version of the engine (`tsundere-core`'s `bytecode.rs` describes it).
+/// The layout belongs to one version of the engine (`tsundere-core`'s `bytecode` describes it).
 /// What every version keeps in place is the start: the magic `\0tsu`, the format's
 /// [`VERSION`](file::VERSION), the opcode table's fingerprint, then the preamble.
 ///

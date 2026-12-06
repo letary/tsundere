@@ -11,11 +11,11 @@ use crate::vm::{MODULE_WORDS, Proto, new_closure};
 // ---------------------------------------------------------------------------------------------
 // Loads, moves, module slots
 
-/// `Halt`'s B for the return of a call compiled code made (`interp/jit.rs`).
+/// `Halt`'s B for the return of a call compiled code made (`interp/jit`).
 const HALT_JIT: usize = 2;
 
 /// Where a frame that compiled code called returns: a `Halt` that belongs to no function, which
-/// ends the nested run the call is (`interp/jit.rs`, "Calls"). The unwinder stops at it too
+/// ends the nested run the call is (`interp/jit`, "Calls"). The unwinder stops at it too
 /// (`throw.rs`).
 pub(super) static JIT_RET: [u32; 1] = [crate::opcode::enc_abc(O::Halt, 0, HALT_JIT as u32, 0)];
 

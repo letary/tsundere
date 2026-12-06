@@ -151,7 +151,7 @@ in the tables after this one). An empty cell: the engine has no source for that 
   `mandelbrot`, `mat4` and `particles`, whose loops are typed arithmetic and field and element
   reads.
 - **`new Vec3(this.x + o.x, ...)` computes its arguments typed** since 8987749: an argument of
-  `new` that is one operation is a typed region (`region_worth`, `crates/compiler/src/compile/structs.rs`;
+  `new` that is one operation is a typed region (`region_worth`, `crates/compiler/src/compile/structs`;
   it was left as written, when the interpreter ran it about as fast either way). `main` run a
   second time, best of 7 interleaved rounds against 36176d5: `vecmath` 167 ms interpreted (180)
   and 115 compiled (133), `nbody` 227 (237) and 129 (146), `raysphere` 73.7 (76.3) and 39.0

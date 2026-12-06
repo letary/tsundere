@@ -12,7 +12,7 @@
 //! interpreted call and calls the entry, which returns the index of the instruction at which the
 //! interpreter continues that frame, or that index with `JIT_THROW`: the instruction raised, the
 //! exception is pending, and the interpreter unwinds from there. So compiled code is a
-//! fast-forward of the interpreter from pc 0. It runs every instruction of the function (plan.rs
+//! fast-forward of the interpreter from pc 0. It runs every instruction of the function (plan
 //! has what each class is; `tsundere_core::interp::jit` the VM's side: steps, the property and
 //! call paths), and leaves:
 //!
@@ -29,14 +29,14 @@
 //!   stack is low (the interpreter makes it without a native frame).
 //!
 //! What may be a heap value is written to the frame at once with its count; compiled code holds
-//! nothing else but numbers and primitives (plan.rs, "Representations"; codegen.rs, "The frame").
+//! nothing else but numbers and primitives (plan, "Representations"; codegen, "The frame").
 //!
 //! A call whose callee is a closure with compiled code it can enter enters it from compiled code,
-//! on a frame built above the caller's registers (codegen.rs, `call_up`; docs/jit.md, "Calls");
+//! on a frame built above the caller's registers (codegen, `call_up`; docs/jit.md, "Calls");
 //! every other callee is called through the VM.
 //!
 //! What is compiled: a function whose code reachable from pc 0 is at least a tenth typed
-//! instructions (plan.rs, `analyze`), at a call (`wait`: its first when it has a loop, else its
+//! instructions (plan, `analyze`), at a call (`wait`: its first when it has a loop, else its
 //! second), never when its closure is made. Under the typed opcodes' contract an operand of a `..F` /
 //! `..W` opcode IS a double / an int32, so no tag is tested.
 //!
@@ -381,7 +381,7 @@ impl Jit {
         };
         // The typed functions its calls call that no closure was made of yet (declared further on
         // in the module): compiled first, so that a call enters their code at an address known
-        // here (codegen.rs, `static_entry`). Each is recorded tried before it is compiled, so a
+        // here (codegen, `static_entry`). Each is recorded tried before it is compiled, so a
         // recursion through them compiles each once; a few levels deep at most.
         if record && self.depth < EAGER_DEPTH {
             let mut callees: Vec<*mut Proto> = plan.direct.values().filter_map(|d| d.callee).filter(|&f| !core::ptr::eq(f, p) && !interp::jit::compiled(unsafe { &*f }).0).collect();

@@ -145,7 +145,7 @@ pub const JIT_DONE: u32 = 1 << 30;
 
 /// `JitEntry`'s result when compiled code did nothing at all: a function that calls its callees'
 /// compiled code itself found too little room on the native stack, or on the register stack, for
-/// that (`codegen.rs`, "Direct calls"). The interpreter runs the frame from its first instruction;
+/// that (`codegen`, "Direct calls"). The interpreter runs the frame from its first instruction;
 /// a direct call makes the call through the interpreter instead.
 pub const JIT_LEAVE: u32 = JIT_DONE | JIT_THROW;
 

@@ -45,10 +45,13 @@ pub struct Proto {
     /// The calls the JIT waits for before it compiles the function (`JIT_WAIT`, asked when its
     /// first closure is made; 0 before), and the calls counted so far. While it waits, the
     /// function's closures have `interp::jit::lazy_entry` as their compiled code.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) jit_wait: u32,
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) jit_calls: u32,
     /// `JIT_COMPILE_CALLEE` was asked for the function (`interp::jit::callee_compile`), and the
     /// code it gave: what the function's compiled callers enter (`Closure::direct`).
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) jit_callee_tried: bool,
     pub(crate) jit_callee: Option<JitEntry>,
     /// The constants as a frame sees them: the module's slots and functions and the function's
@@ -75,7 +78,7 @@ pub struct Proto {
     /// With `inst_shape`: the head of the free list of the size class its instance's cell takes
     /// (null when the cell is past the size classes), and what each of its first inline slots
     /// starts as (a struct's fields: a zero of each one's kind; nothing for another class). What
-    /// compiled code makes an instance with (`interp/jit.rs`, `new` inline).
+    /// compiled code makes an instance with (`interp/jit`, `new` inline).
     pub(crate) inst_free: *mut *mut u8,
     pub(crate) inst_zeros: Box<[u64]>,
     /// `inst_zeros` as compiled code reads it: where it starts, how many.
@@ -621,7 +624,7 @@ pub struct Vm {
     /// The host's bridges, every context's (`imports.rs`): what a module's imports link to.
     pub(crate) bridges: crate::imports::Bridges,
     /// The frame whose instruction compiled code is running through the interpreter's handler (a
-    /// step, `interp/jit.rs`): an exception that instruction raises is not unwound (`throw.rs`),
+    /// step, `interp/jit`): an exception that instruction raises is not unwound (`throw.rs`),
     /// and the unwinder says so by setting this to null. Null at any other time.
     pub(crate) jit_step_base: *mut Value,
     /// The runtime, this thread's until the VM is dropped or handed to another thread

@@ -36,7 +36,7 @@ pub(super) unsafe fn throw(s: &mut St) -> Ctl {
 #[inline(never)]
 pub(super) unsafe fn unwind(mut s: St) -> St {
     unsafe {
-        // An instruction compiled code runs through its handler (`interp/jit.rs`, "Steps")
+        // An instruction compiled code runs through its handler (`interp/jit`, "Steps")
         // raised: nothing unwinds here. The step reports it, compiled code leaves with the
         // instruction's index, and the unwinding starts there, from the interpreter.
         if s.base == (*s.vm).jit_step_base {
@@ -94,7 +94,7 @@ pub(super) unsafe fn unwind(mut s: St) -> St {
             s.base = cb;
             s.k = (*(*cb.sub(3)).ptr::<Closure>()).k;
             s.pc = ret;
-            // The frame was called by compiled code (`interp/jit.rs`, "Calls"): the nested run
+            // The frame was called by compiled code (`interp/jit`, "Calls"): the nested run
             // ends with the exception, which compiled code then raises at its call, as the
             // interpreter would have.
             if core::ptr::eq(ret, &raw const super::base::JIT_RET[0]) {

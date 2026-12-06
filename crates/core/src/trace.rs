@@ -13,7 +13,7 @@
 //! **Names.** A frame shows the function's real name when the compiler was told one (a bundler
 //! that renamed it: `Player.update` for what runs as `t`), else its own (`Proto::name`). Positions,
 //! sources and real names are the debug information a bytecode file may leave out
-//! (`bytecode.rs`, "The debug section"); a function without it is shown by its place in its
+//! (`bytecode`, "The debug section"); a function without it is shown by its place in its
 //! module, `#<function>+<instruction>`, which a tool decodes with the section the file was cut
 //! from.
 //!

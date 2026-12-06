@@ -2,7 +2,7 @@
 //! table's type compiles as the annotation it was, one the tree does not bear out is dropped and
 //! never an error, the gates are known by their functions, and the check reports what the rules
 //! reject at its place in the source. The same for struct classes and their predictions
-//! (`src/compile/structs.rs`).
+//! (`src/compile/structs`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;

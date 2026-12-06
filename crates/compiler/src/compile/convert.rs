@@ -187,32 +187,29 @@ impl Compiler {
             return Ok(true);
         }
         if self.num_read(e) {
-            let m = self.mark();
-            let r = self.alloc(1, e.span())?;
-            // The read as written (its receiver is no typed tree), then the conversion.
-            let was = core::mem::replace(&mut self.conv_view, false);
-            let done = self.expr_to(e, r);
-            self.conv_view = was;
-            done?;
-            self.emit(enc_abc(Op::ToF64, dst as u32, r as u32, 0));
-            self.release(m);
+            self.as_written_then(e, dst, Op::ToF64)?;
             self.structs.conv_reads += 1;
             return Ok(true);
         }
         if let Some(t) = self.numeric_call(e) {
-            let m = self.mark();
-            let r = self.alloc(1, e.span())?;
-            // The call as written: its receiver and arguments are no typed tree.
-            let was = core::mem::replace(&mut self.conv_view, false);
-            let done = self.expr_to(e, r);
-            self.conv_view = was;
-            done?;
-            let o = if t == Ty::I32 { Op::ToI32 } else { Op::ToF64 };
-            self.emit(enc_abc(o, dst as u32, r as u32, 0));
-            self.release(m);
+            self.as_written_then(e, dst, if t == Ty::I32 { Op::ToI32 } else { Op::ToF64 })?;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// `dst = gate(e)`: `e` as written (its receiver and its arguments are no typed tree), then the
+    /// conversion `gate` (`ToF64` / `ToI32`).
+    fn as_written_then(&mut self, e: &Expr, dst: usize, gate: Op) -> R<()> {
+        let m = self.mark();
+        let r = self.alloc(1, e.span())?;
+        let was = core::mem::replace(&mut self.conv_view, false);
+        let done = self.expr_to(e, r);
+        self.conv_view = was;
+        done?;
+        self.emit(enc_abc(gate, dst as u32, r as u32, 0));
+        self.release(m);
+        Ok(())
     }
 
     /// The receiver of a converting read, read once as written.

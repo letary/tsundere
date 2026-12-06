@@ -17,7 +17,7 @@
 //!   the builtins' and the C API's `set`, `Object.assign`, `Reflect.set` through `define_own`):
 //!   ToNumber first (it can run the program's `valueOf`), then the write again with the number;
 //! - the cached form of an untyped write (`SetPropNum`, in the interpreter and in compiled code,
-//!   `interp/jit.rs`): a number converted in place, anything else to the generic path; no site of
+//!   `interp/jit`): a number converted in place, anything else to the generic path; no site of
 //!   the shared cache (`poly.rs`) is ever filled for such a slot, so such a site looks the write
 //!   up each time;
 //! - `Object.defineProperty` of a field's value (`descriptor::define_own`): converted the same;
