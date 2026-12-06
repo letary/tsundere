@@ -301,3 +301,13 @@ dropped (compiled untyped) and the tree compiled again, so types never fail a bu
 the minifier's names are recognised by their declaration (`return +x` / `return x | 0`). The
 author's errors come from `bundler::check`, which compiles each module as written, strictly, and
 reports every error at its place.
+
+**A field written out as a local.** A bundler that removes an object which does not escape writes
+its fields out as locals: `new Vec3(a, b, c)` becomes `const v_x = a, v_y = b, v_z = c`. With
+the object went the conversion its `f64` field's write made, and what the compiler knew of the
+field. The table hands both back (`TypeTable::field_locals`, by the place the bundler gives the
+local's name: chisel names it by its class): such a local is typed as the field was, and a value
+written to it is converted as the field's write converted it (`ToF64`; a typed value as it is, an
+integer literal a double). Nothing is proved of its flows and no entry is dropped. Without it an
+integer literal (`new Vec3(0, 0, 1)`) made a local an integer and every operation after it
+generic: a ray tracer's main function had 108 generic operations, 3 with it.

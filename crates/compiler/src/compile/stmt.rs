@@ -426,7 +426,11 @@ impl Compiler {
             match &d.name {
                 Pat::Ident(id) => {
                     let (ty, from) = self.binding_ty(id);
-                    if ty != Ty::Dyn && d.init.is_none() {
+                    // A struct's field a bundler wrote out as a local: its field's type, a write
+                    // converted (`typed::stored_to`); with no initialiser it starts as NaN.
+                    let stored = if ty == Ty::Dyn { self.field_local(id) } else { None };
+                    let (ty, from) = stored.map_or((ty, from), |(t, at)| (t, Some(at)));
+                    if ty != Ty::Dyn && d.init.is_none() && stored.is_none() {
                         let msg = format!("`{}` is {}: it needs an initialiser", id.id.sym, ty.name());
                         self.type_note(id.span(), &msg, from.into_iter().collect())?;
                     }
@@ -434,6 +438,9 @@ impl Compiler {
                     let inferred = if ty == Ty::Dyn { self.f().inferred.get(&(id as *const BindingIdent as usize)).copied() } else { None };
                     let ty = inferred.map_or(ty, |d| d.ty);
                     self.declare_from(id.id.sym.as_str(), ty, from, kind, false, id.span())?;
+                    if stored.is_some() {
+                        self.set_stored(id.id.sym.as_str());
+                    }
                     match inferred {
                         Some(d) if d.numeric => self.set_inferred(id.id.sym.as_str(), true),
                         Some(_) => {
@@ -686,7 +693,9 @@ impl Compiler {
             }
             // A type the inference decided (`infer`): its flows are the inference's.
             let inferred = self.find(name).is_some_and(|(l, _)| l.inf.inferred);
-            let ty = if inferred { self.var_ty(name) } else { ty };
+            // A struct's field a bundler wrote out (`declare_vars`): its type is the binding's.
+            let stored = self.find(name).is_some_and(|(l, _)| l.inf.stored);
+            let ty = if inferred || stored { self.var_ty(name) } else { ty };
             let decided = self.f().inferred.get(&(id as *const BindingIdent as usize)).copied().filter(|_| inferred);
             match self.resolve(name) {
                 Some(Resolved::Reg(r)) if decided.is_some() => {
@@ -704,6 +713,8 @@ impl Compiler {
                     }
                 }
                 Some(Resolved::Reg(r)) => match &d.init {
+                    Some(e) if ty != Ty::Dyn && stored => self.stored_to(e, r, ty)?,
+                    None if stored => self.load_val(r, if ty == Ty::F64 { Value::number(f64::NAN) } else { Value::int(0) })?,
                     Some(e) if ty != Ty::Dyn => self.texpr_to(e, r, ty, &place, &blame)?,
                     // Integer arithmetic no range keeps in int32 (`infer::Decided::numeric`): the
                     // generic instructions, an int32 while it fits.
@@ -719,7 +730,15 @@ impl Compiler {
                 Some(loc) => {
                     if let Some(e) = &d.init {
                         let m = self.mark();
-                        let t = if ty != Ty::Dyn { self.texpr_any(e, ty, &place, &blame)? } else { self.expr_any_named(e, name)? };
+                        let t = if ty != Ty::Dyn && stored {
+                            let t = self.alloc(1, e.span())?;
+                            self.stored_to(e, t, ty)?;
+                            t
+                        } else if ty != Ty::Dyn {
+                            self.texpr_any(e, ty, &place, &blame)?
+                        } else {
+                            self.expr_any_named(e, name)?
+                        };
                         self.dense_store(t, dense);
                         self.store_var(loc, t)?;
                         self.release(m);

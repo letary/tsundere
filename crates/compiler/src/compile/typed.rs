@@ -759,6 +759,35 @@ impl Compiler {
         Ok(())
     }
 
+    /// Whether `e` is typed where it flows into a typed place: by its type, or as a converting tree
+    /// (`convert`).
+    fn flows_typed(&mut self, e: &Expr) -> bool {
+        if self.ety(e) != ETy::Dyn {
+            return true;
+        }
+        if !self.may_convert() {
+            return false;
+        }
+        let was = core::mem::replace(&mut self.conv_view, true);
+        let typed = self.ety(e) != ETy::Dyn;
+        self.conv_view = was;
+        typed
+    }
+
+    /// `dst = e` for a struct's field a bundler wrote out as a local (`Inf::stored`) of type `ty`:
+    /// a typed value as it is, any other converted as the field's write converted it.
+    pub(super) fn stored_to(&mut self, e: &Expr, dst: usize, ty: Ty) -> R<()> {
+        if self.flows_typed(e) {
+            return self.texpr_to(e, dst, ty, "a field written out", &[]);
+        }
+        let m = self.mark();
+        let t = self.alloc(1, e.span())?;
+        self.expr_to(e, t)?;
+        self.emit(enc_abc(if ty == Ty::F64 { Op::ToF64 } else { Op::ToI32 }, dst as u32, t as u32, 0));
+        self.release(m);
+        Ok(())
+    }
+
     /// `x = e` / `x op= e` on a typed variable: the new value must have its type. An inferred
     /// variable's flows are the inference's (`infer_to`): the right side may be a converting tree.
     pub(super) fn typed_assign(&mut self, a: &AssignExpr, op: Option<BinaryOp>, name: &str, ty: Ty, dst: Option<usize>) -> R<()> {
@@ -771,8 +800,20 @@ impl Compiler {
             Resolved::Reg(r) => r,
             _ => self.alloc(1, a.span)?,
         };
+        // A struct's field written out as a local takes any value, converted (`stored_to`): `x op=
+        // e` of an operand that is not typed is the generic operation, then the conversion.
+        let stored = self.find(name).is_some_and(|(l, _)| l.inf.stored);
         match op {
             None if inferred => self.infer_to(&a.right, r, ty)?,
+            None if stored => self.stored_to(&a.right, r, ty)?,
+            Some(bop) if stored && !self.flows_typed(&a.right) => {
+                if !in_reg {
+                    self.load_var(r, loc)?;
+                }
+                let t = self.alloc(1, a.span)?;
+                self.binary(bop, r, &a.right, t, a.span)?;
+                self.emit(enc_abc(if ty == Ty::F64 { Op::ToF64 } else { Op::ToI32 }, r as u32, t as u32, 0));
+            }
             None => {
                 let blame = self.blame_var(name);
                 self.texpr_to(&a.right, r, ty, &format!("`{name}`"), &blame)?

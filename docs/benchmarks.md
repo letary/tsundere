@@ -77,23 +77,23 @@ writes for the same bundle). Best of 7, the checksums the same.
 |---|---|---|---|---|---|---|---|---|
 | vecmath | 167 | 38.9 | 128 | 26.9 | 108 | 16.9 | 5.9 | 2.09 |
 | nbody | 224 | 78.3 | 149 | 47.9 | 171 | 30.5 | 6.9 | 3.09 |
-| raysphere | 72.7 | 28.7 | 68.5 | 35.0 | 56.4 | 10.7 | 8.6 | 1.18 |
+| raysphere | 72.7 | 22.2 | 68.5 | 16.0 | 56.4 | 10.7 | 8.6 | 1.18 |
 | mat4struct | 172 | 135 | 109 | 76.2 | 295 | 15.9 | 14.0 | 2.99 |
 
 - With the objects gone, `tsun` alone is faster than `tsun-dere` was with them: 39 ms against
   128 on `vecmath`. What was slow was the allocation and the calls, not the arithmetic.
 - V8 gains from the same bundle (it removes most of those objects itself, not all), so it stays
-  ahead of `tsun-dere`: by 4 to 7 times here. Against V8's interpreter `tsun` is 2 to 2.8 times
+  ahead of `tsun-dere` on a first run: by 2 to 7 times here. Against V8's interpreter `tsun` is 2 to 2.8 times
   as fast on the same code.
 - `mat4struct` gains least: a matrix of sixteen fields returned from every multiply mostly
   escapes.
-- **`tsun-dere`'s column pays for its compile**, and here that is most of it: `raysphere`'s
-  `render` alone takes 21 ms to compile (95 KB of machine code), in a program that then runs 9.
-  `main` run a second time, with nothing left to compile: `vecmath` 12.7 ms, `nbody` 26.3,
-  `raysphere` 8.8, `mat4struct` 35.4 (`tsun`: 39.6, 80.0, 28.6, 135). That is 1 to 4 times V8 on
-  the bundle, and what a program that runs for longer than a blink gets.
+- **`tsun-dere`'s column pays for its compile**, and here that is much of it: `raysphere`'s
+  `render` alone takes 8 ms to compile, in a program that then runs 4. `main` run a second time,
+  with nothing left to compile: `vecmath` 12.9 ms, `nbody` 26.3, `raysphere` 3.9, `mat4struct`
+  34.4 (`tsun`: 39.6, 79.5, 22.2, 135). That is what a program that runs for longer than a blink
+  gets: 2 to 4 times V8's time on the bundle, and on `raysphere` under half of it.
 - `native` is where this ends: in Rust a vector is a value that is never allocated, which is what
-  the bundler makes of it here. It is 2 to 7 times as fast as V8 on the bundle, 13 to 30 times
+  the bundler makes of it here. It is 2 to 7 times as fast as V8 on the bundle, 13 to 25 times
   `tsun-dere`.
 - chisel here is its main branch of this date, ahead of its last release.
 

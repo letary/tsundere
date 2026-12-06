@@ -36,7 +36,12 @@ struct Strip(TypeTable);
 
 impl VisitMut for Strip {
     fn visit_mut_binding_ident(&mut self, b: &mut BindingIdent) {
-        if let Some(t) = b.type_ann.take().as_deref().and_then(num) {
+        // `field`: what a bundler says of a local it made of a struct's `f64` field.
+        let field = |t: &TsTypeAnn| matches!(&*t.type_ann, TsType::TsTypeRef(r) if matches!(&r.type_name, TsEntityName::Ident(id) if id.sym == "field"));
+        if b.type_ann.as_deref().is_some_and(field) {
+            b.type_ann = None;
+            self.0.field_locals.insert(b.id.span.lo, NumType::F64);
+        } else if let Some(t) = b.type_ann.take().as_deref().and_then(num) {
             self.0.bindings.insert(b.id.span.lo, t);
         }
     }
@@ -536,4 +541,36 @@ fn a_dense_hint_is_an_annotation() {
     // node's, for the untyped text; the dense arrays' differ by design (zeros, numbers).
     assert_eq!(untyped, "12 6 [null,null] [\"4\",5] 100,50,4");
     assert_eq!(typed, "12 6 [0,0] [4,5] 100,50,4");
+}
+
+/// A local a bundler made of a struct's `f64` field (`TypeTable::field_locals`) is typed, whatever
+/// flows into it: a typed value as it is, any other converted where it is written, as the field's
+/// write converted it. No entry is dropped and nothing is refused.
+#[test]
+fn a_field_written_out_as_a_local_is_typed_and_its_writes_convert() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "function f(p: any, k: f64): f64 {
+  const ax: field = 0, ay: field = p.x
+  let bx: field
+  if (k > 0) bx = p.y; else bx = ax * 2
+  bx += p.z
+  bx *= k
+  return ax + ay * k + bx
+}
+";
+    let (_, stripped, types, cm) = trees(src);
+    assert_eq!(types.field_locals.len(), 3);
+    let (dis, report) = compile(&stripped, &cm, &types).unwrap();
+    assert!(report.dropped.is_empty(), "{:?}", report.dropped);
+    let f: String = dis.lines().skip_while(|l| !l.contains(" f ")).take_while(|l| !l.contains("<main>")).collect::<Vec<_>>().join("
+");
+    let count = |op: &str| f.lines().filter(|l| l.split_whitespace().nth(1) == Some(op)).count();
+    // `ay = p.x`, `bx = p.y` and `bx += p.z` (a generic sum first) convert; the arithmetic of the
+    // locals is typed, an integer literal a double.
+    assert_eq!(count("ToF64"), 3, "{f}");
+    assert_eq!(count("Add"), 1, "{f}");
+    assert!(count("MulF") + count("MulKF") >= 3 && count("AddF") >= 2 && count("Mul") == 0, "{f}");
+    // Without the entries the same tree is generic code.
+    let (plain, _) = compile(&stripped, &cm, &TypeTable::default()).unwrap();
+    assert!(plain.contains(" Mul ") || plain.contains("MulK "), "{plain}");
 }

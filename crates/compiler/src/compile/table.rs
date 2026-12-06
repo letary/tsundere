@@ -157,6 +157,14 @@ pub struct TypeTable {
     /// The fields a class (a struct class or another) declares with a hint, by where the class's
     /// node starts: each field's name and hint, in order.
     pub field_hints: HashMap<BytePos, Vec<(String, Hint)>>,
+    /// The locals a bundler made of a struct's fields (it wrote an object that does not escape
+    /// out as its fields: `new Vec3(a, b, c)` is `const v_x = a, v_y = b, v_z = c`), by the
+    /// place the bundler gave each one's name: its field's number type. Such a local is what the
+    /// field was: typed, and every value written to it converted as the field's write converts
+    /// it (`ToF64` / `ToI32`; a typed value as it is). Nothing is proved of its flows and nothing
+    /// refused: the conversion the bundler took out with the object is put back. (Many locals may
+    /// share a place: a bundler names them by their class.)
+    pub field_locals: HashMap<BytePos, NumType>,
 }
 
 impl TypeTable {
@@ -171,6 +179,7 @@ impl TypeTable {
             && self.hints.is_empty()
             && self.result_hints.is_empty()
             && self.field_hints.is_empty()
+            && self.field_locals.is_empty()
     }
 }
 
@@ -344,12 +353,19 @@ impl Compiler {
     }
 
     /// The table's type for the binding whose name starts at `at`, without taking the entry: what
-    /// the inference sees (`infer`).
+    /// the inference sees (`infer`). A struct's field written out as a local has its field's.
     pub(super) fn table_ty(&self, at: BytePos) -> Ty {
         if at.is_dummy() || self.table.is_dropped(at) {
             return Ty::Dyn;
         }
-        self.table.types().bindings.get(&at).map_or(Ty::Dyn, |t| t.ty())
+        let types = self.table.types();
+        types.bindings.get(&at).or_else(|| types.field_locals.get(&at)).map_or(Ty::Dyn, |t| t.ty())
+    }
+
+    /// The type of the local `id` when a bundler made it of a struct's field
+    /// (`TypeTable::field_locals`), with its entry.
+    pub(super) fn field_local(&mut self, id: &BindingIdent) -> Option<(Ty, BytePos)> {
+        self.table.take(|t| &t.field_locals, id.id.span.lo)
     }
 
     /// The table's entry for the name `id` declares (a `var`'s, which cannot be typed: `vars`).

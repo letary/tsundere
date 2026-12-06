@@ -120,6 +120,10 @@ pub(super) struct Inf {
     pub(super) range: Option<(i64, i64)>,
     /// Dynamic, but always a number (`infer::Decided::numeric`): an index of it runs no code.
     pub(super) numeric: bool,
+    /// A struct's field a bundler wrote out as this local (`table::TypeTable::field_locals`):
+    /// typed, and a value written to it is converted as the field's write converted it
+    /// (`typed::stored_to`).
+    pub(super) stored: bool,
 }
 
 /// Finds the names a function's inner functions use from it: an identifier inside a nested
@@ -597,6 +601,14 @@ impl Compiler {
             } else {
                 l.inf.inferred = true;
             }
+        }
+    }
+
+    /// The binding `name`, the innermost one of the function being compiled, is a struct's field
+    /// a bundler wrote out (`Inf::stored`).
+    pub(super) fn set_stored(&mut self, name: &str) {
+        if let Some(l) = self.f().scopes.iter_mut().rev().find_map(|s| s.iter_mut().rev().find(|l| l.name == name)) {
+            l.inf.stored = true;
         }
     }
 
