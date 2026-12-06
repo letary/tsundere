@@ -83,6 +83,10 @@ fn counters_and_their_ranges() {
     // A length bound (compared as int32s), a step of 4, index arithmetic proved within int32.
     typed("function f(a: Uint8Array) { let s = 0; for (let p = 0; p < a.length; p += 4) s += a[p + 1]; return s }", "f", &["AddIW", "GetLenW", "JLtW", "GetNumF", "AddF"], &["Add", "GetElem"]);
     typed("function f() { let t = 0.5; for (let i = 0; i < 16; i++) t += i * 4 + 1; return t }", "f", &["MulWrap", "AddIW", "AddF"], &["Mul", "Add"]);
+    // An array of anything, a tuple: only its `length` is read by the declaration (an int32).
+    typed("function f(a: unknown[]) { let n = 0; for (let i = 0; i < a.length; i++) if (a[i]) n++; return n }", "f", &["AddIW", "GetLenW", "JLtW"], &["JLt"]);
+    typed("function f(a: readonly [string, number]) { const n = a.length; return n - 1 }", "f", &["GetLenW", "SubIW"], &["Sub"]);
+    typed("function f(a: ArrayLike<number>) { let n = 0; for (let i = 0; i < a.length; i++) n++; return n }", "f", &["JLt"], &["GetLenW"]);
     // Counting down from a length.
     typed("function f(a: f64[]) { let s = 0; for (let i = a.length - 1; i >= 0; i--) s += a[i]; return s }", "f", &["SubIW", "GetLenW"], &["Sub"]);
     // Index arithmetic no range keeps in int32: generic, an int32 key while it fits.

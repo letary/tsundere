@@ -275,6 +275,13 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
   shape compared with the one the instruction caches, the slot read raw, a jump on a miss.
   Elements are `GetElemF` / `GetElemW`, `GetTypedF` / `GetTypedW`, a length `GetLenW`; the outer
   read of `this.vel.x` is `GetFieldV` / `GetElemV`, which misses wherever program code could run.
+- **An array's `length`:** a place declared any array or a tuple (`Enemy[]`, `unknown[]`,
+  `readonly [number, string]`, `Array<T>`; not `ArrayLike<T>`, not a string) predicts only that:
+  `a.length` there is an int32 (`GetLenW`: any array's and a typed array's length; its miss the
+  read as written and `| 0`), so `for (let i = 0; i < a.length; i++)` compares int32s with no
+  other declaration, and `const n = a.length` is an `i32`. x64, a loop over an `any[]`, 20
+  million turns: compiled 106 ms as `any`, 70 as `any[]`; interpreted 115 and 113. What differs
+  from the text: an object passed for the array whose `length` is no int32 (2.5 is read as 2).
 - **Regions:** a tree of typed operations whose leaves are guarded reads, literals and typed
   variables is compiled twice, typed and as written; every miss jumps to the start of the second
   copy. Nothing before the last guard has an effect, so a program whose annotations lied computes

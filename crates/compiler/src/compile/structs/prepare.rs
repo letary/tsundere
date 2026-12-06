@@ -159,6 +159,7 @@ impl Annotations<'_> {
                 TypedArray::of_name(name).map(Hint::TypedArray)
             }
             TsType::TsArrayType(a) => self.array(&a.elem_type, depth + 1),
+            TsType::TsTupleType(_) => Some(Hint::Array),
             TsType::TsTypeOperator(o) if o.op == TsTypeOperatorOp::ReadOnly => self.hint(&o.type_ann, depth + 1),
             TsType::TsParenthesizedType(p) => self.hint(&p.type_ann, depth + 1),
             TsType::TsTypeLit(l) => {
@@ -173,14 +174,14 @@ impl Annotations<'_> {
         }
     }
 
-    /// The hint of an array whose elements are `e`: `f64` / `i32` (a dense array) or a struct
-    /// class (its instances).
+    /// The hint of an array whose elements are `e`: `f64` / `i32` (a dense array), a struct
+    /// class (its instances), or anything else (an array: its `length`).
     fn array(&self, e: &TsType, depth: usize) -> Option<Hint> {
         match self.num(e, depth) {
             Some(k) => Some(Hint::DenseArray(k)),
-            None => match self.hint(e, depth)? {
-                Hint::Struct(p) => Some(Hint::StructArray(p)),
-                _ => None,
+            None => match self.hint(e, depth) {
+                Some(Hint::Struct(p)) => Some(Hint::StructArray(p)),
+                _ => Some(Hint::Array),
             },
         }
     }
