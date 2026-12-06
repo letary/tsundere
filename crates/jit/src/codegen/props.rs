@@ -356,6 +356,50 @@ impl<'a> Gen<'a> {
         self.set(i.a(), Rep::Float, v);
     }
 
+    /// `GetPropN`: the cached shape inline and the slot's number as a double (the slot is the one
+    /// the site proved last: C as it is now), else the handler (which proves a new shape, or reads
+    /// and converts the property), whose double R[A] then holds.
+    pub(super) fn get_prop_num(&mut self, i: &Ins) {
+        let x = self.bits(i.b());
+        let pcp = self.code_at(i.pc);
+        let (objb, hitb, other, intb, slow, join) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let v = self.b.append_block_param(join, F64);
+        let obj = self.is_object(x);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let same = self.same_shape(xp, pcp, 2);
+        let same = self.guard(same);
+        self.b.ins().brif(same, hitb, &[], slow, &[]);
+        self.b.switch_to_block(hitb);
+        let (w, _) = self.word_at(pcp);
+        let at = self.slot_c(xp, w, layout::INLINE);
+        let n = self.b.ins().load(I64, mem(), at, 0);
+        let dbl = self.b.create_block();
+        let is_double = self.is_double(n);
+        self.b.ins().brif(is_double, dbl, &[], other, &[]);
+        self.b.switch_to_block(dbl);
+        let f = self.b.ins().bitcast(F64, MemFlagsData::new(), n);
+        self.b.ins().jump(join, &[f.into()]);
+        self.b.switch_to_block(other);
+        let is_int = self.is_int(n);
+        self.b.ins().brif(is_int, intb, &[], slow, &[]);
+        self.b.switch_to_block(intb);
+        let k = self.b.ins().ireduce(I32, n);
+        let f = self.b.ins().fcvt_from_sint(F64, k);
+        self.b.ins().jump(join, &[f.into()]);
+        self.b.switch_to_block(slow);
+        let before = self.reps.clone();
+        self.step_vm(i);
+        let f = self.reload(i.a(), Kind::F);
+        self.b.ins().jump(join, &[f.into()]);
+        self.reps = before;
+        self.b.switch_to_block(join);
+        self.set(i.a(), Rep::Float, v);
+    }
+
     /// `SetFieldF` / `W`: the cached shape inline, else the handler.
     pub(super) fn set_field(&mut self, i: &Ins, kind: Kind) {
         let x = self.bits(i.a());

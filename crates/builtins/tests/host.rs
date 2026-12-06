@@ -78,6 +78,7 @@ static TEST_REALM: Realm = Realm {
     async_start: None,
     async_generator_start: None,
     async_from_sync: None,
+    math: &[],
 };
 
 fn compile(realm: &Realm, src: &str) -> tsundere_core::Module {
@@ -193,6 +194,7 @@ fn for_await_in_a_realm_without_async_from_sync() {
         async_start: r.async_start,
         async_generator_start: r.async_generator_start,
         async_from_sync: None,
+    math: &[],
     }));
     let mut vm = Vm::new(realm);
     let m = compile(

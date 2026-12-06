@@ -53,7 +53,7 @@ pub use crate::typedarray::{Elem, MAX_BYTES};
 pub use crate::weak::Weak;
 pub use cx::Cx;
 pub use name::{Key, KeyRef, Name};
-pub use register::{Class, Global, Intrinsic, Method, Realm, Table, WellKnown};
+pub use register::{Class, Global, Intrinsic, MathKernel, Method, Realm, Table, WellKnown};
 
 /// What kind of function a value is (`Handle::function_kind`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -89,8 +89,8 @@ impl Compiler {
 
     /// Whether `e` reads a property declared a number (`Hint::Number`: `number` on a property of an
     /// object type or on a field of an ordinary class) off an object predicted to be of that type:
-    /// `this.hp`, `hit.amount`. No shape says what the property holds, so the read is the read as
-    /// written and then `+x` (`ToF64`), in a converting tree only: arithmetic converts its operand
+    /// `this.hp`, `hit.amount`. No shape says what the property holds, so the read is `+x` of the
+    /// read as written (`GetPropN`), in a converting tree only: arithmetic converts its operand
     /// anyway, and a variable such a read starts is typed only where no use can tell `x` from `+x`
     /// (`infer`).
     pub(super) fn num_prop(&self, e: &Expr) -> bool {
@@ -122,7 +122,26 @@ impl Compiler {
         typed
     }
 
-    fn has_num_prop(&self, e: &Expr) -> bool {
+    /// Whether `b` is a relational comparison (`<`, `<=`, `>`, `>=`) that reads a property declared
+    /// a number and is typed once its reads convert: compared as doubles in a converting tree.
+    /// Such a comparison converts its operands to numbers anyway (`undefined` is NaN and compares
+    /// false either way), unless both are strings, which a declaration of numbers rules out (the
+    /// hint's deviation: docs/language.md, "Number hints"). Not an equality: `x === y` converts
+    /// nothing, and two `undefined` are equal where two NaN are not.
+    pub(super) fn num_compare(&mut self, b: &BinExpr) -> bool {
+        if self.conv_view || self.spec.is_some() || self.no_spec || !self.infers() || !self.may_convert() {
+            return false;
+        }
+        if !matches!(b.op, BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq) || !(self.has_num_prop(&b.left) || self.has_num_prop(&b.right)) {
+            return false;
+        }
+        self.conv_view = true;
+        let typed = self.ety(&b.left) != super::typed::ETy::Dyn && self.ety(&b.right) != super::typed::ETy::Dyn;
+        self.conv_view = false;
+        typed
+    }
+
+    pub(super) fn has_num_prop(&self, e: &Expr) -> bool {
         match unparen(e) {
             Expr::Bin(b) => self.has_num_prop(&b.left) || self.has_num_prop(&b.right),
             Expr::Unary(u) => self.has_num_prop(&u.arg),
@@ -187,7 +206,7 @@ impl Compiler {
             return Ok(true);
         }
         if self.num_read(e) {
-            self.as_written_then(e, dst, Op::ToF64)?;
+            self.num_read_to(e, dst)?;
             self.structs.conv_reads += 1;
             return Ok(true);
         }
@@ -196,6 +215,35 @@ impl Compiler {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// `dst = +e` for a read of a number by its declaration (`num_read`): a property is one
+    /// instruction (`GetPropN`: the read as written and the conversion, the receiver read once as
+    /// written), a variable in a register is converted from it, a call is the call as written and
+    /// then `ToF64`.
+    fn num_read_to(&mut self, e: &Expr, dst: usize) -> R<()> {
+        match unparen(e) {
+            Expr::Member(m) => {
+                let MemberProp::Ident(f) = &m.prop else { unreachable!("a number property's read") };
+                let mark = self.mark();
+                let r = self.conv_recv(&m.obj)?;
+                self.emit(enc_abc(Op::GetPropN, dst as u32, r as u32, 0));
+                self.emit(intern(f.sym.as_str()));
+                self.emit(0);
+                self.emit(0);
+                self.release(mark);
+                Ok(())
+            }
+            Expr::Ident(id) => match self.resolve(id.sym.as_str()) {
+                Some(super::scope::Resolved::Reg(r)) if !self.in_tdz(id.sym.as_str()) => {
+                    self.check_use(id.sym.as_str(), id.span)?;
+                    self.emit(enc_abc(Op::ToF64, dst as u32, r as u32, 0));
+                    Ok(())
+                }
+                _ => self.as_written_then(e, dst, Op::ToF64),
+            },
+            _ => self.as_written_then(e, dst, Op::ToF64),
+        }
     }
 
     /// `dst = gate(e)`: `e` as written (its receiver and its arguments are no typed tree), then the

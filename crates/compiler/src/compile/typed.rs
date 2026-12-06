@@ -153,7 +153,7 @@ pub(super) fn int_lit(n: f64) -> Option<i32> {
 }
 
 /// `x op y` on two literals, as JS computes it.
-fn fold(op: BinaryOp, x: f64, y: f64) -> Option<f64> {
+pub(super) fn fold(op: BinaryOp, x: f64, y: f64) -> Option<f64> {
     use BinaryOp::*;
     let (a, b) = (to_int32(x), to_int32(y));
     Some(match op {
@@ -220,7 +220,7 @@ fn int_like(t: ETy) -> bool {
 impl Compiler {
     /// The static type of `e`, without compiling it.
     pub(super) fn ety(&self, e: &Expr) -> ETy {
-        if let Some(n) = const_num(e) {
+        if let Some(n) = self.num_of(e) {
             return ETy::Lit(n);
         }
         // In a region's typed code, a guarded field read has its field's kind (`structs`); in a

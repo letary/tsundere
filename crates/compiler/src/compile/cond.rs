@@ -12,7 +12,7 @@ use tsundere_core::interp::TYPEOF_NAMES;
 use tsundere_core::opcode::{Op, enc_abc, typed};
 use swc_ecma_ast::*;
 
-use super::expr::{const_num, unparen};
+use super::expr::unparen;
 use super::typed::{ETy, int_lit};
 use super::{Compiler, Patch, R};
 
@@ -124,6 +124,14 @@ impl Compiler {
             self.conv_view = false;
             return r;
         }
+        // `<`, `<=`, `>`, `>=` of numbers by their declarations (`convert::num_compare`): a
+        // converting tree, the reads converted, the compare the doubles'.
+        if self.num_compare(b) {
+            self.conv_view = true;
+            let r = self.compare(b, when);
+            self.conv_view = false;
+            return r;
+        }
         let m = self.mark();
         // Typed operands: the unchecked forms (`None`: dynamic).
         let float = self.cmp_float(b);
@@ -148,9 +156,9 @@ impl Compiler {
             }
         }
         // A constant on either side: one instruction against the constant table.
-        let konst = if let Some(n) = const_num(&b.right) {
+        let konst = if let Some(n) = self.num_of(&b.right) {
             Some((&b.left, n, b.op))
-        } else if let Some(n) = const_num(&b.left) {
+        } else if let Some(n) = self.num_of(&b.left) {
             let flipped = match b.op {
                 Lt => Gt,
                 LtEq => GtEq,

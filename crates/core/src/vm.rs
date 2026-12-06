@@ -875,7 +875,7 @@ impl Vm {
                         p.code[pc] = (p.code[pc] & !0xFF) | first as u32;
                     }
                     // A struct field's guard (`interp/fields.rs`): its cache emptied.
-                    if matches!(op, Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW | Op::GetFieldNF | Op::GetFieldNW) {
+                    if matches!(op, Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW | Op::GetFieldNF | Op::GetFieldNW | Op::GetPropN) {
                         p.code[pc + 2] = 0;
                         p.code[pc + 3] = 0;
                     }

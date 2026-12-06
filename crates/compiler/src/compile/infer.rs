@@ -133,6 +133,13 @@ pub(super) struct Walk {
     by_node: HashMap<usize, usize>,
     /// The rounds now leave integer arithmetic that is no `i32` generic (`w_settle`).
     ints: bool,
+    /// The first walk, which only collects `wanted`.
+    collecting: bool,
+    /// The names read in arithmetic or a comparison that reads a property declared a number
+    /// (`convert::num_prop`): such a tree converts each of its reads, so a parameter among them
+    /// is worth converting once (`infer_locals`). A parameter read in generic arithmetic only is
+    /// not: its conversion would be an instruction the generic code does not have.
+    wanted: HashSet<String>,
 }
 
 /// What the inference decided for a local, by the address of its `BindingIdent`.
@@ -196,6 +203,39 @@ impl Compiler {
         self.walk = Some(Walk::default());
         let top = self.f().scopes.len();
         let base = self.f().scopes[top - 1].len();
+        // A walk that decides nothing: which names converting trees read (`Walk::wanted`).
+        self.walk.as_mut().unwrap().collecting = true;
+        self.w_hoist(stmts);
+        self.w_body(stmts);
+        {
+            let f = self.f();
+            f.scopes.truncate(top);
+            f.scopes[top - 1].truncate(base);
+            f.proven.clear();
+        }
+        self.walk.as_mut().unwrap().collecting = false;
+        // The parameters declared `number` (a hint) that live in registers and that a converting
+        // tree reads: candidates too. What a call passes is a converted flow (`+x` where the text
+        // has `x`), so one is typed only where no use can tell the conversion, and then converted
+        // once, where the body starts.
+        let params: Vec<(usize, usize)> = {
+            let hinted: Vec<usize> = self.f().scopes[top - 1][..base]
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.kind == Kind::Param && matches!(l.b, Binding::Reg(_)) && l.ty == Ty::Dyn && l.pred == super::structs::Pred::Num)
+                .map(|(i, _)| i)
+                .collect();
+            let wanted = &self.walk.as_ref().unwrap().wanted;
+            let hinted: Vec<usize> = hinted.into_iter().filter(|i| wanted.contains(&self.fns.last().unwrap().scopes[top - 1][*i].name)).collect();
+            let w = self.walk.as_mut().unwrap();
+            hinted
+                .into_iter()
+                .map(|i| {
+                    w.cands.push(Cand { ty: Lat::Bot, next: Lat::Bot, stepped: false, conv: false, next_conv: false, exposed: false, copies: Vec::new(), writes: 0, ints: true, next_ints: true });
+                    (i, w.cands.len() - 1)
+                })
+                .collect()
+        };
         // Every candidate rises at most three times; a bound past that ends the rounds anyway. The
         // rounds first find the types, then (`Walk::ints`) leave integer arithmetic no range keeps
         // in int32 generic, and find the types again.
@@ -211,6 +251,17 @@ impl Compiler {
                     c.writes = 0;
                     c.next_ints = true;
                 }
+            }
+            for &(i, c) in &params {
+                let cand = &mut self.w_cands()[c];
+                cand.next = Lat::F64;
+                cand.next_conv = true;
+                cand.next_ints = false;
+                cand.writes = 1;
+                let ty = cand.ty.ty();
+                let l = &mut self.f().scopes[top - 1][i];
+                l.ty = ty;
+                l.inf.cand = Some(c);
             }
             self.w_hoist(stmts);
             self.w_body(stmts);
@@ -235,6 +286,17 @@ impl Compiler {
         }
         let w = self.walk.take().unwrap();
         self.walk = saved;
+        // A parameter the rounds left an `f64`: its register holds the double from here on.
+        for &(i, c) in &params {
+            let typed = w.cands[c].ty == Lat::F64;
+            let l = &mut self.f().scopes[top - 1][i];
+            l.inf.cand = None;
+            l.ty = if typed { Ty::F64 } else { Ty::Dyn };
+            if let (true, Binding::Reg(r)) = (typed, l.b) {
+                l.inf.inferred = true;
+                self.emit(tsundere_core::opcode::enc_abc(tsundere_core::opcode::Op::ToF64, r as u32, r as u32, 0));
+            }
+        }
         let decided: HashMap<usize, Decided> = w
             .by_node
             .iter()
@@ -825,6 +887,14 @@ impl Compiler {
     }
 
     fn w_bin(&mut self, b: &BinExpr, u: Use) {
+        if self.walk.as_ref().unwrap().collecting {
+            use BinaryOp::*;
+            if matches!(b.op, Add | Sub | Mul | Div | Mod | Lt | LtEq | Gt | GtEq) && (self.has_num_prop(&b.left) || self.has_num_prop(&b.right)) {
+                let mut names = Idents(Vec::new());
+                b.visit_with(&mut names);
+                self.walk.as_mut().unwrap().wanted.extend(names.0);
+            }
+        }
         use BinaryOp::*;
         match b.op {
             Add => {

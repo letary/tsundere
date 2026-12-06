@@ -281,6 +281,17 @@ pub struct Realm {
     /// that `for await` and an async generator's `yield*` step instead (`interp/iter_async.rs`).
     /// `None`: doing either over a sync iterable throws a TypeError.
     pub async_from_sync: Option<NativeFn>,
+    /// The functions of the global `Math` as functions of doubles, by their names: what a call
+    /// of one with numbers computes with no call made (`MathF`, `interp/math.rs`). Each is the
+    /// builtin's own arithmetic: the same bits. Empty: every such call is made.
+    pub math: &'static [(&'static str, MathKernel)],
+}
+
+/// A `Math` function of one or of two numbers (`Realm::math`).
+#[derive(Clone, Copy)]
+pub enum MathKernel {
+    One(fn(f64) -> f64),
+    Two(fn(f64, f64) -> f64),
 }
 
 impl Realm {

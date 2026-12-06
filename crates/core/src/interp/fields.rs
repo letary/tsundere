@@ -23,6 +23,13 @@
 //! the property as `GetProp` would (a getter runs nested, a primitive's prototype is asked, undefined
 //! and null raise) and converts it with ToNumber, which may run the program's `valueOf`. So it
 //! computes what the read as written and a `ToF64` after it compute, with no miss to jump to.
+//!
+//!   GetPropN   [op A B C] [atom] [shape: 2 words]
+//!
+//! The same read of a property no struct holds: one declared `number` (docs/language.md, "Number
+//! hints"). The cached shape says which inline slot the property is in (C, written with the shape)
+//! and nothing of what it holds, so the hit tests the value: a number is the answer, anything else
+//! is the slow path, which reads and converts as above.
 
 use super::props::{cached_shape, write_shape};
 use super::{Ctl, St, reg, set};
@@ -92,6 +99,13 @@ pub(super) unsafe fn op_getfieldv(s: &mut St, i: u32) -> Ctl {
 /// shape the guard).
 #[inline(never)]
 unsafe fn prove_data(pc: *mut u32, x: Value) -> Option<usize> {
+    unsafe { prove_slot(pc, x) }
+}
+
+/// The inline slot of the own data property the instruction at `pc` names, of an object of `x`'s
+/// shape (a plain object's tree shape), which the instruction then caches: C the slot, the shape
+/// the guard. The opcode stays what it is.
+unsafe fn prove_slot(pc: *mut u32, x: Value) -> Option<usize> {
     unsafe {
         let o = x.ptr::<Obj>();
         let shape = (*o).shape;
@@ -103,7 +117,7 @@ unsafe fn prove_data(pc: *mut u32, x: Value) -> Option<usize> {
             return None;
         }
         if !cfg!(feature = "no-ic") {
-            super::props::requicken(pc, O::GetFieldV, slot);
+            *pc = (*pc & 0x00ff_ffff) | (slot as u32) << 24;
             write_shape(pc.add(2), shape);
         }
         Some(slot)
@@ -148,7 +162,7 @@ pub(super) unsafe fn op_getfieldw(s: &mut St, i: u32) -> Ctl {
 
 /// The words of a converting field read.
 const FIELDN_LEN: usize = len(O::GetFieldNF);
-const _: () = assert!(len(O::GetFieldNW) == FIELDN_LEN);
+const _: () = assert!(len(O::GetFieldNW) == FIELDN_LEN && len(O::GetPropN) == FIELDN_LEN);
 
 /// `GetFieldNF A B C` + field: R[A] = the `F64` field in slot C of R[B], else `+R[B][name]`.
 #[inline(always)]
@@ -199,6 +213,49 @@ unsafe fn read_number(vm: *mut crate::vm::Vm, base: *mut Value, x: Value, atom: 
             Ok(f) => Value::number(f),
             Err(_) => Value::EXCEPTION,
         }
+    }
+}
+
+/// `GetPropN A B C` + field: R[A] = `+R[B][name]`, a double: a converting read of a property that
+/// is a number by its declaration (docs/language.md, "Number hints"), where no shape says what the
+/// slot holds. When R[B] has the cached shape, inline slot C is the property and a number in it is
+/// the answer; anything else (another shape, a value that is no number) is the slow path: the read
+/// as `GetProp` reads it and ToNumber, which caches the receiver's shape when it proves the slot.
+#[inline(always)]
+pub(super) unsafe fn op_getpropn(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let v = if x.is_object() && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
+            *inline_slots(x.ptr::<Object>()).add(c(i))
+        } else {
+            Value::UNDEFINED
+        };
+        let v = if v.is_double() {
+            v
+        } else if v.is_int() {
+            Value::double(v.as_int() as f64)
+        } else {
+            check!(s, prop_number(s.vm, s.base, s.pc as *mut u32, x))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(FIELDN_LEN);
+        Ctl::Next
+    }
+}
+
+/// `GetPropN`'s slow path: `+x[name]` (`read_number`), after the site caches `x`'s shape when the
+/// property is an own data property in an inline slot of a plain object (`prove_slot`). One shape
+/// at a time: a site that meets several is looked up at each change.
+#[inline(never)]
+unsafe fn prop_number(vm: *mut crate::vm::Vm, base: *mut Value, pc: *mut u32, x: Value) -> Value {
+    unsafe {
+        if x.is_object()
+            && let Some(slot) = prove_slot(pc, x)
+            && let Some(f) = (*inline_slots(x.ptr::<Object>()).add(slot)).to_f64()
+        {
+            return Value::double(f);
+        }
+        read_number(vm, base, x, *pc.add(1))
     }
 }
 

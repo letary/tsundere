@@ -206,6 +206,7 @@ mod elems;
 mod fields;
 mod iter;
 mod iter_async;
+pub(crate) mod math;
 mod natives;
 mod numbers;
 mod generator;
@@ -238,6 +239,7 @@ pub(crate) use spread::REST;
 pub(crate) use numbers::strict_eq;
 pub use ops::{TYPEOF_BIGINT, TYPEOF_BOOLEAN, TYPEOF_FUNCTION, TYPEOF_NAMES, TYPEOF_NUMBER, TYPEOF_OBJECT, TYPEOF_STRING, TYPEOF_SYMBOL, TYPEOF_UNDEFINED};
 pub use typed::{mul_wrap, remf};
+pub use math::{MATH_FNS, math_fn};
 
 /// The opcodes, in the order of their numbers: the name, the words an instruction occupies (the
 /// opcode word and its AUX or inline-cache words; `opcode::len` reads it from here, the one place
@@ -481,6 +483,8 @@ macro_rules! for_each_op {
             CallT(1, abx(Reg, Slot)) => calls::op_callt,
             CallH(1, abc(Reg, Count, Mode)) => calls::op_callh,
             CallI(2, abx(Reg, Slot).aux(Aux::Mode)) => calls::op_calli,
+            GetPropN(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_getpropn,
+            MathF(2, abc(Reg, Count, Mode).aux(Aux::Jump)) => math::op_mathf,
         }
     };
 }

@@ -32,7 +32,9 @@ Conventions of the names, which the table keeps:
 | `AddIW`, `SubIW` | a proved int32 step, a loop counter's (a RangeError if it overflows anyway) |
 | `AddWrap`, `SubWrap`, `MulWrap` | `i32(a op b)`: wraps as `| 0` does |
 | `ToF64`, `ToI32` | the gates `f64(x)`, `i32(x)` |
+| `GetFieldNF`, `GetFieldNW`, `GetPropN` | a read and `+x` of it in one instruction: a struct's field, a property declared `number` ([language.md](language.md), "Number hints") |
 | `GetProp*`, `SetProp*` | a property access with its 7-word cache; the generic form rewrites itself |
+| `MathF` | `Math.f(x)` computed in place, with the offset of the code after the call as written ("Math calls", below) |
 | `Get...F` / `Set...F` (`GetFieldF`, `GetElemF`, ...) | a guarded typed access with a miss jump ([language.md](language.md)) |
 
 A function is a `Proto` (`crates/core/src/vm.rs`): its code, constants, register and parameter
@@ -46,6 +48,43 @@ realm lists them.
 
 `Proto::new` and `Module::new` are `unsafe`: the interpreter trusts its bytecode completely.
 What makes a module safe to run is the verifier, below.
+
+### Math calls
+
+`Math.abs(x)` as written is four instructions: `Math` read, the property read off it, the argument
+put in the window, the call. Game code makes such calls by the hundred (2 to 3 % of the
+instructions of two game bundles are the first two alone), so a call of one of 23 functions
+(`interp::MATH_FNS`: `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc`, `sign`, the trigonometric
+ones, `exp`, `log`, `log2`, `cbrt`, `fround`, and `min`, `max`, `atan2`, `hypot`, `pow` of two)
+with exactly its arguments is compiled as the arguments, then `MathF`, then the call as written:
+
+```text
+<the arguments into the window>
+MathF   w, n, f  -> done
+GetMod  w+3, Math
+GetProp w, w+3, .f
+CallM   w, n
+done:
+```
+
+`MathF` computes the result and jumps to `done` when the module's `Math` is the realm's object
+with the layout the realm gave it, its property `f` still the realm's function, and every argument
+a number; else it does nothing, and the call is made. Each condition is read from the heap when
+the instruction runs (`interp/math.rs`), so a program that replaces `Math.max` or `Math` gets its
+own. The result is the builtin's to the bit: the instruction calls the builtin's arithmetic
+(`Realm::math`). One thing differs from the text: `Math.f` is looked at after the arguments are
+evaluated, where the text reads it before them.
+
+x64, interpreted, ns a call (the loop around it taken off): `Math.abs(x)` 5.6 as written and 3.7,
+`Math.max(a, b)` 7.6 and 4.4, `Math.sqrt(x)` 5.6 and 3.3. Compiled code takes the call as written
+every time (it knows the callee by its function and computes it inline: [jit.md](jit.md)), so it
+runs what it ran.
+
+The compiler also knows the numbers of `Math` (`Math.PI`, `Math.E`, ...: read-only by the
+specification) in a module that never binds or assigns a `Math`, and folds arithmetic of
+constants: `Math.PI * 2 * x` multiplies by one constant, `x * (Math.PI / 180)` is typed code with
+no read (`x * Math.PI * 2` stays two multiplications: the text multiplies `x` first). `Math.PI *
+x` took 3.3 ns over the same with a literal; it takes what the literal takes.
 
 ## The opcode table
 
@@ -112,7 +151,7 @@ debug          the rest of the file, optional: sources, positions, real names
 
 A file belongs to the engine that wrote it. Its header carries:
 
-- **`VERSION`** (`bytecode`, 9 at this commit): changed by hand when the layout changes, or
+- **`VERSION`** (`bytecode`, 10 at this commit): changed by hand when the layout changes, or
   when an opcode keeps its name and form but not its meaning;
 - **the opcode table's fingerprint** (`bytecode::opcodes`): an FNV-1a hash of every opcode's name,
   length and form, in order. Adding, removing, reordering or reshaping an opcode changes it with

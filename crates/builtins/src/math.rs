@@ -8,7 +8,7 @@
 //! takes them from glibc; see `fdlibm.rs`). `hypot` is V8's own summation.
 
 use crate::fdlibm;
-use tsundere_core::native::{Args, Cx, Handle, Table, Throw};
+use tsundere_core::native::{Args, Cx, Handle, MathKernel, Table, Throw};
 use tsundere_core::number::{exponentiate, to_int32};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,10 +77,16 @@ macro_rules! unary {
     ($($(#[$doc:meta])* $name:ident = $f:expr;)*) => {$(
         $(#[$doc])*
         pub fn $name(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
-            let f: fn(f64) -> f64 = $f;
-            Ok(Handle::number(f(arg0(cx, args)?)))
+            Ok(Handle::number(kernel::$name(arg0(cx, args)?)))
         }
-    )*};
+    )*
+        /// Each function above as a function of a double: what the builtin computes once its
+        /// argument is converted (`KERNELS`).
+        mod kernel {
+            use super::*;
+            $( #[allow(non_upper_case_globals)] pub(super) const $name: fn(f64) -> f64 = $f; )*
+        }
+    };
 }
 
 unary! {
@@ -142,6 +148,18 @@ fn f16_round(x: f64) -> f64 {
     ((a / ulp).round_ties_even() * ulp).copysign(x)
 }
 
+/// `max` so far, with `x`: -0 is below +0. A NaN is the caller's to remember.
+#[inline(always)]
+fn max_with(r: f64, x: f64) -> f64 {
+    if x > r || (x == 0.0 && r == 0.0 && r.is_sign_negative()) { x } else { r }
+}
+
+/// `min` so far, with `x`: -0 is below +0.
+#[inline(always)]
+fn min_with(r: f64, x: f64) -> f64 {
+    if x < r || (x == 0.0 && r == 0.0 && x.is_sign_negative()) { x } else { r }
+}
+
 /// Every argument is converted, in order, even after a NaN; -0 is below +0.
 pub fn max(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
     let mut r = f64::NEG_INFINITY;
@@ -150,8 +168,8 @@ pub fn max(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
         let x = cx.to_number(a)?;
         if x.is_nan() {
             nan = true;
-        } else if x > r || (x == 0.0 && r == 0.0 && r.is_sign_negative()) {
-            r = x;
+        } else {
+            r = max_with(r, x);
         }
     }
     Ok(Handle::number(if nan { f64::NAN } else { r }))
@@ -165,12 +183,50 @@ pub fn min(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
         let x = cx.to_number(a)?;
         if x.is_nan() {
             nan = true;
-        } else if x < r || (x == 0.0 && r == 0.0 && x.is_sign_negative()) {
-            r = x;
+        } else {
+            r = min_with(r, x);
         }
     }
     Ok(Handle::number(if nan { f64::NAN } else { r }))
 }
+
+/// `max` of two numbers, as the builtin computes it.
+fn max2(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else { max_with(max_with(f64::NEG_INFINITY, a), b) }
+}
+
+/// `min` of two numbers, as the builtin computes it.
+fn min2(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else { min_with(min_with(f64::INFINITY, a), b) }
+}
+
+/// The functions a call with numbers computes with no call made (`Realm::math`): each is what
+/// the builtin of its name computes once its arguments are converted.
+pub const KERNELS: &[(&str, MathKernel)] = &[
+    ("abs", MathKernel::One(kernel::abs)),
+    ("sqrt", MathKernel::One(kernel::sqrt)),
+    ("floor", MathKernel::One(kernel::floor)),
+    ("ceil", MathKernel::One(kernel::ceil)),
+    ("round", MathKernel::One(kernel::round)),
+    ("trunc", MathKernel::One(kernel::trunc)),
+    ("sign", MathKernel::One(kernel::sign)),
+    ("sin", MathKernel::One(kernel::sin)),
+    ("cos", MathKernel::One(kernel::cos)),
+    ("tan", MathKernel::One(kernel::tan)),
+    ("atan", MathKernel::One(kernel::atan)),
+    ("asin", MathKernel::One(kernel::asin)),
+    ("acos", MathKernel::One(kernel::acos)),
+    ("exp", MathKernel::One(kernel::exp)),
+    ("log", MathKernel::One(kernel::log)),
+    ("log2", MathKernel::One(kernel::log2)),
+    ("cbrt", MathKernel::One(kernel::cbrt)),
+    ("fround", MathKernel::One(kernel::fround)),
+    ("min", MathKernel::Two(min2)),
+    ("max", MathKernel::Two(max2)),
+    ("atan2", MathKernel::Two(fdlibm::atan2)),
+    ("hypot", MathKernel::Two(hypot2)),
+    ("pow", MathKernel::Two(exponentiate)),
+];
 
 pub fn pow(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
     let base = cx.to_number(args.get(0))?;
@@ -200,37 +256,40 @@ pub fn clz32(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
 /// first; an infinity wins over a NaN; otherwise each value is scaled by the largest and the
 /// squares summed with Kahan's compensation.
 pub fn hypot(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
-    let mut abs = Vec::with_capacity(args.len());
-    let mut nan = false;
-    let mut max = 0.0f64;
+    let mut xs = Vec::with_capacity(args.len());
     for a in args.iter() {
-        let x = cx.to_number(a)?;
-        if x.is_nan() {
-            nan = true;
-            abs.push(0.0);
-        } else {
-            abs.push(x.abs());
-            max = max.max(x.abs());
-        }
+        xs.push(cx.to_number(a)?);
     }
+    Ok(Handle::number(hypot_of(&xs)))
+}
+
+/// `hypot` of numbers (see `hypot`).
+fn hypot_of(xs: &[f64]) -> f64 {
+    let nan = xs.iter().any(|x| x.is_nan());
+    let max = xs.iter().filter(|x| !x.is_nan()).fold(0.0f64, |m, x| m.max(x.abs()));
     if max == f64::INFINITY {
-        return Ok(Handle::number(f64::INFINITY));
+        return f64::INFINITY;
     }
     if nan {
-        return Ok(Handle::number(f64::NAN));
+        return f64::NAN;
     }
     if max == 0.0 {
-        return Ok(Handle::int(0));
+        return 0.0;
     }
     let (mut sum, mut compensation) = (0.0f64, 0.0f64);
-    for x in abs {
-        let n = x / max;
+    for x in xs {
+        let n = x.abs() / max;
         let summand = n * n - compensation;
         let preliminary = sum + summand;
         compensation = (preliminary - sum) - summand;
         sum = preliminary;
     }
-    Ok(Handle::number(sum.sqrt() * max))
+    sum.sqrt() * max
+}
+
+/// `hypot` of two numbers, as the builtin computes it.
+fn hypot2(a: f64, b: f64) -> f64 {
+    hypot_of(&[a, b])
 }
 
 /// The generator's state: process-wide, like the VM's heap, and seeded with a fixed value, so a

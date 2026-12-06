@@ -167,6 +167,8 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   `sign`, `min` / `max` of two, and `sin` / `cos` through the builtins' own `libm`, computed inline
   when the callee is that builtin (its `Native::f`, so what a program does to `Math` cannot fool
   it) and the arguments are numbers: the builtin's result to the bit. Anything else makes the call.
+  The interpreter's `MathF` before such a call ([bytecode.md](bytecode.md), "Math calls") is passed
+  over: compiled code goes on to the call as written, which is this.
 - **Allocation** (`codegen`, "Allocation"): array and object literals, `new` of a class whose
   constructor caches its instance shape, `NewStruct`, and `new T(n)` of a typed array take a cell
   off the heap's free list in machine code, and call the VM only when the list is empty. A literal

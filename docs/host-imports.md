@@ -50,8 +50,8 @@ In a bytecode file the table is the **host section**, right after the preamble a
 without the rest (`bytecode`, its module comment): `tsundere_vm::file::imports`,
 `Program::imports` and the C API's `tsun_bytecode_imports` list what a program needs before
 anything is loaded, so a host can leave an engine the program does not use unstarted. The slot
-table names an import's slot as type 4 and its index. The format's `VERSION` is 9 (the layout
-changed); the opcode table's fingerprint changed with `CallI`.
+table names an import's slot as type 4 and its index. The format's `VERSION` changed with the
+layout (to 9), the opcode table's fingerprint with `CallI`.
 
 The verifier (`verify.rs`) refuses a table a compiler would not make (an empty or repeated name, a
 bridge index past the bridges, a function imported twice, a declared type that is no declared

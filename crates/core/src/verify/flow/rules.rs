@@ -563,7 +563,7 @@ impl Walker<'_> {
                 out.jump = Jump::Own(miss);
             }
             // A converting read: the slow path's read and conversion can raise.
-            GetFieldNF | GetFieldNW => {
+            GetFieldNF | GetFieldNW | GetPropN => {
                 self.val(st, b)?;
                 out.raise = Self::raise(st, handler);
                 st.regs[a] = Kind::F64;
@@ -624,6 +624,22 @@ impl Walker<'_> {
                     self.i32(st, c)?;
                 }
                 out.raise = Self::raise(st, handler);
+            }
+            // `Math.f` of the window's arguments (`interp/math.rs`): the arguments are read as
+            // values; R[A] is the result where it jumps, as it was where it falls into
+            // the call as written. Nothing is raised.
+            MathF => {
+                let (name, args) = crate::interp::MATH_FNS.get(c).ok_or_else(|| format!("{c} names no Math function"))?;
+                if *args as usize != b {
+                    return Err(format!("Math.{name} takes {args} arguments here, not {b}"));
+                }
+                self.range(a, 4 + b, "the window")?;
+                for r in a + 4..a + 4 + b {
+                    self.val(st, r)?;
+                }
+                let mut hit = st.clone();
+                hit.regs[a] = Kind::Val;
+                out.jump = Jump::Own(hit);
             }
             GetLenW => {
                 self.val(st, b)?;

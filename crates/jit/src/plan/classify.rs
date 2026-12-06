@@ -114,6 +114,8 @@ pub(super) fn classify(w: u32, p: &Proto) -> Class {
         Op::GetLenW => LenW,
         Op::GetFieldNF => GetFieldNum { int: false },
         Op::GetFieldNW => GetFieldNum { int: true },
+        Op::GetPropN => GetPropNum,
+        Op::MathF => MathF,
         Op::GetNumF => GetNum { int: false, imm: false },
         Op::GetNumFI => GetNum { int: false, imm: true },
         Op::GetNumW => GetNum { int: true, imm: false },
@@ -191,8 +193,9 @@ pub fn effects(w: u32) -> Effects {
         Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | UShr | InstanceOf | In | GetElem | DelElem
         | GetElemF | GetElemW | GetElemV | GetTypedF | GetTypedW | GetNumF | GetNumW => e(&[b, c], &[a]),
         GetNumsF | GetElems => e(&[b], &range(a, (c >> 4) + 1)),
+        MathF => e(&range(a + 4, b), &[a]),
         Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
-        | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW => e(&[b], &[a]),
+        | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW | GetPropN => e(&[b], &[a]),
         JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread
         | DefProp | CopyProps | SetCell => e(&[a, b], &[]),
         SetElem | SetTypedF | SetTypedW | SetNumF | SetNumW => e(&[a, b, c], &[]),

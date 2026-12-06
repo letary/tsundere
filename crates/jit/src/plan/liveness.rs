@@ -75,7 +75,7 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::GetDense(_) | Class::GetTyped(_) => fall_only(&[b, c], &[a]),
         Class::SetDense(_) | Class::SetTyped(_) | Class::SetElem | Class::SetNum { .. } => both(&[a, b, c], &[]),
         Class::GetNum { imm, .. } | Class::GetElem { imm } => both(&if imm { vec![b] } else { vec![b, c] }, &[a]),
-        Class::GetFieldNum { .. } => both(&[b], &[a]),
+        Class::GetFieldNum { .. } | Class::GetPropNum => both(&[b], &[a]),
         Class::GetNums | Class::GetElems => both(&[b], &(a..a + (c >> 4) + 1).collect::<Vec<_>>()),
         Class::Arith(_, rhs) => both(&if rhs == Rhs::Reg { vec![b, c] } else { vec![b] }, &[a]),
         Class::Neg => both(&[b], &[a]),
@@ -101,6 +101,7 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         }
         Class::Ret => both(&[a], &[]),
         Class::Jmp | Class::RetUndef => both(&[], &[]),
+        Class::MathF => UseDef { uses: set(&(a + 4..a + 4 + b).collect::<Vec<_>>()), def_fall: Regs::default(), def_jump: set(&[a]) },
         Class::Step => {
             let e = effects(w);
             if e.all {

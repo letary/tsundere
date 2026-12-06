@@ -215,31 +215,46 @@ never fails a compile.
 
 - **What it does.** Arithmetic (`+ - * / %`, unary `-`) that reads a property hinted so off an
   object predicted to have it (`this.hp`, `hit.amount`, `cfg.gravity`: "How typed code is
-  compiled") is a converting tree: each such read is the read as written and then `+x` (`ToF64`),
-  the operations typed. A hinted variable or a call of a function declared to return a number is
-  read the same way in such a tree, and flows into a typed place without a gate (`const g: f64 =
+  compiled") is a converting tree: each such read is `+x` of the read as written, in one
+  instruction (`GetPropN`: the receiver's shape cached, the slot's number taken as a double;
+  anything else read and converted as the two instructions would), the operations typed. A
+  hinted variable (`ToF64` from its register) or a call of a function declared to return a number
+  (the call, then `ToF64`) is read converted in such a tree, and flows into a typed place without
+  a gate (`const g: f64 =
   cfg.gravity`). A variable such a read starts is typed by the inference's rule: only where no
   use can tell `x` from `+x`.
+  A hinted parameter that lives in a register and that such a tree reads is a candidate of the
+  inference like a local, what a call passes a converted flow: where every use of it is one that
+  cannot tell `x` from `+x`, it is converted once, where the body starts, and is an `f64` from
+  there; a use that can (`k === undefined`, the value passed on, a string made of it) leaves it
+  as the caller gave it. A parameter read in generic arithmetic only is not converted: its gate
+  would be an instruction the generic code does not have.
+  A relational comparison (`<`, `<=`, `>`, `>=`) that reads such a property is typed the same
+  way (`if (this.x < box.min)`): it converts its operands itself, and `undefined` compares false
+  as NaN does. An equality is left as written: `===` converts nothing, and two missing numbers
+  are equal where two NaN are not.
 - **What it costs a program whose declarations hold:** nothing it can see. `-`, `*`, `/`, `%`
   convert their operands themselves, so the tree computes what the text computes whatever the
   place holds (`undefined` is NaN either way).
 - **The deviation.** A place declared a number that holds a string, added with `+`: the text
-  joins strings, the tree adds numbers (`"4" + 1` is `"41"`, `+"4" + 1` is 5). An object there is
+  joins strings, the tree adds numbers (`"4" + 1` is `"41"`, `+"4" + 1` is 5). Two such strings compared with
+  `<` compare as numbers (`"10" < "9"` is false). An object there is
   converted where it is read, before the operands after it are. TypeScript's declaration is
   trusted, as a prediction is; a program that goes around it (`as any`, data nobody validated)
   goes around it here (`tests/cases/number-hints.ts` prints each case, checked against node's
   output for the program whose declarations hold).
 - **Why, and for whom.** Game code keeps its numbers in ordinary objects (`this.x + this.vx *
-  dt`): without the hint every operation there was generic. x64, ns a call, before and with the
-  hints: a method that moves a body along three axes, compiled 27 and 17, interpreted 27 and 34;
-  the squared distance of two bodies, compiled 29 and 14, interpreted 29 and 30; a function over
-  a configuration object, compiled 24 and 13, interpreted 25 and 29. Compiled code gains because
-  the conversions are a tag test each and the operations run in machine registers; the
-  interpreter loses because each conversion is an instruction of its own (a read and its
-  conversion in one instruction would end that: not built). So a bundler hands the hints over
-  only where it is asked to (chisel's `number_hints`), for hosts that compile. A struct class
-  with `f64` fields is faster than either (12 compiled, 26 interpreted): its reads take no
-  conversion and no property lookup.
+  dt`): without the hint every operation there was generic. x64, ns a call, without and with the
+  hints: a method that moves a body along three axes, compiled 19 and 13, interpreted 26 and 26;
+  the squared distance of two bodies, compiled 21 and 11, interpreted 29 and 25; a function over
+  a configuration object, compiled 17 and 10, interpreted 25 and 24. Compiled code gains because
+  a conversion is a tag test and the operations run in machine registers. The interpreter gains
+  little, and loses nothing: a property's read and its conversion are one instruction, as many as
+  the generic read (when they were two, the same three ran in 33, 29 and 29), and a hinted
+  variable's conversion is the one instruction a tree adds. A bundler hands the hints over where
+  it is asked to (chisel's `number_hints`). A struct class with `f64` fields runs the same code
+  as fast (13 compiled, 26 interpreted); what it adds is the proof: its fields are doubles with
+  no test, in every instruction that reads them.
 
 ## The counter proof
 

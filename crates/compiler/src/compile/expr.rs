@@ -70,6 +70,47 @@ pub(super) fn unparen(mut e: &Expr) -> &Expr {
 /// 74; of one in the same time, so a literal of one element stays as it is.
 const TEMPLATE_MIN: usize = 2;
 
+/// The numbers of the realm's `Math` (ECMAScript's value properties of it: read-only, never
+/// configurable).
+const MATH_NUMBERS: &[(&str, f64)] = &[
+    ("E", core::f64::consts::E),
+    ("LN10", core::f64::consts::LN_10),
+    ("LN2", core::f64::consts::LN_2),
+    ("LOG10E", core::f64::consts::LOG10_E),
+    ("LOG2E", core::f64::consts::LOG2_E),
+    ("PI", core::f64::consts::PI),
+    ("SQRT1_2", core::f64::consts::FRAC_1_SQRT_2),
+    ("SQRT2", core::f64::consts::SQRT_2),
+];
+
+/// Whether anything in the module binds or assigns a `Math` (a declaration, a parameter, an
+/// assignment's or a pattern's target, `Math++`), at any depth: where nothing does, the module's
+/// `Math` holds the realm's object from its first instruction to its last.
+pub(super) fn binds_math(module: &Module) -> bool {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Binds(bool);
+    impl Visit for Binds {
+        fn visit_binding_ident(&mut self, b: &BindingIdent) {
+            self.0 |= b.id.sym == "Math";
+        }
+        fn visit_update_expr(&mut self, u: &UpdateExpr) {
+            self.0 |= matches!(unparen(&u.arg), Expr::Ident(id) if id.sym == "Math");
+            u.visit_children_with(self);
+        }
+        fn visit_fn_decl(&mut self, f: &FnDecl) {
+            self.0 |= f.ident.sym == "Math";
+            f.visit_children_with(self);
+        }
+        fn visit_class_decl(&mut self, c: &ClassDecl) {
+            self.0 |= c.ident.sym == "Math";
+            c.visit_children_with(self);
+        }
+    }
+    let mut b = Binds(false);
+    module.visit_with(&mut b);
+    b.0
+}
+
 pub(super) fn const_num(e: &Expr) -> Option<f64> {
     match unparen(e) {
         Expr::Lit(Lit::Num(n)) => Some(n.value),
@@ -352,6 +393,12 @@ impl Compiler {
         } else {
             self.note_lone_read(e);
         }
+        // Arithmetic of constants, a constant of `Math`: the number (`num_of`).
+        if matches!(e, Expr::Bin(_) | Expr::Member(_))
+            && let Some(n) = self.num_of(e)
+        {
+            return self.load_num(dst, n);
+        }
         match e {
             Expr::Lit(Lit::Num(n)) => self.load_num(dst, n.value)?,
             Expr::Lit(Lit::Str(st)) => self.string_lit(st, dst)?,
@@ -429,7 +476,7 @@ impl Compiler {
                 _ => {
                     let m = self.mark();
                     // `k * x` is `x * k` for numbers: use the constant form.
-                    let (left, right) = if b.op == BinaryOp::Mul && const_num(&b.left).is_some() && const_num(&b.right).is_none() {
+                    let (left, right) = if b.op == BinaryOp::Mul && self.num_of(&b.left).is_some() && self.num_of(&b.right).is_none() {
                         (&b.right, &b.left)
                     } else {
                         (&b.left, &b.right)
@@ -441,7 +488,7 @@ impl Compiler {
             },
             Expr::Unary(u) => match u.op {
                 UnaryOp::Minus => {
-                    if let Some(n) = const_num(e) {
+                    if let Some(n) = self.num_of(e) {
                         self.load_num(dst, n)?;
                     } else {
                         let m = self.mark();
@@ -471,7 +518,7 @@ impl Compiler {
                     self.release(m);
                 }
                 UnaryOp::Plus => {
-                    if let Some(n) = const_num(e) {
+                    if let Some(n) = self.num_of(e) {
                         self.load_num(dst, n)?;
                     } else {
                         let m = self.mark();
@@ -732,7 +779,7 @@ impl Compiler {
             BinaryOp::Exp => (Op::Pow, None, None),
             _ => return Err(self.err(span, "binary operator is not supported yet")),
         };
-        if let Some(n) = const_num(right) {
+        if let Some(n) = self.num_of(right) {
             let v = Value::literal(n);
             if let Some(ri) = ri
                 && v.is_int()
@@ -794,7 +841,12 @@ impl Compiler {
         let n = c.args.len();
         let w = self.window(n, dst, c.span)?;
         // A member callee is a method call: the object is evaluated once, into the `this` slot.
+        // `Math.f(...)` of the realm's `Math`, a function `MathF` has: the instruction after the
+        // arguments, which jumps over the call as written when it computed the result.
+        let math = if typed.is_none() { self.math_call(callee, n) } else { None };
         let method = match unparen(callee) {
+            // (`Math` itself is read where the call is made: after `MathF`.)
+            Expr::Member(_) if math.is_some() => true,
             Expr::Member(mem) => {
                 self.expr_to(&mem.obj, w + 3)?;
                 self.get_member(w, w + 3, &mem.prop)?;
@@ -831,15 +883,63 @@ impl Compiler {
                 }
             }
         }
-        match &typed {
-            Some((slot, _)) if !method => self.emit(enc_abx(Op::CallT, w as u32, *slot as u32)),
-            _ => self.emit(enc_abc(if method { Op::CallM } else { Op::Call }, w as u32, n as u32, 0)),
+        match (&typed, math) {
+            (_, Some((f, atom))) => {
+                let hit = self.emit(enc_abc(Op::MathF, w as u32, n as u32, f as u32));
+                self.emit(0);
+                let Expr::Member(mem) = unparen(callee) else { unreachable!("a Math call") };
+                self.expr_to(&mem.obj, w + 3)?;
+                self.get_prop(w, w + 3, atom);
+                self.emit(enc_abc(Op::CallM, w as u32, n as u32, 0));
+                let done = self.here();
+                self.patch(Patch::Aux(hit), done)?;
+            }
+            (Some((slot, _)), _) if !method => {
+                self.emit(enc_abx(Op::CallT, w as u32, *slot as u32));
+            }
+            _ => {
+                self.emit(enc_abc(if method { Op::CallM } else { Op::Call }, w as u32, n as u32, 0));
+            }
         };
         if let Some(d) = dst {
             self.mov(d, w);
         }
         self.release(m);
         Ok(())
+    }
+
+    /// The number `e` is, when it is one whatever runs: a literal, a constant of the realm's `Math`
+    /// (`Math.PI`: the property is read-only and the module's `Math` is never written,
+    /// `math_fixed`), and arithmetic of such (`Math.PI / 180`, `1 << 4`), folded as JS computes
+    /// it. Evaluating such an expression does nothing else.
+    pub(super) fn num_of(&self, e: &Expr) -> Option<f64> {
+        match unparen(e) {
+            Expr::Lit(Lit::Num(n)) => Some(n.value),
+            Expr::Unary(u) if u.op == UnaryOp::Minus => self.num_of(&u.arg).map(|v| -v),
+            Expr::Unary(u) if u.op == UnaryOp::Plus => self.num_of(&u.arg),
+            Expr::Bin(b) => super::typed::fold(b.op, self.num_of(&b.left)?, self.num_of(&b.right)?),
+            Expr::Member(m) => {
+                let (Expr::Ident(o), MemberProp::Ident(f)) = (unparen(&m.obj), &m.prop) else { return None };
+                if !self.math_fixed || o.sym != "Math" || !matches!(self.find("Math"), Some((l, _)) if l.kind == super::scope::Kind::Global) {
+                    return None;
+                }
+                MATH_NUMBERS.iter().find(|(n, _)| *n == f.sym.as_str()).map(|(_, v)| *v)
+            }
+            _ => None,
+        }
+    }
+
+    /// The function of `MathF` and its name's atom, when `callee` is `Math.f` of the realm's
+    /// `Math` and `MathF` has `f` of `n` arguments (`interp/math.rs`).
+    fn math_call(&self, callee: &Expr, n: usize) -> Option<(usize, u32)> {
+        let Expr::Member(m) = unparen(callee) else { return None };
+        let MemberProp::Ident(f) = &m.prop else { return None };
+        let Expr::Ident(o) = unparen(&m.obj) else { return None };
+        if o.sym != "Math" || !matches!(self.find("Math"), Some((l, _)) if l.kind == super::scope::Kind::Global) {
+            return None;
+        }
+        let id = tsundere_core::interp::math_fn(f.sym.as_str(), n)?;
+        Some((id, intern(f.sym.as_str())))
     }
 
     /// A call window for `n` arguments at the top of the temporaries. The caller owns the mark.

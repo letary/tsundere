@@ -289,6 +289,9 @@ pub struct Compiler {
     conv_view: bool,
     /// This compile infers the types of locals that declare none (`infer`), and the walk doing it.
     infer_on: bool,
+    /// Nothing in the module writes or declares a `Math`: its `Math` is the realm's throughout, so
+    /// a constant of it is the number (`expr::math_const`).
+    math_fixed: bool,
     walk: Option<infer::Walk>,
     /// The constructor of each struct class whose instances get nothing but their fields (no
     /// initialiser, no private member, no parent), by where its node starts: what a `NewStruct`
@@ -492,7 +495,7 @@ impl Locator {
 #[allow(clippy::too_many_arguments)]
 fn compile_with(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], names: Option<&RealNames>, script: bool, table: Table, imports: Option<&HashMap<String, Signature>>, infer: bool, host: &HostImports) -> (R<Option<Module>>, Table) {
     let locator = Locator { cm: cm.clone(), script, sources: Vec::new(), known: HashMap::new(), last: None };
-    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new(), imports: Default::default(), host_slots: HashMap::new() };
+    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, math_fixed: !expr::binds_math(module), walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new(), imports: Default::default(), host_slots: HashMap::new() };
     let r = c.module(module, globals, names, imports, host);
     (r, c.table)
 }

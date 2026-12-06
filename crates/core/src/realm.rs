@@ -103,6 +103,9 @@ pub(crate) struct State {
     /// The empty shapes of generator functions, async functions and async generator functions
     /// (`function_shape_for`): null where the realm has no prototype for them.
     fn_shapes: [*mut Shape; 3],
+    /// What a `MathF` instruction proves its call against (`interp/math.rs`): made with the
+    /// globals, empty without them.
+    pub(crate) math: crate::interp::math::Table,
 }
 
 impl State {
@@ -124,6 +127,7 @@ impl State {
         globals: Vec::new(),
         iter_result: core::ptr::null_mut(),
         fn_shapes: [core::ptr::null_mut(); 3],
+        math: crate::interp::math::Table::EMPTY,
     };
 
     /// Drops the global bindings and the global object: a context the host has freed
@@ -131,6 +135,7 @@ impl State {
     /// builtin functions the state remembers to know them by (the iterators, a generator's
     /// `next`, `hasInstance`): forgotten, a fast path that asks about them takes the general one.
     pub(crate) fn release_globals(&mut self) {
+        self.math = crate::interp::math::Table::EMPTY;
         unsafe {
             decref_if_heap(core::mem::replace(&mut self.global_this, Value::UNDEFINED));
             for v in core::mem::take(&mut self.globals) {
@@ -721,6 +726,10 @@ pub(crate) fn globals() -> Vec<Value> {
             // The statics the constructors get are the realm's (`Runtime::hooks`), as in `init`.
             let hooks = (*rt::rt()).hooks;
             (*st).globals = make_globals();
+            // `Math` as made: what `MathF` knows it by.
+            if let Some(i) = realm().globals.iter().position(|g| matches!(g, Global::Object("Math", _))) {
+                (*st).math = crate::interp::math::Table::of((&(*st).globals)[i], i, realm().math);
+            }
             (*rt::rt()).hooks = hooks;
         }
         let values = (*st).globals.clone();

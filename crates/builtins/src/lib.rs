@@ -139,6 +139,7 @@ const GLOBALS: &[Global] = &[
 /// class (`Array`, `Map`, ...).
 pub static REALM: Realm = Realm {
     globals: GLOBALS,
+    math: math::KERNELS,
     prototypes: &[
         (Intrinsic::FunctionPrototype, &function::PROTOTYPE),
         (Intrinsic::IteratorPrototype, &iterator::ITERATOR_PROTOTYPE),

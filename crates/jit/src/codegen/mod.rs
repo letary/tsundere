@@ -941,6 +941,11 @@ impl<'a> Gen<'a> {
                 let s = self.plan.block_at[&i.target.unwrap()];
                 self.goto(s);
             }
+            // The call as written follows, and computes what the instruction would.
+            Class::MathF => {
+                let (fall, _) = self.succs();
+                self.goto(fall);
+            }
             Class::Move => {
                 let (a, b) = (i.a(), i.b());
                 match self.reps[b] {
@@ -1062,6 +1067,7 @@ impl<'a> Gen<'a> {
             Class::GetNums => self.get_nums(i),
             Class::GetElems => self.get_elems(i),
             Class::GetFieldNum { int } => self.get_field_num(i, int),
+            Class::GetPropNum => self.get_prop_num(i),
             Class::GetElem { imm } => self.get_elem(i, imm),
             Class::SetElem => self.set_elem(i),
             Class::SetNum { int } => self.set_num(i, int),

@@ -112,6 +112,51 @@ fn a_lone_field_read_is_one_instruction() {
 }
 
 #[test]
+fn a_number_property_is_read_and_converted_by_one_instruction() {
+    // A property declared `number` (a hint) in arithmetic: `GetPropN`, no read and gate apart.
+    let src = "class B { x: number = 0; vx: number = 1; step(dt: number) { this.x = this.x + this.vx * dt } }";
+    typed(src, "step", &["GetPropN", "MulF", "AddF", "ToF64"], &["GetProp", "Move", "Add", "Mul"]);
+    let src = "interface C { g: number }
+function f(v: number, c: C) { return v * c.g }";
+    typed(src, "f", &["GetPropN", "ToF64", "MulF"], &["GetProp", "Move"]);
+    // A property of no declared number stays the read as written.
+    let src = "interface C { g: string }
+function f(v: number, c: C) { return v * c.g }";
+    typed(src, "f", &["GetProp"], &["GetPropN"]);
+    // A parameter declared `number` that a converting tree reads is converted once, at the body's
+    // start, where no use can tell; one read in generic arithmetic only is left as it is.
+    let src = "class B { x: number = 0; v: number = 1; step(dt: number) { this.x = this.x + this.v * dt; this.v = this.v - dt * 2 } }";
+    typed(src, "step", &["ToF64", "MulF", "MulKF"], &["Mul", "MulK"]);
+    assert_eq!(dis(src, "step").matches("ToF64").count(), 1, "one conversion of the parameter");
+    let src = "class B { x: number = 0; step(dt?: number) { return dt === undefined ? this.x : this.x * dt } }";
+    assert_eq!(dis(src, "step").matches("ToF64").count(), 1, "tested against undefined: converted where it is read");
+    let src = "function f(v: number, k: number) { return v * k + v / k - k }";
+    typed(src, "f", &["Mul", "Div"], &["ToF64", "MulF"]);
+    // A relational comparison of declared numbers compares doubles; an equality converts nothing.
+    let src = "class U { x: number = 0; r: number = 1; near(o: U) { return o.x - this.x < this.r } }";
+    typed(src, "near", &["GetPropN", "SubF"], &["GetProp", "JLt", "JNLt"]);
+    let src = "class U { hp: number = 0; same(o: U) { return this.hp === o.hp } }";
+    typed(src, "same", &["GetProp"], &["GetPropN"]);
+}
+
+#[test]
+fn a_math_call_is_one_instruction_and_a_math_constant_a_number() {
+    // `Math.f(x)` of the realm's `Math`: `MathF`, the call as written after it for the miss.
+    typed("function f(x: number, y: number) { return Math.abs(x) + Math.max(x, y) }", "f", &["MathF", "GetProp", "CallM"], &[]);
+    // Not a function `MathF` has, nor another count of arguments.
+    typed("function f(x: number) { return Math.clz32(x) + Math.max(x, 1, 2) + Math.abs() }", "f", &["CallM"], &["MathF"]);
+    // A constant of `Math` and arithmetic of constants: the number, in a typed place too.
+    typed("function f(x: number) { return Math.PI * 2 * x }", "f", &["MulK"], &["GetMod", "GetProp", "Mul"]);
+    typed("function f(x: f64): f64 { return x * (Math.PI / 180) }", "f", &["MulKF"], &["GetMod", "GetProp"]);
+    typed("function f(x: number) { return x * (2 * 3.5) + (1 << 4) }", "f", &["MulK"], &["LoadI", "Mul", "Shl"]);
+    // A module that binds a `Math` anywhere folds none of its constants.
+    typed("function g(Math: any) { return Math }
+function f(x: number) { return Math.PI * x }", "f", &["GetProp"], &[]);
+    typed("function f(x: number) { return Math.PI * x }
+Math = {} as any", "f", &["GetProp"], &[]);
+}
+
+#[test]
 fn a_helper_made_before_any_code_runs_folds_before_its_statement() {
     // The class's method calls `gx`, defined after the class: every statement up to the helper's
     // runs no code, so no call of the method can come before the helper is made.

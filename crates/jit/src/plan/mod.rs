@@ -344,6 +344,12 @@ pub enum Class {
     LenW,
     /// `GetFieldNF` / `GetFieldNW` (`int`): the guard inline, the slow path a step, a double after.
     GetFieldNum { int: bool },
+    /// `MathF`: compiled code never computes it there: it goes on to the call as written, whose
+    /// callee it knows by its function (`intrinsics`), so the jump is never taken.
+    MathF,
+    /// `GetPropN`: the cached shape and a number in the slot inline, the slow path a step, a
+    /// double after.
+    GetPropNum,
     /// `GetNumF` / `W` (`int`), with a small index in C (`imm`).
     GetNum { int: bool, imm: bool },
     /// `GetNumsF`: a dense `f64[]` array's or a typed array's elements inline, one test for all,
@@ -420,6 +426,7 @@ impl Class {
                 | Class::GetNum { .. }
                 | Class::GetNums
                 | Class::GetFieldNum { .. }
+                | Class::GetPropNum
                 | Class::SetNum { .. }
                 | Class::CallI { .. }
         )
@@ -1046,7 +1053,7 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             load(st, i.b())?;
             read(st, i.c(), if int { Want::W } else { Want::F })?;
         }
-        Class::GetFieldNum { .. } => {
+        Class::GetFieldNum { .. } | Class::GetPropNum => {
             load(st, i.b())?;
             write(st, i.a(), Rep::Float)?;
         }
@@ -1185,6 +1192,15 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             }
         }
         Class::Jmp | Class::RetUndef | Class::Exit => {}
+        // The jump's edge, which compiled code does not take: R[A] the frame's.
+        Class::MathF => {
+            for r in i.a() + 4..i.a() + 4 + i.b() {
+                load(st, r)?;
+            }
+            let mut hit = st.clone();
+            write(&mut hit, i.a(), Rep::Frame)?;
+            return Ok(Some(hit));
+        }
     }
     Ok(None)
 }

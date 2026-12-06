@@ -25,6 +25,7 @@ static REALM: Realm = Realm {
     async_start: None,
     async_generator_start: None,
     async_from_sync: None,
+    math: &[],
 };
 
 fn compile(src: &str) -> tsundere_core::Module {
