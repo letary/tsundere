@@ -160,6 +160,7 @@ impl Annotations<'_> {
             }
             TsType::TsArrayType(a) => self.array(&a.elem_type, depth + 1),
             TsType::TsTupleType(_) => Some(Hint::Array),
+            TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsStringKeyword => Some(Hint::String),
             TsType::TsTypeOperator(o) if o.op == TsTypeOperatorOp::ReadOnly => self.hint(&o.type_ann, depth + 1),
             TsType::TsParenthesizedType(p) => self.hint(&p.type_ann, depth + 1),
             TsType::TsTypeLit(l) => {
@@ -601,6 +602,11 @@ impl Compiler {
                 None => c.typed.iter().filter_map(|(n, t)| Some((n.clone(), read.hint(t, 0)?))).collect(),
             };
             for (name, h) in hints {
+                // An array of anything and a string say only what a `length` is: no reference a
+                // struct may hold (its fields are numbers and the references the rules name).
+                if matches!(h, Hint::Array | Hint::String) {
+                    continue;
+                }
                 let p = s.pred_of_hint(&h);
                 let info = &mut s.list[id];
                 if let Some(f) = info.fields.iter_mut().find(|(n, k)| *n == name && k.is_none()) {

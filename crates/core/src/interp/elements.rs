@@ -191,7 +191,7 @@ pub(super) unsafe fn op_getelemv(s: &mut St, i: u32) -> Ctl {
 }
 
 /// `GetLenW A B` + miss: R[A] = the int32 length of the array R[B] (any array whose length is an
-/// int32).
+/// int32), of the typed array or of the string (in units) it is.
 #[inline(always)]
 pub(super) unsafe fn op_getlenw(s: &mut St, i: u32) -> Ctl {
     unsafe {
@@ -199,6 +199,10 @@ pub(super) unsafe fn op_getlenw(s: &mut St, i: u32) -> Ctl {
         let hit = x.is_object() && (*x.ptr::<Header>()).kind == KIND_ARRAY && (*x.ptr::<Array>()).len <= i32::MAX as u32;
         if hit {
             set(reg(s, a(i)), Value::int((*x.ptr::<Array>()).len as i32));
+            return go(s, true);
+        }
+        if x.is_string() {
+            set(reg(s, a(i)), Value::int(crate::string::len(x.ptr()) as i32));
             return go(s, true);
         }
         match typed_len(x) {

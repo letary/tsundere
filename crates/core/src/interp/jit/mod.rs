@@ -80,6 +80,8 @@ pub mod layout {
     pub const STRING_TAG: u64 = crate::value::TAG_STRING >> 48;
     pub const SYMBOL_TAG: u64 = crate::value::TAG_SYMBOL >> 48;
     pub const BIGINT_TAG: u64 = crate::value::TAG_BIGINT >> 48;
+    /// A string's length in units (a `u32`, at most `string::MAX_LEN`).
+    pub const STR_LEN: i32 = offset_of!(crate::string::Str, len) as i32;
     const _: () = assert!(ARRAY_CAP == ARRAY_LEN + 4 && ARRAY_HOLES + 8 == ARRAY_HEAD && cfg!(target_endian = "little"));
     // A closure's `entry` is a function pointer or null (`None`).
     const _: () = assert!(size_of::<Option<crate::object::JitEntry>>() == 8);

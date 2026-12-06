@@ -282,6 +282,11 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
   other declaration, and `const n = a.length` is an `i32`. x64, a loop over an `any[]`, 20
   million turns: compiled 106 ms as `any`, 70 as `any[]`; interpreted 115 and 113. What differs
   from the text: an object passed for the array whose `length` is no int32 (2.5 is read as 2).
+- **A string:** a place declared `string` predicts its `length` the same way (a string's length
+  in units is `GetLenW`'s third hit) and that `s.charCodeAt(i)` is a number: the call
+  (`StrCodeAt`: [bytecode.md](bytecode.md), "String calls"), then `ToF64`, so `h = (h * 31 +
+  s.charCodeAt(i)) | 0` is typed arithmetic. x64, ns a turn, as `any` and as `string`: `i <
+  s.length` compiled 3.8 and 0.9, interpreted 4.9 and 3.4; the hash loop compiled 4.1.
 - **Regions:** a tree of typed operations whose leaves are guarded reads, literals and typed
   variables is compiled twice, typed and as written; every miss jumps to the start of the second
   copy. Nothing before the last guard has an effect, so a program whose annotations lied computes

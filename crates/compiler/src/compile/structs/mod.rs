@@ -113,6 +113,8 @@ pub(super) enum Pred {
     Typed(TypedArray),
     /// An array of any elements (`Hint::Array`): only its `length` is read by it.
     Array,
+    /// A string (`Hint::String`): its `length`, and `charCodeAt`'s result a number.
+    Str,
     /// An object whose properties are predicted `Structs::objs[i]`.
     Obj(usize),
     /// A class (not a struct) whose instances are `Obj(i)`.
@@ -257,6 +259,7 @@ impl Structs {
             Hint::StructArray(p) => self.at.get(p).map_or(Pred::Array, |s| Pred::Elems(*s)),
             Hint::TypedArray(t) => Pred::Typed(*t),
             Hint::Array => Pred::Array,
+            Hint::String => Pred::Str,
             // A property's is kept by name (`ObjInfo::nums`).
             Hint::Number => Pred::Num,
         }
@@ -591,12 +594,12 @@ impl Compiler {
     pub(super) fn elem_of<'a>(&self, e: &'a Expr) -> Option<ElemGuard<'a>> {
         let Expr::Member(m) = unparen(e) else { return None };
         let p = self.pred_of(&m.obj);
-        if !matches!(p, Pred::Dense(..) | Pred::Typed(_) | Pred::Elems(_) | Pred::Array) {
+        if !matches!(p, Pred::Dense(..) | Pred::Typed(_) | Pred::Elems(_) | Pred::Array | Pred::Str) {
             return None;
         }
         let g = match (&m.prop, p) {
             // Any array's length and a typed array's (`GetLenW`).
-            (MemberProp::Ident(f), Pred::Dense(..) | Pred::Typed(_) | Pred::Elems(_) | Pred::Array) if f.sym == "length" => ElemGuard { recv: &m.obj, index: None, kind: Ty::I32, op: Op::GetLenW },
+            (MemberProp::Ident(f), Pred::Dense(..) | Pred::Typed(_) | Pred::Elems(_) | Pred::Array | Pred::Str) if f.sym == "length" => ElemGuard { recv: &m.obj, index: None, kind: Ty::I32, op: Op::GetLenW },
             (MemberProp::Computed(c), Pred::Dense(k, _)) => {
                 let op = if k == Ty::I32 { Op::GetElemW } else { Op::GetElemF };
                 ElemGuard { recv: &m.obj, index: Some(&c.expr), kind: k, op }

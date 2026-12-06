@@ -190,6 +190,10 @@ impl Compiler {
                 None
             };
         }
+        // `s.charCodeAt(i)` of a place declared a string: a unit, or NaN past the end.
+        if name == "charCodeAt" && c.args.len() == 1 && self.pred_of(&m.obj) == Pred::Str {
+            return Some(Ty::F64);
+        }
         // A method declared to return a number type, on a predicted instance: read as a double.
         let at = self.method_of(&m.obj, name)?;
         self.structs.method_results.get(&at).filter(|t| **t != Ty::Dyn).map(|_| Ty::F64)

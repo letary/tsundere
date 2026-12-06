@@ -83,6 +83,8 @@ fn counters_and_their_ranges() {
     // A length bound (compared as int32s), a step of 4, index arithmetic proved within int32.
     typed("function f(a: Uint8Array) { let s = 0; for (let p = 0; p < a.length; p += 4) s += a[p + 1]; return s }", "f", &["AddIW", "GetLenW", "JLtW", "GetNumF", "AddF"], &["Add", "GetElem"]);
     typed("function f() { let t = 0.5; for (let i = 0; i < 16; i++) t += i * 4 + 1; return t }", "f", &["MulWrap", "AddIW", "AddF"], &["Mul", "Add"]);
+    // A string: its `length` an int32, `charCodeAt` a number, so the hash is typed arithmetic.
+    typed("function f(s: string) { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return h }", "f", &["GetLenW", "JLtW", "StrCodeAt", "ToF64", "AddF"], &["Add", "JLt"]);
     // An array of anything, a tuple: only its `length` is read by the declaration (an int32).
     typed("function f(a: unknown[]) { let n = 0; for (let i = 0; i < a.length; i++) if (a[i]) n++; return n }", "f", &["AddIW", "GetLenW", "JLtW"], &["JLt"]);
     typed("function f(a: readonly [string, number]) { const n = a.length; return n - 1 }", "f", &["GetLenW", "SubIW"], &["Sub"]);

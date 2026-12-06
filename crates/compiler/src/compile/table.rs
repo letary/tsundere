@@ -116,6 +116,8 @@ pub enum Hint {
     /// An array of any other elements, or a tuple (`number[]`, `Enemy[]`, `[number, string]`):
     /// nothing is said of what it holds, only that its `length` is an array's, an int32.
     Array,
+    /// A string (`string`): its `length` is an int32, and `s.charCodeAt(i)` a number.
+    String,
     /// A number: a property of an object type or a field of an ordinary class declared `number`
     /// (or `f64` / `i32`, which are types only in a struct class). Only a property's hint: a read
     /// of it off a predicted object is a converting read (docs/language.md, "Inference").

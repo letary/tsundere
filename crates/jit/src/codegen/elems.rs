@@ -374,14 +374,27 @@ impl<'a> Gen<'a> {
         self.goto(target);
     }
 
-    /// `GetLenW`: an array's length up to `i32::MAX`, a typed array's; anything else the jump.
+    /// `GetLenW`: an array's length up to `i32::MAX`, a typed array's, a string's; anything else
+    /// the jump.
     pub(super) fn len_w(&mut self, i: &Ins, edges: &Edges) {
         let x = self.bits(i.b());
         let (objb, arr, other, typed, missb) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (prim, strb) = (self.b.create_block(), self.b.create_block());
         let obj = self.is_object(x);
         let obj = self.guard(obj);
-        self.b.ins().brif(obj, objb, &[], missb, &[]);
+        self.b.ins().brif(obj, objb, &[], prim, &[]);
+        // A string: its length in units.
+        self.b.switch_to_block(prim);
+        let tag = self.b.ins().ushr_imm_u(x, 48);
+        let is_str = self.b.ins().icmp_imm_u(IntCC::Equal, tag, layout::STRING_TAG as i64);
+        self.b.ins().brif(is_str, strb, &[], missb, &[]);
+        self.b.switch_to_block(strb);
+        let before_str = self.reps.clone();
+        let sp = self.ptr(x);
+        let len = self.b.ins().load(I32, mem(), sp, layout::STR_LEN);
+        self.hit(i, Kind::W, len, edges);
+        self.reps = before_str;
         self.b.switch_to_block(objb);
         let xp = self.ptr(x);
         let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
