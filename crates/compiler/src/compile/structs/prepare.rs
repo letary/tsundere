@@ -511,7 +511,8 @@ pub(super) fn helpers(stmts: &[Stmt]) -> HashMap<String, Helper> {
     if !out.is_empty() {
         // Not a binding the module's code writes, where no scope between has one of that name
         // (a minifier gives a function's own locals the helpers' short names).
-        out.retain(|name, _| !stmts.iter().any(|s| crate::compile::infer::writes_binding(s, name)));
+        let written = crate::compile::infer::module_writes(stmts);
+        out.retain(|name, _| !written.contains(name));
     }
     out
 }

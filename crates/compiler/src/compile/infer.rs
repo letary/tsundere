@@ -1250,108 +1250,167 @@ impl Visit for Idents {
     }
 }
 
-/// Whether `s` writes the module-level binding `name`: an assignment or an update of the name
-/// where no scope between binds a name of its own (a block's, a loop head's, a `catch`'s, a
-/// function's parameters and declarations, its `var`s).
-pub(super) fn writes_binding(s: &Stmt, name: &str) -> bool {
-    struct W<'a> {
-        name: &'a str,
-        found: bool,
-    }
-    fn binds(p: &Pat, name: &str) -> bool {
-        let mut names = Vec::new();
-        bound_names(p, &mut names);
-        names.iter().any(|n| n.sym == name)
-    }
-    fn block_binds(stmts: &[Stmt], name: &str) -> bool {
-        stmts.iter().any(|s| match s {
-            Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => v.decls.iter().any(|d| binds(&d.name, name)),
-            Stmt::Decl(Decl::Fn(f)) => f.ident.sym == name,
-            Stmt::Decl(Decl::Class(c)) => c.ident.sym == name,
-            _ => false,
-        })
-    }
-    fn fn_binds(params: &[&Pat], body: Option<&[Stmt]>, name: &str) -> bool {
-        if params.iter().any(|p| binds(p, name)) {
-            return true;
-        }
-        let Some(stmts) = body else { return false };
-        let mut v = Vars(Vec::new());
-        stmts.visit_with(&mut v);
-        block_binds(stmts, name) || v.0.iter().any(|n| n.sym == name)
-    }
-    impl Visit for W<'_> {
-        fn visit_block_stmt(&mut self, b: &BlockStmt) {
-            if !block_binds(&b.stmts, self.name) {
-                b.visit_children_with(self);
-            }
-        }
-        fn visit_for_stmt(&mut self, f: &ForStmt) {
-            if !matches!(&f.init, Some(VarDeclOrExpr::VarDecl(v)) if v.kind != VarDeclKind::Var && v.decls.iter().any(|d| binds(&d.name, self.name))) {
-                f.visit_children_with(self);
-            }
-        }
-        fn visit_for_of_stmt(&mut self, f: &ForOfStmt) {
-            if !matches!(&f.left, ForHead::VarDecl(v) if v.kind != VarDeclKind::Var && v.decls.iter().any(|d| binds(&d.name, self.name))) {
-                f.visit_children_with(self);
-            }
-        }
-        fn visit_for_in_stmt(&mut self, f: &ForInStmt) {
-            if !matches!(&f.left, ForHead::VarDecl(v) if v.kind != VarDeclKind::Var && v.decls.iter().any(|d| binds(&d.name, self.name))) {
-                f.visit_children_with(self);
-            }
-        }
-        fn visit_catch_clause(&mut self, c: &CatchClause) {
-            if !c.param.as_ref().is_some_and(|p| binds(p, self.name)) {
-                c.visit_children_with(self);
-            }
-        }
-        fn visit_function(&mut self, f: &Function) {
-            let params: Vec<&Pat> = f.params.iter().map(|p| &p.pat).collect();
-            if !fn_binds(&params, f.body.as_ref().map(|b| &b.stmts[..]), self.name) {
-                f.visit_children_with(self);
-            }
-        }
-        fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
-            let params: Vec<&Pat> = a.params.iter().collect();
-            let body = match &*a.body {
-                ArrowFunctionBody::FunctionBody(b) => Some(&b.stmts[..]),
-                ArrowFunctionBody::Expr(_) => None,
-            };
-            if !fn_binds(&params, body, self.name) {
-                a.visit_children_with(self);
-            }
-        }
-        fn visit_assign_expr(&mut self, a: &AssignExpr) {
-            match &a.left {
-                AssignTarget::Simple(SimpleAssignTarget::Ident(id)) if id.id.sym == self.name => self.found = true,
-                AssignTarget::Pat(p) => {
-                    let mut v = Idents(Vec::new());
-                    p.visit_with(&mut v);
-                    self.found |= v.0.iter().any(|n| n == self.name);
+/// The module-level bindings the statements `stmts` write: each name with an assignment or an
+/// update of it where no scope between binds a name of its own (a block's, a loop head's, a
+/// `catch`'s, a function's parameters and declarations, its `var`s). A `let` / `const` statement
+/// writes the names it declares once: only its initialisers count for those.
+///
+/// One walk for every name: the scopes the walk is inside count the names they bind, and a write
+/// is the binding's when none of them binds its name. (Asking it name by name walks the module
+/// once per name: quadratic in a bundle, whose top level declares thousands.)
+pub(super) fn module_writes<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> HashSet<String> {
+    let mut w = Writes { bound: HashMap::new(), found: HashSet::new() };
+    for s in stmts {
+        match s {
+            Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => {
+                let own = decl_names(v);
+                for d in &v.decls {
+                    w.inside(&own, |w| d.name.visit_with(w));
+                    d.init.visit_with(&mut w);
                 }
-                _ => {}
             }
-            a.visit_children_with(self);
+            s => s.visit_with(&mut w),
         }
-        fn visit_update_expr(&mut self, u: &UpdateExpr) {
-            if matches!(unparen(&u.arg), Expr::Ident(id) if id.sym == self.name) {
-                self.found = true;
-            }
-            u.visit_children_with(self);
-        }
-    }
-    // The declaration itself writes it once; a statement that declares the name again writes another.
-    let mut w = W { name, found: false };
-    match s {
-        Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var && v.decls.iter().any(|d| binds(&d.name, name)) => {
-            for d in &v.decls {
-                d.init.visit_with(&mut w);
-            }
-        }
-        s => s.visit_with(&mut w),
     }
     w.found
+}
+
+/// `module_writes`'s walk.
+struct Writes {
+    /// How many of the scopes the walk is inside bind each name.
+    bound: HashMap<String, usize>,
+    found: HashSet<String>,
+}
+
+impl Writes {
+    fn write(&mut self, name: &str) {
+        if self.bound.get(name).is_none_or(|n| *n == 0) && !self.found.contains(name) {
+            self.found.insert(name.to_string());
+        }
+    }
+
+    /// `visit` inside a scope that binds `names`.
+    fn inside(&mut self, names: &[String], visit: impl FnOnce(&mut Self)) {
+        for n in names {
+            *self.bound.entry(n.clone()).or_default() += 1;
+        }
+        visit(self);
+        for n in names {
+            *self.bound.get_mut(n).expect("counted on the way in") -= 1;
+        }
+    }
+}
+
+fn pat_names(p: &Pat, out: &mut Vec<String>) {
+    let mut names = Vec::new();
+    bound_names(p, &mut names);
+    out.extend(names.into_iter().map(|id| id.sym.to_string()));
+}
+
+/// The names a `let` / `const` / `var` declaration binds.
+fn decl_names(v: &VarDecl) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in &v.decls {
+        pat_names(&d.name, &mut out);
+    }
+    out
+}
+
+/// The names a block's own statements bind (not its `var`s: those are its function's).
+fn block_names(stmts: &[Stmt]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in stmts {
+        match s {
+            Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => out.extend(decl_names(v)),
+            Stmt::Decl(Decl::Fn(f)) => out.push(f.ident.sym.to_string()),
+            Stmt::Decl(Decl::Class(c)) => out.push(c.ident.sym.to_string()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The names a function binds: its parameters, its body's declarations and its `var`s.
+fn fn_names(params: &[&Pat], body: Option<&[Stmt]>) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in params {
+        pat_names(p, &mut out);
+    }
+    if let Some(stmts) = body {
+        out.extend(block_names(stmts));
+        let mut v = Vars(Vec::new());
+        stmts.visit_with(&mut v);
+        out.extend(v.0.into_iter().map(|id| id.sym.to_string()));
+    }
+    out
+}
+
+impl Visit for Writes {
+    fn visit_block_stmt(&mut self, b: &BlockStmt) {
+        self.inside(&block_names(&b.stmts), |w| b.visit_children_with(w));
+    }
+    fn visit_for_stmt(&mut self, f: &ForStmt) {
+        let names = match &f.init {
+            Some(VarDeclOrExpr::VarDecl(v)) if v.kind != VarDeclKind::Var => decl_names(v),
+            _ => Vec::new(),
+        };
+        self.inside(&names, |w| f.visit_children_with(w));
+    }
+    fn visit_for_of_stmt(&mut self, f: &ForOfStmt) {
+        let names = match &f.left {
+            ForHead::VarDecl(v) if v.kind != VarDeclKind::Var => decl_names(v),
+            _ => Vec::new(),
+        };
+        self.inside(&names, |w| f.visit_children_with(w));
+    }
+    fn visit_for_in_stmt(&mut self, f: &ForInStmt) {
+        let names = match &f.left {
+            ForHead::VarDecl(v) if v.kind != VarDeclKind::Var => decl_names(v),
+            _ => Vec::new(),
+        };
+        self.inside(&names, |w| f.visit_children_with(w));
+    }
+    fn visit_catch_clause(&mut self, c: &CatchClause) {
+        let mut names = Vec::new();
+        if let Some(p) = &c.param {
+            pat_names(p, &mut names);
+        }
+        self.inside(&names, |w| c.visit_children_with(w));
+    }
+    fn visit_function(&mut self, f: &Function) {
+        let params: Vec<&Pat> = f.params.iter().map(|p| &p.pat).collect();
+        let names = fn_names(&params, f.body.as_ref().map(|b| &b.stmts[..]));
+        self.inside(&names, |w| f.visit_children_with(w));
+    }
+    fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+        let params: Vec<&Pat> = a.params.iter().collect();
+        let body = match &*a.body {
+            ArrowFunctionBody::FunctionBody(b) => Some(&b.stmts[..]),
+            ArrowFunctionBody::Expr(_) => None,
+        };
+        let names = fn_names(&params, body);
+        self.inside(&names, |w| a.visit_children_with(w));
+    }
+    fn visit_assign_expr(&mut self, a: &AssignExpr) {
+        match &a.left {
+            AssignTarget::Simple(SimpleAssignTarget::Ident(id)) => self.write(&id.id.sym),
+            AssignTarget::Pat(p) => {
+                let mut v = Idents(Vec::new());
+                p.visit_with(&mut v);
+                for n in &v.0 {
+                    self.write(n);
+                }
+            }
+            _ => {}
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &UpdateExpr) {
+        if let Expr::Ident(id) = unparen(&u.arg) {
+            self.write(&id.sym);
+        }
+        u.visit_children_with(self);
+    }
 }
 
 /// The `var` names of a function's own code (`vars::collect`).
@@ -1377,6 +1436,8 @@ impl Compiler {
     /// module's own code reads before its declaration (the read throws, and is no typed operand).
     pub(super) fn infer_module_consts(&mut self, stmts: &[&Stmt]) {
         let mut before = Sweep { reads: Vec::new(), writes: Vec::new() };
+        // What the module's code writes, walked once at the first `let` that asks.
+        let mut written: Option<HashSet<String>> = None;
         for s in stmts {
             if let Stmt::Decl(Decl::Var(v)) = s
                 && v.kind != VarDeclKind::Var
@@ -1390,7 +1451,7 @@ impl Compiler {
                     }
                     // A `let` no code of the module writes is a constant (a minifier makes a
                     // module's `const` a `let`).
-                    if v.kind == VarDeclKind::Let && stmts.iter().any(|s| writes_binding(s, name)) {
+                    if v.kind == VarDeclKind::Let && written.get_or_insert_with(|| module_writes(stmts.iter().copied())).contains(name) {
                         continue;
                     }
                     let Some((l, true)) = self.find(name) else { continue };

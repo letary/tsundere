@@ -8,7 +8,7 @@
 //! - **The callee** is a module-level function (a declaration, or a `const` / `let` initialised
 //!   with an arrow or a function expression) or a class that extends nothing (a declaration, or a
 //!   `const` / `let` of a class expression), called by its name where no local of that name is
-//!   between, and the module never assigns that name (`infer::writes_binding`): the function the
+//!   between, and the module never assigns that name (`infer::module_writes`): the function the
 //!   call runs is the one read here. A call before the binding's declaration has run reads it in its
 //!   dead zone and raises before any argument is made. Inside a class, the class expression's own
 //!   name (a constant bound to the class itself: `let y = class Mat4 { ... }` calls `new Mat4(...)`
@@ -576,8 +576,11 @@ pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs, param_ty: ParamTy) -> D
         }
     }
     // Not a binding the module's code writes (where no scope between has one of that name).
-    cands.retain(|c| !stmts.iter().any(|st| super::infer::writes_binding(st, &c.name)));
-    class_at.retain(|(n, _)| !stmts.iter().any(|st| super::infer::writes_binding(st, n)));
+    if !cands.is_empty() || !class_at.is_empty() {
+        let written = super::infer::module_writes(stmts);
+        cands.retain(|c| !written.contains(&c.name));
+        class_at.retain(|(n, _)| !written.contains(n));
+    }
     // A name declared twice (a function and a class of one name cannot be told apart here).
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for c in &cands {
