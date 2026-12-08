@@ -224,6 +224,39 @@ pub fn module_slots(p: &Proto) -> *mut Value {
     p.frame_k[0].0 as *mut Value
 }
 
+/// The cache the sites that see several shapes share (`poly.rs`), as compiled code probes it for
+/// a read: the table, an entry's size and the offsets of its shape, payload, name and epoch, the
+/// index mask, the name's multiplier in the hash (the shape's address shifted right by 4, xor the
+/// name times it), and the payload's low bits for an own inline slot and a slot up the chain.
+pub struct PolyTable {
+    pub table: *const u8,
+    pub entry: usize,
+    pub shape: i32,
+    pub payload: i32,
+    pub atom: i32,
+    pub epoch: i32,
+    pub mask: usize,
+    pub name_mul: usize,
+    pub get_inline: usize,
+    pub get_chain: usize,
+}
+
+pub fn poly_table() -> PolyTable {
+    use crate::interp::poly::{self, raw};
+    PolyTable {
+        table: raw::table(),
+        entry: raw::ENTRY,
+        shape: raw::SHAPE as i32,
+        payload: raw::PAYLOAD as i32,
+        atom: raw::ATOM as i32,
+        epoch: raw::EPOCH as i32,
+        mask: raw::MASK,
+        name_mul: raw::NAME_MUL,
+        get_inline: poly::GET_INLINE,
+        get_chain: poly::GET_CHAIN,
+    }
+}
+
 /// Where the prototype epoch is (`shape.rs`): `GetPropProto`'s guard compares it.
 pub fn proto_epoch() -> *const u32 {
     unsafe { &raw const (*rt::rt()).proto_epoch }

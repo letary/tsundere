@@ -127,6 +127,13 @@ unsafe fn walks(x: Value) -> bool {
     }
 }
 
+/// `walks` of an array (not of a string): whether `init` only gives it the position 0. Compiled
+/// code asks before it starts a walk itself (`interp/jit`).
+#[cfg(feature = "jit")]
+pub(crate) unsafe fn walks_array(x: Value) -> bool {
+    unsafe { x.is_object() && walks(x) }
+}
+
 /// `init` with the value's `[Symbol.iterator]` read already (`method`, owned; undefined or null
 /// when it has none): what a builtin that asks for the method first does (`Array.from`, through
 /// `Cx::iterate`).

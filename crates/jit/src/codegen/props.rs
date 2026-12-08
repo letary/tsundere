@@ -57,9 +57,18 @@ impl<'a> Gen<'a> {
         let obj = self.guard(obj);
         self.b.ins().brif(obj, objb, &[], slow, &[]);
 
-        // Every cached form this reads inline is proved by the receiver's shape.
+        // Every cached form this reads inline is proved by the receiver's shape; a site that sees
+        // several shapes (`GetPropPoly`, which it then stays) by the cache such sites share.
         self.b.switch_to_block(objb);
         let xp = self.ptr(x);
+        if !poly_off() {
+            let (polyb, monob) = (self.b.create_block(), self.b.create_block());
+            let is_poly = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropPoly as i64);
+            self.b.ins().brif(is_poly, polyb, &[], monob, &[]);
+            self.b.switch_to_block(polyb);
+            self.poly_probe(xp, self.p.code[i.pc + 1], hit, slow);
+            self.b.switch_to_block(monob);
+        }
         let same = self.same_shape(xp, pcp, 2);
         self.b.ins().brif(same, sameb, &[], slow, &[]);
         self.b.switch_to_block(sameb);
@@ -113,6 +122,59 @@ impl<'a> Gen<'a> {
 
         self.b.switch_to_block(join);
         self.write_through(i.a(), v, true);
+    }
+
+    /// The probe of the cache the sites that see several shapes share (`poly.rs`), as
+    /// `GetPropPoly`'s handler makes it, from the current block: the entry of the shape of the
+    /// object at `xp` and the name `atom`, and what it proves when that is an own inline slot or
+    /// a slot up the chain under the prototype epoch (a field of any of several classes, a method
+    /// of any of several prototypes): the value read (not counted yet) goes to `hit`. Anything
+    /// else (no entry, a getter, an own slot past the inline ones) goes to `slow`.
+    fn poly_probe(&mut self, xp: ir::Value, atom: u32, hit: Block, slow: Block) {
+        let t = vmj::poly_table();
+        let (nameb, kindb, inlineb, chainb, freshb, readb) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let shape = self.b.ins().load(I64, mem(), xp, layout::SHAPE);
+        let h = self.b.ins().ushr_imm_u(shape, 4);
+        let name = self.k64((atom as usize).wrapping_mul(t.name_mul) as u64);
+        let h = self.b.ins().bxor(h, name);
+        let h = self.b.ins().band_imm_u(h, t.mask as i64);
+        let off = self.b.ins().imul_imm_s(h, t.entry as i64);
+        let table = self.k64(t.table as u64);
+        let e = self.b.ins().iadd(table, off);
+        let es = self.b.ins().load(I64, raw(), e, t.shape);
+        let same = self.b.ins().icmp(IntCC::Equal, es, shape);
+        self.b.ins().brif(same, nameb, &[], slow, &[]);
+        self.b.switch_to_block(nameb);
+        let ea = self.b.ins().load(I32, raw(), e, t.atom);
+        let named = self.b.ins().icmp_imm_u(IntCC::Equal, ea, atom as i64);
+        self.b.ins().brif(named, kindb, &[], slow, &[]);
+        self.b.switch_to_block(kindb);
+        let payload = self.b.ins().load(I64, raw(), e, t.payload);
+        let kind = self.b.ins().band_imm_u(payload, 7);
+        let is_inline = self.b.ins().icmp_imm_u(IntCC::Equal, kind, t.get_inline as i64);
+        self.b.ins().brif(is_inline, inlineb, &[], chainb, &[]);
+
+        self.b.switch_to_block(inlineb);
+        let slot = self.b.ins().ushr_imm_u(payload, 3);
+        let off = self.b.ins().ishl_imm_u(slot, 3);
+        let at = self.b.ins().iadd(xp, off);
+        let r = self.b.ins().load(I64, mem(), at, layout::INLINE);
+        self.b.ins().jump(hit, &[r.into()]);
+
+        self.b.switch_to_block(chainb);
+        let is_chain = self.b.ins().icmp_imm_u(IntCC::Equal, kind, t.get_chain as i64);
+        self.b.ins().brif(is_chain, freshb, &[], slow, &[]);
+        self.b.switch_to_block(freshb);
+        let epoch = self.b.ins().load(I32, raw(), e, t.epoch);
+        let now = self.k64(vmj::proto_epoch() as u64);
+        let now = self.b.ins().load(I32, mem(), now, 0);
+        let fresh = self.b.ins().icmp(IntCC::Equal, epoch, now);
+        self.b.ins().brif(fresh, readb, &[], slow, &[]);
+        self.b.switch_to_block(readb);
+        let at = self.b.ins().band_imm_s(payload, !7);
+        let r = self.b.ins().load(I64, mem(), at, 0);
+        self.b.ins().jump(hit, &[r.into()]);
     }
 
     /// `SetProp*`: an own inline slot inline (`SetPropOwn`), a struct's field (`SetPropNum`), a
@@ -496,4 +558,11 @@ impl<'a> Gen<'a> {
         let edges = (State { rep: self.reps.clone(), init: self.init.clone(), some: self.some.clone() }, None);
         self.guarded_step(i, None, &edges);
     }
+}
+
+/// `TSUN_DERE_POLY=0`: a site that sees several shapes reads through the VM, as before the probe
+/// was compiled (a comparison). Read once.
+fn poly_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("TSUN_DERE_POLY").as_deref() == Ok("0"))
 }

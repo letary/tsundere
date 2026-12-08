@@ -865,23 +865,136 @@ impl<'a> Gen<'a> {
     /// first, what it writes is the frame's after. Leaves when it raised. Returns the index of the
     /// instruction the handler went on to.
     fn step_vm(&mut self, i: &Ins) -> ir::Value {
-        self.count("step", i.pc);
         let e = plan::effects(i.w);
         self.spill_for(&e);
+        let r = self.step_call(i);
+        self.vm_wrote(&e);
+        r
+    }
+
+    /// The call of the handler of `i` as a step, the registers it reads already in the frame: the
+    /// index of the instruction it went on to (it leaves compiled code when it raised).
+    fn step_call(&mut self, i: &Ins) -> ir::Value {
+        self.count("step", i.pc);
         let f = vmj::STEPS[i.op() as usize].expect("a step of an opcode that has none") as usize;
         let pc = self.code_at(i.pc);
         let (base, vm) = (self.base, self.vm);
         let r = self.call_fn(f, &[I64, I64, I64], Some(I32), &[pc, base, vm]).unwrap();
         let threw = self.b.ins().icmp_imm_u(IntCC::Equal, r, JIT_THROW as i64);
         self.exit_if(threw, i.pc, true);
-        self.vm_wrote(&e);
         r
+    }
+
+    /// `IterNext A B` + jump: the walk of an array without holes inline (`iter::step`'s own: the
+    /// position an int32 in R[B + 1], the element at it read where it is and the position moved
+    /// on; past the last element the array let go and the loop left), anything else (an array with
+    /// holes, a string, a generator, a map's walk, the protocol) the handler's as a step. The
+    /// registers are the frame's before and after, as a step's are.
+    fn iter_next(&mut self, i: &Ins, edges: &Edges) {
+        let e = plan::effects(i.w);
+        self.spill_for(&e);
+        let (a, it) = (i.a(), i.b());
+        let (intb, objb, kindb, then, endb, slow, fb, tb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.set_cold_block(slow);
+        let state = self.load_slot(it + 1);
+        let is_int = self.is_int(state);
+        self.b.ins().brif(is_int, intb, &[], slow, &[]);
+        self.b.switch_to_block(intb);
+        let ix = self.b.ins().ireduce(I32, state);
+        let x = self.load_slot(it);
+        let obj = self.is_object(x);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let kind = self.b.ins().uload16(I32, mem(), xp, layout::KIND);
+        let kind = self.b.ins().band_imm_u(kind, Self::kind_word(0xff, kinds::HOLEY) as i64);
+        let ok = self.b.ins().icmp_imm_u(IntCC::Equal, kind, Self::kind_word(kinds::ARRAY, 0) as i64);
+        let ok = self.guard(ok);
+        self.b.ins().brif(ok, kindb, &[], slow, &[]);
+        self.b.switch_to_block(kindb);
+        let len = self.b.ins().load(I32, mem(), xp, layout::ARRAY_LEN);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, len);
+        self.b.ins().brif(inside, then, &[], endb, &[]);
+
+        self.b.switch_to_block(then);
+        let at = self.elem_addr(xp, ix);
+        let v = self.b.ins().load(I64, mem(), at, 0);
+        self.incref_if_heap(v);
+        self.set_frame(a, v);
+        // The position after it: an int32 over an int32, nothing to release.
+        let next = self.b.ins().iadd_imm_s(ix, 1);
+        let next = self.box_int(next);
+        self.b.ins().store(mem(), next, self.base, (8 * (it + 1)) as i32);
+        self.b.ins().jump(tb, &[]);
+
+        // Past the last element: the iterator is finished (its register undefined, the array let go).
+        self.b.switch_to_block(endb);
+        let undef = self.k64(Value::UNDEFINED.bits());
+        self.set_frame(it, undef);
+        self.b.ins().jump(fb, &[]);
+
+        self.b.switch_to_block(slow);
+        let r = self.step_call(i);
+        let at_next = self.b.ins().icmp_imm_u(IntCC::Equal, r, i.next() as i64);
+        self.b.ins().brif(at_next, fb, &[], tb, &[]);
+
+        self.vm_wrote(&e);
+        self.init = edges.0.init.clone();
+        self.some = edges.0.some.clone();
+        let (fall, taken) = self.succs();
+        self.b.switch_to_block(fb);
+        self.goto(fall);
+        self.b.switch_to_block(tb);
+        self.goto(taken);
+    }
+
+    /// `IterInit A`: an array the VM walks itself (`iter::walks`: its `[Symbol.iterator]` the
+    /// realm's) starts its walk inline, the position 0 in R[A + 1]; anything else is the handler's
+    /// as a step.
+    fn iter_init(&mut self, i: &Ins) {
+        let e = plan::effects(i.w);
+        self.spill_for(&e);
+        let a = i.a();
+        let (fast, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let x = self.load_slot(a);
+        let walks = self.call_fn(vmj::walks_array as *const () as usize, &[I64], Some(I32), &[x]).unwrap();
+        self.b.ins().brif(walks, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let zero = self.k64(Value::int(0).bits());
+        self.set_frame(a + 1, zero);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(slow);
+        self.step_call(i);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.vm_wrote(&e);
     }
 
     // ---------------------------------------------------------------------------------------------
     // Instructions
 
     fn ins(&mut self, i: &Ins, edges: &Edges) {
+        // `TSUN_DERE_SIZES=1`: the IR this instruction is given, counted under its opcode.
+        if crate::sizes_on() {
+            let before = self.b.func.dfg.num_insts();
+            self.ins_of(i, edges);
+            crate::size_of_op(i.name(), self.b.func.dfg.num_insts() - before);
+            return;
+        }
+        self.ins_of(i, edges)
+    }
+
+    fn ins_of(&mut self, i: &Ins, edges: &Edges) {
         match i.class {
             Class::F(op, rhs) => {
                 let x = self.f(i.b());
@@ -1453,6 +1566,22 @@ impl<'a> Gen<'a> {
 
     /// Any other instruction: through its handler, then on to where the handler went.
     fn step(&mut self, i: &Ins, edges: &Edges) {
+        if i.op() == Op::IterNext && i.target.is_some() {
+            return self.iter_next(i, edges);
+        }
+        if i.op() == Op::IterInit {
+            return self.iter_init(i);
+        }
+        if i.op() == Op::NewCell {
+            // The cell from the VM's allocator by a plain call: nothing of the frame is read.
+            // Its register is the frame's before and after, as a step's write is.
+            let e = plan::effects(i.w);
+            self.spill_for(&e);
+            let kind = self.k64(i.b() as u64);
+            let v = self.call_fn(vmj::new_cell as *const () as usize, &[I64], Some(I64), &[kind]).unwrap();
+            self.set_frame(i.a(), v);
+            return self.vm_wrote(&e);
+        }
         let r = self.step_vm(i);
         // A handler goes on to the next instruction, or to its jump's target when it has one.
         if i.target.is_some() {

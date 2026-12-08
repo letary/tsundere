@@ -117,6 +117,26 @@ pub unsafe extern "C" fn release_list(base: *mut Value, regs: *const u8, n: usiz
 
 /// Gives back a count of a heap value: what `set` does with the value a store replaces.
 ///
+/// `NewCell`'s cell for a variable of the type `kind` says, owned: compiled code makes it with
+/// this call, not as a step.
+///
+/// # Safety
+///
+/// The VM's thread.
+pub unsafe extern "C" fn new_cell(kind: u64) -> u64 {
+    unsafe { crate::interp::base::new_cell(kind as usize).0 }
+}
+
+/// Whether `IterInit` of the value `x` only starts the VM's own walk of an array
+/// (`iter::walks_array`): 1 or 0. Runs no code of the program.
+///
+/// # Safety
+///
+/// `x` is a live value.
+pub unsafe extern "C" fn walks_array(x: u64) -> u32 {
+    unsafe { crate::interp::iter::walks_array(Value(x)) as u32 }
+}
+
 /// # Safety
 ///
 /// `v` is a heap value whose count the caller owns.

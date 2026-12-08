@@ -51,6 +51,24 @@ struct Entry {
 const SIZE: usize = 2048;
 static mut TABLE: [Entry; SIZE] = [Entry { shape: core::ptr::null(), payload: 0, atom: 0, epoch: 0 }; SIZE];
 
+/// The table as compiled code reads it (`interp/jit`): where it is, an entry's size and fields,
+/// the mask of its index, and the multiplier of the name in `entry`'s hash.
+#[cfg(feature = "jit")]
+pub(crate) mod raw {
+    use super::{Entry, SIZE, TABLE};
+    use core::mem::{offset_of, size_of};
+    pub(crate) const ENTRY: usize = size_of::<Entry>();
+    pub(crate) const SHAPE: usize = offset_of!(Entry, shape);
+    pub(crate) const PAYLOAD: usize = offset_of!(Entry, payload);
+    pub(crate) const ATOM: usize = offset_of!(Entry, atom);
+    pub(crate) const EPOCH: usize = offset_of!(Entry, epoch);
+    pub(crate) const MASK: usize = SIZE - 1;
+    pub(crate) const NAME_MUL: usize = 0x9E37_79B1;
+    pub(crate) fn table() -> *const u8 {
+        &raw const TABLE as *const u8
+    }
+}
+
 /// Empties the cache: shapes were freed (`shape::free_dead_roots`), and an entry is found by
 /// its shape's address.
 pub(crate) fn clear() {
@@ -65,6 +83,7 @@ pub(crate) fn clear() {
 #[inline(always)]
 unsafe fn entry(shape: *const Shape, atom: u32, set: bool) -> *mut Entry {
     // A shape is a boxed struct: its low bits say nothing.
+    // Compiled code computes the same for a read (`raw`, `codegen::get_prop_poly`).
     let h = (shape as usize >> 4) ^ (atom as usize).wrapping_mul(0x9E37_79B1) ^ set as usize;
     unsafe { (&raw mut TABLE as *mut Entry).add(h & (SIZE - 1)) }
 }

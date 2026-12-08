@@ -248,6 +248,77 @@ fn count_site(func: &str, pc: usize, what: &'static str, op: &'static str) -> *m
     at
 }
 
+/// `TSUN_DERE_SIZES=1`: what the code is made of, by opcode, printed when the process ends: how
+/// many instructions of each opcode were compiled and how much IR they were given, and the bytes
+/// of machine code that share of the IR comes to (a function's entry, exits and shared blocks are
+/// the line `(function)`).
+pub(crate) fn sizes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TSUN_DERE_SIZES").is_some())
+}
+
+#[derive(Default)]
+struct Sizes {
+    by_op: std::collections::HashMap<&'static str, (u64, u64)>,
+    ir: u64,
+    bytes: u64,
+    functions: u64,
+}
+
+static SIZES: std::sync::Mutex<Option<Sizes>> = std::sync::Mutex::new(None);
+
+fn sizes<R>(f: impl FnOnce(&mut Sizes) -> R) -> R {
+    let mut g = SIZES.lock().unwrap();
+    if g.is_none() {
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        unsafe { atexit(print_sizes) };
+        *g = Some(Sizes::default());
+    }
+    f(g.as_mut().unwrap())
+}
+
+pub(crate) fn size_of_op(op: &'static str, ir: usize) {
+    sizes(|s| {
+        let e = s.by_op.entry(op).or_default();
+        e.0 += 1;
+        e.1 += ir as u64;
+    })
+}
+
+/// A function compiled: all its IR and its machine code.
+pub(crate) fn size_of_function(ir: usize, bytes: usize) {
+    sizes(|s| {
+        s.ir += ir as u64;
+        s.bytes += bytes as u64;
+        s.functions += 1;
+    })
+}
+
+extern "C" fn print_sizes() {
+    let Ok(g) = SIZES.lock() else { return };
+    let Some(s) = g.as_ref() else { return };
+    let per_ir = s.bytes as f64 / s.ir.max(1) as f64;
+    let in_ops: u64 = s.by_op.values().map(|e| e.1).sum();
+    let n_ops: u64 = s.by_op.values().map(|e| e.0).sum();
+    eprintln!(
+        "tsundere-jit: sizes: {} functions, {} instructions, {} IR instructions, {} bytes ({per_ir:.2} bytes an IR instruction, {:.0} bytes an instruction)",
+        s.functions, n_ops, s.ir, s.bytes, s.bytes as f64 / n_ops.max(1) as f64
+    );
+    let mut v: Vec<(&&'static str, &(u64, u64))> = s.by_op.iter().collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.1.1));
+    eprintln!("tsundere-jit: sizes: {:>10} {:>6} {:>9} {:>8}  opcode", "bytes", "share", "compiled", "bytes each");
+    let line = |name: &str, n: u64, ir: u64| {
+        let bytes = ir as f64 * per_ir;
+        eprintln!("tsundere-jit: sizes: {:>10.0} {:>5.1}% {:>9} {:>8.0}  {name}", bytes, 100.0 * bytes / s.bytes.max(1) as f64, n, bytes / n.max(1) as f64);
+    };
+    line("(function)", s.functions, s.ir.saturating_sub(in_ops));
+    for (name, (n, ir)) in v.into_iter().take(60) {
+        line(name, *n, *ir);
+    }
+}
+
 extern "C" fn print_counts() {
     let Ok(sites) = SITES.lock() else { return };
     let mut v: Vec<&Site> = sites.iter().filter(|s| *s.count > 0).collect();
@@ -436,6 +507,9 @@ impl Jit {
             }
         }
         let size = self.ctx.compiled_code().map_or(0, |c| c.code_info().total_size);
+        if sizes_on() {
+            size_of_function(self.ctx.func.dfg.num_insts(), size as usize);
+        }
         self.module.clear_context(&mut self.ctx);
         if let Err(e) = self.module.finalize_definitions() {
             return self.refused(p, e, r);

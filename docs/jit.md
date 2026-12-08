@@ -178,6 +178,13 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   (the lookup again, then a native's nested call) a setter called from a compiled loop cost 865
   instructions an iteration, now 372 (the interpreter: 355); a typed setter that calls a host
   import 1067, now 532 (753).
+- **A site that sees several shapes** (`GetPropPoly` as the site is when the read runs, which
+  such a site stays): the probe of the cache those sites share (`poly.rs`) is inline, the entry of the
+  receiver's shape and the name, and what it proves when that is an own inline slot or a slot up
+  the chain under the prototype epoch: a field read off any of several classes, a method of any
+  of several prototypes. A getter and a miss go through `vmj::get_prop`. x64, ns a read off four
+  subclasses in turn: a base class's field 5.0 through the VM, 3.6 with the probe (interpreted
+  7.8); a base class's method read and called 10.4 and 8.2 (17.5).
 - **Globals** (`GetGlobal`): a call of the handler's own lookup (`vmj::get_global`), not a step:
   `api.set4(...)` from a typed loop 297 instructions an iteration as a step, 261 now (376
   interpreted).
@@ -334,6 +341,7 @@ instruction cache coherent).
 | `TSUN_DERE_COLD=0` | compile the misses of the guards on declared structs too (a comparison) |
 | `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
+| `TSUN_DERE_POLY=0` | a property read at a site that sees several shapes goes through the VM, not the compiled probe of the shared cache (a comparison) |
 | `TSUN_DERE_GROUPS=0` | every typed field access tests its receiver itself, no field groups (a comparison) |
 | `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |

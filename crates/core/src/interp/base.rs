@@ -186,11 +186,18 @@ const CELL_START: [Value; 4] = [Value::UNDEFINED, Value(0), Value::int(0), Value
 #[inline(always)]
 pub(super) unsafe fn op_newcell(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let cell = rt::alloc(size_of::<Cell>()) as *mut Cell;
-        let value = CELL_START[b(i) & 3];
-        cell.write(Cell { hdr: Header { rc: 1, kind: KIND_CELL, a: 0, b: 0, c: 0 }, value });
-        set(reg(s, a(i)), Value::cell(cell as *const Header));
+        set(reg(s, a(i)), new_cell(b(i)));
         next(s)
+    }
+}
+
+/// A fresh cell for a variable of the type `kind` says (`NewCell`'s B), owned.
+#[inline(always)]
+pub(crate) unsafe fn new_cell(kind: usize) -> Value {
+    unsafe {
+        let cell = rt::alloc(size_of::<Cell>()) as *mut Cell;
+        cell.write(Cell { hdr: Header { rc: 1, kind: KIND_CELL, a: 0, b: 0, c: 0 }, value: CELL_START[kind & 3] });
+        Value::cell(cell as *const Header)
     }
 }
 
