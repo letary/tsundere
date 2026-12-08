@@ -48,7 +48,7 @@
 //! own `HostFn` is the guard (two loads past the kind test), so no site learns anything.
 //! docs/native-calls.md has the protocol.
 
-use crate::plan::{self, AOp, Cc, Class, Direct, Effects, FOp, Ins, Intrinsic, Jcc, Kind, MathFn, NativeCall, Plan, Rep, Rhs, State, WOp};
+use crate::plan::{self, AOp, Cc, Class, Direct, Effects, FOp, Ins, Intrinsic, Jcc, Kind, MathFn, NativeCall, Plan, Pooled, Rep, Rhs, State, WOp};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind};
@@ -158,6 +158,9 @@ pub struct Gen<'a> {
     /// The calls compiled code may make itself (`call_up`): each one's `vmj::Site` (its cache, its
     /// arguments), in memory that lives as long as the code; by the call's pc.
     sites: HashMap<usize, *mut vmj::Site>,
+    /// The groups of typed field accesses (`Plan::groups`): each one's `vmj::FieldGroup`, in memory
+    /// that lives as long as the code.
+    groups: Vec<*mut vmj::FieldGroup>,
     /// This function's own code, for a direct call of itself (a typed function's recursion).
     self_ref: Option<ir::FuncRef>,
     /// The bits of the double constant a `Float` register holds, written in the plan block being
@@ -203,6 +206,11 @@ impl<'a> Gen<'a> {
                 (pc, site as *mut vmj::Site)
             })
             .collect();
+        let groups = plan
+            .groups
+            .iter()
+            .map(|fs| vmj::field_group(&fs.iter().map(|f| vmj::GroupField { slot: f.slot, atom: f.atom, int: f.int as u32 }).collect::<Vec<_>>()))
+            .collect();
         Gen {
             b,
             p,
@@ -230,6 +238,7 @@ impl<'a> Gen<'a> {
             facts,
             ret_block: None,
             sites,
+            groups,
             self_ref,
             konst: vec![None; n],
         }

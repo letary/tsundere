@@ -186,3 +186,62 @@ pub(super) unsafe fn setter_result(r: u64) -> u64 {
         Value::UNDEFINED.0
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Field groups: one proof for every typed field access of one value
+
+/// A field of a group: its slot, its name, its kind (`Ty::F64` 1, `Ty::I32` 2).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GroupField {
+    pub slot: u32,
+    pub atom: u32,
+    pub int: u32,
+}
+
+/// The typed field accesses compiled code makes of one value with no code run between them (the
+/// plan's `fields`): the shape proved last to hold every one of them (`shape`, which compiled code
+/// compares the value's with: one test for the group, where each access had its own), and the
+/// fields. Lives as long as the code. The shape is a struct's, which is never freed.
+#[repr(C)]
+pub struct FieldGroup {
+    pub shape: *const rt::Shape,
+    pub n: usize,
+    pub fields: *const GroupField,
+}
+
+/// A group of `fields`, with nothing proved yet.
+pub fn field_group(fields: &[GroupField]) -> *mut FieldGroup {
+    let list: &'static [GroupField] = Box::leak(fields.to_vec().into_boxed_slice());
+    Box::leak(Box::new(FieldGroup { shape: core::ptr::null(), n: list.len(), fields: list.as_ptr() }))
+}
+
+/// Whether `x` is a struct whose shape holds every field of `g`, each in its slot under its name
+/// and of its kind (`structs::is_field`, what each access's own guard is proved by); the shape is
+/// then the group's. Runs no code of the program.
+///
+/// # Safety
+///
+/// `g` is a group `field_group` made.
+pub unsafe extern "C" fn prove_fields(g: *mut FieldGroup, x: u64) -> u32 {
+    unsafe {
+        let x = Value(x);
+        if !x.is_object() {
+            return 0;
+        }
+        let o = x.ptr::<Obj>();
+        let shape = (*o).shape;
+        if (*o).hdr.kind != crate::object::KIND_OBJECT {
+            return 0;
+        }
+        for k in 0..(*g).n {
+            let f = *(*g).fields.add(k);
+            let kind = if f.int != 0 { Ty::I32 } else { Ty::F64 };
+            if !crate::structs::is_field(shape, f.slot as usize, f.atom, kind) {
+                return 0;
+            }
+        }
+        (*g).shape = shape;
+        1
+    }
+}

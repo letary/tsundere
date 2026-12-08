@@ -1,0 +1,31 @@
+14 32 33 9 6 19
+31.5 48 46 12 6 19
+56 64 60 15 6 19
+87.5 80 75 18 6 19
+42 42 6 14
+96 6
+420 420 60 1400
+96 6
+42 42 123 14
+96 6
+NaN NaN NaN NaN
+96 6
+NaN NaN NaN NaN
+96 6
+NaN NaN NaN NaN
+96 6
+TypeError: Cannot read properties of null (reading 'x') TypeError: Cannot read properties of null (reading 'x') TypeError: Cannot read properties of null (reading 'x') TypeError: Cannot read properties of null (reading 'x')
+96 6
+TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'x')
+96 6
+150 150 24 194
+96 6
+82 2 4 6
+NaN
+45
+84 number 44 200 200
+7 TypeError: Cannot assign to read only property 'x' of object '#<Vec3>' 1
+115 100
+339375
+734375
+TypeError: Cannot read properties of null (reading 'x')

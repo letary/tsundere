@@ -58,11 +58,13 @@ use tsundere_core::vm::{Proto, Ty};
 use std::collections::HashMap;
 
 mod classify;
+mod fields;
 mod liveness;
 mod policy;
 mod sites;
 
 pub use self::classify::*;
+pub use self::fields::{Field, Pooled};
 pub use self::liveness::*;
 pub use self::policy::*;
 use self::sites::*;
@@ -510,6 +512,10 @@ pub struct Plan {
     /// (`heap_regs`).
     pub own_ret: bool,
     pub heap: Regs,
+    /// The typed field accesses one proof serves (`fields.rs`): what each is to its group, by pc,
+    /// and each group's fields.
+    pub pooled: HashMap<usize, Pooled>,
+    pub groups: Vec<Vec<Field>>,
 }
 
 impl Plan {
@@ -751,6 +757,8 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         invariant: Vec::new(),
         own_ret,
         heap: Regs::default(),
+        pooled: HashMap::new(),
+        groups: Vec::new(),
     };
     plan.intrinsics = intrinsics(&plan, p);
     plan.natives = natives(&plan, p);
@@ -759,6 +767,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         i.call_ret = plan.direct.get(&i.pc).filter(|d| d.callee.is_some() && d.ret != Ty::Dyn).map(|d| d.ret);
     }
     plan.invariant = invariant_receivers(&plan, p);
+    (plan.pooled, plan.groups) = fields::field_groups(&plan, p);
 
     // Forward dataflow to a fixpoint, without checks: reads are verified on the final states.
     let nb = plan.starts.len();

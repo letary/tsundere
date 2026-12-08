@@ -150,6 +150,17 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   finishes that call. `Mat4.mul`, sixteen sums of four products: 189 KB of machine code and 26 ms
   of compiling with its misses, 79 KB and 14.5 ms without. The misses of element reads (a hole, an
   index past the end) are what a correct program does, and stay compiled.
+- **Field groups** (`plan/fields.rs`): the typed field accesses of one value with no code of
+  the program run between them are one group. Its first access proves the value a struct whose
+  shape holds every field the group reads or writes (`vmj::prove_fields`, the shape kept in the
+  group: one compare), and the others read or write their slot with no test; a value that fails
+  the proof is not what the source declared, and compiled code leaves there, as at a struct
+  guard's miss. Before, each access tested the value against its own cache: `a.x * b.x + a.y *
+  b.y + a.z * b.z` twelve loads, six compares and six branches for two values; `len2()` of a
+  vector 1568 bytes of machine code, now 336; twelve field reads of two structs in a loop 4.8 ns,
+  now 1.2 (the arithmetic alone on locals: 0.5). A group ends at any instruction that may run
+  code (a call, a generic read, a conversion): only code can move a struct off its shape
+  (`Object.freeze`, an internal key).
 - **Dense and typed array elements** test the array's kind, element type and the index inline. A
   register that holds the same value throughout (`this` or a parameter no executed instruction
   writes) and is a typed array at the entry has its kind, element type, data pointer and length
@@ -323,6 +334,7 @@ instruction cache coherent).
 | `TSUN_DERE_COLD=0` | compile the misses of the guards on declared structs too (a comparison) |
 | `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
+| `TSUN_DERE_GROUPS=0` | every typed field access tests its receiver itself, no field groups (a comparison) |
 | `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |
 | `TSUN_DERE_PERFMAP=1` | name compiled code in `perf-<pid>.map` in the temporary directory (Linux `perf`) |

@@ -274,9 +274,55 @@ impl<'a> Gen<'a> {
         self.reps = before;
     }
 
+    /// The cell of the struct in R[`r`] for a pooled field access (`plan/fields.rs`), proved to
+    /// hold its group's fields: a follower's with no test; a lead's after the group's one test
+    /// (the value's shape against the one the group proved last, else `vmj::prove_fields`), and
+    /// compiled code leaves before the instruction when the value is not such a struct. `None`
+    /// for an access that is in no group.
+    pub(super) fn pooled(&mut self, i: &Ins, r: usize) -> Option<ir::Value> {
+        let g = match self.plan.pooled.get(&i.pc)? {
+            Pooled::Follow => {
+                let x = self.bits(r);
+                return Some(self.ptr(x));
+            }
+            Pooled::Lead(g) => self.groups[*g],
+        };
+        let x = self.bits(r);
+        let (objb, proveb, out, hitb) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(proveb);
+        self.b.set_cold_block(out);
+        let obj = self.is_object(x);
+        self.b.ins().brif(obj, objb, &[], out, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let shape = self.b.ins().load(I64, mem(), xp, layout::SHAPE);
+        let gp = self.k64(g as u64);
+        let proved = self.b.ins().load(I64, mem(), gp, 0);
+        let same = self.b.ins().icmp(IntCC::Equal, shape, proved);
+        let same = self.guard(same);
+        self.b.ins().brif(same, hitb, &[], proveb, &[]);
+        self.b.switch_to_block(proveb);
+        self.count("field group proved", i.pc);
+        let gp = self.k64(g as u64);
+        let ok = self.call_fn(vmj::prove_fields as *const () as usize, &[I64, I64], Some(I32), &[gp, x]).unwrap();
+        self.b.ins().brif(ok, hitb, &[], out, &[]);
+        self.b.switch_to_block(out);
+        let saved = self.reps.clone();
+        self.exit(i.pc, false);
+        self.reps = saved;
+        self.b.switch_to_block(hitb);
+        Some(xp)
+    }
+
     /// `GetFieldF` / `W` / `V`: the cached shape inline, else the handler (which proves a new
     /// shape and caches it, or takes the miss).
     pub(super) fn get_field(&mut self, i: &Ins, kind: Kind, edges: &Edges) {
+        if let Some(xp) = self.pooled(i, i.b()) {
+            let ty = if kind == Kind::W { I32 } else { F64 };
+            let v = self.b.ins().load(ty, mem(), xp, layout::INLINE + 8 * i.c() as i32);
+            self.hit(i, kind, v, edges);
+            return;
+        }
         let x = self.bits(i.b());
         let pcp = self.code_at(i.pc);
         let (objb, hitb, slow) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -325,6 +371,17 @@ impl<'a> Gen<'a> {
     /// else the handler (which proves a new shape, or reads and converts the property), whose
     /// double R[A] then holds.
     pub(super) fn get_field_num(&mut self, i: &Ins, int: bool) {
+        if let Some(xp) = self.pooled(i, i.b()) {
+            let at = layout::INLINE + 8 * i.c() as i32;
+            let f = if int {
+                let n = self.b.ins().load(I32, mem(), xp, at);
+                self.b.ins().fcvt_from_sint(F64, n)
+            } else {
+                self.b.ins().load(F64, mem(), xp, at)
+            };
+            self.set(i.a(), Rep::Float, f);
+            return;
+        }
         let x = self.bits(i.b());
         let pcp = self.code_at(i.pc);
         let (objb, hitb, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -413,6 +470,12 @@ impl<'a> Gen<'a> {
                 self.box_int(n)
             }
         };
+        if let Some(xp) = self.pooled(i, i.a()) {
+            self.b.ins().store(mem(), v, xp, layout::INLINE + 8 * i.c() as i32);
+            let (fall, _) = self.succs();
+            self.goto(fall);
+            return;
+        }
         let pcp = self.code_at(i.pc);
         let (objb, hitb, slow) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         let obj = self.is_object(x);
