@@ -1,5 +1,7 @@
 # tsundere
 
+[![crates.io](https://img.shields.io/crates/v/tsundere-vm.svg)](https://crates.io/crates/tsundere-vm)
+
 > It's not like I wanted to run your TypeScript or anything.
 
 A TypeScript interpreter in Rust, small enough to embed and strict about what it runs: a program
