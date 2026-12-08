@@ -6,9 +6,11 @@
 //!
 //! ```text
 //! Header   kind = KIND_STRING, a = flags (WIDE), b = log2 of the block's size in bytes when the
-//!          block was sized to grow (`append`), 0 when the length gives its size
+//!          block was sized to grow (`append`), 0 when the length gives its size, c = HASHED
 //! len      u32: the length in UTF-16 code units (JS indexes a string by code unit)
-//! atom     u32: the atom of the string once it was used as a property key, NO_ATOM until then
+//! atom     u32: the atom of the string once it was used as a property key, NO_ATOM until then;
+//!          while it has none, its hash as a key of a map or a set once one was asked for
+//!          (`HASHED`: `kept_hash`)
 //! units    inline: a byte per unit (Latin-1), or a u16 per unit when WIDE
 //! ```
 //!
@@ -45,12 +47,16 @@ use core::cmp::Ordering;
 pub(crate) struct Str {
     pub hdr: Header,
     pub len: u32,
-    pub atom: u32,
+    /// Its atom, or its kept hash (`HASHED`): read only through `atom_word` and `kept_hash`.
+    atom: u32,
 }
 
 pub(crate) const STR_HEAD: usize = size_of::<Str>();
 /// `hdr.a`: the units are u16.
 const WIDE: u8 = 1;
+/// `hdr.c`: the atom word holds the string's hash as a key (`keep_hash`), not an atom: the string
+/// has no atom. Its atom is read through `atom_word`, given through `give_atom`.
+const HASHED: u8 = 1;
 pub(crate) const NO_ATOM: u32 = u32::MAX;
 /// The longest string, in units (V8's limit on 64-bit).
 pub const MAX_LEN: usize = (1 << 29) - 24;
@@ -343,7 +349,7 @@ pub(crate) fn from_wtf8(b: &[u8]) -> Value {
 /// The string of the atom `id` named `name`, which already knows its atom.
 pub(crate) fn from_atom(id: u32, name: &[u8]) -> Value {
     let v = from_wtf8(name);
-    unsafe { (*v.ptr::<Str>()).atom = id };
+    unsafe { give_atom(v.ptr(), id) };
     v
 }
 
@@ -400,9 +406,15 @@ pub(crate) unsafe fn equals(a: *const Str, b: *const Str) -> bool {
         if n != len(b) {
             return false;
         }
+        // Two atoms, or two kept hashes that differ, answer; an atom and a hash, or two equal
+        // hashes, say nothing.
         let (x, y) = ((*a).atom, (*b).atom);
         if x != NO_ATOM && y != NO_ATOM {
-            return x == y;
+            match ((*a).hdr.c & HASHED, (*b).hdr.c & HASHED) {
+                (0, 0) => return x == y,
+                (HASHED, HASHED) if x != y => return false,
+                _ => {}
+            }
         }
         match (is_wide(a), is_wide(b)) {
             (false, false) => bytes_eq(units_bytes(a, n), units_bytes(b, n)),
@@ -431,9 +443,15 @@ fn read4(p: *const u8) -> u32 {
     unsafe { (p as *const u32).read_unaligned() }
 }
 
-/// Byte slices equal. Up to 16 bytes inline, in at most two overlapping word compares: the
-/// strings that are compared most (keys, characters, short tokens) are short, and a call of the
-/// C library's `memcmp` costs more than comparing them.
+#[inline(always)]
+fn read16(p: *const u8) -> u128 {
+    unsafe { (p as *const u128).read_unaligned() }
+}
+
+/// Byte slices equal. Up to 32 bytes inline, in at most two overlapping compares of words (of 16
+/// bytes past 16): the strings that are compared most (keys, characters, short tokens, the names
+/// a map is keyed by) are short, and a call of the C library's `memcmp` costs more than comparing
+/// them.
 #[inline(always)]
 pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
@@ -444,7 +462,10 @@ pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     unsafe {
         if n >= 8 {
             if n > 16 {
-                return a == b;
+                if n > 32 {
+                    return a == b;
+                }
+                return read16(p) == read16(q) && read16(p.add(n - 16)) == read16(q.add(n - 16));
             }
             read8(p) == read8(q) && read8(p.add(n - 8)) == read8(q.add(n - 8))
         } else if n >= 4 {
@@ -531,8 +552,10 @@ pub(crate) unsafe fn append(a: *mut Str, b: *const Str) -> Result<Value, ConvErr
             debug_assert!(!is_static(a));
             write(a, la, units(b));
             (*a).len = n as u32;
-            // Other content, so another name: the atom is found again if it is used as a key.
+            // Other content, so another name and another hash: the atom is found again if it is
+            // used as a key, the hash computed again.
             (*a).atom = NO_ATOM;
+            (*a).hdr.c &= !HASHED;
             (*a).hdr.rc += 1;
             return Ok(Value::string(a as *const Header));
         }
@@ -597,15 +620,16 @@ pub(crate) fn intern_units(u: &[u16]) -> u32 {
 /// ASCII string is its own WTF-8 and is looked up in place.
 pub(crate) unsafe fn find_atom(s: *mut Str) -> Option<u32> {
     unsafe {
-        if (*s).atom != NO_ATOM {
-            return Some((*s).atom);
+        let atom = atom_word(s);
+        if atom != NO_ATOM {
+            return Some(atom);
         }
         let found = match units(s) {
             Units::Narrow(b) if b.is_ascii() => rt::find_wtf8(b),
             u => rt::find_wtf8(&units_to_wtf8(u)),
         };
         if let Some(atom) = found {
-            (*s).atom = atom;
+            give_atom(s, atom);
         }
         found
     }
@@ -614,13 +638,50 @@ pub(crate) unsafe fn find_atom(s: *mut Str) -> Option<u32> {
 /// The atom of the string as a property key: interned on first use, then remembered.
 pub(crate) unsafe fn atom_of(s: *mut Str) -> u32 {
     unsafe {
-        if (*s).atom == NO_ATOM {
-            (*s).atom = match units(s) {
+        if atom_word(s) == NO_ATOM {
+            let atom = match units(s) {
                 Units::Narrow(b) if b.is_ascii() => rt::intern_wtf8(b),
                 u => rt::intern_wtf8(&units_to_wtf8(u)),
             };
+            give_atom(s, atom);
         }
         (*s).atom
+    }
+}
+
+/// The string's atom, `NO_ATOM` when it has none (its atom word may hold its hash then).
+#[inline(always)]
+unsafe fn atom_word(s: *const Str) -> u32 {
+    unsafe { if (*s).hdr.c & HASHED != 0 { NO_ATOM } else { (*s).atom } }
+}
+
+/// Gives the string its atom, in place of the hash it may keep.
+#[inline(always)]
+unsafe fn give_atom(s: *mut Str, atom: u32) {
+    unsafe {
+        (*s).hdr.c &= !HASHED;
+        (*s).atom = atom;
+    }
+}
+
+/// The hash the string keeps as a key of a map or a set (`keep_hash`), if it keeps one.
+#[inline(always)]
+pub(crate) unsafe fn kept_hash(s: *const Str) -> Option<u32> {
+    unsafe { ((*s).hdr.c & HASHED != 0).then(|| (*s).atom) }
+}
+
+/// Keeps `h`, the string's hash as a key of a map or a set (`Handle::same_value_zero_hash`), in
+/// its atom word while it has no atom: a key looked up again is not hashed again. A string with
+/// an atom keeps none, and getting one later (`find_atom`, `atom_of`) or new units (`append`)
+/// drops it. The cell is the program's string all the same: its content, its equality and its
+/// atom read as before.
+#[inline(always)]
+pub(crate) unsafe fn keep_hash(s: *mut Str, h: u32) {
+    unsafe {
+        if (*s).atom == NO_ATOM {
+            (*s).atom = h;
+            (*s).hdr.c |= HASHED;
+        }
     }
 }
 

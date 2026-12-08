@@ -26,6 +26,10 @@ default = ["compiler"]
 compiler = ["tsundere-vm/compiler"]
 # Counts cells, so that `tsun_cell_counts` can show a leak (`bun tests/capi.ts --stats`).
 stats = ["tsundere-core/stats"]
+# A measuring build (docs/embedding.md, "A measuring build"). Never in a shipped build.
+profile = ["tsundere-core/profile"]
+profile-ops = ["profile", "tsundere-core/profile-ops"]
+profile-pairs = ["profile-ops", "tsundere-core/profile-pairs"]
 # The Cranelift JIT for typed functions (crates/jit), installed by `tsun_new`; off by default, and
 # `TSUN_DERE=0` leaves it off at run time. Android arm64 runs it (executable memory from Cranelift's
 # allocator); iOS never has it.

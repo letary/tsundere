@@ -111,6 +111,9 @@ pub struct Proto {
     /// these fields (`shape::struct_shape`), every slot a zero of its kind. Empty for any other
     /// function.
     pub struct_fields: Box<[(u32, Ty)]>,
+    /// Measuring build: its calls since the profiler last read them (`profile.rs`).
+    #[cfg(feature = "profile")]
+    pub(crate) prof_calls: core::sync::atomic::AtomicU64,
 }
 
 /// A declared type the VM's typed opcodes understand.
@@ -233,6 +236,8 @@ impl Proto {
             imports: &[],
             sig: None,
             struct_fields: Box::new([]),
+            #[cfg(feature = "profile")]
+            prof_calls: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -633,6 +638,21 @@ pub struct Vm {
 }
 
 impl Vm {
+    /// Measuring build: the bounds of the value stack, as addresses.
+    #[cfg(feature = "profile")]
+    #[inline(always)]
+    pub(crate) fn stack_lo(&self) -> (usize, usize) {
+        (self.stack.as_ptr() as usize, self.stack.as_ptr() as usize + self.stack.len() * 8)
+    }
+    /// Measuring build: every function of every module loaded.
+    #[cfg(feature = "profile")]
+    pub(crate) fn each_proto(&self, mut f: impl FnMut(&Proto)) {
+        for m in &self.modules {
+            for p in &m.module.protos {
+                f(p);
+            }
+        }
+    }
     /// The VM, with the objects of `realm` (the builtins: `tsundere_builtins::REALM`). One exists at
     /// a time: the runtime state is process-wide (rt.rs), so a second one on the same thread is
     /// an error, and one on another thread waits until this one is dropped.
@@ -1087,7 +1107,7 @@ impl Vm {
         if let Some(c) = to {
             self.switch(c);
         }
-        let r = Value(interp::run(st));
+        let r = Value(run_st(st));
         if to.is_some() {
             self.switch(back);
         }
@@ -1106,7 +1126,7 @@ impl Vm {
             interp::set(top, self.host_closure);
             self.nesting += 1;
             let running = Running;
-            let r = Value(interp::run(st));
+            let r = Value(run_st(st));
             running.end();
             self.nesting -= 1;
             // The frame released its registers when it returned, moved them out when it
@@ -1145,7 +1165,7 @@ impl Vm {
             let st = St { pc: code, base, k: core::ptr::null(), vm: self };
             // The host's own call or `new`: the callee runs in its context.
             let running = Running;
-            let r = if self.host_call { self.run_from_host(st, window[crate::opcode::a(*code)]) } else { Value(interp::run(st)) };
+            let r = if self.host_call { self.run_from_host(st, window[crate::opcode::a(*code)]) } else { Value(run_st(st)) };
             running.end();
             self.nesting -= 1;
             // A JS callee released its window (this and the arguments) when it returned or
@@ -1458,4 +1478,13 @@ pub fn out_of_memory(bytes: usize) -> ! {
         }
     }
     std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(bytes.max(1), 8).unwrap_or(std::alloc::Layout::new::<u64>()))
+}
+
+/// A run of the interpreter from `st`; a measuring build notes which function runs (`profile.rs`).
+#[inline(always)]
+fn run_st(st: St) -> u64 {
+    #[cfg(feature = "profile")]
+    return unsafe { crate::profile::run(st.base, || interp::run(st)) };
+    #[cfg(not(feature = "profile"))]
+    interp::run(st)
 }

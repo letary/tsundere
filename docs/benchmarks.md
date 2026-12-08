@@ -146,5 +146,10 @@ bun bench/compare.ts [filter] [--rounds N] [--save f.json] [--load f.json]
 
 `bench/compare.ts` prints every table it measures (the medians, the plain sources on tsundere,
 what each run spent outside `main` among them); an engine whose binary is missing is skipped.
+`tsun-dev run bench/micro/collections.js` times `Map` / `Set` operations one by one (`get` and
+`has` by kind of key, `for..of` over a map's values, keys and entries, `[k, v]` of maps, sets and
+arrays of pairs), in nanoseconds per
+operation and minus the same loop without the call; `node bench/micro/collections.js` gives
+V8's.
 `bench/run.ts` is the quick table of the interpreter's own variants. On a phone (arm64 Android):
 `bash bench/phone/push.sh`, then `adb shell sh /data/local/tmp/tsun-dev/run.sh`.

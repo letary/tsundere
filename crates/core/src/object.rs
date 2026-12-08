@@ -167,7 +167,8 @@ pub(crate) struct Cell {
 }
 
 /// A native function: a builtin written against the contract in `native.rs`. `hdr.a` = its
-/// `length` (the arity of its table entry).
+/// `length` (the arity of its table entry); `hdr.c` = what the interpreter may do in its place
+/// (`QUICK_*`, set by the realm on the function it made: `interp/collections.rs`), 0 for most.
 #[repr(C)]
 pub(crate) struct Native {
     pub obj: Obj,
@@ -184,15 +185,25 @@ pub(crate) struct Native {
     pub host: *mut crate::host::HostFn,
 }
 
+/// A native's `hdr.c`: the realm's `Map.prototype.get`, `Map.prototype.has`, `Set.prototype.has`,
+/// `%MapIteratorPrototype%.next` and `%SetIteratorPrototype%.next`, which the interpreter runs as
+/// a read of the receiver's table where it can (`interp/collections.rs`).
+pub(crate) const QUICK_MAP_GET: u8 = 1;
+pub(crate) const QUICK_MAP_HAS: u8 = 2;
+pub(crate) const QUICK_SET_HAS: u8 = 3;
+pub(crate) const QUICK_MAP_NEXT: u8 = 4;
+pub(crate) const QUICK_SET_NEXT: u8 = 5;
+
 /// A plain object: `shape.inline_cap` values follow the struct; the rest are in `extra`.
 ///
 /// `hdr.a` = 1: the realm made it from a builtin's table (a prototype, `Math`, `JSON`:
 /// `Handle::is_builtin`). Which properties are enumerable is the shape's (`shape::HIDDEN`).
 ///
-/// `hdr.b` = `HOST`: the object carries native data (a `Map`'s table, a generator's frame): one
-/// more word after its inline slots points to it (`alloc_host`, `host_data`). Nothing else about
-/// the object differs, so its properties are read, written and cached as any object's; the data
-/// is dropped with the object (`free_one`).
+/// `hdr.b` = `HOST`: the object carries native data (a `Map`'s table, a generator's frame): two
+/// more words after its inline slots are the box of it (`HostData`, its pointer and its type's
+/// table: `alloc_host`, `host_data`). Nothing else about the object differs, so its properties
+/// are read, written and cached as any object's; the data is dropped with the object
+/// (`free_one`).
 #[repr(C)]
 pub(crate) struct Object {
     pub obj: Obj,
@@ -203,6 +214,15 @@ pub(crate) const OBJECT_HEAD: usize = size_of::<Object>();
 
 /// `Object`'s `hdr.b`: native data follows the inline slots.
 pub(crate) const HOST: u8 = 1;
+
+/// A host object's `hdr.c`: what its native data is, when it is one the interpreter reads
+/// (`native::collection`): a map's, a set's, a map iterator's, a set iterator's; 0 for any other.
+/// Past the marks of the realm's prototypes (`realm::ERROR_PROTOTYPE`, `OBJECT_PROTOTYPE`), which
+/// are in the same byte of plain objects.
+pub(crate) const HOST_MAP: u8 = 16;
+pub(crate) const HOST_SET: u8 = 17;
+pub(crate) const HOST_MAP_ITERATOR: u8 = 18;
+pub(crate) const HOST_SET_ITERATOR: u8 = 19;
 
 /// What a host object carries: any Rust value that can show the values it holds (`Trace`, for
 /// the cycle collector). What it owns is released by its `Drop` (a `Handle` field releases its
@@ -230,37 +250,50 @@ impl crate::native::Trace for Emptied {}
 
 /// The values the data of a host object holds, each as many times as it holds a count of it.
 pub(crate) unsafe fn host_values(o: *mut Object, visit: &mut dyn FnMut(&crate::native::Handle)) {
-    unsafe { (**host_slot(o)).values(visit) }
+    unsafe { (*host_slot(o)).values(visit) }
 }
 
 /// Drops the data of a host object (what it holds is released), leaving the object with none:
-/// the collector's way to take a dead object out of its cycles.
+/// the collector's way to take a dead object out of its cycles. Its mark goes with the data.
 pub(crate) unsafe fn host_empty(o: *mut Object) {
     unsafe {
-        let old = core::mem::replace(&mut **host_slot(o), Box::new(Emptied));
+        (*o).obj.hdr.c = 0;
+        let old = core::mem::replace(&mut *host_slot(o), Box::new(Emptied));
         drop(old);
     }
 }
 
-/// Where a host object keeps the pointer to its data: after its inline slots.
+/// The words a host object keeps its data's box in (`HostData`, two words), after its inline
+/// slots: the data's pointer is one load from the object, with no box of the box.
+const HOST_WORDS: usize = size_of::<HostData>() / 8;
+const _: () = assert!(size_of::<HostData>() == 16 && align_of::<HostData>() == 8);
+
+/// Where a host object keeps the box of its data: after its inline slots.
 #[inline(always)]
-unsafe fn host_slot(o: *mut Object) -> *mut *mut HostData {
-    unsafe { inline_slots(o).add((*(*o).obj.shape).inline_cap as usize) as *mut *mut HostData }
+unsafe fn host_slot(o: *mut Object) -> *mut HostData {
+    unsafe { inline_slots(o).add((*(*o).obj.shape).inline_cap as usize) as *mut HostData }
 }
 
 /// A new object of the empty shape `shape` (a root) that carries `data`, counting its prototype
-/// when the shape says so.
+/// when the shape says so. Its mark (`HOST_MAP`, ...) is 0 until its maker sets it (`mark_host`).
 pub(crate) unsafe fn alloc_host(shape: *mut Shape, data: HostData) -> Value {
     unsafe {
         let cap = (*shape).inline_cap as usize;
-        let o = rt::alloc_cell(OBJECT_HEAD + 8 * cap + 8) as *mut Object;
+        let o = rt::alloc_cell(OBJECT_HEAD + 8 * (cap + HOST_WORDS)) as *mut Object;
         o.write(Object { obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: HOST, c: 0 }, shape }, extra: core::ptr::null_mut() });
-        *host_slot(o) = Box::into_raw(Box::new(data));
+        host_slot(o).write(data);
         if (*shape).counted {
             incref(Value::object((*shape).proto as *const Header));
         }
         Value::object(o as *const Header)
     }
+}
+
+/// Marks the host object `v`, just made with data of the type `tag` stands for (`HOST_MAP`, ...;
+/// 0 for any other type, which leaves it unmarked).
+#[inline(always)]
+pub(crate) unsafe fn mark_host(v: Value, tag: u8) {
+    unsafe { (*v.ptr::<Header>()).c = tag }
 }
 
 /// Where the native data of the host object `v` is, as the `T` it is known to be (no test: a
@@ -271,10 +304,7 @@ pub(crate) unsafe fn alloc_host(shape: *mut Shape, data: HostData) -> Value {
 /// `v` is a live host object whose data is a `T`.
 #[inline(always)]
 pub(crate) unsafe fn host_data_as<T>(v: Value) -> *mut T {
-    unsafe {
-        let data: *mut HostData = *host_slot(v.ptr::<Object>());
-        (&raw mut **data) as *mut T
-    }
+    unsafe { (&raw mut **host_slot(v.ptr::<Object>())) as *mut T }
 }
 
 /// The native data of `v`, when it is a host object. The reference is to the data itself, which
@@ -290,7 +320,7 @@ pub(crate) unsafe fn host_data<'a>(v: Value) -> Option<&'a mut dyn core::any::An
         if (*h).kind != KIND_OBJECT || (*h).b & HOST == 0 {
             return None;
         }
-        Some((**host_slot(h as *mut Object)).as_any())
+        Some((*host_slot(h as *mut Object)).as_any())
     }
 }
 
@@ -832,12 +862,12 @@ unsafe fn free_one(h: *mut Header) {
                 // queue (`free_object`).
                 let host = (*h).b & HOST != 0;
                 if host {
-                    drop(Box::from_raw(*host_slot(o)));
+                    drop(host_slot(o).read());
                 }
                 if shape.dict {
                     Shape::free_dict((*o).obj.shape as *mut Shape);
                 }
-                rt::free_cell(h as *mut u8, OBJECT_HEAD + 8 * cap + 8 * host as usize);
+                rt::free_cell(h as *mut u8, OBJECT_HEAD + 8 * (cap + HOST_WORDS * host as usize));
             }
             KIND_ARRAY => {
                 let a = h as *mut Array;

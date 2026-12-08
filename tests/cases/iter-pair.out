@@ -1,0 +1,35 @@
+map a:1 2:[object Object] NaN:undefined | a:1 2:[object Object] NaN:undefined
+entries() a:1 2:[object Object] NaN:undefined | 1:1 x:x
+arrays 1:2 3:4 x:y | p:1 q:[2] | 0:a 1:b
+values() 10:20 30:40
+short undefined:undefined 1:undefined 1:2
+holes undefined:2 1:undefined undefined:undefined undefined:undefined
+strings a:b a:undefined undefined:undefined 😀:x x:y
+sets 1:2 3:undefined [4,5]:undefined
+  inner generator closed
+generator values 1:2
+  inner iterator closed after 2
+own iterator v0:v1
+other arrays xy:x 7:8 9:10 11:12 p:q
+  outer closed
+not iterable undefined 3,TypeError
+  outer closed
+not iterable null 3,TypeError
+  outer closed
+not iterable 5 3,TypeError
+  outer closed
+not iterable [object Object] 3,TypeError
+  outer closed
+not iterable Symbol(s) 3,TypeError
+replaced first of 2/second first of 2/second first of 2/second first of 2/second first of 2/second first of 3/second
+put back a:1 2:[object Object] NaN:undefined 1:2
+own on one own:undefined 3:4
+1=default, 2=3, hole 1, hole [object Object], hole undefined, 1 rest 2+3, nested 123, one a, one 2, one NaN, three 123, var a, var 2, var NaN, assign a, assign 2, assign NaN, members a, members 2, members NaN
+after NaN undefined NaN undefined NaN undefined a:1 2:[object Object] NaN:undefined
+changed 1a,2b,4d 0
+left 1,1,2,thrown at 2 2 none
+  map iterator return
+  outer closed
+  map iterator return
+generator a=1,c=3,d=4
+async a1,b2,z26

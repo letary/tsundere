@@ -20,7 +20,8 @@
 //!          writes of struct classes; elements: the guarded element reads and writes of dense
 //!          arrays and typed arrays
 //! ops      `**`, `==`, the nullish tests and `typeof` tests; iter: for..of / for..in, destructuring;
-//!          spread: spread calls and arrays, rest parameters
+//!          spread: spread calls and arrays, rest parameters; collections: maps and sets read
+//!          where a call (`get`, `has`) or an iterator's `next` would be
 //! generator  generators and the frames of async functions; delegate: `yield*`;
 //!          iter_async: `for await` and async iterators
 //! throw    raising and the unwinder
@@ -199,6 +200,7 @@ mod base;
 mod calls;
 mod classes;
 mod coerce;
+mod collections;
 mod define;
 mod delegate;
 mod elements;
@@ -487,6 +489,7 @@ macro_rules! for_each_op {
             GetPropN(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_getpropn,
             MathF(2, abc(Reg, Count, Mode).aux(Aux::Jump)) => math::op_mathf,
             StrCodeAt(2, abc(Reg, No, No).aux(Aux::Jump)) => strcode::op_strcodeat,
+            IterNextPair(2, abc(Reg, Reg, Reg).aux(Aux::Jump)) => iter::op_iternextpair,
         }
     };
 }

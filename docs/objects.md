@@ -14,7 +14,7 @@ the shape without looking at the kind first.
 
 | Kind | Struct | What follows |
 |---|---|---|
-| plain object | `Object` | the inline slots; `hdr.b = HOST`: one more word, a pointer to native data |
+| plain object | `Object` | the inline slots; `hdr.b = HOST`: two more words, the box of its native data |
 | array | `Array` | `len`, `cap`, `elems`, `holes`; elements possibly in the same cell |
 | JS function | `Closure` | code, constants, `Proto`, compiled entry; the captured cells |
 | native function | `Native` | the Rust function, its name, its `prototype`, a host's `HostFn` |
@@ -227,12 +227,25 @@ The runtime side of struct classes ([language.md](language.md), "Struct classes"
 ## Objects with native data
 
 A builtin whose objects carry state (`Map`'s table, a generator's frame, a promise) makes an
-ordinary object with one more word after its inline slots (`object::HOST`, `alloc_host`): its
-properties are cached as any object's, and the data is dropped with it. The collector sees the
-data's values through `native::Trace` ([values.md](values.md)).
+ordinary object with two more words after its inline slots (`object::HOST`, `alloc_host`): the
+box of its data (`Box<dyn Host>`: the data's pointer and its type's table), so the data is one
+load from the object and one allocation of its own. Its properties are cached as any object's,
+and the data is dropped with it. The collector sees the data's values through `native::Trace`
+([values.md](values.md)).
 
 - **`Map` / `Set`**: entries in a `Vec` in insertion order with an open-addressing index on
-  SameValueZero; a delete leaves a hole, so an iteration in progress keeps its place.
+  SameValueZero; a delete leaves a hole, so an iteration in progress keeps its place
+  (`native::collection`, the VM's: the builtins and the interpreter share it). A string key's
+  hash is kept in the string ([values.md](values.md), "Strings").
+- **Marks.** An object whose data is a map's, a set's or one of their iterators' says so in its
+  header (`hdr.c`, `HOST_MAP` ... `HOST_SET_ITERATOR`, set when it is made from the data's type,
+  cleared when the collector empties it), and the realm marks the natives it made for
+  `Map.prototype.get` / `has`, `Set.prototype.has` and the two iterators' `next` (`Native`'s
+  `hdr.c`, `QUICK_*`). A `CallH` site whose callee is such a native and whose receiver is such an
+  object reads the table where the call would ([native-calls.md](native-calls.md)); a `for..of`
+  over such an iterator whose `next` is the realm's steps it itself
+  ([interpreter.md](interpreter.md), "Iteration"). A method replaced, a subclass's own, a receiver
+  of another kind: the call, as written. A map of another context is a map all the same.
 - **`WeakMap` / `WeakSet`** need no weak references: each instance has an internal name, and an
   entry is a hidden property under it on the key, so it dies with the key (`builtins/weak.rs`).
 - **Proxies** have one shape that no cache is proved by, so every operation on one reaches a

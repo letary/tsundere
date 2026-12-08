@@ -13,6 +13,8 @@ macro_rules! tail_dispatch {
         $(
             #[allow(non_snake_case)]
             extern "rust-preserve-none" fn $name(pc: *const u32, base: *mut Value, k: *const Value, vm: *mut Vm, i: u32) -> u64 {
+                #[cfg(feature = "profile-ops")]
+                crate::profile::on_op(Op::$name as usize);
                 let mut s = St { pc, base, k, vm };
                 match unsafe { super::$($path)::+(&mut s, i) } {
                     Ctl::Next => {

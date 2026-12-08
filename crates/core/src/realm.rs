@@ -100,6 +100,12 @@ pub(crate) struct State {
     /// The shape of `{ value, done }`, what every builtin iterator's `next` returns
     /// (`iter_result_shape`).
     iter_result: *mut Shape,
+    /// The empty shape of an object with no inline slots whose prototype is each intrinsic, by
+    /// `index`, once one was made (`intrinsic_root`); null before.
+    intrinsic_roots: [*mut Shape; INTRINSICS],
+    /// `Array.prototype`'s shape when `plain_array_walk` last looked, and where it held
+    /// `[Symbol.iterator]` as a data property then (null: it held none, or no shape was seen).
+    array_iterator_at: (*const Shape, *const Value),
     /// The empty shapes of generator functions, async functions and async generator functions
     /// (`function_shape_for`): null where the realm has no prototype for them.
     fn_shapes: [*mut Shape; 3],
@@ -129,6 +135,8 @@ impl State {
         global_this: Value::UNDEFINED,
         globals: Vec::new(),
         iter_result: core::ptr::null_mut(),
+        intrinsic_roots: [core::ptr::null_mut(); INTRINSICS],
+        array_iterator_at: (core::ptr::null(), core::ptr::null()),
         fn_shapes: [core::ptr::null_mut(); 3],
         math: crate::interp::math::Table::EMPTY,
         strcode: crate::interp::strcode::Table::EMPTY,
@@ -350,6 +358,7 @@ pub(crate) fn init(realm: &'static Realm) {
             (*st).array_next = own_value(ip, rt::ATOM_NEXT);
         }
         (*st).iter_result = rt::object_shape(op_ptr, &[rt::ATOM_VALUE, rt::ATOM_DONE]);
+        mark_quick(st);
         // A generator function's prototype and the prototype of its generators name each other:
         // `prototype` one way, `constructor` the other, both read-only (as JS has them).
         for (f, p) in [
@@ -389,6 +398,37 @@ pub(crate) fn init(realm: &'static Realm) {
         // What the realm defined is not the program's (`Runtime::hooks`): the flags are what
         // they were before (what the programs of the contexts made so far have set).
         (*rt::rt()).hooks = hooks;
+    }
+}
+
+/// Marks the natives the interpreter may run in place of a call (`Native`'s `hdr.c`,
+/// `object::QUICK_*`, `interp/collections.rs`): `get` and `has` of the prototype of the class named
+/// `Map`, `has` of `Set`'s, `next` of %MapIteratorPrototype% and %SetIteratorPrototype%, each when
+/// it is a data property whose value is a builtin. The mark is on the function object, so it is
+/// what a call site finds whatever reads it, and a program that puts another function there
+/// calls that one.
+unsafe fn mark_quick(st: *mut State) {
+    unsafe {
+        let mark = |o: *mut Obj, key: u32, quick: u8| {
+            if o.is_null() {
+                return;
+            }
+            let v = own_value(o, key);
+            if v.is_object() && (*v.ptr::<Header>()).kind == crate::object::KIND_NATIVE && (*v.ptr::<crate::object::Native>()).host.is_null() {
+                (*v.ptr::<Header>()).c = quick;
+            }
+            decref_if_heap(v);
+        };
+        let proto = |name: &str| match (*st).classes.iter().find(|(c, ..)| (**c).name == name) {
+            Some((_, p, _)) if p.is_object() => p.ptr::<Obj>(),
+            _ => core::ptr::null_mut(),
+        };
+        use crate::object::{QUICK_MAP_GET, QUICK_MAP_HAS, QUICK_MAP_NEXT, QUICK_SET_HAS, QUICK_SET_NEXT};
+        mark(proto("Map"), intern("get"), QUICK_MAP_GET);
+        mark(proto("Map"), intern("has"), QUICK_MAP_HAS);
+        mark(proto("Set"), intern("has"), QUICK_SET_HAS);
+        mark(intrinsic_obj(Intrinsic::MapIteratorPrototype), rt::ATOM_NEXT, QUICK_MAP_NEXT);
+        mark(intrinsic_obj(Intrinsic::SetIteratorPrototype), rt::ATOM_NEXT, QUICK_SET_NEXT);
     }
 }
 
@@ -432,6 +472,8 @@ pub(crate) fn release() {
         (*st).intrinsics = [Value::UNDEFINED; INTRINSICS];
         (*st).error_shapes = [(core::ptr::null_mut(), core::ptr::null_mut()); KINDS];
         (*st).iter_result = core::ptr::null_mut();
+        (*st).intrinsic_roots = [core::ptr::null_mut(); INTRINSICS];
+        (*st).array_iterator_at = (core::ptr::null(), core::ptr::null());
         (*st).fn_shapes = [core::ptr::null_mut(); 3];
         (*st).realm = None;
         (*rt::rt()).array_shape = core::ptr::null_mut();
@@ -481,6 +523,33 @@ pub(crate) fn function_shape_for(flags: u8) -> *mut Shape {
 /// walk over its elements or code points, with no iterator object (`interp::iter`).
 pub(crate) fn builtin_iterator(method: Value, string: bool) -> bool {
     unsafe { method == (*(&raw const STATE)).iterators[string as usize] }
+}
+
+/// Whether an array with no property of its own (`Runtime::array_shape`'s) is iterated by the
+/// VM's walk (`interp::iter`'s `walks`): the `[Symbol.iterator]` its lookup finds, a data property
+/// of `Array.prototype`, is the realm's. That lookup, for the arrays a loop takes apart most
+/// (`[k, v]` of each step: `IterNextPair`), at the price of a compare of `Array.prototype`'s shape
+/// with the one seen last and of the slot's value with the realm's; the slot is found again when
+/// the shape is another (a dictionary's is found every time: it changes in place).
+pub(crate) unsafe fn plain_array_walk() -> bool {
+    unsafe {
+        let st = &raw mut STATE;
+        let want = (*st).iterators[0];
+        let proto = intrinsic_obj(Intrinsic::ArrayPrototype);
+        if !want.is_object() || proto.is_null() {
+            return false;
+        }
+        let shape = (*proto).shape;
+        if shape as *const Shape != (*st).array_iterator_at.0 || (*shape).dict {
+            let slot = match (*shape).find(rt::SYM_ITERATOR) {
+                Some(s) if !(*shape).is_accessor(s) => slot_ptr(proto, s) as *const Value,
+                _ => core::ptr::null(),
+            };
+            (*st).array_iterator_at = (shape, slot);
+        }
+        let slot = (*st).array_iterator_at.1;
+        !slot.is_null() && *slot == want
+    }
 }
 
 /// Whether iterating `x`, an array or a typed array, is reading its elements from the first to
@@ -656,6 +725,20 @@ pub(crate) fn is_prototype(o: *mut Obj) -> bool {
 pub(crate) fn intrinsic_prototype(i: Intrinsic) -> Option<Value> {
     let p = intrinsic(i);
     p.is_object().then_some(p)
+}
+
+/// The empty shape, no inline slots, of an object whose prototype is the intrinsic `i`, if the
+/// realm made it (`Cx::new_object_with`: a map's iterator, a set's): `rt::root_shape`'s, found
+/// once per context, where that is a lookup in a hash table at every object made.
+pub(crate) fn intrinsic_root(i: Intrinsic) -> Option<*mut Shape> {
+    unsafe {
+        let slot = &raw mut (*(&raw mut STATE)).intrinsic_roots[index(i)];
+        if (*slot).is_null() {
+            let p = intrinsic_prototype(i)?;
+            *slot = root_shape(p.ptr(), 0);
+        }
+        Some(*slot)
+    }
 }
 
 /// The prototype made for `class` (borrowed), if the realm registered it.

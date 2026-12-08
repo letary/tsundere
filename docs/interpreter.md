@@ -157,7 +157,17 @@ runs nested through the generic path.
 - **Iteration** (`iter.rs`): an iterator is two registers. An array or a string whose
   `[Symbol.iterator]` is the realm's is walked by the VM (no iterator object, no call), and a
   generator whose `next` is the realm's is resumed directly; anything else is the protocol. A
-  `for..of` left early closes its iterator through a finalizer (`IterClose`).
+  map's or a set's iterator (what `map.values()` gives, or `[Symbol.iterator]` of either) whose
+  `next` is the realm's is stepped by the VM (`collections.rs`): its own step, with no call of
+  `next` and no result object; the iterator object is there as JS has it, so one the program
+  holds goes on where the loop left it, and closing it is the protocol's (`for (const v of
+  map.values())` over 1000 entries: 17.5 ns an entry before, 7.0 now; over 10, 330 ns a loop,
+  137 now; an array's walk is 3.5). A builtin `[Symbol.iterator]` (a map's, a set's) and a builtin
+  iterator's `next` are called in place, not through a nested run. `for (const [k, v] of x)` of
+  two names in registers is one step (`IterNextPair`, [bytecode.md](bytecode.md), "Pair loops"):
+  an entries walk's key and value with no array made, an array the VM walks read in place, any
+  other value taken apart by the pattern's own paths. A `for..of` left early closes its iterator
+  through a finalizer (`IterClose`).
 
 ## Stacks and limits
 

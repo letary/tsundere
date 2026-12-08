@@ -326,6 +326,16 @@ impl Walker<'_> {
                 out.raise = Self::raise(st, handler);
                 st.regs[a] = Kind::Val;
             }
+            IterNextPair => {
+                // `IterNext` of two values: both on the jump, nothing written when it is done or
+                // when it raises (the step's or the value's taking apart: `iter::step_pair`).
+                self.iter(st, c)?;
+                out.raise = Self::raise(st, handler);
+                let mut j = st.clone();
+                j.regs[a] = Kind::Val;
+                j.regs[b] = Kind::Val;
+                out.jump = Jump::Own(j);
+            }
             IterRest => {
                 self.iter(st, b)?;
                 out.raise = Self::raise(st, handler);

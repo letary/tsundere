@@ -10,6 +10,7 @@
 //! has it).
 
 use crate::collection::{Table, canonical};
+use tsundere_core::native::collection::SetData;
 use crate::set::{new_set, next_value, with_set};
 use tsundere_core::native::{Args, Cx, Handle, Throw};
 
@@ -61,13 +62,13 @@ fn other_has(cx: &mut Cx, rec: &SetRecord, v: &Handle) -> Result<bool, Throw> {
 
 /// Whether the set `s` has `v`.
 fn set_has(cx: &mut Cx, s: &Handle, v: &Handle) -> bool {
-    cx.with_data(s, |d: &mut crate::set::SetData| d.0.has(v)).unwrap_or(false)
+    cx.with_data(s, |d: &mut SetData| d.0.has(v)).unwrap_or(false)
 }
 
 /// `f(value)` for each value of the set `this` (checked already) as JS walks it (a value added
 /// meanwhile is visited), until `f` gives false: whether it never did.
 fn each_value(cx: &mut Cx, this: &Handle, mut f: impl FnMut(&mut Cx, Handle) -> Result<bool, Throw>) -> Result<bool, Throw> {
-    let Some(cursor) = cx.with_data(this, |d: &mut crate::set::SetData| d.0.cursor()) else { return Ok(true) };
+    let Some(cursor) = cx.with_data(this, |d: &mut SetData| d.0.cursor()) else { return Ok(true) };
     while let Some(v) = next_value(cx, this, &cursor) {
         if !f(cx, v)? {
             return Ok(false);

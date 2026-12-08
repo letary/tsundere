@@ -29,6 +29,11 @@ dere = ["dep:tsundere-jit"]
 # The `interop` module: the door between this API and the C API (crates/capi) on one VM, for a
 # host in transition from one to the other.
 interop = []
+# A measuring build: the engine's `profile` feature (docs/embedding.md, "A measuring build"), with
+# this crate's own part of a call told apart. Never in a shipped build.
+profile = ["tsundere-core/profile"]
+profile-ops = ["profile", "tsundere-core/profile-ops"]
+profile-pairs = ["profile-ops", "tsundere-core/profile-pairs"]
 
 [dependencies]
 tsundere-core.workspace = true

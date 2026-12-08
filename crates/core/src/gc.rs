@@ -416,7 +416,12 @@ impl crate::vm::Vm {
     pub(crate) fn collect_if_grown(&mut self) {
         #[cfg(feature = "profile")]
         crate::profile::tick();
+        #[cfg(feature = "profile")]
+        crate::profile::sample_tick(self);
         if rt::pages() >= self.collect_at && !crate::object::freeing() {
+            #[cfg(feature = "profile")]
+            crate::profile::tagged(crate::profile::T_GC, || self.collect());
+            #[cfg(not(feature = "profile"))]
             self.collect();
         }
     }

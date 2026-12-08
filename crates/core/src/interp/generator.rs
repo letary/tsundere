@@ -151,6 +151,8 @@ unsafe fn take_registers(base: *mut Value, live: usize, n: usize) -> Vec<Value> 
 unsafe fn leave(s: &mut St, v: Value) -> Ctl {
     unsafe {
         let base = s.base;
+        #[cfg(feature = "profile")]
+        crate::profile::on_leave(s.vm, base);
         let fp = base.sub(3);
         let callee = *fp;
         *fp = v;
@@ -159,6 +161,8 @@ unsafe fn leave(s: &mut St, v: Value) -> Ctl {
         let cb = (*base.sub(1)).0 as *mut Value;
         s.base = cb;
         s.k = (*(*cb.sub(3)).ptr::<Closure>()).k;
+        #[cfg(feature = "profile")]
+        crate::profile::on_resume(cb);
         Ctl::Next
     }
 }

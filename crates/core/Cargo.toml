@@ -24,8 +24,15 @@ loop-dispatch = []
 no-ic = []
 # Counts cell allocations and frees; `tsun-dev run --stats` prints what is still live at exit.
 stats = []
-# Counts calls (`profile.rs`): what share of a host's frame they are. Never in a shipped build.
+# A measuring build (`profile.rs`): counts calls, and samples which function runs
+# (`TSUN_CALLS_LOG`, `TSUN_SAMPLE`). Never in a shipped build.
 profile = []
+# `profile`, and which instruction runs: a store and a count at every instruction (`TSUN_SAMPLE`'s
+# `op` lines). About a tenth slower than `profile` alone, so a build of its own.
+profile-ops = ["profile"]
+# `profile-ops`, and which instruction follows which (`pair` lines): a table of 64 KiB words
+# written at every instruction, so the times of this build are not to be read.
+profile-pairs = ["profile-ops"]
 # The bytecode mutator of the verifier's fuzzer (`fuzz.rs`, `tests/verify-fuzz.ts`).
 fuzz = []
 # What the JIT (crates/jit) calls and reads: the interpreter's handlers as steps, the property and

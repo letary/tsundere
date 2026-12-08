@@ -61,9 +61,11 @@ parts share (ToInt32, ToLength, `exponentiate`, the decimal texts) are written o
 A string is an immutable, reference-counted cell (`crates/core/src/string/mod.rs`):
 
 ```text
-Header   kind = KIND_STRING, a = flags (WIDE), b = log2 of the block when sized to grow
+Header   kind = KIND_STRING, a = flags (WIDE), b = log2 of the block when sized to grow,
+         c = HASHED
 len      u32: the length in UTF-16 code units
-atom     u32: its atom once it was used as a property key
+atom     u32: its atom once it was used as a property key; until then (HASHED) its hash as a
+         key of a map or a set, once one was asked for
 units    a byte each (Latin-1), or a u16 each when one unit is above 255 (WIDE)
 ```
 
@@ -75,8 +77,14 @@ units    a byte each (Latin-1), or a u16 each when one unit is above 255 (WIDE)
   only count of the string and its block has room; otherwise the copy goes into a block of a
   power of two, so a loop of appends copies O(log n) times. A string held anywhere else (a
   module slot, a captured variable, a property) has a count above 1 and is copied.
-- **Equality** compares the cells first (the same cell, different lengths, two atoms), then the
-  units inline.
+- **Equality** compares the cells first (the same cell, different lengths, two atoms, two kept
+  hashes that differ), then the units inline (up to 32 bytes, `memcmp` past that).
+- **A key's hash is kept.** The hash a `Map` or a `Set` looks a string up by
+  (`Handle::same_value_zero_hash`: its units, 32 bits) goes into the atom word of a string that
+  has no atom, `HASHED` in its header: a key used again (a literal, a name held in a variable or
+  a table) is not hashed again. Nothing a program sees changes: an atom given to the string later
+  replaces the hash, an append in place drops it with the old units, and the atom word is read
+  only through the string module (`atom_word`, `kept_hash`).
 - **Length limit:** `MAX_LEN`, 2^29 - 24 units; past it, the RangeError "Invalid string length".
 - **One module knows the layout.** `string/convert.rs` is the only definition of ToString,
   ToNumber, ToPropertyKey, the canonical array index of a key and `typeof`; ToPrimitive is

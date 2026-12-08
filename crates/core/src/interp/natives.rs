@@ -32,10 +32,29 @@ pub(crate) unsafe fn call_native(vm: *mut Vm, f: NativeFn, this: *mut Value, nar
         crate::profile::count(&crate::profile::NATIVE);
         #[cfg(feature = "stats")]
         crate::gc::stress(vm);
-        match f(Cx::of(vm), Handle::borrow(this), Args::borrow(args, nargs)) {
+        // Measuring build: the callee is three below `this` in a call's window; elsewhere unknown.
+        #[cfg(feature = "profile")]
+        let (tag, saved) = {
+            let mut tag = crate::profile::T_FN | f as usize as u64;
+            let lo = (*vm).stack_lo();
+            if this as usize >= lo.0 + 24 && (this as usize) < lo.1 {
+                let c = *this.sub(3);
+                if c.is_object() && (*c.ptr::<Header>()).kind == crate::object::KIND_NATIVE {
+                    let n = c.ptr::<crate::object::Native>();
+                    if (*n).f as usize == f as usize {
+                        tag = if (*n).host.is_null() { crate::profile::T_BUILTIN } else { crate::profile::T_HOST } | n as u64;
+                    }
+                }
+            }
+            (tag, crate::profile::native_begin(tag))
+        };
+        let r = match f(Cx::of(vm), Handle::borrow(this), Args::borrow(args, nargs)) {
             Ok(v) => v.into_raw(),
             Err(_) => Value::EXCEPTION,
-        }
+        };
+        #[cfg(feature = "profile")]
+        crate::profile::native_end(vm, tag, saved);
+        r
     }
 }
 

@@ -36,6 +36,7 @@ Conventions of the names, which the table keeps:
 | `GetProp*`, `SetProp*` | a property access with its 7-word cache; the generic form rewrites itself |
 | `MathF` | `Math.f(x)` computed in place, with the offset of the code after the call as written ("Math calls", below) |
 | `StrCodeAt` | `s.charCodeAt(i)` taken in place, with the offset of the code after the call as written ("String calls", below) |
+| `IterNextPair` | a `for..of` step and the `[a, b]` of its value in one instruction ("Pair loops", below) |
 | `Get...F` / `Set...F` (`GetFieldF`, `GetElemF`, ...) | a guarded typed access with a miss jump ([language.md](language.md)) |
 
 A function is a `Proto` (`crates/core/src/vm.rs`): its code, constants, register and parameter
@@ -113,6 +114,35 @@ x64, ns a turn of a hash loop (`h = (h * 31 + s.charCodeAt(i)) | 0`), as written
 instruction: interpreted 19.4 and 11.2, compiled 15.3 and 6.5 (the loop without the call: 10.6
 and 3.6).
 
+### Pair loops
+
+`for (const [k, v] of map)` as written steps the loop's iterator into a register, then takes the
+value apart with an iterator of its own: `Move`, `IterInit`, `IterStep` twice, `IterClose`, and
+an array for each entry of a map to be taken apart. When the head is `let` or `const` with an array
+pattern of exactly two names, each with no default and no annotation, each in a register (one a
+closure captures is a cell made at each iteration, which the pattern's code stores), the loop's
+step is one instruction:
+
+```text
+IterNextPair a, b, it  -> body      R[a], R[b] = what [a, b] binds from the next value
+```
+
+The pattern's code stays for every other head: a hole, a default, a rest, a nested pattern, one
+name or three, `var`, an assignment target, a captured name, `for await`, `for..in`.
+
+The instruction writes the two values, or nothing when the iterator is done or anything raises
+(the names are the loop's: nothing reads them after an exception). Its value is taken apart as
+`[a, b]` takes it ([interpreter.md](interpreter.md), "Iteration"): a map's or a set's entries walk
+gives its key and value with no array made, an array the VM walks (no hole, two elements or more,
+`Array.prototype[Symbol.iterator]` still the realm's: `realm::plain_array_walk`) its first two,
+read where they are; anything else goes through the instructions' own paths (`init`, `step` twice,
+`close`), so a replaced `[Symbol.iterator]` runs and a value that is no iterable throws. A throw
+there is inside the loop's range, whose finalizer closes the outer iterator, as JS does when a
+binding fails; its position is the loop's step, where the pattern's code put it at the pattern.
+
+x64, interpreted, ns per entry over 1000: `for (const [k, v] of map)` 23.0 and 9.4 (`values()`:
+7.0), over an array of pairs 15.3 and 7.2. Compiled code runs the instruction as a step.
+
 ## The opcode table
 
 Every opcode is declared once, in `for_each_op!` (`crates/core/src/interp/mod.rs`): its name, the
@@ -125,7 +155,7 @@ and its AUX word) and the path of its handler. The table generates:
 - the file's encoding of each instruction, field by field;
 - the fingerprint the file carries (below).
 
-There are about 230 opcodes. **Adding one** is its body in the submodule of its topic, one line
+There are about 240 opcodes. **Adding one** is its body in the submodule of its topic, one line
 in `for_each_op!`, and its rules in the verifier (`verify/flow/rules.rs`), an exhaustive match: a
 new opcode without rules does not compile. An opcode the JIT does not know runs through its
 handler or is an exit ([jit.md](jit.md)), so the JIT never blocks one. Any change of the table
@@ -178,8 +208,9 @@ debug          the rest of the file, optional: sources, positions, real names
 
 A file belongs to the engine that wrote it. Its header carries:
 
-- **`VERSION`** (`bytecode`, 10 at this commit): changed by hand when the layout changes, or
-  when an opcode keeps its name and form but not its meaning;
+- **`VERSION`** (`bytecode`, 12 at this commit): changed by hand when the layout changes, or
+  when an opcode keeps its name and form but not its meaning, and with each format the engine
+  releases (11: `StrCodeAt`; 12: `IterNextPair`);
 - **the opcode table's fingerprint** (`bytecode::opcodes`): an FNV-1a hash of every opcode's name,
   length and form, in order. Adding, removing, reordering or reshaping an opcode changes it with
   nobody having to remember a number.

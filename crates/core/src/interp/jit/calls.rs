@@ -51,7 +51,7 @@ pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> 
         let h = f.ptr::<Header>();
         let r = match (*h).kind {
             KIND_CLOSURE => return enter(vm, base, fp, nargs),
-            KIND_NATIVE => crate::interp::natives::call_native(vm, (*(h as *const Native)).f, fp.add(3), nargs),
+            KIND_NATIVE => crate::interp::calls::call_builtin(vm, h as *const Native, fp, nargs),
             _ => crate::interp::calls::call_other(vm, fp, nargs),
         };
         if r == Value::EXCEPTION {

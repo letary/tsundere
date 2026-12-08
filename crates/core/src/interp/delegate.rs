@@ -24,11 +24,14 @@
 //!
 //! In a sync generator the inner iterator's result object is what the generator's `next`
 //! returns, as it is (`GenStep::Result`; R[res + 1] says which it is), except where the VM steps
-//! the inner iterator itself: an array or a string walked, a generator resumed (`interp::iter`),
-//! which give values, not objects. An async generator awaits each result and yields its value.
+//! the inner iterator itself: an array or a string walked, a generator resumed, a map's or a set's
+//! iterator stepped (`interp::iter`), which give values, not objects (the generator makes the
+//! result, where the iterator's `next` would have made a fresh one). An async generator awaits
+//! each result and yields its value.
 //! What the async form leaves to the code at `missing` (an inner iterator without the method)
 //! needs awaits of its own: closing it (AsyncIteratorClose), the value of a `return` to return.
 
+use super::collections::WALK;
 use super::generator::{self, GenStep, ResumeMode};
 use super::iter::{GENERATOR, close, not_an_object, result_done, step};
 use super::iter_async::NO_THROW;
@@ -102,6 +105,19 @@ unsafe fn delegate(js: Js, it: *mut Value, recv: *mut Value, res: *mut Value) ->
                     set(res, sent);
                     Step::Done
                 }
+            };
+        }
+        // A map's or a set's iterator whose `next` is the realm's: stepped, no call (`next`
+        // takes no argument). Its `throw` and `return`, if a program gave it any, are the
+        // protocol's, below.
+        if state == WALK && mode == NEXT {
+            return match step(js, it) {
+                Ok(Some(v)) => value(v),
+                Ok(None) => {
+                    set(res, Value::UNDEFINED);
+                    Step::Done
+                }
+                Err(()) => Step::Exception,
             };
         }
         // A generator whose `next` is the realm's: resumed with what was sent, no call.

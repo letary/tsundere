@@ -93,6 +93,8 @@ pub(super) unsafe fn unwind(mut s: St) -> St {
             decref(callee);
             s.base = cb;
             s.k = (*(*cb.sub(3)).ptr::<Closure>()).k;
+            #[cfg(feature = "profile")]
+            crate::profile::on_resume(cb);
             s.pc = ret;
             // The frame was called by compiled code (`interp/jit`, "Calls"): the nested run
             // ends with the exception, which compiled code then raises at its call, as the

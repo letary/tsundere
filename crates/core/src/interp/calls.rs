@@ -106,7 +106,12 @@ pub(super) unsafe fn op_callh(s: &mut St, i: u32) -> Ctl {
             #[cfg(feature = "stats")]
             crate::gc::stress(s.vm);
             // SAFETY: the entry of the function R[A] holds for the call (`FastCall`).
-            Value(fast((*host).data, args as *const u64, nargs))
+            #[cfg(feature = "profile")]
+            let saved = crate::profile::native_begin(crate::profile::T_FAST | n as u64);
+            let r = Value(fast((*host).data, args as *const u64, nargs));
+            #[cfg(feature = "profile")]
+            crate::profile::native_end(s.vm, crate::profile::T_FAST | n as u64, saved);
+            r
         } else {
             callh_native(s.vm, n, fp, i)
         };
@@ -127,7 +132,21 @@ unsafe fn callh_native(vm: *mut Vm, n: *const Native, fp: *mut Value, i: u32) ->
         if c(i) as u32 & CALLH_M == 0 {
             set(fp.add(3), Value::UNDEFINED);
         }
-        call_native(vm, (*n).f, fp.add(3), b(i))
+        call_builtin(vm, n, fp, b(i))
+    }
+}
+
+/// The call of the native `n` with no fast entry in the window at `fp` (its `this` written), with
+/// `nargs` arguments: `call_native`, or for a builtin the realm marked (`Native`'s `hdr.c`) its
+/// call as a read of the receiver where that is what the builtin would read (`collections::call`:
+/// `map.get(k)`), out of line, so that the call of any other native stays a jump.
+#[inline(always)]
+pub(crate) unsafe fn call_builtin(vm: *mut Vm, n: *const Native, fp: *mut Value, nargs: usize) -> Value {
+    unsafe {
+        if (*n).obj.hdr.c != 0 {
+            return super::collections::call(vm, n, fp.add(3), nargs);
+        }
+        call_native(vm, (*n).f, fp.add(3), nargs)
     }
 }
 
@@ -201,7 +220,12 @@ pub(super) unsafe fn op_calli(s: &mut St, i: u32) -> Ctl {
             #[cfg(feature = "stats")]
             crate::gc::stress(s.vm);
             // SAFETY: the entry of the function R[A] holds for the call (`FastCall`).
-            Value(fast((*host).data, fp.add(4) as *const u64, nargs))
+            #[cfg(feature = "profile")]
+            let saved = crate::profile::native_begin(crate::profile::T_FAST | n as u64);
+            let r = Value(fast((*host).data, fp.add(4) as *const u64, nargs));
+            #[cfg(feature = "profile")]
+            crate::profile::native_end(s.vm, crate::profile::T_FAST | n as u64, saved);
+            r
         } else {
             if host.is_null() || (*host).signature.is_null() {
                 untyped_args(s, fp, i);
@@ -352,6 +376,8 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
         let (caller, caller_k) = (s.base, s.k);
         s.k = (*cl).k;
         s.base = nb;
+        #[cfg(feature = "profile")]
+        crate::profile::on_call(s.vm, nb, (*cl).proto);
         s.pc = match (*cl).entry {
             Some(entry) => {
                 let r = entry(nb, s.vm);
@@ -366,6 +392,8 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
                     release_window(nb, nparams, nregs, nargs, caller);
                     decref(Value::object(cl as *const Header));
                     s.base = caller;
+                    #[cfg(feature = "profile")]
+                    crate::profile::on_resume(caller);
                     s.k = caller_k;
                     s.pc = ret;
                     return Ctl::Next;
@@ -486,6 +514,8 @@ pub(super) unsafe fn op_retundef(s: &mut St, i: u32) -> Ctl {
 unsafe fn ret(s: &mut St, v: Value, nregs: usize) -> Ctl {
     unsafe {
         let base = s.base;
+        #[cfg(feature = "profile")]
+        crate::profile::on_leave(s.vm, base);
         // Release the window. What stays behind needs no release, which is what lets the next
         // call into these slots skip initialising them. Four registers at a time are tested at
         // once (most of a typed function's hold numbers).
@@ -521,6 +551,8 @@ unsafe fn ret(s: &mut St, v: Value, nregs: usize) -> Ctl {
         let cb = (*base.sub(1)).0 as *mut Value;
         s.base = cb;
         s.k = (*(*cb.sub(3)).ptr::<Closure>()).k;
+        #[cfg(feature = "profile")]
+        crate::profile::on_resume(cb);
         Ctl::Next
     }
 }

@@ -1,0 +1,28 @@
+values 1,2,4,5 b2,d4,e5
+keys a,b,c,d,b a1,c3,d4,b20
+entries a1,x24,y25 x24,y25
+entries() a:1,b:2,c:3,d:4 a1,b2,c3,d4
+compacted 0,75,125,150,1000 60 102,103,104,105,106
+left 1,2,a,b,c,thrown at c b none
+nested a1,a2,a3,a4,b1,b2,b3,b4
+shared ab,cd
+{"value":1,"done":false}
+held 2,3 {"value":4,"done":false} {"done":true} {"done":true}
+next inside a1:["b",2],c3:["d",4]
+rest c,d,late {"done":true}
+done {"done":true} 0
+a,1 b,2 2 a b 1,2,3,4 a,b,c,d
+3 1,2,3,4 {"a":1,"b":2,"c":3,"d":4} 4
+generator a1,b2,d4,f6
+closed {"value":"r","done":true} {"done":true}
+yield* {"value":1,"done":false} {"value":2,"done":false} {"value":3,"done":false} {"value":4,"done":false} {"value":"inner gave undefined","done":true}
+throw into yield* TypeError true
+return into yield* {"value":7,"done":true} {"done":true}
+set 1,2,4,xx,yy,k,p,r 
+replaced during 1,2,3,4 0
+replaced <1>,<2>,<3>,<4>,a=1,b=2,c=3,d=4,set 1,set 2 <a>,<b>,<c>,<d> set 9 20
+restored 1,2,3,4 1
+return map return true, map return true, iterator return, map return true a
+subclasses a1,extra0,own,a1,a1,b2
+wrapper a,b,c,d
+async a1,b2,d4,z26

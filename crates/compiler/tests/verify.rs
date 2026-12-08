@@ -307,6 +307,18 @@ fn rejects_kinds_mixed_up() {
         let b = opcode::b(word(m, at)) as u32;
         set(m, at, (word(m, at) & !(0xff << 16)) | (b + 1) << 16);
     });
+    // `IterNextPair`'s iterator that is not one pair, and its names written over its iterator (the
+    // loop's next step finds none).
+    rejects("function f(m) { for (const [k, v] of m) print(k, v); }", "should hold an iterator", |m| {
+        let at = find(m, "f", Op::IterNextPair, 0);
+        let w = word(m, at);
+        set(m, at, (w & !(0xff << 24)) | (opcode::c(w) as u32 + 1) << 24);
+    });
+    rejects("function f(m) { for (const [k, v] of m) print(1); }", "should hold an iterator", |m| {
+        let at = find(m, "f", Op::IterNextPair, 0);
+        let w = word(m, at);
+        set(m, at, enc_abc(Op::IterNextPair, opcode::c(w) as u32, opcode::b(w) as u32, opcode::c(w) as u32));
+    });
     // A for..in's keys read as a value (a program holding them could put a number in).
     rejects("function f(o) { for (const k in o) print(k); }", "holds a for..in's keys", |m| {
         let (f, pc) = find(m, "f", Op::ForIn, 0);

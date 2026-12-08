@@ -9,19 +9,22 @@
 //! that adds or deletes entries leaves the walk where JS has it.
 //!
 //! An iterator (`entries()`, which is also `[Symbol.iterator]()`, `keys()`, `values()`) is an
-//! object of %MapIteratorPrototype% with native data: the map (until the walk is done) and the
-//! walk's cursor. Iterating one is the protocol: a `next` call and a result object per step.
+//! object of %MapIteratorPrototype% with native data (`MapIterator`): the map (until the walk is
+//! done) and the walk's cursor. Its `next` makes a result object per step; `for..of`, spread and
+//! a builtin that iterates take the step itself, with no call of `next` and no result object,
+//! while `next` is this one (`interp/collections.rs`).
+//!
+//! The data types are the VM's (`tsundere_core::native::collection`), which reads them where a
+//! call of `get` or `has`, or a step, would: these functions are the calls it does not make.
 //!
 //! A subclass works as for any class (`class M extends Map`): the instance is made with the new
 //! target's prototype, and the constructor fills it through the instance's own `set`, as JS does.
 
 use crate::collection::{Table, adder, canonical, incompatible};
-use crate::iterator::Kind;
 use crate::object::{iterable_method, not_entry};
 use crate::{coercible, message_text};
+use tsundere_core::native::collection::{MapData, MapIterator, Step, Yields};
 use tsundere_core::native::{Args, Class, Cx, Handle, Intrinsic, Table as Methods, Throw};
-use std::cell::Cell;
-use std::rc::Rc;
 
 pub static MAP: Class = Class {
     name: "Map",
@@ -56,9 +59,6 @@ const STATICS: Methods = Methods { methods: &[("groupBy", group_by, 2)], getters
 pub const ITERATOR_PROTOTYPE: Methods =
     Methods { methods: &[("next", iterator_next, 0)], strings: &[("@@toStringTag", "Map Iterator")], ..Methods::EMPTY };
 
-/// A map's native data.
-pub(crate) struct MapData(pub Table);
-
 /// The entries of `v`, when it is a map, in their order: what an inspector shows (`inspect`),
 /// read without running JS.
 pub(crate) fn entries_of(cx: &mut Cx, v: &Handle) -> Option<Vec<(Handle, Handle)>> {
@@ -70,28 +70,6 @@ pub(crate) fn entries_of(cx: &mut Cx, v: &Handle) -> Option<Vec<(Handle, Handle)
         }
         out
     })
-}
-
-/// A map iterator's native data: the map, `None` once the walk is done (it stays done), and the
-/// walk's position in its table.
-struct MapIterator {
-    map: Option<Handle>,
-    cursor: Rc<Cell<usize>>,
-    kind: Kind,
-}
-
-impl tsundere_core::native::Trace for MapData {
-    fn trace(&self, visit: &mut dyn FnMut(&Handle)) {
-        self.0.trace(visit)
-    }
-}
-
-impl tsundere_core::native::Trace for MapIterator {
-    fn trace(&self, visit: &mut dyn FnMut(&Handle)) {
-        if let Some(m) = &self.map {
-            visit(m);
-        }
-    }
 }
 
 /// `new Map(iterable)`: a map with an entry for each `[key, value]` the iterable gives, added
@@ -221,49 +199,39 @@ pub fn for_each(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw>
 }
 
 /// A new iterator over the map `this`.
-fn iterator(cx: &mut Cx, this: &Handle, kind: Kind, method: &str) -> Result<Handle, Throw> {
+fn iterator(cx: &mut Cx, this: &Handle, yields: Yields, method: &str) -> Result<Handle, Throw> {
     let cursor = with_map(cx, this, method, |t| t.cursor())?;
-    Ok(cx.new_object_with(Intrinsic::MapIteratorPrototype, MapIterator { map: Some(this.clone()), cursor, kind }))
+    Ok(cx.new_object_with(Intrinsic::MapIteratorPrototype, MapIterator { map: Some(this.clone()), cursor, yields }))
 }
 
 /// `entries()`, also `[Symbol.iterator]()`: an iterator of `[key, value]` arrays.
 pub fn entries(cx: &mut Cx, this: &Handle, _args: Args) -> Result<Handle, Throw> {
-    iterator(cx, this, Kind::Entries, "Map.prototype.entries")
+    iterator(cx, this, Yields::Entries, "Map.prototype.entries")
 }
 
 /// `keys()`: an iterator of the keys.
 pub fn keys(cx: &mut Cx, this: &Handle, _args: Args) -> Result<Handle, Throw> {
-    iterator(cx, this, Kind::Keys, "Map.prototype.keys")
+    iterator(cx, this, Yields::Keys, "Map.prototype.keys")
 }
 
 /// `values()`: an iterator of the values.
 pub fn values(cx: &mut Cx, this: &Handle, _args: Args) -> Result<Handle, Throw> {
-    iterator(cx, this, Kind::Values, "Map.prototype.values")
+    iterator(cx, this, Yields::Values, "Map.prototype.values")
 }
 
-/// `%MapIteratorPrototype%.next()`: the next key, value or `[key, value]`; once past the last
-/// entry the iterator lets go of the map and stays done.
+/// `%MapIteratorPrototype%.next()`: the next key, value or `[key, value]` (`MapIterator::step`);
+/// once past the last entry the iterator lets go of the map and stays done.
 pub fn iterator_next(cx: &mut Cx, this: &Handle, _args: Args) -> Result<Handle, Throw> {
-    let state = cx.with_data(this, |it: &mut MapIterator| it.map.clone().map(|m| (m, it.cursor.clone(), it.kind)));
-    let Some(state) = state else { return Err(incompatible(cx, "Map Iterator.prototype.next", this)) };
-    let Some((map, cursor, kind)) = state else { return Ok(cx.iter_result(Handle::undefined(), true)) };
-    let step = cx.with_data(&map, |m: &mut MapData| {
-        m.0.next(&cursor).map(|(k, v)| match kind {
-            Kind::Keys => (k.clone(), None),
-            Kind::Values => (v.clone(), None),
-            Kind::Entries => (k.clone(), Some(v.clone())),
-        })
-    });
-    match step.flatten() {
-        Some((v, None)) => Ok(cx.iter_result(v, false)),
-        Some((k, Some(v))) => {
+    let Some(step) = cx.with_data(this, |it: &mut MapIterator| it.step()) else {
+        return Err(incompatible(cx, "Map Iterator.prototype.next", this));
+    };
+    Ok(match step {
+        Step::One(v) => cx.iter_result(v, false),
+        Step::Pair(k, v) => {
             let pair = cx.array(vec![k, v]);
-            Ok(cx.iter_result(pair, false))
+            cx.iter_result(pair, false)
         }
-        None => {
-            let map = cx.with_data(this, |it: &mut MapIterator| it.map.take());
-            drop(map);
-            Ok(cx.iter_result(Handle::undefined(), true))
-        }
-    }
+        // The map is released here, after the borrow.
+        Step::Done(_map) => cx.iter_result(Handle::undefined(), true),
+    })
 }

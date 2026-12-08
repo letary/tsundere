@@ -708,10 +708,17 @@ impl<'e> Value<'e> {
     /// not run: the call fails at once with an error whose
     /// [`context_freed`](Exception::context_freed) is true (a late callback to drop).
     pub fn call(&self, ctx: &Context<'e>, this: &Value<'e>, args: &[Value<'e>]) -> Result<Value<'e>, Exception<'e>> {
-        if ctx.is_late(&self.h) {
-            return ctx.late_call();
-        }
-        ctx.attempt(true, |cx| cx.call(&self.h, &this.h, Value::handles(args))).map(Value::new)
+        // Measuring build (`profile`): the call's own time outside the VM's entry.
+        #[cfg(feature = "profile")]
+        let saved = tsundere_core::profile::set(tsundere_core::profile::T_CALL);
+        let r = if ctx.is_late(&self.h) {
+            ctx.late_call()
+        } else {
+            ctx.attempt(true, |cx| cx.call(&self.h, &this.h, Value::handles(args))).map(Value::new)
+        };
+        #[cfg(feature = "profile")]
+        tsundere_core::profile::set(saved);
+        r
     }
 
     /// `new self(...args)`. A TypeError when `self` is not a constructor. A class of a program

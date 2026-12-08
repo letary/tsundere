@@ -9,6 +9,8 @@
 //! an array, string  an int32: the position       the VM's own walk
 //! an object         its `next` method            the protocol: the iterator, what it steps with
 //! a generator       `GENERATOR`                  a generator whose `next` is the realm's
+//! an iterator       `WALK`                       a map's or a set's iterator whose `next` is the
+//!                                                realm's (`collections.rs`)
 //! undefined         (anything)                   finished, and it stays finished
 //! ```
 //!
@@ -18,9 +20,23 @@
 //! string by code point. A program that replaces `Array.prototype[Symbol.iterator]` gets the
 //! protocol; one that replaces `next` on the array iterator's prototype is not seen by `for..of`
 //! (a known difference). Anything else is the protocol: the method is called, then `next()` at
-//! each step, which run nested on the native stack (`Js::call`). A generator whose `next` is the
-//! realm's is resumed directly at each step (`generator::resume`): no call of `next`, no result
-//! object, and closing it is its `return`.
+//! each step, which run nested on the native stack (`Js::call`; a builtin's method, the
+//! `[Symbol.iterator]` of a map or a set, and every builtin iterator's `next`, is called in place:
+//! `call_method`). A generator whose `next` is the realm's is resumed directly at each step
+//! (`generator::resume`): no call of `next`, no result object, and closing it is its `return`. A
+//! map's or a set's iterator whose `next` is the realm's is stepped by the VM
+//! (`collections::step`): no call, no result object, and closing it is the protocol's, through
+//! the iterator object.
+//!
+//! `for (const [a, b] of x)` of two names in registers steps with one instruction
+//! (`IterNextPair`): the step, then what the pattern `[a, b]` binds from its value, into both
+//! registers at once. An entries walk of a map or a set gives its key and value with no array
+//! made of them, and a value that is an array the VM walks (no hole, two elements or more, the
+//! realm's `[Symbol.iterator]`: `realm::plain_array_walk`) gives its first two, read where they
+//! are; anything else is taken apart as the pattern's own instructions would (`IterInit`,
+//! `IterStep` twice, `IterClose` on a copy of the iterator registers: `destructure`), so a
+//! `[Symbol.iterator]` a program put on `Array.prototype` runs, and a value that is no iterable
+//! throws, in the loop, which closes the outer iterator as JS does.
 //!
 //! An iterator that is left before it finished is closed (`IterClose`: its `return` method is
 //! called, when it has one): the compiler emits that on every way out of a `for..of` but the
@@ -34,6 +50,7 @@
 //! deleted key is skipped, as JS requires). An object pattern's rest is CopyDataProperties
 //! (`property::copy_props`).
 
+use super::collections::{self, WALK};
 use super::throw::throw;
 use super::{Ctl, St, branch, next, reg, set};
 use super::generator::{self, GenStep, ResumeMode};
@@ -41,7 +58,8 @@ use super::natives::get_atom;
 use crate::error::describe;
 use crate::js::Js;
 use crate::object::{
-    Array, Header, KIND_ARRAY, Obj, decref, decref_if_heap, incref, incref_if_heap, is_function_kind, lookup, new_array, slot_value,
+    Array, Header, KIND_ARRAY, Obj, decref, decref_if_heap, incref, incref_if_heap, is_function_kind, is_holeless_array, lookup, new_array,
+    slot_value,
 };
 use crate::realm;
 use crate::rt;
@@ -62,7 +80,7 @@ pub const ITER_REGS: usize = 2;
 /// The registers of a `for..in`: the array of keys, the position, the object.
 pub const FOR_IN_REGS: usize = 3;
 
-const _: () = assert!(len(O::IterNext) == super::JUMP_WORDS && len(O::ForInNext) == super::JUMP_WORDS);
+const _: () = assert!(len(O::IterNext) == super::JUMP_WORDS && len(O::ForInNext) == super::JUMP_WORDS && len(O::IterNextPair) == super::JUMP_WORDS);
 
 /// Makes the registers at `it` the iterator of the value in the first of them (see the module
 /// comment). `UNDEFINED`, or `EXCEPTION` (the value is not iterable, its method threw or gave
@@ -125,7 +143,7 @@ pub(crate) unsafe fn init_with(js: Js, it: *mut Value, method: Value) -> Value {
             decref_if_heap(method);
             return js.type_error(&format!("{} is not iterable", describe(x)));
         }
-        let iter = js.call(method, x, &[]);
+        let iter = call_method(js, method, x);
         decref(method);
         if iter == Value::EXCEPTION {
             return iter;
@@ -148,6 +166,9 @@ pub(crate) unsafe fn init_with(js: Js, it: *mut Value, method: Value) -> Value {
         if realm::builtin_generator_next(next) && generator::is_generator(iter) {
             decref(next);
             set(it.add(1), GENERATOR);
+        } else if collections::walks(next, iter) {
+            decref(next);
+            set(it.add(1), WALK);
         } else {
             set(it.add(1), next);
         }
@@ -182,6 +203,9 @@ pub(crate) unsafe fn step(js: Js, it: *mut Value) -> Result<Option<Value>, ()> {
                     }
                 };
             }
+            if state == WALK {
+                return Ok(collections::step(it));
+            }
             return step_protocol(js, it);
         }
         let pos = state.as_int() as u32 as usize;
@@ -215,26 +239,27 @@ pub(crate) unsafe fn step(js: Js, it: *mut Value) -> Result<Option<Value>, ()> {
     }
 }
 
-/// `next.call(iter)` (both borrowed): owned, or `EXCEPTION`. A native `next` (every builtin
-/// iterator's) is called where it is, on a window of one slot above the frame, without a nested
-/// run of the interpreter; anything else through `Js::call`.
+/// `f.call(x)` (both borrowed), with no arguments: an iterator's `next`, an iterable's
+/// `[Symbol.iterator]`. Owned, or `EXCEPTION`. A builtin (every builtin iterator's `next`, the
+/// method of a map, a set, a typed array) is called where it is, on a window of one slot above
+/// the frame, without a nested run of the interpreter; anything else through `Js::call`.
 #[inline(always)]
-unsafe fn call_next(js: Js, next: Value, iter: Value) -> Value {
+unsafe fn call_method(js: Js, f: Value, x: Value) -> Value {
     unsafe {
         // A host's function finds itself in the callee slot of a call window, which this is not.
-        if !(next.is_object() && (*next.ptr::<Header>()).kind == crate::object::KIND_NATIVE && (*next.ptr::<crate::object::Native>()).host.is_null())
+        if !(f.is_object() && (*f.ptr::<Header>()).kind == crate::object::KIND_NATIVE && (*f.ptr::<crate::object::Native>()).host.is_null())
             || js.top.add(1) as usize > (*js.vm).stack_end as usize
         {
-            return js.call(next, iter, &[]);
+            return js.call(f, x, &[]);
         }
         let this = js.top;
-        incref_if_heap(iter);
-        set(this, iter);
+        incref_if_heap(x);
+        set(this, x);
         // The native's record of its call is the VM's: the one of a native this runs under is
         // put back (as `Js::call` does).
         let native = (*js.vm).native;
         (*js.vm).native.new_target = Value::UNDEFINED;
-        let r = super::natives::call_native(js.vm, (*next.ptr::<crate::object::Native>()).f, this, 0);
+        let r = super::natives::call_native(js.vm, (*f.ptr::<crate::object::Native>()).f, this, 0);
         (*js.vm).native = native;
         set(this, Value::UNDEFINED);
         r
@@ -246,7 +271,7 @@ unsafe fn call_next(js: Js, next: Value, iter: Value) -> Value {
 unsafe fn step_protocol(js: Js, it: *mut Value) -> Result<Option<Value>, ()> {
     unsafe {
         // The registers are the frame's: the call below runs above them and does not move them.
-        let r = call_next(js, *it.add(1), *it);
+        let r = call_method(js, *it.add(1), *it);
         if r == Value::EXCEPTION {
             set(it, Value::UNDEFINED);
             return Err(());
@@ -396,6 +421,98 @@ pub(super) unsafe fn op_iternext(s: &mut St, i: u32) -> Ctl {
             Ok(None) => branch(s, false),
             Err(()) => throw(s),
         }
+    }
+}
+
+/// `IterNextPair A B C` + AUX: R[A] and R[B] = what the pattern `[a, b]` binds from the next value
+/// of the iterator at R[C] (its first two, undefined past its end), and the jump, when there is
+/// one: a loop tests at the bottom. Nothing is written when the iterator is done, nor when the step
+/// or taking the value apart raises (the bindings are the loop's own: nothing sees them after).
+#[inline(always)]
+pub(super) unsafe fn op_iternextpair(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        match step_pair(Js::frame(s.vm, s.base), reg(s, c(i)), reg(s, a(i)), reg(s, b(i))) {
+            Ok(taken) => branch(s, taken),
+            Err(()) => throw(s),
+        }
+    }
+}
+
+/// `IterNextPair`'s step of the iterator at `it` into `first` and `second` (see the module
+/// comment): whether there was a value, or `Err` with the exception pending. A step that raises
+/// leaves the iterator finished, as `step` does; a value taken apart that raises leaves it as it
+/// is, for the loop's finalizer to close.
+#[inline(never)]
+unsafe fn step_pair(js: Js, it: *mut Value, first: *mut Value, second: *mut Value) -> Result<bool, ()> {
+    unsafe {
+        let v = if *it.add(1) == WALK {
+            // A pair the array walk would take apart: its two values as they are.
+            match collections::step_split(it, realm::plain_array_walk()) {
+                collections::Split::Two(k, v) => {
+                    set(first, k);
+                    set(second, v);
+                    return Ok(true);
+                }
+                collections::Split::One(v) => v,
+                collections::Split::Done => return Ok(false),
+            }
+        } else {
+            match step(js, it)? {
+                Some(v) => v,
+                None => return Ok(false),
+            }
+        };
+        if v.is_object() && is_holeless_array(v.ptr::<Header>()) {
+            let arr = v.ptr::<Array>();
+            // What the walk reads (`step`), with nothing between: no hole, so no lookup.
+            if (*arr).len >= 2 && (*arr).obj.shape == (*rt::rt()).array_shape && realm::plain_array_walk() {
+                let (x, y) = (*(*arr).elems, *(*arr).elems.add(1));
+                incref_if_heap(x);
+                incref_if_heap(y);
+                decref(v);
+                set(first, x);
+                set(second, y);
+                return Ok(true);
+            }
+        }
+        destructure(js, v, first, second)?;
+        Ok(true)
+    }
+}
+
+/// Values a slow path holds, released when it lets go of them (as `Cx::iterate`'s registers).
+struct Held<const N: usize>([Value; N]);
+
+impl<const N: usize> Drop for Held<N> {
+    fn drop(&mut self) {
+        for v in self.0 {
+            unsafe { decref_if_heap(v) };
+        }
+    }
+}
+
+/// `[a, b]` of the value `v` (owned) as the pattern's instructions take it apart: `IterInit` on
+/// it, `IterStep` twice, `IterClose` (`init`, `step`, `close`, on two registers of its own), its
+/// two values into `first` and `second` once all of that is done. `Err` with the exception
+/// pending, nothing written.
+#[inline(never)]
+unsafe fn destructure(js: Js, v: Value, first: *mut Value, second: *mut Value) -> Result<(), ()> {
+    unsafe {
+        let mut regs = Held([v, Value::UNDEFINED]);
+        let p = regs.0.as_mut_ptr();
+        if init(js, p) == Value::EXCEPTION {
+            return Err(());
+        }
+        let mut got = Held([Value::UNDEFINED; 2]);
+        got.0[0] = step(js, p)?.unwrap_or(Value::UNDEFINED);
+        got.0[1] = step(js, p)?.unwrap_or(Value::UNDEFINED);
+        if close(js, p, false) == Value::EXCEPTION {
+            return Err(());
+        }
+        let [x, y] = core::mem::replace(&mut got.0, [Value::UNDEFINED; 2]);
+        set(first, x);
+        set(second, y);
+        Ok(())
     }
 }
 

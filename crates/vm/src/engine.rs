@@ -476,7 +476,12 @@ impl Inner {
         // SAFETY: the VM lives as long as `self`. When JS runs below (a native function calls
         // back), the VM is in the state of that call, which is what `enter_in` is for.
         let r = unsafe { (*self.vm()).enter_in(id, f) };
+        // Measuring build (`profile`): what `after` takes, apart.
+        #[cfg(feature = "profile")]
+        let saved = tsundere_core::profile::set(tsundere_core::profile::T_AFTER);
         self.after();
+        #[cfg(feature = "profile")]
+        tsundere_core::profile::set(saved);
         r
     }
 

@@ -117,7 +117,9 @@
 //!   own (a C function returning no number) is tested at run time (`calls::calli_result`).
 //! - `NewObj` / `NewArr` move their values out (the registers hold undefined after).
 //! - An iterator's two registers are the pair `IterInit` made: an array with an int32 position
-//!   is the only pair `step` reads as an `Array`. Only `IterInit` makes either kind, a copy of
+//!   is the only pair `step` reads as an `Array` (and `IterNextPair`, which steps it as
+//!   `IterNext` does, then writes its two registers only after the step and the value's taking
+//!   apart, so a raise leaves them as they were). Only `IterInit` makes either kind, a copy of
 //!   the first register is a plain value and the second is never read, so the pair stays whole.
 //!   `ForInNext`'s three registers are the `ForIn` they came from. `ArrPush` / `ArrSpread` /
 //!   `CallSpread` / `NewSpread`'s array is a `NewArr`, `NewArrK` or `IterRest` result (read as

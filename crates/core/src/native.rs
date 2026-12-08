@@ -27,6 +27,7 @@
 //! `Handle` methods read a value and never allocate, throw or run JS; anything that can is a
 //! `Cx` method (`cx.rs`).
 
+pub mod collection;
 mod cx;
 mod cx_bigint;
 mod cx_buffer;
@@ -425,15 +426,20 @@ impl Handle {
 
     /// A 64-bit hash under SameValueZero: two values it calls equal hash alike, so a table keyed
     /// by it (`Map`, `Set`) finds a key by its hash first. A string hashes its UTF-16 units
-    /// (whichever width its cell stores them in), a number its double with -0 taken as +0 and
-    /// every NaN as one, a BigInt its value, anything else (an object, a symbol, a boolean,
-    /// undefined, null) its bits: its identity. The hash has no seed, so a program can choose keys
-    /// that collide.
+    /// (whichever width its cell stores them in) to 32 bits, which the string keeps once asked
+    /// (`string::keep_hash`: a key looked up again is not hashed again); a number its double with
+    /// -0 taken as +0 and every NaN as one, a BigInt its value, anything else (an object, a
+    /// symbol, a boolean, undefined, null) its bits: its identity. The hash has no seed, so a
+    /// program can choose keys that collide.
     #[inline]
     pub fn same_value_zero_hash(&self) -> u64 {
         let v = self.raw();
+        if v.is_int() {
+            // The number's case below for a number that is never NaN or -0.
+            return fold_mul((v.as_int() as f64).to_bits() ^ HASH_K0, HASH_K1);
+        }
         if v.is_string() {
-            return units_hash(unsafe { string::units(v.ptr()) });
+            return unsafe { string_hash(v.ptr()) } as u64;
         }
         let bits = match v.to_f64() {
             // `+ 0.0` turns -0 into +0 and keeps every other number.
@@ -465,6 +471,20 @@ fn fold_mul(x: u64, y: u64) -> u64 {
 #[inline(never)]
 fn bigint_hash(v: Value) -> u64 {
     unsafe { crate::bigint::hash(v) }
+}
+
+/// A string's hash for `same_value_zero_hash`: the one it keeps, or its units' (32 bits of
+/// `units_hash`), which it keeps from now on while it has no atom.
+#[inline(always)]
+unsafe fn string_hash(s: *mut string::Str) -> u32 {
+    unsafe {
+        if let Some(h) = string::kept_hash(s) {
+            return h;
+        }
+        let h = units_hash(string::units(s)) as u32;
+        string::keep_hash(s, h);
+        h
+    }
 }
 
 fn units_hash(u: Units) -> u64 {

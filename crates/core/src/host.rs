@@ -489,12 +489,21 @@ impl Vm {
     /// level it stays the current one; inside one of the host's functions the context the JS
     /// below runs in is put back.
     pub fn enter_in<R>(&mut self, context: u32, f: impl FnOnce(&mut Cx) -> R) -> R {
+        // Measuring build: the entry's own time (outside the runs it starts) by its parts.
+        #[cfg(feature = "profile")]
+        let saved = crate::profile::set(crate::profile::T_SWITCH);
         let back = self.current_context();
         self.switch(context);
+        #[cfg(feature = "profile")]
+        crate::profile::set(crate::profile::T_ENTRY);
         let r = self.enter(f);
         if self.running() {
+            #[cfg(feature = "profile")]
+            crate::profile::set(crate::profile::T_SWITCH);
             self.switch(back);
         }
+        #[cfg(feature = "profile")]
+        crate::profile::set(saved);
         r
     }
 

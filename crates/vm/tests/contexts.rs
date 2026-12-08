@@ -344,3 +344,55 @@ fn a_function_of_a_freed_context_reads_no_globals() {
     drop(engine);
     balanced();
 }
+
+/// A map and a set of one context, used by another's JS: `get`, `has` (the call site's method, of
+/// either context, or the program's) and the walks of `for..of` and spread read them as they read
+/// the context's own (`interp/collections.rs` takes the receiver's data, whichever context made
+/// it). An iterator is made with the builtins of the context whose JS asks for it (a call from JS
+/// keeps the caller's context, above): a `next` the new context puts on its map iterators'
+/// prototype is what its walks of the old map call, and the old context's walks keep theirs.
+#[test]
+fn maps_of_another_context() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let (old, new) = (engine.context(), engine.context());
+        old.eval("globalThis.m = new Map([[1, 'a'], ['k', 'b'], [NaN, 'n']]); globalThis.s = new Set([1, 'x']);", "old.js").unwrap();
+        for name in ["m", "s"] {
+            new.global().set(&new, name, old.global().get(&old, name).unwrap()).unwrap();
+        }
+        let walks = "const get = (x, k) => x.get(k);
+             const out = [];
+             for (let i = 0; i < 3; i++) {
+               out.push(get(m, 1), get(m, 'k'), m.has(NaN), s.has('x'), s.has(2), Map.prototype.get.call(m, 'k'),
+                        Set.prototype.has.call(s, 1), get(new Map([[1, 'own']]), 1));
+             }
+             for (const [k, v] of m) out.push(k + '=' + v);
+             for (const v of m.values()) out.push(v);
+             for (const v of s) out.push(v);
+             out.push([...m.keys()].join('/'), Object.getPrototypeOf(m) === Map.prototype);
+             globalThis.r = out.join(' ');";
+        new.eval(walks, "new.js").unwrap();
+        let once = "a b true true false b true own";
+        assert_eq!(text(&new, "r"), format!("{once} {once} {once} 1=a k=b NaN=n a b n 1 x 1/k/NaN false"));
+        new.eval(
+            "const proto = Object.getPrototypeOf(new Map().values());
+             const next = proto.next;
+             proto.next = function () {
+               const r = next.call(this);
+               if (!r.done) r.value = '<' + r.value + '>';
+               return r;
+             };
+             globalThis.r = [...m.values()].join() + ' ' + [...new Map([[1, 2]]).values()].join();
+             proto.next = next;",
+            "new.js",
+        )
+        .unwrap();
+        assert_eq!(text(&new, "r"), "<a>,<b>,<n> <2>");
+        new.eval("Object.getPrototypeOf(new Map().values()).next = function () { return { done: true }; };", "new.js").unwrap();
+        old.eval("globalThis.r = [...m.values()].join();", "old.js").unwrap();
+        assert_eq!(text(&old, "r"), "a,b,n");
+    }
+    drop(engine);
+    balanced();
+}

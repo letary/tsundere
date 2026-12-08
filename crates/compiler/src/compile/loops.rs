@@ -26,7 +26,9 @@
 //! - `let` / `const`: a binding per iteration. The names are declared before the value to iterate
 //!   is evaluated, in their dead zone (`for (const x of x)` throws, as in JS), and every captured
 //!   one gets a fresh cell at the top of each iteration, so a closure keeps its iteration's value.
-//!   A plain name in a register receives the value directly.
+//!   A plain name in a register receives the value directly. So does a pair of them in a `for..of`
+//!   (`pair_names`): `IterNextPair` steps the iterator and binds both, with no array taken apart
+//!   in the loop's code (the VM's `interp::iter`, `step_pair`).
 //! - anything else (a `var`, a variable declared outside, a member, a pattern) is assigned each
 //!   value (`patterns`). A typed (`f64` / `i32`) variable is rejected there: nothing proves the
 //!   type of what an iterator yields. The loop-counter proof counts such a head as a write to
@@ -112,7 +114,8 @@ impl Compiler {
             Each::Await => Op::AsyncIterInit,
         };
         self.emit(enc_abc(init, it as u32, 0, 0));
-        // A plain declared name in a register takes each value directly.
+        // A plain declared name in a register takes each value directly; two of them in an array
+        // pattern of a `for..of` take its first two (`IterNextPair`).
         let direct = match (decl, pat) {
             (true, Pat::Ident(id)) => match self.resolve(id.id.sym.as_str()) {
                 Some(Resolved::Reg(r)) => Some(r),
@@ -120,9 +123,15 @@ impl Compiler {
             },
             _ => None,
         };
-        let v = match direct {
-            Some(r) => r,
-            None => self.alloc(1, span)?,
+        let pair = match (decl, pat, each) {
+            (true, Pat::Array(arr), Each::Of) => self.pair_names(arr),
+            _ => None,
+        };
+        let v = match (direct, pair) {
+            (Some(r), _) => r,
+            // Unused: the instruction writes the names.
+            (None, Some((r, _))) => r,
+            (None, None) => self.alloc(1, span)?,
         };
         let enter = self.jmp();
         self.push_loop_targets();
@@ -148,12 +157,19 @@ impl Compiler {
             for r in cells {
                 self.emit(enc_abc(Op::NewCell, r as u32, 0, 0));
             }
-            match direct {
-                Some(_) => {
+            match (direct, pair) {
+                (Some(_), _) => {
                     let Pat::Ident(id) = pat else { unreachable!() };
                     self.set_ready(id.id.sym.as_str());
                 }
-                None => self.pattern(pat, v, Mode::Declare)?,
+                (None, Some(_)) => {
+                    let Pat::Array(arr) = pat else { unreachable!() };
+                    for el in arr.elems.iter().flatten() {
+                        let Pat::Ident(id) = el else { unreachable!() };
+                        self.set_ready(id.id.sym.as_str());
+                    }
+                }
+                (None, None) => self.pattern(pat, v, Mode::Declare)?,
             }
         } else {
             let mode = match left {
@@ -169,6 +185,8 @@ impl Compiler {
             self.emit(enc_abc(Op::AsyncIterNext, res as u32, it as u32, 0));
             self.await_into(res, res);
             self.emit(enc_abc(Op::AsyncIterStep, v as u32, res as u32, it as u32))
+        } else if let Some((first, second)) = pair {
+            self.emit(enc_abc(Op::IterNextPair, first as u32, second as u32, it as u32))
         } else {
             self.emit(enc_abc(if keys { Op::ForInNext } else { Op::IterNext }, v as u32, it as u32, 0))
         };
@@ -181,5 +199,26 @@ impl Compiler {
         self.f().scopes.pop();
         self.release(m);
         Ok(())
+    }
+
+    /// The registers of `[a, b]` when that is a loop head's pattern `IterNextPair` binds: two
+    /// elements, each a name with no default and no annotation, each in a register (one a closure
+    /// captures is a cell, fresh at each iteration: the pattern's own code stores it). Anything
+    /// else (a hole, a default, a rest, a nested pattern, one name or three, an annotation) is the
+    /// pattern's code.
+    fn pair_names(&mut self, arr: &ArrayPat) -> Option<(usize, usize)> {
+        if arr.type_ann.is_some() || arr.optional {
+            return None;
+        }
+        let [Some(Pat::Ident(a)), Some(Pat::Ident(b))] = &arr.elems[..] else { return None };
+        let reg = |c: &mut Compiler, id: &BindingIdent| match (&id.type_ann, id.id.optional) {
+            (None, false) => match c.resolve(id.id.sym.as_str()) {
+                Some(Resolved::Reg(r)) => Some(r),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (ra, rb) = (reg(self, a)?, reg(self, b)?);
+        (ra != rb).then_some((ra, rb))
     }
 }

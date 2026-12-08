@@ -31,8 +31,39 @@ layer the Rust API and the C API both stand on.
 | `dere` | `tsundere-vm`, `tsundere-capi`, `tsun-dev` | the JIT; `TSUN_DERE=0` leaves it off at run time |
 | `interop` | `tsundere-vm` | the door between this API and the C API on one VM, for a host moving from one to the other |
 | `stats` | `tsundere-core`, `tsundere-capi`, `tsun-dev` | counts cells: `tsun-dev run --stats`, `tsun_cell_counts` |
+| `profile`, `profile-ops`, `profile-pairs` | `tsundere-core`, `tsundere-vm`, `tsundere-capi` | a measuring build: counts calls and samples which function runs; `profile-ops` also which instruction, at a store and a count per instruction; `profile-pairs` also which instruction follows which ("A measuring build" below). Never in a shipped build |
 | `loop-dispatch`, `no-ic` | `tsundere-core`, `tsun-dev` | the interpreter's comparison builds ([interpreter.md](interpreter.md), [objects.md](objects.md)) |
 | `mem-limit`, `fuzz` | `tsun-dev` | the process ends past `TSUN_MAX_MB`; the verifier's fuzzer ([bytecode.md](bytecode.md)) |
+
+### A measuring build
+
+A host built with `profile` answers two questions about a frame, on stderr, from where the host
+enters the VM:
+
+- `TSUN_CALLS_LOG=1`: a line a second, `tsun calls/s: js N (compiled N), native N, host N`.
+- `TSUN_SAMPLE=<µs>` (25 is a good period): which functions the time goes to. A thread reads, in
+  bursts of 30 ms with 60 to 120 ms of sleep between, a word the engine keeps up to date with what
+  runs: a JS function, a builtin, a host function (through the trampoline or its fast entry), the
+  collector, or nothing of the VM's. A function's share of the samples is its time without its
+  callees; a stack is walked at the next call or return after a sample, for the time with them;
+  calls are counted exactly. Once a second the engine prints `tsun prof:` lines:
+
+  | line | what |
+  |---|---|
+  | `dump N t S dt S samples N stacks N` | the dump's number, the time since the first, its length, the samples and the stacks in it |
+  | `kinds outside N js N builtin N host N fast N native N gc N prof N pseudo N entry N switch N call N after N` | the samples by what ran (`outside`: no VM code; `prof`: the profiler's own work) |
+  | `name KEY KIND NAME	WHERE` | a function the first time it shows: a JS function's real name, `#` its index, and `file:line:col` when the file carries positions |
+  | `s KEY SELF STACKS CALLS ROOTS` | a function in this dump: samples it ran in, stacks it was on, its calls, stacks it was the outermost function of |
+  | `r KEY N`, `rt KEY NS RUNS` | the samples and the timed wall time of the host's entries into JS, by the function entered: the check of the sampled split |
+  | `c NATIVE CALLER N` | a native's stacks by the JS function that called it |
+  | `pairs N`, `pair BEFORE NAME N` | a `profile-pairs` build only, every tenth dump: the instructions of those ten dumps, and how many times NAME ran right after BEFORE (the 400 most run) |
+  | `op NAME SAMPLES N` | a `profile-ops` build only: the samples that fell in JS code while an instruction of this opcode ran, and how many of them ran |
+
+  Measured on a game at 155 frames a second: the phases with sampling on stay within 3 % of an
+  unprofiled run, and the sampled split of a frame agrees with the timed one within 2 %.
+
+Compiled code (`dere`) calls JS and host functions itself, past these counts: take a profile with
+`TSUN_DERE=0`. The time is wall time.
 
 The engine builds on nightly Rust only (the pinned nightly of `rust-toolchain.toml`): the
 interpreter's dispatch needs guaranteed tail calls. `tsundere-core`'s build script stops a build

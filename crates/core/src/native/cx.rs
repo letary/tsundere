@@ -86,7 +86,10 @@ impl Cx {
     /// objects have state of their own makes (`Map`). The data is dropped with the object, and
     /// what it owns with it (a `Handle` field releases its value).
     pub fn new_instance_with<T: core::any::Any + super::Trace>(&mut self, class: &'static Class, data: T) -> Handle {
-        self.new_instance_with_data(class, Box::new(data))
+        let o = self.new_instance_with_data(class, Box::new(data));
+        // A map's or a set's data says so in the header, for the interpreter (`collection`).
+        unsafe { crate::object::mark_host(o.raw(), super::collection::tag_of::<T>()) };
+        o
     }
 
     pub(crate) fn new_instance_with_data(&mut self, class: &'static Class, data: crate::object::HostData) -> Handle {
@@ -99,13 +102,17 @@ impl Cx {
     /// prototype is the realm's `intrinsic`: an object of a prototype no constructor has (a
     /// `Map`'s iterator). Panics when the realm has no such prototype.
     pub fn new_object_with<T: core::any::Any + super::Trace>(&mut self, intrinsic: super::Intrinsic, data: T) -> Handle {
-        let proto = realm::intrinsic_prototype(intrinsic).unwrap_or_else(|| panic!("the realm has no {intrinsic:?}"));
+        let shape = realm::intrinsic_root(intrinsic).unwrap_or_else(|| panic!("the realm has no {intrinsic:?}"));
         // A Symbol wrapper converts through Symbol.prototype's `[Symbol.toPrimitive]`: from now
         // on ToPrimitive looks for one (`Runtime::hooks`), as for a date.
         if intrinsic == super::Intrinsic::SymbolPrototype {
             rt::note_symbol_key(rt::SYM_TO_PRIMITIVE);
         }
-        Handle::from_raw(unsafe { crate::object::alloc_host(rt::root_shape(proto.ptr(), 0), Box::new(data)) })
+        unsafe {
+            let o = crate::object::alloc_host(shape, Box::new(data));
+            crate::object::mark_host(o, super::collection::tag_of::<T>());
+            Handle::from_raw(o)
+        }
     }
 
     /// A new object that carries `data` (as `new_instance_with`), with no properties, whose
@@ -115,7 +122,11 @@ impl Cx {
         assert!(proto.is_object(), "new_object_with_prototype of a value that is no object");
         let p = proto.raw().ptr::<crate::object::Obj>();
         let shape = if realm::is_prototype(p) { rt::root_shape(p, 1) } else { rt::root(p, 1, rt::RootKind::Object, true) };
-        Handle::from_raw(unsafe { crate::object::alloc_host(shape, Box::new(data)) })
+        unsafe {
+            let o = crate::object::alloc_host(shape, Box::new(data));
+            crate::object::mark_host(o, super::collection::tag_of::<T>());
+            Handle::from_raw(o)
+        }
     }
 
     /// Runs `f` on the data of `o`, when `o` is an object made by `new_instance_with` with data

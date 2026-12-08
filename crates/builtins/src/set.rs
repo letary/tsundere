@@ -2,16 +2,17 @@
 //! methods that combine two sets (`union`, `intersection`, ...) are `set_ops.rs`.
 //!
 //! A set is a map without values: an object with native data (`SetData`) holding a
-//! `collection::Table` whose values are undefined, borrowed and walked as `map.rs` describes.
-//! `keys` is `values`, the same function object, and so is `[Symbol.iterator]`; `entries()`
-//! yields `[value, value]`.
+//! `collection::Table` whose values are undefined, borrowed and walked as `map.rs` describes, its
+//! iterators (`SetIterator`) as a map's: the VM's types, which it reads where a call of `has` or
+//! a step of an iterator would. `keys` is `values`, the same function object, and so is
+//! `[Symbol.iterator]`; `entries()` yields `[value, value]`.
 
 use crate::collection::{Table, adder, incompatible};
 use crate::object::iterable_method;
 use crate::set_ops;
-use tsundere_core::native::{Args, Class, Cx, Handle, Intrinsic, Table as Methods, Throw};
 use std::cell::Cell;
-use std::rc::Rc;
+use tsundere_core::native::collection::{SetData, SetIterator, Step, Yields};
+use tsundere_core::native::{Args, Class, Cx, Handle, Intrinsic, Table as Methods, Throw};
 
 pub static SET: Class = Class {
     name: "Set",
@@ -49,9 +50,6 @@ const PROTOTYPE: Methods = Methods {
 pub const ITERATOR_PROTOTYPE: Methods =
     Methods { methods: &[("next", iterator_next, 0)], strings: &[("@@toStringTag", "Set Iterator")], ..Methods::EMPTY };
 
-/// A set's native data.
-pub(crate) struct SetData(pub Table);
-
 /// The values of `v`, when it is a set, in their order: what an inspector shows (`inspect`), read
 /// without running JS.
 pub(crate) fn values_of(cx: &mut Cx, v: &Handle) -> Option<Vec<Handle>> {
@@ -63,27 +61,6 @@ pub(crate) fn values_of(cx: &mut Cx, v: &Handle) -> Option<Vec<Handle>> {
         }
         out
     })
-}
-
-/// A set iterator's native data, as a map iterator's (`map.rs`).
-struct SetIterator {
-    set: Option<Handle>,
-    cursor: Rc<Cell<usize>>,
-    entries: bool,
-}
-
-impl tsundere_core::native::Trace for SetData {
-    fn trace(&self, visit: &mut dyn FnMut(&Handle)) {
-        self.0.trace(visit)
-    }
-}
-
-impl tsundere_core::native::Trace for SetIterator {
-    fn trace(&self, visit: &mut dyn FnMut(&Handle)) {
-        if let Some(s) = &self.set {
-            visit(s);
-        }
-    }
 }
 
 /// `new Set(iterable)`: a set of the values the iterable gives, added through the new set's
@@ -171,37 +148,34 @@ pub fn for_each(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw>
     Ok(Handle::undefined())
 }
 
-fn iterator(cx: &mut Cx, this: &Handle, entries: bool, method: &str) -> Result<Handle, Throw> {
+fn iterator(cx: &mut Cx, this: &Handle, yields: Yields, method: &str) -> Result<Handle, Throw> {
     let cursor = with_set(cx, this, method, |t| t.cursor())?;
-    Ok(cx.new_object_with(Intrinsic::SetIteratorPrototype, SetIterator { set: Some(this.clone()), cursor, entries }))
+    Ok(cx.new_object_with(Intrinsic::SetIteratorPrototype, SetIterator { set: Some(this.clone()), cursor, yields }))
 }
 
 /// `values()`, also `keys()` and `[Symbol.iterator]()`: an iterator of the values.
 pub fn values(cx: &mut Cx, this: &Handle, _args: Args) -> Result<Handle, Throw> {
-    iterator(cx, this, false, "Set.prototype.values")
+    iterator(cx, this, Yields::Values, "Set.prototype.values")
 }
 
 /// `entries()`: an iterator of `[value, value]` arrays.
 pub fn entries(cx: &mut Cx, this: &Handle, _args: Args) -> Result<Handle, Throw> {
-    iterator(cx, this, true, "Set.prototype.entries")
+    iterator(cx, this, Yields::Entries, "Set.prototype.entries")
 }
 
-/// `%SetIteratorPrototype%.next()`: the next value or `[value, value]`; once past the last the
-/// iterator lets go of the set and stays done.
+/// `%SetIteratorPrototype%.next()`: the next value or `[value, value]` (`SetIterator::step`);
+/// once past the last the iterator lets go of the set and stays done.
 pub fn iterator_next(cx: &mut Cx, this: &Handle, _args: Args) -> Result<Handle, Throw> {
-    let state = cx.with_data(this, |it: &mut SetIterator| it.set.clone().map(|s| (s, it.cursor.clone(), it.entries)));
-    let Some(state) = state else { return Err(incompatible(cx, "Set Iterator.prototype.next", this)) };
-    let Some((set, cursor, entries)) = state else { return Ok(cx.iter_result(Handle::undefined(), true)) };
-    match next_value(cx, &set, &cursor) {
-        Some(v) if entries => {
-            let pair = cx.array(vec![v.clone(), v]);
-            Ok(cx.iter_result(pair, false))
+    let Some(step) = cx.with_data(this, |it: &mut SetIterator| it.step()) else {
+        return Err(incompatible(cx, "Set Iterator.prototype.next", this));
+    };
+    Ok(match step {
+        Step::One(v) => cx.iter_result(v, false),
+        Step::Pair(v, w) => {
+            let pair = cx.array(vec![v, w]);
+            cx.iter_result(pair, false)
         }
-        Some(v) => Ok(cx.iter_result(v, false)),
-        None => {
-            let set = cx.with_data(this, |it: &mut SetIterator| it.set.take());
-            drop(set);
-            Ok(cx.iter_result(Handle::undefined(), true))
-        }
-    }
+        // The set is released here, after the borrow.
+        Step::Done(_set) => cx.iter_result(Handle::undefined(), true),
+    })
 }

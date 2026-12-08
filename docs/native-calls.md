@@ -100,7 +100,15 @@ which it was (`CALLH_M`: `CallM`, whose `this` the window has). Its handler (`op
 - a host function with a fast entry: the entry, on `fp + 4` and B; `this` is neither read nor
   written;
 - any other native: `callh_native`, the call `Call` / `CallM` makes (`this` undefined for a
-  `Call`), through `call_native` and the trampoline;
+  `Call`), through `call_native` and the trampoline; one the realm marked (`Native`'s `hdr.c`:
+  `Map.prototype.get` and `has`, `Set.prototype.has`) out of line in `collections::call`, which
+  reads the receiver's table when the receiver is a map or a set (its header's mark) and makes
+  the call otherwise. The answer is the builtin's own lookup (`native::collection`), with no `Cx`,
+  no handles, no test of the data's type; `vmj::call` (compiled code's call of a native) takes
+  the same path. What `map.get(k)` adds to a loop of 6 ns (`bench/micro/collections.js`, the
+  release build, x64): an int key 11.2 ns before, 7.3 now; a string literal of 20 units 19.5 /
+  9.7, the same content in another cell 21.9 / 12.2 (the string's hash kept in it, its compare
+  inline);
 - the result replaces R[A], whose count on the callee goes with no test (an object); an exception
   unwinds from the `CallH`, so stacks and handlers are `Call`'s.
 
@@ -236,7 +244,8 @@ the generic free and, for a struct, the lookup of its class in the context's lis
 - `crates/core/src/typedarray.rs` `data_of`, `extent`; `host.rs` `typed_array_of`,
   `buffer_extent`; `object.rs` `host_data_as`.
 - `crates/core/src/interp/calls.rs`: `site_call`, `call_at`, `quicken_native`, `op_callh`,
-  `callh_native`, `unquicken`, `CALLH_M`, `CALL_POLY`; `interp/mod.rs` the table.
+  `callh_native`, `call_builtin`, `unquicken`, `CALLH_M`, `CALL_POLY`; `interp/mod.rs` the table;
+  `interp/collections.rs` `call`, `realm.rs` `mark_quick`, `native/collection.rs` `get`, `has`.
 - `crates/core/src/opcode.rs` `generic`; `verify/structure.rs` `not_at_load`;
   `verify/flow/rules.rs`.
 - `crates/core/src/interp/jit`: `layout::NATIVE_HOST` / `HOSTFN_FAST` / `HOSTFN_DATA`,
