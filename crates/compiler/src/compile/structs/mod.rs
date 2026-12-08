@@ -216,6 +216,9 @@ pub(super) struct Structs {
     /// The module makes a typed array by its class's name (`new Float32Array(n)`): a variable that
     /// starts with one is predicted one (`pred_of`), with no declaration.
     pub(super) typed_news: bool,
+    /// The module-level bindings the module's code writes (`infer::module_writes`): a `let` not
+    /// among them is a constant (a minifier makes a module's `const` a `let`).
+    pub(super) module_written: Option<HashSet<String>>,
 }
 
 impl Structs {

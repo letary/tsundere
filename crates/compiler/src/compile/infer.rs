@@ -1436,8 +1436,8 @@ impl Compiler {
     /// module's own code reads before its declaration (the read throws, and is no typed operand).
     pub(super) fn infer_module_consts(&mut self, stmts: &[&Stmt]) {
         let mut before = Sweep { reads: Vec::new(), writes: Vec::new() };
-        // What the module's code writes, walked once at the first `let` that asks.
-        let mut written: Option<HashSet<String>> = None;
+        // What the module's code writes (`module`, which walked it once).
+        let mut written: Option<HashSet<String>> = self.structs.module_written.clone();
         for s in stmts {
             if let Stmt::Decl(Decl::Var(v)) = s
                 && v.kind != VarDeclKind::Var

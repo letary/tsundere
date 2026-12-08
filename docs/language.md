@@ -210,6 +210,15 @@ The one accepted deviation: a non-number in a place declared to hold numbers is 
 it is read into an inferred local, earlier than the text converts it
 (`tests/cases/infer-strict.ts`).
 
+**A module's constant read once** (`compile/hoist.rs`). A module-level binding lives in a slot
+of the module, and each read of it in a function is an instruction (`GetMod`). A function that
+reads a module's constant twice or in a loop reads it into a register of its own at its start:
+a `const`, or a `let` no code of the module writes, predicted a typed array, a dense array, an
+array or an instance. Three element reads of a module's `Float32Array` in a loop: 6.4 ns compiled
+and 12.6 interpreted before, 2.3 and 9.0 now (a local array: 2.3). A generator and an async
+function read the slot each time (the module's code runs between their parts); `TSUN_HOIST=0`
+turns it off.
+
 ## Number hints
 
 `number` says what TypeScript checked and the engine cannot prove, so it types nothing, but it is

@@ -58,6 +58,7 @@ mod enums;
 mod expr;
 mod fresh;
 mod generators;
+mod hoist;
 mod host;
 mod infer;
 mod labels;

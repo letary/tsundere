@@ -156,6 +156,8 @@ impl Compiler {
         self.params(params, sig, span)?;
         // The types of its locals that declare none (`infer`), before its body is compiled.
         self.infer_locals(&body)?;
+        // The module's constants it reads again and again, read once (`hoist`).
+        self.hoist_module_consts(&body, span)?;
         // The `length` of a function rewritten for `arguments` is its own parameters'.
         if let Some(length) = self.arguments_length.take() {
             self.f().length = length;
@@ -353,6 +355,7 @@ impl Compiler {
         }
         if module && self.infers() {
             let all: Vec<&Stmt> = stmts.clone().into_iter().collect();
+            self.structs.module_written = Some(super::infer::module_writes(all.iter().copied()));
             self.infer_module_consts(&all);
         }
         for s in stmts {
