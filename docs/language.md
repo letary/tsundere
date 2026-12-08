@@ -176,7 +176,12 @@ The runtime side is `crates/core/src/dense.rs`.
 
 **Typed arrays** declared by their class (`Float32Array`, `Uint8ClampedArray`, ...) are
 predicted the same way and read and written by the guarded element instructions below; the
-BigInt arrays are not hints.
+BigInt arrays are not hints. A variable with no declared type that starts with one made by its class's
+name (`const scratch = new Float32Array(4)`, a `let` alike, at the module's level or in a
+function) is predicted one too, as one that starts with `new C(...)` of a struct class is
+predicted its instance: the name must be the realm's (no binding of the program's). As with a
+declaration, an element then read into typed code is converted where it is read: a variable later
+given an object whose elements are no numbers adds numbers where the text joins strings.
 
 ## Inference
 

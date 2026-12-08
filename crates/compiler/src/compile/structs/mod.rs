@@ -213,6 +213,9 @@ pub(super) struct Structs {
     /// The module's functions and classes whose parameters take arrays made dense where they are
     /// made (`fresh`).
     pub(super) dense_callees: super::fresh::DenseCallees,
+    /// The module makes a typed array by its class's name (`new Float32Array(n)`): a variable that
+    /// starts with one is predicted one (`pred_of`), with no declaration.
+    pub(super) typed_news: bool,
 }
 
 impl Structs {
@@ -234,7 +237,7 @@ impl Structs {
 
     /// Whether the compile predicts anything at all: else no region is looked for.
     fn any(&self) -> bool {
-        !self.list.is_empty() || !self.bindings.is_empty() || !self.results.is_empty() || !self.objs.is_empty()
+        !self.list.is_empty() || !self.bindings.is_empty() || !self.results.is_empty() || !self.objs.is_empty() || self.typed_news
     }
 
     /// The prediction a hint makes in this compile (a struct class the compile does not have, an
@@ -428,8 +431,17 @@ impl Compiler {
             Expr::New(n) => match self.pred_of(&n.callee) {
                 Pred::Class(s) => Pred::Inst(s),
                 Pred::ObjClass(i) => Pred::Obj(i),
-                _ => Pred::None,
+                // `new Float32Array(n)`, the name the realm's (no binding of the program's): what
+                // a variable that starts with it holds, as if it were declared `Float32Array`. A
+                // prediction, as a declaration is: the guards test the value.
+                _ => match unparen(&n.callee) {
+                    Expr::Ident(id) if self.find(id.sym.as_str()).is_none_or(|(l, _)| l.kind == Kind::Global) => TypedArray::of_name(id.sym.as_str()).map_or(Pred::None, Pred::Typed),
+                    _ => Pred::None,
+                },
             },
+            // A string's `length` is read as a string's; an array literal's as an array's.
+            Expr::Lit(Lit::Str(_)) | Expr::Tpl(_) => Pred::Str,
+            Expr::Array(_) => Pred::Array,
             Expr::Member(m) => match (self.pred_of(&m.obj), &m.prop) {
                 (Pred::Obj(i), MemberProp::Ident(f)) => self.obj_field(i, f.sym.as_str()),
                 (Pred::Inst(s), MemberProp::Ident(f)) => self.ref_field(s, f.sym.as_str()),

@@ -525,6 +525,20 @@ pub(super) fn returned(stmts: &[Stmt]) -> Option<&Expr> {
     }
 }
 
+/// Whether the module makes a typed array by its class's name (`new Float32Array(n)`).
+struct TypedNews(bool);
+
+impl Visit for TypedNews {
+    fn visit_new_expr(&mut self, n: &NewExpr) {
+        if let Expr::Ident(id) = unparen(&n.callee) {
+            self.0 |= TypedArray::of_name(id.sym.as_str()).is_some();
+        }
+        if !self.0 {
+            n.visit_children_with(self);
+        }
+    }
+}
+
 impl Compiler {
     /// What the compile knows of the module's struct classes, its predictions and its helpers
     /// (`stmts`: the module's statements, as `module` compiles them).
@@ -689,6 +703,9 @@ impl Compiler {
         if self.table.mode != Mode::Lenient {
             s.short_lengths = short_lengths(stmts, &s.bindings);
         }
+        let mut news = TypedNews(false);
+        stmts.visit_with(&mut news);
+        s.typed_news = news.0;
         self.structs = s;
     }
 }
