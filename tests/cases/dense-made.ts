@@ -5,7 +5,7 @@
 // true)`). What a program that keeps its annotations computes is the same as JS: the values, -0,
 // NaN, ints and doubles, the copy path when the flag is false or missing, a literal of values that
 // are no numbers (left ordinary), compiled and interpreted.
-class M implements Struct {
+class M {
   m: f64[];
   constructor(src?: number[] | Float32Array, own?: boolean | number) {
     if (own) { this.m = src as f64[]; return; }

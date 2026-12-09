@@ -75,15 +75,29 @@ pub struct Proto {
     /// reads the prototype to compare, without a lookup.
     pub(crate) inst_fn_shape: *const crate::rt::Shape,
     pub(crate) inst_proto_slot: u32,
+    /// With `inst_shape`: what `*inst_epoch_at` must still be for it to hold. A class's layout
+    /// (`func::layout_shape`) is proved under the prototype epoch (no prototype of the instance
+    /// has a property of a field's name): there the word is the runtime's epoch. Any other shape
+    /// depends on no epoch: there it is this field itself.
+    pub(crate) inst_epoch: u32,
+    pub(crate) inst_epoch_at: *const u32,
     /// With `inst_shape`: the head of the free list of the size class its instance's cell takes
     /// (null when the cell is past the size classes), and what each of its first inline slots
-    /// starts as (a struct's fields: a zero of each one's kind; nothing for another class). What
+    /// starts as (a layout's fields: a zero of each number's kind, undefined for any other). What
     /// compiled code makes an instance with (`interp/jit`, `new` inline).
     pub(crate) inst_free: *mut *mut u8,
     pub(crate) inst_zeros: Box<[u64]>,
     /// `inst_zeros` as compiled code reads it: where it starts, how many.
     pub(crate) inst_zeros_at: *const u64,
     pub(crate) inst_nzeros: u32,
+    /// With `inst_shape`: it is the layout of exactly this class's own `layout_fields`, in their
+    /// order and of their kinds, every one a plain data property in an inline slot
+    /// (`structs::is_layout_of`): no name left out for a property up the chain, no class above it
+    /// in the chain with fields. What `NewStruct` of an ordinary class makes its instance with
+    /// (`interp::calls::new_struct`), each field in the slot of its place in the list; 0 or 1, a
+    /// byte compiled code reads. And what `InitFields` writes its fields' values by
+    /// (`interp::classes::op_initfields`).
+    pub(crate) inst_whole: u8,
     /// Where its instructions came from (`trace.rs`): the module's sources, and the positions of
     /// its statements in the order of the instructions. None without debug information (a
     /// compiler that does not say, a file without the section).
@@ -106,11 +120,23 @@ pub struct Proto {
     /// are called only directly, through the module slot that holds it (`SlotTy::Fn`), with
     /// exactly these arguments: the verifier proves both sides of that contract.
     pub sig: Option<Sig>,
-    /// A struct class's constructor (docs/language.md, "Struct classes"): its fields, each a name
-    /// and a kind (`F64` / `I32`), in slot order. `new` gives its instances the struct shape of
-    /// these fields (`shape::struct_shape`), every slot a zero of its kind. Empty for any other
+    /// A class's constructor: the public fields its body declares, in
+    /// order, and what its constructor assigns, each a name and a kind (docs/objects.md, "Class
+    /// layouts"): `F64` / `I32` for a field declared so (docs/language.md, "Typed fields"), `Dyn`
+    /// for any other. `new` gives an instance all of them at once, those of the classes it
+    /// extends first (`func::new_this`), each undefined until its initialiser runs, a number's a
+    /// zero of its kind. Empty for any other function, and for a class compiled from JavaScript
+    /// text.
+    pub layout_fields: Box<[(u32, Ty)]>,
+    /// A base class's constructor whose `new` may be made without its call (`NewStruct`,
+    /// docs/language.md, "How typed code is compiled"): what each of its `layout_fields` holds
+    /// once the class's field initialisers ran, every one of them a constant (a number, `true`,
+    /// `false`, `null`, undefined: no heap value), a number's field as its kind holds it (a
+    /// double for `F64`, an int32 for `I32`), undefined for a field without an initialiser or one
+    /// only the constructor assigns. What `NewStruct` gives a field its constructor's path stores
+    /// nothing into, and what `InitFields` defines the fields with at once. Empty for any other
     /// function.
-    pub struct_fields: Box<[(u32, Ty)]>,
+    pub layout_values: Box<[Value]>,
     /// Measuring build: its calls since the profiler last read them (`profile.rs`).
     #[cfg(feature = "profile")]
     pub(crate) prof_calls: core::sync::atomic::AtomicU64,
@@ -224,10 +250,13 @@ impl Proto {
             inst_shape: core::ptr::null_mut(),
             inst_fn_shape: core::ptr::null(),
             inst_proto_slot: 0,
+            inst_epoch: 0,
+            inst_epoch_at: core::ptr::null(),
             inst_free: core::ptr::null_mut(),
             inst_zeros: Box::new([]),
             inst_zeros_at: core::ptr::null(),
             inst_nzeros: 0,
+            inst_whole: 0,
             sources: None,
             positions: Vec::new(),
             real_name: None,
@@ -235,7 +264,8 @@ impl Proto {
             slot_types: &[],
             imports: &[],
             sig: None,
-            struct_fields: Box::new([]),
+            layout_fields: Box::new([]),
+            layout_values: Box::new([]),
             #[cfg(feature = "profile")]
             prof_calls: core::sync::atomic::AtomicU64::new(0),
         }
@@ -248,11 +278,18 @@ impl Proto {
         self
     }
 
-    /// Makes a class constructor a struct class's (`Proto::struct_fields`), which the verifier
-    /// checks: a base class, at most `structs::MAX_FIELDS` fields of distinct names, each `F64` or
-    /// `I32`.
-    pub fn with_struct_fields(mut self, fields: Vec<(u32, Ty)>) -> Proto {
-        self.struct_fields = fields.into_boxed_slice();
+    /// Gives a class constructor its layout (`Proto::layout_fields`), which the verifier checks:
+    /// a class's constructor, at most `func::MAX_LAYOUT_FIELDS` distinct names (of any kinds).
+    pub fn with_layout_fields(mut self, fields: Vec<(u32, Ty)>) -> Proto {
+        self.layout_fields = fields.into_boxed_slice();
+        self
+    }
+
+    /// Gives a base class's constructor with a layout the values of its fields once its
+    /// initialisers ran (`Proto::layout_values`), which the verifier checks: one for each layout
+    /// field, no heap value, a number's field's of its kind.
+    pub fn with_layout_values(mut self, values: Vec<Value>) -> Proto {
+        self.layout_values = values.into_boxed_slice();
         self
     }
 
@@ -883,6 +920,7 @@ impl Vm {
             for p in m.module.protos.iter_mut() {
                 p.inst_shape = core::ptr::null_mut();
                 p.inst_fn_shape = core::ptr::null();
+                p.inst_whole = 0;
                 let mut pc = 0;
                 while pc < p.code.len() {
                     let op = op_of(p.code[pc]);
@@ -894,10 +932,16 @@ impl Vm {
                     if let Some(first) = first {
                         p.code[pc] = (p.code[pc] & !0xFF) | first as u32;
                     }
-                    // A struct field's guard (`interp/fields.rs`): its cache emptied.
-                    if matches!(op, Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW | Op::GetFieldNF | Op::GetFieldNW | Op::GetPropN) {
+                    // A typed field's guard (`interp/fields.rs`): its cache emptied (C, the slot
+                    // the guard was proved for, is read only with it).
+                    if matches!(op, Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW | Op::GetFieldV | Op::GetFieldNF | Op::GetFieldNW | Op::GetPropN) {
                         p.code[pc + 2] = 0;
                         p.code[pc + 3] = 0;
+                    }
+                    // A field's definition (`interp/define.rs`): its cache emptied (its words read
+                    // the slot, the kind and the shape an add arrives at by the shape it holds).
+                    if op == Op::DefField {
+                        p.code[pc + 2..pc + len(op)].fill(0);
                     }
                     crate::interp::forget_private(op, &mut p.code, pc);
                     pc += len(op);
@@ -905,6 +949,9 @@ impl Vm {
             }
         }
         crate::interp::clear_poly();
+        // Compiled code's field groups, each proved by a shape it keeps.
+        #[cfg(feature = "jit")]
+        crate::interp::jit::forget_groups();
     }
 
     /// Drops the modules at these indices: nothing points into their code any more.

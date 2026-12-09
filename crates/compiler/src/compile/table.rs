@@ -94,13 +94,13 @@ impl TypedArray {
     }
 }
 
-/// What a place is predicted to hold, besides an instance of a struct class (those are
-/// `TypeTable::predictions`): a hint, never a type. The compiler guards what it reads by it, and a
+/// What a place is predicted to hold: a hint, never a type. The compiler guards what it reads by it, and a
 /// place declared `f64[]` / `i32[]` converts the array stored into it (docs/language.md, "Dense
 /// arrays"). A class is named by where its `Class` node starts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hint {
-    /// An instance of the struct class.
+    /// Deprecated: an instance of a class of `TypeTable::structs`, which is `Class` of that class
+    /// (docs/language.md, "Types from a bundler").
     Struct(BytePos),
     /// An instance of a class whose fields are declared with hints (`TypeTable::field_hints`).
     Class(BytePos),
@@ -109,8 +109,12 @@ pub enum Hint {
     Object(Vec<(String, Hint)>),
     /// A dense array of numbers of the type: `f64[]`, `i32[]`.
     DenseArray(NumType),
-    /// An array of instances of the struct class: `Vec3[]`.
+    /// Deprecated: an array of instances of a class of `TypeTable::structs`, which is
+    /// `ClassArray` of that class.
     StructArray(BytePos),
+    /// An array of instances of the class (`Vec3[]`, `Enemy[]`): its elements are predicted as a
+    /// place declared `Class` of it is.
+    ClassArray(BytePos),
     /// A typed array of the element type: `Float32Array`.
     TypedArray(TypedArray),
     /// An array of any other elements, or a tuple (`number[]`, `Enemy[]`, `[number, string]`):
@@ -119,9 +123,18 @@ pub enum Hint {
     /// A string (`string`): its `length` is an int32, and `s.charCodeAt(i)` a number.
     String,
     /// A number: a property of an object type or a field of an ordinary class declared `number`
-    /// (or `f64` / `i32`, which are types only in a struct class). Only a property's hint: a read
-    /// of it off a predicted object is a converting read (docs/language.md, "Inference").
+    /// (or `f64` / `i32`, whose contract a class's field takes from `TypeTable::field_types`).
+    /// Only a property's hint: a read of it off a predicted object is a converting read
+    /// (docs/language.md, "Inference").
     Number,
+    /// A number of the type by its declaration's contract: a property of an object type or an
+    /// interface declared `f64` / `i32` and not optional (an optional one is a `Number`). Read as a
+    /// `Number` is, and a typed field's read and write off a predicted object (docs/language.md,
+    /// "Typed fields"); an object literal that is the value of a place of the type (a binding, a
+    /// function's result, a field, a property of such a literal) is made in a typed layout, where
+    /// the property's slot holds a number of the type (docs/objects.md, "Literal layouts"). Only a
+    /// property's hint, in a `Hint::Object`.
+    Typed(NumType),
 }
 
 /// The declared types a bundler hands over with its tree (`bytecode_tree`, `check`): what the
@@ -145,24 +158,34 @@ pub struct TypeTable {
     /// function declared there converts as that gate does, when its body is the gate's JS form
     /// (`return +x`, `return x | 0`).
     pub gates: HashMap<BytePos, NumType>,
-    /// The struct classes (a class that implements the SDK's `Struct`: docs/language.md, "Struct
-    /// classes"), by where each one's `Class` node starts: its instance fields in their order, each
-    /// with its declared number type (`None`: neither `f64` nor `i32`, which the rules refuse).
+    /// Deprecated (docs/language.md, "Types from a bundler"): the struct classes the program
+    /// declared (a class that implemented the SDK's `Struct`, which the engine no longer has), by
+    /// where each one's `Class` node starts: its instance fields in their order, each with its
+    /// declared number type (`None`: neither `f64` nor `i32`). Each is compiled as a class whose
+    /// fields of a number type are typed fields (as `field_types` makes them), given `= 0` where
+    /// the tree defines one with no initialiser or none at all, as a struct's field started at 0.
     pub structs: HashMap<BytePos, Vec<(String, Option<NumType>)>>,
-    /// A variable or a parameter declared with a struct class (or with a union that has one among
-    /// its members), by where its name starts: the class, by where its node starts. A prediction
-    /// is a hint, never a type: the compiler guards what it reads by it.
+    /// Deprecated: a variable or a parameter declared with a struct class (or with a union that
+    /// has one among its members), by where its name starts: the class, by where its node starts.
+    /// The prediction a `Hint::Class` of it makes (`hints`).
     pub predictions: HashMap<BytePos, BytePos>,
-    /// A function's result declared with a struct class, by where the function's node starts.
+    /// Deprecated: a function's result declared with a struct class, by where the function's node
+    /// starts (`result_hints`' `Hint::Class`).
     pub result_predictions: HashMap<BytePos, BytePos>,
     /// A variable or a parameter declared with another hint (`Hint`), by where its name starts.
     pub hints: HashMap<BytePos, Hint>,
     /// A function's result declared with one, by where the function's node starts.
     pub result_hints: HashMap<BytePos, Hint>,
-    /// The fields a class (a struct class or another) declares with a hint, by where the class's
+    /// The fields a class declares with a hint, by where the class's
     /// node starts: each field's name and hint, in order.
     pub field_hints: HashMap<BytePos, Vec<(String, Hint)>>,
-    /// The locals a bundler made of a struct's fields (it wrote an object that does not escape
+    /// The instance fields a class declares `f64` / `i32` and not
+    /// optional, by where the class's node starts: each field's name and number type
+    /// (docs/language.md, "Typed fields"). Each keeps that contract where the tree defines it
+    /// with an initialiser under a plain name (a lenient compile leaves another a hint, as its
+    /// `field_hints` entry says; a check reports it).
+    pub field_types: HashMap<BytePos, Vec<(String, NumType)>>,
+    /// The locals a bundler made of an object's typed fields (it wrote an object that does not escape
     /// out as its fields: `new Vec3(a, b, c)` is `const v_x = a, v_y = b, v_z = c`), by the
     /// place the bundler gave each one's name: its field's number type. Such a local is what the
     /// field was: typed, and every value written to it converted as the field's write converts
@@ -184,6 +207,7 @@ impl TypeTable {
             && self.hints.is_empty()
             && self.result_hints.is_empty()
             && self.field_hints.is_empty()
+            && self.field_types.is_empty()
             && self.field_locals.is_empty()
     }
 }
@@ -207,11 +231,13 @@ pub struct TableReport {
     /// The gates the tree calls by their table entry.
     pub gates: usize,
     /// The entries left out, each with the first error that blamed it (`<file>:<line>:<column>:
-    /// <what>`, at its place in the tree). A struct class is an entry by its class's place.
+    /// <what>`, at its place in the tree).
     pub dropped: Vec<(BytePos, String)>,
-    /// The struct classes compiled as structs.
+    /// The struct classes (deprecated: `TypeTable::structs`) the tree has, each compiled as a
+    /// class with typed fields.
     pub structs: usize,
-    /// The predictions taken: their node is in the tree and their class a struct.
+    /// The predictions (deprecated: `TypeTable::predictions`, `result_predictions`) taken: their
+    /// node is in the tree and their class's instances are predicted.
     pub predictions: usize,
     /// The field reads compiled as guarded slot instructions.
     pub field_reads: usize,
@@ -222,10 +248,11 @@ pub struct TableReport {
     pub folded_reads: usize,
     /// The guarded reads of nodes a bundler made (no place in the sources): chisel's fusion's.
     pub synthetic_reads: usize,
-    /// The reads of a predicted struct's field a bundler made that stay property reads: alone in
+    /// The reads of a predicted typed field a bundler made that stay property reads: alone in
     /// untyped code, where no region forms and the property cache is as fast as a guard.
     pub synthetic_property_reads: usize,
-    /// The hints taken (`hints`, `result_hints`, `field_hints`): their node is in the tree.
+    /// The hints taken (`hints`, `result_hints`, `field_hints`, `field_types`): their node is in
+    /// the tree.
     pub hints: usize,
     /// The places declared `f64[]` / `i32[]` whose stores convert the array (`ToDense`).
     pub dense_stores: usize,
@@ -253,7 +280,7 @@ pub(super) enum Mode {
     Checking,
 }
 
-/// What a compile made of its struct classes (`structs`, `TableReport`).
+/// What a compile made of its classes and predictions (`structs`, `TableReport`).
 #[derive(Default)]
 pub(super) struct Made {
     pub(super) structs: usize,
@@ -286,7 +313,7 @@ pub(super) struct Table {
     /// The type errors met (Lenient and Checking): the message and the entries it blames. An
     /// error that blames none is an annotation's (a tree that has its own).
     pub(super) errors: Vec<(String, Vec<BytePos>)>,
-    /// What the compile made of the struct classes.
+    /// What the compile made of the classes and the predictions.
     pub(super) made: Made,
 }
 
@@ -358,7 +385,7 @@ impl Compiler {
     }
 
     /// The table's type for the binding whose name starts at `at`, without taking the entry: what
-    /// the inference sees (`infer`). A struct's field written out as a local has its field's.
+    /// the inference sees (`infer`). A typed field written out as a local has its field's.
     pub(super) fn table_ty(&self, at: BytePos) -> Ty {
         if at.is_dummy() || self.table.is_dropped(at) {
             return Ty::Dyn;
@@ -367,7 +394,7 @@ impl Compiler {
         types.bindings.get(&at).or_else(|| types.field_locals.get(&at)).map_or(Ty::Dyn, |t| t.ty())
     }
 
-    /// The type of the local `id` when a bundler made it of a struct's field
+    /// The type of the local `id` when a bundler made it of a typed field
     /// (`TypeTable::field_locals`), with its entry.
     pub(super) fn field_local(&mut self, id: &BindingIdent) -> Option<(Ty, BytePos)> {
         self.table.take(|t| &t.field_locals, id.id.span.lo)

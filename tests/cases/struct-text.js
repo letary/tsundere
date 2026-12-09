@@ -1,5 +1,5 @@
 // The program of struct-fields.ts as the text a bundler prints of it: no types, so the classes are
-// ordinary (the text path, a device's fallback compiler, sees no marker). The same results.
+// ordinary (the text path, a device's fallback compiler, sees no types). The same results.
 const cx = (v) => v.x ?? v[0];
 const cy = (v) => v.y ?? v[1];
 const cz = (v) => v.z ?? v[2];

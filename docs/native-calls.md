@@ -181,13 +181,17 @@ an entry (`Context::made`, where `enter` would only switch to the context and ba
   reads it (`realm::typed_shapes`: the element type's own, so `typed_shape`'s comparison of the
   class's name is not made). A larger one, or one made outside such a call, goes through
   `Context::typed_array` as before;
-- **a struct class's instance** (`Struct`, the class named in the context): the instance's shape
-  is found once, by making one instance the way `new` does (`host::struct_maker`), and kept with
-  the class's constructor (`Inner::structs`; naming the class anew forgets it); each result then
-  is a cell of that shape, its fields written as their slots hold numbers, its prototype counted
-  when the shape says so (`host::new_struct_in`). The shape stays good while the constructor is
-  held (a class's `prototype` cannot be replaced, and a context's shapes go only when it is
-  freed). The fields are read into a buffer of 16 numbers (32 past that), and the names of the
+- **a class's instance** (`Struct`, the class named in the context: a class that extends
+  nothing whose fields are exactly those numbers, `x: f64 = 0`): the instance's
+  shape is found once, by making one instance the way `new` does (`host::struct_maker`), and
+  kept with the class's constructor (`Inner::structs`; naming the class anew forgets it); each
+  result then is a cell of that shape, its fields written as their slots hold numbers, its
+  prototype counted when the shape says so (`host::new_struct_in`). The shape stays good while
+  the constructor is held (a class's `prototype` cannot be replaced, and a context's shapes go
+  only when it is freed) and while the constructor's own instance cache holds it under its epoch (a property of a field's name put up the chain leaves the name out of the
+  layout: the result is then an object of the fields until the layout holds again). Interpreted,
+  ns a result (`native_calls`, x64): a class's instance 20.0, an object of the fields 21.8;
+  compiled 18.0, 19.6 (a struct class's, when there were struct classes, 20.0 and 17.8). The fields are read into a buffer of 16 numbers (32 past that), and the names of the
   fields (`structs::names`, the last ones found kept in a thread-local) only for the object of
   the fields made when no class is named (`host::object_in`).
 
@@ -213,7 +217,7 @@ made through an entry) → now:
 | two views, `(id: u32, a: &[f32], out: &mut [f32])` | 598 → 327 | 552 → 268 |
 | `&[f32]` (a sum of 4) / `(u32, &mut [f32])` (3 written) | 422 → 222 / 440 → 251 | 391 → 174 / 400 → 189 |
 | an object built while a `&[f32]` is lent: `define` × 3 / `object_of` | 2833 → 2665 / 1565 → 1399 | 2804 → 2619 / 1536 → 1353 |
-| a `Vec3` result: its struct class's instance / an object of its fields | 634 → 477 / 554 → 533 | 572 → 415 / 492 → 471 |
+| a `Vec3` result: its class's instance / an object of its fields | 634 → 477 / 554 → 533 | 572 → 415 / 492 → 471 |
 | a `[f32; 3]` result / a tuple of 3 | 524 → 305 / 612 | 462 → 243 / 550 |
 | an untyped function's `ctx.typed_array` of 3 floats | 621 → 467 | 588 → 434 |
 | no fast entry: a copy (`Vec<f32>`) / untyped | 475 / 363 | 444 / 288 |
@@ -232,7 +236,7 @@ switched twice, the shape found by the class's name, zeros written and then the 
 in 78 (`free_object`), the call and the loop 177. A `Vec3` instance is made in 182 (the maker's
 lookup in the context's classes, the fields read, the cell and its three slots written; it was
 about 340 with `new_struct`'s tests and `new_this`), freed in 108. What is left of a result is
-the generic free and, for a struct, the lookup of its class in the context's list.
+the generic free and, for a class's instance, the lookup of its class in the context's list.
 
 ## Source
 

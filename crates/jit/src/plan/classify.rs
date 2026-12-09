@@ -199,7 +199,9 @@ pub fn effects(w: u32) -> Effects {
         Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
         | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW | GetPropN => e(&[b], &[a]),
         JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread
-        | DefProp | CopyProps | SetCell => e(&[a, b], &[]),
+        | DefProp | DefField | CopyProps | SetCell => e(&[a, b], &[]),
+        // The slots of R[A]'s object, no register.
+        InitFields => e(&[a], &[]),
         SetElem | SetTypedF | SetTypedW | SetNumF | SetNumW => e(&[a, b, c], &[]),
         JLtK | JLeK | JGtK | JGeK | JNLtK | JNLeK | JNGtK | JNGeK | JEqK | JNeK | JmpIf | JmpIfNot | JmpNil | JmpNotNil | ReqObj
         | ToDense | SetUp | SetMod | JTypeOf | JNTypeOf => e(&[a], &[]),

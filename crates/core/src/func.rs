@@ -273,8 +273,9 @@ pub(crate) unsafe fn plain_object(cap: u32) -> Value {
 }
 
 /// A new object of an empty shape (a root), counting its prototype when the shape says so; or of
-/// a struct shape, each field a zero of its kind (`structs.rs`).
-unsafe fn alloc_object(shape: *mut Shape) -> Value {
+/// a class's layout (`layout_shape`), each field undefined, a typed layout's number a zero of its
+/// kind (`structs.rs`).
+pub(crate) unsafe fn alloc_object(shape: *mut Shape) -> Value {
     unsafe {
         let cap = (*shape).inline_cap as usize;
         let o = rt::alloc_cell(OBJECT_HEAD + 8 * cap) as *mut Object;
@@ -282,6 +283,10 @@ unsafe fn alloc_object(shape: *mut Shape) -> Value {
         if let Some(kinds) = (*shape).kinds.as_deref() {
             for (i, k) in kinds.iter().enumerate() {
                 *crate::object::inline_slots(o).add(i) = crate::structs::zero(*k);
+            }
+        } else {
+            for i in 0..(&(*shape).keys).len() {
+                *crate::object::inline_slots(o).add(i) = Value::UNDEFINED;
             }
         }
         if (*shape).counted {
@@ -293,26 +298,17 @@ unsafe fn alloc_object(shape: *mut Shape) -> Value {
 
 /// The object `new` makes for a JS constructor whose new target is `nt` (OrdinaryCreateFromConstructor):
 /// its prototype is `nt.prototype` when that is an object, else `Object.prototype`; its inline slots what
-/// `nt`'s function expects (`Proto::inst_slots`). The root shape is kept on `nt`'s `Proto` while the
-/// prototype stays the same, so a `new` in a loop does not look it up. A struct class's instance
-/// (`Proto::struct_fields`) gets its struct shape, its fields at zero, the same way.
+/// `nt`'s function expects (`Proto::inst_slots`); its shape its class's layout (`layout_shape`),
+/// else the empty one. The shape is kept on `nt`'s `Proto` while the prototype stays the same
+/// (and the epoch, for a layout), so a `new` in a loop does not look it up.
 pub(crate) unsafe fn new_this(nt: Value) -> Value {
     unsafe {
         // The usual `new`: the same constructor as last time, its `prototype` the same object.
-        if nt.is_object() && (*nt.ptr::<Header>()).kind == KIND_CLOSURE {
-            let cl = nt.ptr::<Closure>();
-            let p = (*cl).proto as *mut Proto;
-            if !p.is_null() && !(*p).inst_shape.is_null() && (*cl).obj.shape == (*p).inst_fn_shape {
-                let proto = *slot_ptr(cl as *mut Obj, (*p).inst_proto_slot as usize);
-                if proto.is_object()
-                    && (*(*p).inst_shape).proto == proto.ptr()
-                    // A new prototype at the address of the one the root was made for is not one
-                    // yet: `root` makes it one.
-                    && (*(*proto.ptr::<Obj>()).shape).is_proto
-                {
-                    return alloc_object((*p).inst_shape);
-                }
-            }
+        if nt.is_object()
+            && (*nt.ptr::<Header>()).kind == KIND_CLOSURE
+            && let Some(shape) = cached_shape(nt.ptr::<Closure>())
+        {
+            return alloc_object(shape);
         }
         let proto = prototype_of(nt);
         let p: *mut Proto = if nt.is_object() && (*nt.ptr::<Header>()).kind == KIND_CLOSURE {
@@ -324,10 +320,18 @@ pub(crate) unsafe fn new_this(nt: Value) -> Value {
         let r = if !proto.is_object() {
             plain_object(cap)
         } else {
-            let shape = if !p.is_null() && !(&(*p).struct_fields).is_empty() {
-                rt::struct_shape(proto.ptr(), &(*p).struct_fields)
-            } else {
-                rt::root(proto.ptr(), cap, RootKind::Object, true)
+            // A layout's proof is the prototype epoch's (`layout_shape`), read once the prototype
+            // is one: the first `new` makes it one, which moves the epoch (`shape::layout` would,
+            // after the epoch was read, and the cache would hold for no `new` after it: a
+            // `NewStruct`'s first instance in compiled code left it).
+            crate::shape::mark_prototype(proto.ptr());
+            let mut under = None;
+            let shape = match crate::shape::epoch_for_cache().and_then(|e| Some((layout_shape(nt, proto.ptr(), cap)?, e))) {
+                Some((s, e)) => {
+                    under = Some(e);
+                    s
+                }
+                None => rt::root(proto.ptr(), cap, RootKind::Object, true),
             };
             if !p.is_null() {
                 let fs = (*nt.ptr::<Obj>()).shape;
@@ -335,20 +339,139 @@ pub(crate) unsafe fn new_this(nt: Value) -> Value {
                 // Not under a dictionary shape, which no cache is proved by.
                 if let Some(slot) = (*fs).find(ATOM_PROTOTYPE).filter(|s| !(*fs).is_accessor(*s) && !(*fs).dict) {
                     (*p).inst_shape = shape;
+                    match under {
+                        Some(e) => {
+                            (*p).inst_epoch = e;
+                            (*p).inst_epoch_at = &raw const (*rt::rt()).proto_epoch;
+                        }
+                        None => {
+                            (*p).inst_epoch = 0;
+                            (*p).inst_epoch_at = &raw const (*p).inst_epoch;
+                        }
+                    }
                     (*p).inst_fn_shape = fs;
                     (*p).inst_proto_slot = slot as u32;
                     let size = OBJECT_HEAD + 8 * (*shape).inline_cap as usize;
                     (*p).inst_free = if size <= rt::MAX_SMALL { rt::free_head(size) } else { core::ptr::null_mut() };
-                    let zeros: Box<[u64]> = (*shape).kinds.as_deref().unwrap_or(&[]).iter().map(|k| crate::structs::zero(*k).0).collect();
+                    let zeros: Box<[u64]> = match (*shape).kinds.as_deref() {
+                        Some(kinds) => kinds.iter().map(|k| crate::structs::zero(*k).0).collect(),
+                        None => (&(*shape).keys).iter().map(|_| Value::UNDEFINED.0).collect(),
+                    };
                     (*p).inst_zeros_at = zeros.as_ptr();
                     (*p).inst_nzeros = zeros.len() as u32;
                     (*p).inst_zeros = zeros;
+                    // Whether `NewStruct` may make an instance of this shape by its fields'
+                    // places (`Proto::inst_whole`).
+                    (*p).inst_whole = (!(&(*p).layout_fields).is_empty() && crate::structs::is_layout_of(shape, &(*p).layout_fields)) as u8;
                 }
             }
             alloc_object(shape)
         };
         decref_if_heap(proto);
         r
+    }
+}
+
+/// The shape `new_this` gives an instance of the closure `cl` from its function's cache
+/// (`Proto::inst_shape`), when the cache holds for it: the closure has the shape it had then (its
+/// `prototype` in the same slot), that `prototype` is the object the shape was made for and is
+/// still a prototype, and the epoch the shape was proved under stands (a class's layout's). What
+/// `new` checks before it makes an instance with no lookup, and what `NewStruct` checks before it
+/// reads `Proto::inst_whole` (compiled code checks the same: `new_inline`, `new_struct`).
+///
+/// # Safety
+///
+/// `cl` is a live closure.
+#[inline(always)]
+pub(crate) unsafe fn cached_shape(cl: *mut Closure) -> Option<*mut Shape> {
+    unsafe {
+        let p = (*cl).proto as *mut Proto;
+        if !p.is_null() && !(*p).inst_shape.is_null() && (*cl).obj.shape == (*p).inst_fn_shape && *(*p).inst_epoch_at == (*p).inst_epoch {
+            let proto = *slot_ptr(cl as *mut Obj, (*p).inst_proto_slot as usize);
+            if proto.is_object()
+                && (*(*p).inst_shape).proto == proto.ptr()
+                // A new prototype at the address of the one the root was made for is not one
+                // yet: `root` makes it one.
+                && (*(*proto.ptr::<Obj>()).shape).is_proto
+            {
+                return Some((*p).inst_shape);
+            }
+        }
+        None
+    }
+}
+
+/// The most fields a class's layout gives an instance at its `new` (`layout_shape`): its inline
+/// slots.
+pub const MAX_LAYOUT_FIELDS: usize = MAX_INSTANCE_SLOTS as usize;
+
+/// The shape `new` gives an instance whose new target is the class `nt`, of the prototype `proto`
+/// (docs/objects.md, "Class layouts"): the fields the class and the classes it extends declare
+/// (`Proto::layout_fields`), the furthest class's first, as the definitions of a `new` add them one
+/// after another, each a data property in an inline slot (`shape::layout`). A name more than one
+/// class lists keeps its first place and the kind the furthest class gives it. With no field of a
+/// number's kind, an ordinary tree shape: what the same definitions on an empty object arrive at,
+/// so every cache and every later change of the object's shape is what it was. With one, the
+/// typed layout of those keys (`shape.rs`, "Typed layouts"), which any change of the object's
+/// shape leaves for the ordinary one.
+///
+/// A name some object of the instance's prototype chain has a property of (a setter, a getter, a
+/// read-only property, a default a constructor reads) is left out: with the property the
+/// instance's own from the start, an assignment in a constructor would write it where JS calls
+/// the setter, and a read would find undefined where JS finds the prototype's. Names nothing up
+/// the chain has read undefined either way. The other fields keep their kinds: an assignment
+/// that reaches a setter adds nothing, and the instance keeps its typed layout; a definition of
+/// the name (a field over a prototype's property) is an add, which moves the instance to an
+/// ordinary shape then, as any add does. That is proved as an add is, under the prototype epoch:
+/// the caller keeps the shape while the epoch stands.
+///
+/// `None` when no class of the chain declares a field (the empty shape then, as before), when a
+/// proxy is on the prototype chain or when the fields are more than an instance's inline slots.
+unsafe fn layout_shape(nt: Value, proto: *mut Obj, cap: u32) -> Option<*mut Shape> {
+    unsafe {
+        let mut chain: Vec<&[(u32, crate::vm::Ty)]> = Vec::new();
+        let mut c = nt;
+        // The classes `nt` extends are its constructor's prototypes, one after another, up to
+        // the first that extends nothing: a base class's constructor makes the instance itself and
+        // calls no other, whatever its own prototype is (`Object.setPrototypeOf(Base, Other)`).
+        for _ in 0..32 {
+            if !c.is_object() || (*c.ptr::<Header>()).kind != KIND_CLOSURE {
+                break;
+            }
+            let p = (*c.ptr::<Closure>()).proto;
+            if p.is_null() || (*p).flags & CLASS == 0 {
+                break;
+            }
+            chain.push(&(*p).layout_fields);
+            if (*p).flags & DERIVED == 0 {
+                break;
+            }
+            let up = (*(*c.ptr::<Obj>()).shape).proto;
+            if up.is_null() {
+                break;
+            }
+            c = Value::object(up as *const Header);
+        }
+        let mut fields: Vec<(u32, crate::vm::Ty)> = Vec::new();
+        for list in chain.iter().rev() {
+            for &(a, k) in list.iter() {
+                if !fields.iter().any(|f| f.0 == a) {
+                    fields.push((a, k));
+                }
+            }
+        }
+        let mut h = proto;
+        while !h.is_null() {
+            if (*(h as *const Header)).kind == crate::object::KIND_PROXY {
+                return None;
+            }
+            h = (*(*h).shape).proto;
+        }
+        fields.retain(|&(a, _)| crate::object::lookup(proto, a).is_none());
+        if fields.is_empty() || fields.len() > MAX_LAYOUT_FIELDS {
+            return None;
+        }
+        Some(crate::shape::layout(proto, cap.max(fields.len() as u32), &fields))
     }
 }
 

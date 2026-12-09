@@ -1,7 +1,7 @@
 // @jit: readAll, writeAll
 // The property reads and writes compiled code makes inline, by the form their site has: an own
 // inline slot, a slot up the prototype chain (proved by the epoch too), an own slot of the overflow
-// array, a struct's converting store; and every way a site leaves those for the VM, in the middle
+// array, a typed instance's converting store; and every way a site leaves those for the VM, in the middle
 // of a loop: a receiver of another shape (the site goes polymorphic), a primitive, an array's
 // length, a getter and a setter (own and inherited), a prototype changed under a cached read, an
 // object frozen under a cached write, a property deleted, null.
@@ -53,11 +53,11 @@ const xs: any[] = [{ k: 1, p: 2 }, new Base(), inherits, many, getter, viaProto,
 print(readAll(xs, 4));
 print(readAll([{ k: 1, p: 2 }, { p: 2, k: 1 }], 3), readAll([inherits, inherits], 3));
 print(check(() => readAll([{ k: 1 }, null], 2)), check(() => readAll([undefined], 1)));
-// Writes: own slots, an added property, a struct's field, a setter, frozen and sealed objects
+// Writes: own slots, an added property, a typed field, a setter, frozen and sealed objects
 // (a module's code is strict: a write that fails throws), a property deleted.
-class P implements Struct {
-  x: f64;
-  n: i32;
+class P {
+  x: f64 = 0;
+  n: i32 = 0;
   constructor(x: number, n: number) {
     this.x = x;
     this.n = n;
@@ -92,7 +92,7 @@ print(writeAll([plain, new P(0, 0), { n: 1, x: 2 }, withSetter, inheritedSetter,
 const deleted: any = { x: 1, n: 2 };
 delete deleted.x;
 print(writeAll([plain, deleted, new P(1, 1)], 2), Object.keys(deleted).join());
-// A struct's fields, then receivers that refuse the write.
+// A typed fields, then receivers that refuse the write.
 const p = new P(0, 0);
 print(writeAll([p], 2), check(() => writeAll([p, { x: 1, n: 1 }, Object.freeze({ x: 1, n: 1 })], 2)), p.x, p.n);
 print(check(() => writeAll([plain, Object.seal({ x: 1 })], 2)), check(() => writeAll([plain, Object.preventExtensions({})], 1)));

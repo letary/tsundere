@@ -1,20 +1,24 @@
-//! The typed field instructions of struct classes (docs/language.md, "Struct classes"): a read or a
-//! write of a field the compiler predicted on a struct, guarded by the receiver's shape.
+//! The typed field instructions (docs/language.md, "Typed fields"): a read or
+//! a write of a field declared `f64` / `i32` that the compiler predicted on an instance of its
+//! class, guarded by the receiver's shape.
 //!
 //!   GetFieldF / GetFieldW / SetFieldF / SetFieldW   [op A B C] [atom] [shape: 2 words] [miss]
 //!
-//! C is the field's slot, the atom its name, the shape the guard (empty in every file: a cache),
-//! the last word the offset of the miss from the next instruction. The guard is the receiver's
-//! shape compared with the cached one: then slot C holds a number of the instruction's kind
-//! (`structs.rs`), read or written as a raw double / int32 with no test. On any other receiver the
-//! slow path proves the receiver's shape (a struct shape whose slot C is the field of that name, of
-//! that kind: `structs::is_field`) and caches it, or the instruction jumps to its miss, which is
-//! the code as written (a generic read, then what the source does with the value). Neither path
-//! raises or runs any code of the program: the miss is the compiler's to take.
+//! The atom is the field's name, the shape the guard (empty in every file: a cache), C the slot
+//! the guard was proved for, the last word the offset of the miss from the next instruction. The
+//! guard is the receiver's shape compared with the cached one: then slot C holds a number of the
+//! instruction's kind (`structs.rs`), read or written as a raw double / int32 with no test. On any
+//! other receiver the slow path proves the receiver's shape (a typed layout with a field of that
+//! name and that kind: `structs::slot_of`) and caches it with that field's slot in C, or the
+//! instruction jumps to its miss, which is the code as written (a generic read, then what the
+//! source does with the value). Neither path raises or runs any code of the program: the miss is
+//! the compiler's to take.
 //!
 //! The kind is the opcode's (`..F` an `F64` slot, `..W` an `I32` one), so the verifier knows what
 //! the register holds on the fall-through edge, and the slot is proved at run time, as a property
-//! cache's is: the shape proves it, and the cache is filled only by the proof.
+//! cache's is: the shape proves it, and C and the shape are written only by the proof. C as the
+//! compiler wrote it is its guess (a class whose parent it cannot see does not know where its
+//! fields are), which nothing reads before a proof writes it: a verified file's caches are empty.
 //!
 //!   GetFieldNF / GetFieldNW   [op A B C] [atom] [shape: 2 words]
 //!
@@ -45,27 +49,37 @@ const _: () = assert!(len(O::GetFieldW) == FIELD_LEN && len(O::SetFieldF) == FIE
 /// The word of the miss offset.
 pub(crate) const FIELD_MISS: usize = FIELD_LEN - 1;
 
-/// Whether `x` has the shape the instruction at `pc` caches, else whether the slow path proves its
-/// shape (and caches it): a struct's whose slot `slot` is the field of the instruction's name, of
-/// `kind`.
+/// The slot of the field the instruction at `pc` (whose word is `i`) reads or writes in `x`: C when
+/// `x` has the shape the instruction caches, else the one the slow path proves (and caches with
+/// the shape): a typed layout's field of the instruction's name, of `kind`. `None`: the miss.
 #[inline(always)]
-unsafe fn guard(pc: *const u32, x: Value, slot: usize, kind: Ty) -> bool {
-    unsafe { x.is_object() && ((*x.ptr::<Obj>()).shape == cached_shape(pc.add(2)) || prove(pc as *mut u32, x, slot, kind)) }
+unsafe fn guard(pc: *const u32, i: u32, x: Value, kind: Ty) -> Option<usize> {
+    unsafe {
+        if !x.is_object() {
+            return None;
+        }
+        if (*x.ptr::<Obj>()).shape == cached_shape(pc.add(2)) {
+            return Some(c(i));
+        }
+        prove(pc as *mut u32, x, kind)
+    }
 }
 
 #[inline(never)]
-unsafe fn prove(pc: *mut u32, x: Value, slot: usize, kind: Ty) -> bool {
+unsafe fn prove(pc: *mut u32, x: Value, kind: Ty) -> Option<usize> {
     unsafe {
         let o = x.ptr::<Obj>();
         let shape = (*o).shape;
-        if (*o).hdr.kind != KIND_OBJECT || !crate::structs::is_field(shape, slot, *pc.add(1), kind) {
-            return false;
+        if (*o).hdr.kind != KIND_OBJECT {
+            return None;
         }
+        let slot = crate::structs::slot_of(shape, *pc.add(1), kind)?;
         // `no-ic` keeps the proof uncached: every receiver takes this path.
         if !cfg!(feature = "no-ic") {
+            *pc = (*pc & 0x00ff_ffff) | (slot as u32) << 24;
             write_shape(pc.add(2), shape);
         }
-        true
+        Some(slot)
     }
 }
 
@@ -134,29 +148,29 @@ unsafe fn go(s: &mut St, hit: bool) -> Ctl {
     Ctl::Next
 }
 
-/// `GetFieldF A B C` + field: R[A] = the `F64` field in slot C of R[B], or the miss.
+/// `GetFieldF A B C` + field: R[A] = the `F64` field of R[B] (in slot C), or the miss.
 #[inline(always)]
 pub(super) unsafe fn op_getfieldf(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, b(i));
-        let hit = guard(s.pc, x, c(i), Ty::F64);
-        if hit {
-            set(reg(s, a(i)), *inline_slots(x.ptr::<Object>()).add(c(i)));
+        let slot = guard(s.pc, i, x, Ty::F64);
+        if let Some(slot) = slot {
+            set(reg(s, a(i)), *inline_slots(x.ptr::<Object>()).add(slot));
         }
-        go(s, hit)
+        go(s, slot.is_some())
     }
 }
 
-/// `GetFieldW A B C` + field: R[A] = the `I32` field in slot C of R[B], or the miss.
+/// `GetFieldW A B C` + field: R[A] = the `I32` field of R[B] (in slot C), or the miss.
 #[inline(always)]
 pub(super) unsafe fn op_getfieldw(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, b(i));
-        let hit = guard(s.pc, x, c(i), Ty::I32);
-        if hit {
-            set(reg(s, a(i)), *inline_slots(x.ptr::<Object>()).add(c(i)));
+        let slot = guard(s.pc, i, x, Ty::I32);
+        if let Some(slot) = slot {
+            set(reg(s, a(i)), *inline_slots(x.ptr::<Object>()).add(slot));
         }
-        go(s, hit)
+        go(s, slot.is_some())
     }
 }
 
@@ -164,13 +178,13 @@ pub(super) unsafe fn op_getfieldw(s: &mut St, i: u32) -> Ctl {
 const FIELDN_LEN: usize = len(O::GetFieldNF);
 const _: () = assert!(len(O::GetFieldNW) == FIELDN_LEN && len(O::GetPropN) == FIELDN_LEN);
 
-/// `GetFieldNF A B C` + field: R[A] = the `F64` field in slot C of R[B], else `+R[B][name]`.
+/// `GetFieldNF A B C` + field: R[A] = the `F64` field of R[B] (in slot C), else `+R[B][name]`.
 #[inline(always)]
 pub(super) unsafe fn op_getfieldnf(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, b(i));
-        let v = if guard(s.pc, x, c(i), Ty::F64) {
-            *inline_slots(x.ptr::<Object>()).add(c(i))
+        let v = if let Some(slot) = guard(s.pc, i, x, Ty::F64) {
+            *inline_slots(x.ptr::<Object>()).add(slot)
         } else {
             check!(s, read_number(s.vm, s.base, x, *s.pc.add(1)))
         };
@@ -180,14 +194,14 @@ pub(super) unsafe fn op_getfieldnf(s: &mut St, i: u32) -> Ctl {
     }
 }
 
-/// `GetFieldNW A B C` + field: R[A] = the `I32` field in slot C of R[B] as a double, else
+/// `GetFieldNW A B C` + field: R[A] = the `I32` field of R[B] (in slot C) as a double, else
 /// `+R[B][name]`.
 #[inline(always)]
 pub(super) unsafe fn op_getfieldnw(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, b(i));
-        let v = if guard(s.pc, x, c(i), Ty::I32) {
-            Value::number((*inline_slots(x.ptr::<Object>()).add(c(i))).as_int() as f64)
+        let v = if let Some(slot) = guard(s.pc, i, x, Ty::I32) {
+            Value::number((*inline_slots(x.ptr::<Object>()).add(slot)).as_int() as f64)
         } else {
             check!(s, read_number(s.vm, s.base, x, *s.pc.add(1)))
         };
@@ -198,10 +212,22 @@ pub(super) unsafe fn op_getfieldnw(s: &mut St, i: u32) -> Ctl {
 }
 
 /// `+x[name]` of the frame at `base`: the property read as `GetProp` reads it, then ToNumber; a
-/// double, or `EXCEPTION`.
+/// double, or `EXCEPTION`. A number in an own data property of a plain object is taken with no
+/// lookup past its shape: what a typed field's read meets on an instance that left its layout
+/// (docs/language.md, "Typed fields").
 #[inline(never)]
 unsafe fn read_number(vm: *mut crate::vm::Vm, base: *mut Value, x: Value, atom: u32) -> Value {
     unsafe {
+        if x.is_object() && (*x.ptr::<Obj>()).hdr.kind == KIND_OBJECT {
+            let shape = &*(*x.ptr::<Obj>()).shape;
+            if let Some(slot) = shape.find(atom)
+                && slot < shape.inline_cap as usize
+                && !shape.is_accessor(slot)
+                && let Some(n) = (*inline_slots(x.ptr::<Object>()).add(slot)).to_f64()
+            {
+                return Value::number(n);
+            }
+        }
         let js = crate::js::Js::frame(vm, base);
         let v = super::natives::get_atom(js, x, atom);
         if v == Value::EXCEPTION {
@@ -259,29 +285,29 @@ unsafe fn prop_number(vm: *mut crate::vm::Vm, base: *mut Value, pc: *mut u32, x:
     }
 }
 
-/// `SetFieldF A B C` + field: the `F64` field in slot C of R[A] = the double R[B], or the miss.
+/// `SetFieldF A B C` + field: the `F64` field of R[A] (in slot C) = the double R[B], or the miss.
 /// Nothing is released or counted: both are numbers.
 #[inline(always)]
 pub(super) unsafe fn op_setfieldf(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, a(i));
-        let hit = guard(s.pc, x, c(i), Ty::F64);
-        if hit {
-            *inline_slots(x.ptr::<Object>()).add(c(i)) = *reg(s, b(i));
+        let slot = guard(s.pc, i, x, Ty::F64);
+        if let Some(slot) = slot {
+            *inline_slots(x.ptr::<Object>()).add(slot) = *reg(s, b(i));
         }
-        go(s, hit)
+        go(s, slot.is_some())
     }
 }
 
-/// `SetFieldW A B C` + field: the `I32` field in slot C of R[A] = the int32 R[B], or the miss.
+/// `SetFieldW A B C` + field: the `I32` field of R[A] (in slot C) = the int32 R[B], or the miss.
 #[inline(always)]
 pub(super) unsafe fn op_setfieldw(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, a(i));
-        let hit = guard(s.pc, x, c(i), Ty::I32);
-        if hit {
-            *inline_slots(x.ptr::<Object>()).add(c(i)) = *reg(s, b(i));
+        let slot = guard(s.pc, i, x, Ty::I32);
+        if let Some(slot) = slot {
+            *inline_slots(x.ptr::<Object>()).add(slot) = *reg(s, b(i));
         }
-        go(s, hit)
+        go(s, slot.is_some())
     }
 }

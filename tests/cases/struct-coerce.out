@@ -12,13 +12,16 @@ caught no number -0.5
 11 12.5 -3 number
 21 number
 22 number
-TypeError true
-TypeError true
-TypeError true
-TypeError true
-false true false false
-prototype true
-true 40
+before 0 0 0
+allowed 9 string x,y,n,w
+before 0 0 0
+allowed 9 string x,n
+before 0 0 0
+allowed 9 string x,y,n
+before 0 0 0
+allowed 9 string x,y,n
+true false false true
+false 0
 frozen true 21 40
 before 0 0 0
 8 number 1 12

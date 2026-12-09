@@ -368,7 +368,7 @@ impl Compiler {
             self.load_prim(dst, v);
             return Ok(());
         }
-        // A struct's field (`structs`): in a region's typed code a guarded read; a typed tree of
+        // A typed field (`structs`): in a region's typed code a guarded read; a typed tree of
         // them, a region; in a converting tree, a converting read.
         if self.spec.is_some() {
             if let Some(g) = self.guard_of(e) {
@@ -383,7 +383,7 @@ impl Compiler {
             }
         } else if self.num_tree(e) {
             // Arithmetic on numbers by their declarations (`convert::num_tree`: properties
-            // declared numbers, a struct's number fields): a converting tree, its value left as
+            // declared numbers, typed fields): a converting tree, its value left as
             // a value.
             self.conv_view = true;
             let r = self.expr_to(e, dst);
@@ -883,7 +883,11 @@ impl Compiler {
             }
             match params.as_ref().map_or((Ty::Dyn, None), |(tys, keys)| (tys[i], keys[i])) {
                 (Ty::Dyn, _) => {
-                    self.expr_to(&arg.expr, w + 4 + i)?;
+                    // A literal of the type the parameter is declared with, in that type's layout.
+                    match (method, self.arg_literal(callee, i, &arg.expr)) {
+                        (false, Some((o, place))) => self.object_lit_in(o, w + 4 + i, Some(place))?,
+                        _ => self.expr_to(&arg.expr, w + 4 + i)?,
+                    }
                     self.dense_arg(&dense, i, w + 4 + i)?;
                 }
                 (t, key) => {
@@ -1002,7 +1006,7 @@ impl Compiler {
             self.expr_to(&arg.expr, w + 4 + i)?;
             self.dense_arg(&dense, i, w + 4 + i)?;
         }
-        // A struct class whose constructor only stores its arguments: no call (`fresh`).
+        // A class whose constructor only stores its arguments: no call (`fresh`).
         match self.new_struct_site(&e.callee, args, &dense) {
             Some(site) => self.new_struct(w, args.len(), save, site)?,
             None => self.construct_self(w, args.len(), save),

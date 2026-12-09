@@ -1,13 +1,15 @@
-// @engine: a struct's field is a number of its kind always (`tsundere_core::structs`): what goes around TypeScript is converted, refused, or reads 0
-// Code that goes around TypeScript: every store into a field converts as a Float64Array element
-// does (`+x`, `x | 0` for an i32), from any code (untyped, cached, generic, `Object.assign`,
-// `defineProperty`, `Reflect.set`); a property cannot be added or deleted; a field read before
-// the constructor writes it is 0. node keeps strings and adds properties: this output is the
-// engine's, by design.
-class V implements Struct {
-  x: f64
-  y: f64
-  n: i32
+// @engine: a typed field is a number of its kind while its instance keeps its class's layout (`tsundere_core::structs`): what goes around TypeScript is converted
+// The program of a former class with typed fields (an ordinary class whose fields are `f64` / `i32`, each
+// given 0), and code that goes around TypeScript: every store into a field converts as a
+// Float64Array element does (`+x`, `x | 0` for an i32), from any code (untyped, cached, generic,
+// `Object.assign`, `defineProperty`, `Reflect.set`), as long as the instance keeps its layout. A
+// property added or deleted, a field made an accessor, a new prototype, `freeze` do what JS does,
+// and the instance is an ordinary object from then on, whose stores convert nothing. node keeps
+// strings: this output is the engine's, by design.
+class V {
+  x: f64 = 0
+  y: f64 = 0
+  n: i32 = 0
   constructor(x: number, y: number) {
     print("before", this.x, this.y, this.n)
     this.x = x
@@ -40,29 +42,28 @@ Object.defineProperty(v, "x", { value: "21" })
 print(v.x, typeof v.x)
 Reflect.set(v, "y", "22")
 print(v.y, typeof v.y)
-// Neither added nor deleted, nor given another prototype or an accessor.
+// Added, deleted, given another prototype or an accessor, as JS does: each on an instance of its
+// own, which is an ordinary object from then on (its stores convert nothing).
+const made: any[] = []
 for (const f of [
-  () => { u.w = 1 },
-  () => { delete u.x },
-  () => Object.defineProperty(v, "x", { get() { return 1 } }),
-  () => Object.setPrototypeOf(v, null),
+  (o: any) => { o.w = 1 },
+  (o: any) => { delete o.y },
+  (o: any) => Object.defineProperty(o, "n", { get() { return 1 }, configurable: true }),
+  (o: any) => Object.setPrototypeOf(o, null),
 ]) {
-  try {
-    f()
-    print("allowed")
-  } catch (e) {
-    print("TypeError", e instanceof TypeError)
-  }
+  const o: any = new V(5, 6)
+  f(o)
+  o.x = "9"
+  made.push(o)
+  print("allowed", o.x, typeof o.x, Object.keys(o).join())
 }
 print(Object.isExtensible(v), Object.isSealed(v), Object.isFrozen(v), Object.getOwnPropertyDescriptor(v, "x")!.configurable)
-// The prototype is closed: no method is replaced (`V.prototype.sum = ...` is an error of the build).
+// The prototype is an ordinary one: a method is replaced.
 const proto: any = V.prototype
-try {
-  proto.sum = () => 0
-} catch (e) {
-  print("prototype", e instanceof TypeError)
-}
+const sum = proto.sum
+proto.sum = () => 0
 print(Object.isFrozen(V.prototype), v.sum())
+proto.sum = sum
 // Frozen, it is an ordinary frozen object: read as any, written never.
 Object.freeze(v)
 try {
@@ -70,7 +71,7 @@ try {
 } catch (e) {
   print("frozen", e instanceof TypeError, v.x, v.sum())
 }
-// As a WeakMap's key it stays a struct.
+// As a WeakMap's key it keeps its layout (the entry is an internal key).
 const w = new V(3, 4)
 const wm = new WeakMap<object, number>()
 wm.set(w, 1)

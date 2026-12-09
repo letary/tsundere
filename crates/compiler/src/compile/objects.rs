@@ -21,8 +21,16 @@
 //! is an early error. When a method, getter or setter of the literal reads `super`, the literal
 //! is its home object: kept in a hidden binding of its own (`%home<n>`, the literal's number in
 //! the module), as a class keeps its prototype (`class.rs`).
+//!
+//! A literal that is the value of a place declared with an object type whose properties are
+//! declared `f64` / `i32` (`structs::LiteralPlace`: a binding, a function's result, an instance
+//! field, a parameter of the module's function it is passed to, a property of such a literal) is
+//! made in the type's typed layout when it qualifies (`rules::literal_layout`): `NewObj` with a
+//! shape whose number slots have kinds (docs/objects.md, "Literal layouts"), each typed property's
+//! value converted to its kind right after it is made, as every store into the slot converts
+//! (`typed::slot_value_to`).
 
-use tsundere_core::build::{atom_text, intern, literal_shape, number_key};
+use tsundere_core::build::{atom_text, intern, number_key, typed_literal_shape};
 use tsundere_core::interp::{DEF_GETTER, DEF_NAME, DEF_PROTO, DEF_SETTER, SUPER_KEY_REG};
 use tsundere_core::opcode::{Op, enc_abc};
 use swc_common::{Span, Spanned};
@@ -33,6 +41,7 @@ use super::class::FnClass;
 use super::expr::unparen;
 use super::scope::{Binding, Captures, Kind, Local, Resolved};
 use super::strings::{literal_key, str_atom};
+use super::structs::LiteralPlace;
 use super::typed::Ty;
 use super::{Body, Compiler, FnKind, R};
 
@@ -335,6 +344,13 @@ impl Compiler {
     // Object literals
 
     pub(super) fn object_lit(&mut self, o: &ObjectLit, dst: usize) -> R<()> {
+        self.object_lit_in(o, dst, None)
+    }
+
+    /// `object_lit` of the value of a typed place (`place`, see the module comment): made in the
+    /// layout of the place's type when it qualifies (`literal_layout`), and a property that is a
+    /// literal of a typed place of its own made in that one's.
+    pub(super) fn object_lit_in(&mut self, o: &ObjectLit, dst: usize, place: Option<LiteralPlace>) -> R<()> {
         if let Some(span) = duplicate_proto(o) {
             return Err(self.err(span, "Duplicate __proto__ fields are not allowed in object literals"));
         }
@@ -355,6 +371,7 @@ impl Compiler {
         }
         // The plain prefix: `NewObj` with its shape.
         let mut keys = Vec::new();
+        let mut names = Vec::new();
         for p in &o.props {
             let PropOrSpread::Prop(p) = p else { break };
             let key = match &**p {
@@ -364,21 +381,38 @@ impl Compiler {
                 _ => None,
             };
             match key {
-                Some((atom, _)) if !keys.contains(&atom) && keys.len() < 60 => keys.push(atom),
+                Some((atom, text)) if !keys.contains(&atom) && keys.len() < 60 => {
+                    keys.push(atom);
+                    names.push(text);
+                }
                 _ => break,
             }
         }
         let prefix = keys.len();
+        // The kind of each key's slot in the layout of the place's type, when it is made in one.
+        let kinds = match &place {
+            Some(p) => self.literal_layout(o, &names, p)?,
+            None => None,
+        };
         let cap = o.props.len().clamp(prefix.max(1), 60.max(prefix));
         let m = self.mark();
         let first = self.alloc(prefix.max(1), o.span)?;
         for (i, p) in o.props.iter().take(prefix).enumerate() {
             let PropOrSpread::Prop(p) = p else { unreachable!() };
-            self.prop_value(p, first + i, &home)?;
+            match kinds.as_ref().map_or(Ty::Dyn, |k| k[i]) {
+                Ty::Dyn => self.prop_value(p, first + i, &home, place.as_ref())?,
+                // A typed property: a value or a shorthand (`literal_layout`), converted to its kind.
+                k => match &**p {
+                    Prop::KeyValue(kv) => self.slot_value_to(&kv.value, first + i, k, &names[i])?,
+                    Prop::Shorthand(id) => self.slot_value_to(&Expr::Ident(id.clone()), first + i, k, &names[i])?,
+                    _ => unreachable!("a typed property is a value"),
+                },
+            }
         }
         // The shape's capacity is the object's size: `NewObj` moves the prefix's values and
         // leaves the other slots undefined.
-        let shape = literal_shape(&keys, cap as u32) as u64;
+        let fields: Vec<(u32, tsundere_core::Ty)> = keys.iter().enumerate().map(|(i, a)| (*a, kinds.as_ref().map_or(Ty::Dyn, |k| k[i]).to_vm())).collect();
+        let shape = typed_literal_shape(&fields, cap as u32) as u64;
         // The object goes into `first` itself when properties follow (`NewObj` moves the values
         // out first) or the methods need it; `dst` is written last either way.
         let obj = if prefix == o.props.len() && home.is_none() { dst } else { first };
@@ -390,7 +424,7 @@ impl Compiler {
             self.store_var(loc, obj)?;
         }
         for p in &o.props[prefix..] {
-            self.define_prop(obj, p, &home)?;
+            self.define_prop(obj, p, &home, place.as_ref())?;
         }
         self.mov(dst, obj);
         self.release(m);
@@ -406,11 +440,15 @@ impl Compiler {
         self.method(f, name, FnClass { home: home.clone(), ..FnClass::default() })
     }
 
-    /// The value of a plain property into `dst`.
-    fn prop_value(&mut self, p: &Prop, dst: usize, home: &Option<String>) -> R<()> {
+    /// The value of a plain property into `dst`; `place`: the typed place of the literal, whose type
+    /// may give the property a typed place of its own (a literal there is made in its layout).
+    fn prop_value(&mut self, p: &Prop, dst: usize, home: &Option<String>, place: Option<&LiteralPlace>) -> R<()> {
         match p {
             Prop::KeyValue(kv) => {
                 let name = static_key(&kv.key).map(|(_, t)| t).unwrap_or_default();
+                if let Some((o, inner)) = place.and_then(|p| self.member_literal(p, &name, &kv.value)) {
+                    return self.object_lit_in(o, dst, Some(inner));
+                }
                 self.expr_to_named(&kv.value, dst, &name)
             }
             Prop::Shorthand(id) => self.expr_to(&Expr::Ident(id.clone()), dst),
@@ -423,8 +461,9 @@ impl Compiler {
         }
     }
 
-    /// One property after the plain prefix, defined on R[obj] (`DefProp`, `CopyProps`).
-    fn define_prop(&mut self, obj: usize, p: &PropOrSpread, home: &Option<String>) -> R<()> {
+    /// One property after the plain prefix, defined on R[obj] (`DefProp`, `CopyProps`); `place` as
+    /// `prop_value`'s.
+    fn define_prop(&mut self, obj: usize, p: &PropOrSpread, home: &Option<String>, place: Option<&LiteralPlace>) -> R<()> {
         let m = self.mark();
         match p {
             PropOrSpread::Spread(s) => {
@@ -461,7 +500,10 @@ impl Compiler {
                 let mut named = text.is_none();
                 match &**p {
                     Prop::KeyValue(kv) => {
-                        self.expr_to_named(&kv.value, v, &name)?;
+                        match text.as_ref().and_then(|t| place.and_then(|p| self.member_literal(p, t, &kv.value))) {
+                            Some((o, inner)) => self.object_lit_in(o, v, Some(inner))?,
+                            None => self.expr_to_named(&kv.value, v, &name)?,
+                        }
                         named &= anonymous_fn(&kv.value);
                     }
                     Prop::Method(mp) => {

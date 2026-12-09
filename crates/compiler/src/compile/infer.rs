@@ -33,7 +33,7 @@
 //!   inferred variable (which is then converted too).
 //!
 //! Anything else exposes it and the variable stays dynamic, its reads exact: a call's argument, an
-//! untyped property or element, a struct's field or a dense array's element (predictions: the
+//! untyped property or element, a typed field or a dense array's element (predictions: the
 //! object may be a plain one, which takes `undefined`), a key written (`NaN` is not `undefined`),
 //! `??`, `typeof`, `=== undefined`, a template, a member of it, `return` from an untyped function,
 //! `&&`'s value. An exact variable has no such limit.
@@ -434,7 +434,7 @@ impl Compiler {
                 Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => self.w_declare_vars(v, clause),
                 Stmt::Decl(Decl::Class(c)) => {
                     self.w_local(c.ident.sym.as_str(), Ty::Dyn, Kind::Let, false, None);
-                    let p = self.class_pred(&c.class, self.struct_of_class(&c.class));
+                    let p = self.class_pred(&c.class);
                     self.set_pred(c.ident.sym.as_str(), p);
                 }
                 _ => {}
@@ -1031,7 +1031,7 @@ impl Compiler {
                 if let MemberProp::Computed(k) = &m.prop {
                     self.w_expr(&k.expr, Use::Value);
                 }
-                // A typed array converts what it is given; any other place (a struct's field or a
+                // A typed array converts what it is given; any other place (a typed field or a
                 // dense array's element of an object that is not one) can be given it as it is.
                 let typed = self.typed_member(m);
                 let r = match op {
@@ -1079,7 +1079,7 @@ impl Compiler {
     }
 
     /// Whether a member write converts what it is given whatever the object is: an element of a
-    /// typed array (a place declared with its class holds one). A struct's field and a dense
+    /// typed array (a place declared with its class holds one). A typed field and a dense
     /// array's element are predictions: the object may be a plain one (TypeScript's types are
     /// structural, a parameter declared `f64[]` may be given a `number[]`), which takes `undefined`.
     fn typed_member(&self, m: &MemberExpr) -> bool {

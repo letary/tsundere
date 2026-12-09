@@ -1,41 +1,44 @@
-//! Struct classes (docs/language.md, "Struct classes") and the other predictions of what a value is
-//! (docs/language.md, "Dense arrays"): a class that implements the SDK's `Struct` and declares its
-//! fields `f64` / `i32` has one shape for life, each field in an inline slot that always holds a
-//! number of its kind (`tsundere_core::structs`); an array of the dense kind `f64` / `i32` holds
-//! numbers of that kind only, with no hole (`tsundere_core::dense`). This module owns what the
-//! compiler knows of them and the code it makes from that:
+//! The predictions of what a value is, and the typed code made from them: a class's typed fields
+//! and an object type's typed properties (docs/language.md, "Typed fields": a field declared
+//! `f64` / `i32` whose slot holds a number of its kind while the instance keeps its class's
+//! layout, `tsundere_core::structs`), the properties declared numbers (docs/language.md, "Number
+//! hints"), and an array of the dense kind `f64` / `i32`, which holds numbers of that kind only,
+//! with no hole (docs/language.md, "Dense arrays"; `tsundere_core::dense`). This module owns what
+//! the compiler knows of them and the code it makes from that:
 //!
 //! (In files: this one has the predictions and the guards a read is; `prepare.rs` what a compile
 //! knows before it starts, `regions.rs` the regions and their guarded reads, `stores.rs` the guarded
 //! writes and the dense stores, `rules.rs` the rules a strict compile reports.)
 //!
-//! - **The struct classes** (`Structs`): from a bundler's table (`TypeTable::structs`, by where each
-//!   class's node starts) or from the module's own annotations (`implements Struct`, `x: f64`),
-//!   with their instance methods (for the predictions of their results). `class.rs` compiles one:
-//!   its constructor's proto lists the fields (`Proto::struct_fields`), its fields without an
-//!   initialiser define nothing (a slot starts as 0), its prototype is closed once its members are
-//!   defined (`ClassClose`).
-//! - **The predictions** (`Pred`): where the program says a value is probably a struct: a variable
-//!   or a parameter declared with the class, or with a union that has it as a member, a `let` /
-//!   `const` initialised with such a value, `new C(...)`, `this` in the class's own methods, the
-//!   result of a function or a method declared to return the class. The same places declared with
-//!   another hint (`table::Hint`) predict it: a dense array (`f64[]`, `i32[]`, `Array<f64>`), a
-//!   typed array (`Float32Array` ...), an array of struct instances (`Vec3[]`, whose element is
-//!   predicted the class), an instance of an ordinary class whose fields are declared with hints or
-//!   an object of an annotated type (whose property is then predicted: a member receiver,
-//!   `this.vel` of `this.vel.x`). A prediction is a hint and never a type: a program where
-//!   TypeScript lied computes what it computes untyped.
-//! - **Guarded reads** (`guard_of`): `p.x` (a field of the predicted class, `p` a receiver that can
-//!   be read again: `this` or a variable, or a member receiver), `p.x ?? e` (on a struct the field
-//!   is a number, so `e` never runs) and `h(p)` where `h` is a module-level helper `(p) => p.x ??
-//!   e` (`helpers`): one instruction, `GetFieldF` / `GetFieldW`, that reads the slot when the
-//!   receiver's shape is a struct's with that field there, and jumps to its miss otherwise. An
-//!   element of a predicted dense or typed array, `a[i]` (`elem_of`: `GetElemF` / `GetElemW`,
-//!   `GetTypedF` / `GetTypedW`), with an index that is a literal, typed or a variable, and a dense
-//!   array's `a.length` (`GetLenW`) are the same kind of leaf.
+//! - **The classes** (`Structs::objs`, `class_obj`): each class of the module whose fields are
+//!   declared with hints or types, by the table (`TypeTable::field_hints`, `field_types`) or by
+//!   the module's own annotations (`x: f64 = 0`, `pos: Vec3`), with its typed fields and those of
+//!   the classes it extends that the module declares (`ObjInfo::typed`, `Structs::field_kinds`:
+//!   the kinds `class.rs` gives its layout, `Proto::layout_fields`) and its instance methods (for
+//!   the predictions of their results). A bundler's struct class (`TypeTable::structs`, deprecated)
+//!   is such a class whose listed fields are typed fields that start at zero (`zero_fields`). A
+//!   class that says `implements Struct` is an ordinary class: `Struct` is an interface's name.
+//! - **The predictions** (`Pred`): where the program says a value is probably an instance of such
+//!   a class: a variable or a parameter declared with the class, or with a union that has it as a
+//!   member, a `let` / `const` initialised with such a value, `new C(...)`, `this` in the class's
+//!   own methods, the result of a function or a method declared to return the class. The same
+//!   places declared with another hint (`table::Hint`) predict it: a dense array (`f64[]`, `i32[]`,
+//!   `Array<f64>`), a typed array (`Float32Array` ...), an array of a class's instances (`Vec3[]`,
+//!   whose element is predicted the class), an object of an annotated type (whose property is then
+//!   predicted: a member receiver, `this.vel` of `this.vel.x`). A prediction is a hint and never a
+//!   type: a program where TypeScript lied computes what it computes untyped.
+//! - **Guarded reads** (`guard_of`): `p.x` (a typed field of the predicted class, `p` a receiver
+//!   that can be read again: `this` or a variable, or a member receiver), `p.x ?? e` (a typed
+//!   field is a number, so `e` never runs where the guard holds) and `h(p)` where `h` is a
+//!   module-level helper `(p) => p.x ?? e` (`helpers`): one instruction, `GetFieldF` /
+//!   `GetFieldW`, that reads the slot when the receiver's shape has that typed field (the slot
+//!   proved at run time), and jumps to its miss otherwise. An element of a predicted dense or
+//!   typed array, `a[i]` (`elem_of`: `GetElemF` / `GetElemW`, `GetTypedF` / `GetTypedW`), with an
+//!   index that is a literal, typed or a variable, and a dense array's `a.length` (`GetLenW`) are
+//!   the same kind of leaf.
 //! - **Member receivers** (`member_recv`): the receiver of a guarded read may itself be read: a
 //!   predicted object's property (`GetFieldV`, an own data property in an inline slot), an element
-//!   of an array of struct instances (`GetElemV`), a field helper's call on a predicted object
+//!   of an array of a class's instances (`GetElemV`), a field helper's call on a predicted object
 //!   whose field is predicted (`arr(m)`: `GetFieldV`, then a miss where it is nullish, which the
 //!   helper's `??` would see). Each misses where the program's code could run (an accessor, a
 //!   proxy, a hole), so a region still runs no code before its last guard, and a getter on the
@@ -57,17 +60,20 @@
 //!   `f64[]` / `i32[]` makes the array stored into it dense, in place (`ToDense`): a literal, `new
 //!   Array(n)` (its holes 0), what a method returned. A parameter so declared is a prediction
 //!   only: the caller's array is the caller's.
+//! - **Literal layouts** (`LiteralPlace`, `rules::literal_layout`): an object literal that is the
+//!   value of a place predicted an object of a type whose properties are declared `f64` / `i32`
+//!   (`ObjInfo::kinds`: a binding, a function's result, an instance field, a parameter of the
+//!   module's function it is passed to, a property of such a literal) is made in the type's typed
+//!   layout (`objects::object_lit_in`; docs/objects.md, "Literal layouts"), and the type's typed
+//!   properties are read and written as a class's typed fields wherever the type predicts them.
 //!
-//! The rules, errors at their place in a module as written (a strict compile, `check`); a lenient
-//! compile (`compile_tree`) drops a struct class whose rules do not hold (it is compiled as an
-//! ordinary class) and does not look for the others: every field is `f64` or `i32`, under a plain
-//! name; the class neither extends nor is extended; and, where the compiler can see them, no
-//! `delete` of a field of a predicted struct and no assignment to `C.prototype.m`. A dense array
-//! has no hole: `delete a[i]`, `a[a.length + k] = e` (`k` a positive literal) and `a.length = n`
-//! past the length of the literal it was made with are errors where `a` is declared so, and so
-//! is a literal of such a place with an element that is no number or a hole. What is not visible
-//! fails at run time (`tsundere_core::structs`, `tsundere_core::dense`). (Private members are a
-//! struct's as any class's: an internal key keeps the shape a struct's.)
+//! The rules, errors at their place in a module as written (a strict compile, `check`), which a
+//! lenient compile (`compile_tree`) does not look for: a typed field has an initialiser and is not
+//! optional (`rules::typed_field_rules`; a bundler's tree leaves such a field a hint). A dense
+//! array has no hole: `delete a[i]`, `a[a.length + k] = e` (`k` a positive literal) and `a.length
+//! = n` past the length of the literal it was made with are errors where `a` is declared so, and
+//! so is a literal of such a place with an element that is no number or a hole. What is not
+//! visible fails at run time (`tsundere_core::dense`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -89,26 +95,20 @@ mod rules;
 mod stores;
 
 use self::prepare::*;
+pub(super) use self::prepare::zero_fields;
 
 /// What a binding or an expression is predicted to hold (see the module comment).
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(super) enum Pred {
     #[default]
     None,
-    /// An instance of the struct class.
-    Inst(usize),
-    /// The same, inferred from the value a `let` / `const` starts with (no declaration says it:
-    /// the rules do not hold the program to it).
-    Likely(usize),
-    /// The struct class itself (its constructor).
-    Class(usize),
     /// A function whose result is predicted `Structs::results` at its node's place.
     Returns(BytePos),
     /// A dense array of numbers of the kind (`F64` / `I32`); `true`: a variable declared so,
     /// whose stores make the array dense (`dense_store`).
     Dense(Ty, bool),
-    /// An array whose elements are instances of the struct class.
-    Elems(usize),
+    /// An array whose elements are `Obj(i)`: instances of a class (`Vec3[]`).
+    ObjElems(usize),
     /// A typed array of the element type.
     Typed(TypedArray),
     /// An array of any elements (`Hint::Array`): only its `length` is read by it.
@@ -117,7 +117,7 @@ pub(super) enum Pred {
     Str,
     /// An object whose properties are predicted `Structs::objs[i]`.
     Obj(usize),
-    /// A class (not a struct) whose instances are `Obj(i)`.
+    /// A class whose instances are `Obj(i)` (its constructor).
     ObjClass(usize),
     /// A number by its declaration (`Hint::Number`: a variable, a parameter or a result declared
     /// `number`): read as one in a converting tree (`convert::num_read`). No type: the place
@@ -125,27 +125,34 @@ pub(super) enum Pred {
     Num,
 }
 
-/// A struct class of this compile.
-pub(super) struct StructInfo {
-    pub(super) pos: BytePos,
-    /// Its fields in slot order, each with its kind (`Dyn`: a reference, a field declared with a
-    /// hint; `None`: declared neither `f64` nor `i32` nor with a hint).
-    pub(super) fields: Vec<(String, Option<Ty>)>,
-    /// What its reference fields are predicted to hold (`pos: Vec3`, `m: f64[]`).
-    refs: HashMap<String, Pred>,
-    /// Its instance methods: where each one's `Function` starts (its result's prediction).
-    pub(super) methods: HashMap<String, BytePos>,
-}
-
 /// An object whose properties are predicted: an instance of a class with fields declared with
-/// hints, or an object of an annotated type.
+/// hints or types (the typed fields of the classes it extends that the module declares too), or
+/// an object of an annotated type.
 pub(super) struct ObjInfo {
     fields: Vec<(String, Pred)>,
-    /// The properties declared numbers (`Hint::Number`): read as numbers in a converting tree
-    /// (`convert::num_prop`).
+    /// The properties declared numbers (`Hint::Number`, `Hint::Typed`): read as numbers in a
+    /// converting tree (`convert::num_prop`).
     pub(super) nums: HashSet<String>,
     /// A class's instance methods (their results' predictions).
     pub(super) methods: HashMap<String, BytePos>,
+    /// A class's typed fields (docs/language.md, "Typed fields"): each one's name, the slot the
+    /// compile guesses it is in (its instruction proves the slot at run time) and its kind. An
+    /// object type's properties declared `f64` / `i32` (`Hint::Typed`) alike, by their order in the
+    /// type (a literal of the type has its own).
+    pub(super) typed: Vec<(String, usize, Ty)>,
+    /// An object type's properties declared `f64` / `i32` and not optional (`Hint::Typed`), in its
+    /// order: the kinds an object literal made for a place of the type gives their slots
+    /// (docs/objects.md, "Literal layouts"; `objects::object_lit_in`). None for a class.
+    pub(super) kinds: Vec<(String, Ty)>,
+}
+
+/// The place an object literal is the value of, when the place is declared with an object type
+/// whose properties declared `f64` / `i32` make a typed layout (docs/objects.md, "Literal
+/// layouts"): the place's predicted object (`ObjInfo::kinds`), and its type as written (a module as
+/// written; none in a bundler's tree), which the rules read (`rules::literal_layout`).
+pub(super) struct LiteralPlace {
+    pub(super) obj: usize,
+    pub(super) ty: Option<TsType>,
 }
 
 /// A module-level helper that reads one field of what it is given: `(p) => p.x ?? e`.
@@ -160,22 +167,22 @@ struct Helper {
     early: bool,
 }
 
-/// What a compile knows of the module's struct classes and predictions.
+/// What a compile knows of the module's classes and predictions.
 #[derive(Default)]
 pub(super) struct Structs {
-    pub(super) list: Vec<StructInfo>,
-    /// Each struct class by where its node starts.
-    pub(super) at: HashMap<BytePos, usize>,
-    /// Each class declaration's name that is a struct's (a type name of the annotations).
-    names: HashMap<String, usize>,
     /// The objects whose properties are predicted (`Pred::Obj`).
     pub(super) objs: Vec<ObjInfo>,
     /// The declared number type of each method's result (`f64` / `i32`), by where its function
     /// starts: a converting tree reads a call of it as a number (`convert::numeric_call`).
     pub(super) method_results: HashMap<BytePos, Ty>,
-    /// Each class (not a struct) with fields declared with hints, by where its node starts: its
-    /// `objs` entry.
+    /// Each class with fields declared with hints or types, by where its node starts: its `objs`
+    /// entry.
     pub(super) class_obj: HashMap<BytePos, usize>,
+    /// Each class's typed fields that keep their contract (`prepare::typed_contracts`), by where
+    /// its node starts: the kinds its layout gives them (`Proto::layout_fields`).
+    pub(super) field_kinds: HashMap<BytePos, Vec<(String, Ty)>>,
+    /// Some predicted object has a typed field (`ObjInfo::typed`).
+    pub(super) typed_fields: bool,
     /// The predicted bindings, by where their names start, and functions' results, by where their
     /// nodes start.
     bindings: HashMap<BytePos, Pred>,
@@ -190,13 +197,14 @@ pub(super) struct Structs {
     /// What the compile made (`TableReport`).
     pub(super) taken: HashSet<BytePos>,
     pub(super) hinted: HashSet<BytePos>,
+    /// A bundler's struct classes the tree has (`zero_fields`).
     pub(super) compiled: usize,
     pub(super) reads: usize,
     pub(super) writes: usize,
     pub(super) folded: usize,
     pub(super) synthetic: usize,
-    /// The reads a bundler made on a predicted struct that stay property reads (alone in untyped
-    /// code: no region forms, and the property cache serves them as fast).
+    /// The reads a bundler made of a predicted typed field that stay property reads (alone in
+    /// untyped code: no region forms, and the property cache serves them as fast).
     pub(super) synthetic_lone: usize,
     pub(super) dense_stores: usize,
     pub(super) elem_reads: usize,
@@ -219,19 +227,29 @@ pub(super) struct Structs {
     /// The module-level bindings the module's code writes (`infer::module_writes`): a `let` not
     /// among them is a constant (a minifier makes a module's `const` a `let`).
     pub(super) module_written: Option<HashSet<String>>,
+    /// A bundler's struct classes (`TypeTable::structs`, deprecated), by where each one's node
+    /// starts: their fields of a number kind, which start at zero (`prepare::zero_fields`).
+    pub(super) zero_fields: HashMap<BytePos, Vec<(String, Ty)>>,
+    /// The bindings and results predicted by a bundler's `TypeTable::predictions` /
+    /// `result_predictions` (deprecated): taken, they count as `taken`.
+    from_predictions: HashSet<BytePos>,
+    /// The module's type aliases and interfaces, and the results it declares with an object type
+    /// by where their functions start (a module as written): what the rules of an object literal
+    /// made in a typed layout read of its type (`rules::literal_rules`).
+    types: TypeNames,
+    result_types: HashMap<BytePos, TsType>,
+    /// The module's functions whose parameters' places a literal passed to them may be made for,
+    /// by name (`prepare::arg_places`; only when some object type has typed properties).
+    arg_places: HashMap<String, Vec<Option<(BytePos, Option<TsType>)>>>,
 }
 
 impl Structs {
-    /// The fields of the class at `pos` declared `f64[]` / `i32[]` (a struct's references, a hinted
-    /// class's fields), with their kinds.
+    /// The fields of the class at `pos` declared `f64[]` / `i32[]`, with their kinds.
     pub(super) fn dense_fields(&self, pos: BytePos) -> Vec<(String, Ty)> {
         let dense = |p: &Pred| match p {
             Pred::Dense(k, _) => Some(*k),
             _ => None,
         };
-        if let Some(id) = self.at.get(&pos) {
-            return self.list[*id].refs.iter().filter_map(|(n, p)| Some((n.clone(), dense(p)?))).collect();
-        }
         match self.class_obj.get(&pos) {
             Some(i) => self.objs[*i].fields.iter().filter_map(|(n, p)| Some((n.clone(), dense(p)?))).collect(),
             None => Vec::new(),
@@ -240,34 +258,42 @@ impl Structs {
 
     /// Whether the compile predicts anything at all: else no region is looked for.
     fn any(&self) -> bool {
-        !self.list.is_empty() || !self.bindings.is_empty() || !self.results.is_empty() || !self.objs.is_empty() || self.typed_news
+        !self.bindings.is_empty() || !self.results.is_empty() || !self.objs.is_empty() || self.typed_news
     }
 
-    /// The prediction a hint makes in this compile (a struct class the compile does not have, an
-    /// object type with nothing predicted, predict nothing).
+    /// The prediction a hint makes in this compile (a class the compile does not predict, an object
+    /// type with nothing predicted, predict nothing).
     fn pred_of_hint(&mut self, h: &Hint) -> Pred {
         match h {
-            Hint::Struct(p) => self.at.get(p).map_or(Pred::None, |s| Pred::Inst(*s)),
-            Hint::Class(p) => match self.at.get(p) {
-                Some(s) => Pred::Inst(*s),
-                None => self.class_obj.get(p).map_or(Pred::None, |i| Pred::Obj(*i)),
-            },
+            Hint::Struct(p) | Hint::Class(p) => self.class_obj.get(p).map_or(Pred::None, |i| Pred::Obj(*i)),
             Hint::Object(props) => {
-                let nums: HashSet<String> = props.iter().filter(|(_, h)| *h == Hint::Number).map(|(n, _)| n.clone()).collect();
+                let nums: HashSet<String> = props.iter().filter(|(_, h)| matches!(h, Hint::Number | Hint::Typed(_))).map(|(n, _)| n.clone()).collect();
                 let fields: Vec<(String, Pred)> = props.iter().map(|(n, h)| (n.clone(), self.pred_of_hint(h))).filter(|(_, p)| !matches!(p, Pred::None | Pred::Num)).collect();
                 if fields.is_empty() && nums.is_empty() {
                     return Pred::None;
                 }
-                self.objs.push(ObjInfo { fields, nums, methods: HashMap::new() });
+                // A property declared `f64` / `i32` keeps its contract in a literal made in the
+                // type's layout: a typed field there, read and written as a class's is (a read
+                // proves its slot at run time), and a number's read anywhere else.
+                let kinds: Vec<(String, Ty)> = props
+                    .iter()
+                    .filter_map(|(n, h)| match h {
+                        Hint::Typed(k) => Some((n.clone(), k.ty())),
+                        _ => None,
+                    })
+                    .collect();
+                let typed = props.iter().enumerate().filter_map(|(slot, (n, h))| if let Hint::Typed(k) = h { Some((n.clone(), slot, k.ty())) } else { None }).collect();
+                self.typed_fields |= !kinds.is_empty();
+                self.objs.push(ObjInfo { fields, nums, methods: HashMap::new(), typed, kinds });
                 Pred::Obj(self.objs.len() - 1)
             }
             Hint::DenseArray(k) => Pred::Dense(k.ty(), false),
-            Hint::StructArray(p) => self.at.get(p).map_or(Pred::Array, |s| Pred::Elems(*s)),
+            Hint::StructArray(p) | Hint::ClassArray(p) => self.class_obj.get(p).map_or(Pred::Array, |i| Pred::ObjElems(*i)),
             Hint::TypedArray(t) => Pred::Typed(*t),
             Hint::Array => Pred::Array,
             Hint::String => Pred::Str,
-            // A property's is kept by name (`ObjInfo::nums`).
-            Hint::Number => Pred::Num,
+            // A property's is kept by name (`ObjInfo::nums`, `ObjInfo::kinds`).
+            Hint::Number | Hint::Typed(_) => Pred::Num,
         }
     }
 }
@@ -304,49 +330,17 @@ enum MemberRecv<'a> {
     Helper(&'a Expr, String),
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 impl Compiler {
-
-    /// The struct class `c` is, in this compile.
-    pub(super) fn struct_of_class(&self, c: &Class) -> Option<usize> {
-        self.structs.at.get(&c.span.lo).copied()
-    }
-
     /// What `this` is predicted to be in the instance methods of the class `c`: an instance of it
-    /// (a struct class's, or one with fields declared with hints).
-    pub(super) fn this_pred(&self, c: &Class, sid: Option<usize>) -> Pred {
-        match sid {
-            Some(s) => Pred::Inst(s),
-            None => self.structs.class_obj.get(&c.span.lo).map_or(Pred::None, |i| Pred::Obj(*i)),
-        }
+    /// (a class with fields declared with hints or types).
+    pub(super) fn this_pred(&self, c: &Class) -> Pred {
+        self.structs.class_obj.get(&c.span.lo).map_or(Pred::None, |i| Pred::Obj(*i))
     }
 
-    /// What the class `c`'s binding is predicted to be: a struct class, or a class whose
-    /// instances' fields are predicted.
-    pub(super) fn class_pred(&self, c: &Class, sid: Option<usize>) -> Pred {
-        match sid {
-            Some(s) => Pred::Class(s),
-            None => self.structs.class_obj.get(&c.span.lo).map_or(Pred::None, |i| Pred::ObjClass(*i)),
-        }
-    }
-
-    /// The fields of the struct `s` (`Proto::struct_fields`), when every one has a kind.
-    pub(super) fn struct_fields(&self, s: usize) -> Option<Vec<(u32, tsundere_core::Ty)>> {
-        self.structs.list[s].fields.iter().map(|(n, t)| Some((intern(n), t.as_ref()?.to_vm()))).collect()
+    /// What the class `c`'s binding is predicted to be: a class whose instances' fields are
+    /// predicted.
+    pub(super) fn class_pred(&self, c: &Class) -> Pred {
+        self.structs.class_obj.get(&c.span.lo).map_or(Pred::None, |i| Pred::ObjClass(*i))
     }
 
     /// The prediction of a binding (by where its name starts) or of a function's result (by where
@@ -356,7 +350,7 @@ impl Compiler {
         let Some(p) = map.get(&at).copied() else { return Pred::None };
         if self.structs.from_hints.contains(&at) {
             self.structs.hinted.insert(at);
-        } else if matches!(p, Pred::Inst(_)) {
+        } else if self.structs.from_predictions.contains(&at) {
             self.structs.taken.insert(at);
         }
         p
@@ -395,7 +389,6 @@ impl Compiler {
             return Pred::None;
         }
         match init.map(|e| self.pred_of(e)) {
-            Some(Pred::Inst(s) | Pred::Likely(s)) => Pred::Likely(s),
             Some(Pred::Dense(k, _)) => Pred::Dense(k, false),
             Some(p) => p,
             None => Pred::None,
@@ -420,19 +413,11 @@ impl Compiler {
         if !self.structs.any() {
             return Pred::None;
         }
-        let inst = |s: Option<usize>| s.map_or(Pred::None, Pred::Inst);
         match unparen(e) {
             Expr::This(_) => self.this_fn().class.as_ref().map_or(Pred::None, |c| c.this_pred),
-            Expr::Ident(id) => match self.find(id.sym.as_str()).map_or(Pred::None, |(l, _)| l.pred) {
-                Pred::Likely(s) => Pred::Inst(s),
-                p => p,
-            },
-            Expr::Class(c) => match self.struct_of_class(&c.class) {
-                Some(s) => Pred::Class(s),
-                None => self.structs.class_obj.get(&c.class.span.lo).map_or(Pred::None, |i| Pred::ObjClass(*i)),
-            },
+            Expr::Ident(id) => self.find(id.sym.as_str()).map_or(Pred::None, |(l, _)| l.pred),
+            Expr::Class(c) => self.class_pred(&c.class),
             Expr::New(n) => match self.pred_of(&n.callee) {
-                Pred::Class(s) => Pred::Inst(s),
                 Pred::ObjClass(i) => Pred::Obj(i),
                 // `new Float32Array(n)`, the name the realm's (no binding of the program's): what
                 // a variable that starts with it holds, as if it were declared `Float32Array`. A
@@ -447,20 +432,15 @@ impl Compiler {
             Expr::Array(_) => Pred::Array,
             Expr::Member(m) => match (self.pred_of(&m.obj), &m.prop) {
                 (Pred::Obj(i), MemberProp::Ident(f)) => self.obj_field(i, f.sym.as_str()),
-                (Pred::Inst(s), MemberProp::Ident(f)) => self.ref_field(s, f.sym.as_str()),
-                (Pred::Elems(s), MemberProp::Computed(_)) => Pred::Inst(s),
+                (Pred::ObjElems(i), MemberProp::Computed(_)) => Pred::Obj(i),
                 _ => Pred::None,
             },
             Expr::Call(c) => match &c.callee {
                 Callee::Expr(f) => match unparen(f) {
                     Expr::Member(m) => {
-                        let methods = match self.pred_of(&m.obj) {
-                            Pred::Inst(s) => &self.structs.list[s].methods,
-                            Pred::Obj(i) => &self.structs.objs[i].methods,
-                            _ => return Pred::None,
-                        };
+                        let Pred::Obj(i) = self.pred_of(&m.obj) else { return Pred::None };
                         match &m.prop {
-                            MemberProp::Ident(name) => methods.get(name.sym.as_str()).and_then(|at| self.structs.results.get(at)).copied().unwrap_or_default(),
+                            MemberProp::Ident(name) => self.structs.objs[i].methods.get(name.sym.as_str()).and_then(|at| self.structs.results.get(at)).copied().unwrap_or_default(),
                             _ => Pred::None,
                         }
                     }
@@ -469,7 +449,6 @@ impl Compiler {
                         let field = self.helper_call(h.sym.as_str()).unwrap();
                         match self.pred_of(&c.args[0].expr) {
                             Pred::Obj(i) => self.obj_field(i, &field),
-                            Pred::Inst(s) => self.ref_field(s, &field),
                             _ => Pred::None,
                         }
                     }
@@ -493,16 +472,61 @@ impl Compiler {
                 let p = self.pred_of(&c.cons);
                 if p == self.pred_of(&c.alt) { p } else { Pred::None }
             }
-            _ => inst(None),
+            _ => Pred::None,
         }
     }
 
-    /// The prediction of the reference field `f` of the struct class `s`.
-    fn ref_field(&self, s: usize, f: &str) -> Pred {
-        match self.structs.list[s].refs.get(f).copied().unwrap_or_default() {
-            Pred::Dense(k, _) => Pred::Dense(k, false),
-            p => p,
+    /// The typed place `e` is the value of (see `LiteralPlace`), given the place's prediction and
+    /// its type as written: when `e` is an object literal (in parentheses, `as` and the like) and
+    /// the place's object type declares a property `f64` / `i32`.
+    pub(super) fn literal_place<'e>(&self, e: &'e Expr, pred: Pred, ty: Option<&TsType>) -> Option<(&'e ObjectLit, LiteralPlace)> {
+        let (Expr::Object(o), Pred::Obj(i)) = (unparen(e), pred) else { return None };
+        (!self.structs.objs[i].kinds.is_empty()).then(|| (o, LiteralPlace { obj: i, ty: ty.cloned() }))
+    }
+
+    /// The typed place `e` is the value of as the initialiser of the binding `name` just declared
+    /// (`const p: P = { ... }`), whose annotation is `ann`.
+    pub(in crate::compile) fn binding_literal<'e>(&self, name: &str, e: &'e Expr, ann: Option<&TsTypeAnn>) -> Option<(&'e ObjectLit, LiteralPlace)> {
+        let pred = self.find(name).map_or(Pred::None, |(l, _)| l.pred);
+        self.literal_place(e, pred, ann.map(|t| &*t.type_ann))
+    }
+
+    /// The typed place `e` is the value of as what the function being compiled returns (`return {
+    /// ... }` in a function declared to return `P`).
+    pub(in crate::compile) fn result_literal<'e>(&self, e: &'e Expr) -> Option<(&'e ObjectLit, LiteralPlace)> {
+        let at = self.fns.last()?.span.lo;
+        let pred = self.structs.results.get(&at).copied()?;
+        self.literal_place(e, pred, self.structs.result_types.get(&at))
+    }
+
+    /// The typed place `e` is the value of as the initialiser of the instance field `name` (`p: P
+    /// = { ... }`), declared `ann`, of the class whose fields are being defined.
+    pub(in crate::compile) fn field_literal<'e>(&self, name: &str, e: &'e Expr, ann: Option<&TsTypeAnn>) -> Option<(&'e ObjectLit, LiteralPlace)> {
+        let Pred::Obj(c) = self.pred_of(&Expr::This(ThisExpr { span: Span::default() })) else { return None };
+        self.literal_place(e, self.obj_field(c, name), ann.map(|t| &*t.type_ann))
+    }
+
+    /// The typed place `e` is the value of as the argument `i` of a call of `callee`: a parameter
+    /// declared with the type, of a function of the module known at the call (`prepare::arg_places`:
+    /// a name only the module's declaration binds, which it never assigns).
+    pub(in crate::compile) fn arg_literal<'e>(&self, callee: &Expr, i: usize, e: &'e Expr) -> Option<(&'e ObjectLit, LiteralPlace)> {
+        let Expr::Ident(id) = unparen(callee) else { return None };
+        let name = id.sym.as_str();
+        let (l, _) = self.find(name)?;
+        if !matches!(l.b, Binding::Slot(_)) || l.kind == Kind::Global {
+            return None;
         }
+        let (at, ty) = self.structs.arg_places.get(name)?.get(i)?.as_ref()?;
+        let pred = self.structs.bindings.get(at).copied()?;
+        self.literal_place(e, pred, ty.as_ref())
+    }
+
+    /// The typed place `e` is the value of as the property `name` of a literal made for `place` (a
+    /// literal in a literal).
+    pub(in crate::compile) fn member_literal<'e>(&self, place: &LiteralPlace, name: &str, e: &'e Expr) -> Option<(&'e ObjectLit, LiteralPlace)> {
+        let pred = self.obj_field(place.obj, name);
+        let ty = place.ty.as_ref().and_then(|t| self.structs.types.members(t, 0)).and_then(|ms| ms.into_iter().find(|m| m.name == name)).map(|m| m.ty);
+        self.literal_place(e, pred, ty.as_ref())
     }
 
     /// The prediction of the property `f` of the object `objs[i]`.
@@ -534,10 +558,10 @@ impl Compiler {
     fn member_recv<'a>(&self, e: &'a Expr) -> Option<MemberRecv<'a>> {
         match unparen(e) {
             Expr::Member(m) => match &m.prop {
-                MemberProp::Ident(f) if self.recv_ok(&m.obj) && matches!(self.pred_of(&m.obj), Pred::Obj(_) | Pred::Inst(_)) && self.pred_of(e) != Pred::None => {
+                MemberProp::Ident(f) if self.recv_ok(&m.obj) && matches!(self.pred_of(&m.obj), Pred::Obj(_)) && self.pred_of(e) != Pred::None => {
                     Some(MemberRecv::Field(&m.obj, f.sym.to_string()))
                 }
-                MemberProp::Computed(c) if self.recv_ok(&m.obj) && matches!(self.pred_of(&m.obj), Pred::Elems(_)) && self.index_ok(&c.expr) => {
+                MemberProp::Computed(c) if self.recv_ok(&m.obj) && matches!(self.pred_of(&m.obj), Pred::ObjElems(_)) && self.index_ok(&c.expr) => {
                     Some(MemberRecv::Elem(&m.obj, &c.expr))
                 }
                 _ => None,
@@ -545,7 +569,7 @@ impl Compiler {
             Expr::Call(c) => {
                 let Callee::Expr(callee) = &c.callee else { return None };
                 let (Expr::Ident(h), [arg]) = (unparen(callee), &c.args[..]) else { return None };
-                if arg.spread.is_some() || !self.recv_ok(&arg.expr) || !matches!(self.pred_of(&arg.expr), Pred::Obj(_) | Pred::Inst(_)) || self.pred_of(e) == Pred::None {
+                if arg.spread.is_some() || !self.recv_ok(&arg.expr) || !matches!(self.pred_of(&arg.expr), Pred::Obj(_)) || self.pred_of(e) == Pred::None {
                     return None;
                 }
                 Some(MemberRecv::Helper(&arg.expr, self.helper_call(h.sym.as_str())?))
@@ -560,18 +584,23 @@ impl Compiler {
         const_num(e).is_some() || self.spec_walk(e).is_some_and(|(t, _, _)| t != ETy::Dyn) || self.pure_recv(e) || (matches!(unparen(e), Expr::Bin(_)) && self.plain_arith(e))
     }
 
-    /// The field `field` of what `recv` is predicted to be: its slot and kind.
+    /// The typed field `field` of what `recv` is predicted to be (docs/language.md, "Typed
+    /// fields"): its slot (the compile's guess: the instruction proves it at run time) and kind.
     fn field_of(&self, recv: &Expr, field: &str) -> Option<(usize, Ty)> {
-        let Pred::Inst(s) = self.pred_of(recv) else { return None };
-        let fields = &self.structs.list[s].fields;
-        let slot = fields.iter().position(|(n, _)| n == field)?;
-        // A reference's slot holds any value: no guarded number read.
-        fields[slot].1.filter(|k| *k != Ty::Dyn).map(|k| (slot, k))
+        match self.pred_of(recv) {
+            Pred::Obj(i) => self.structs.objs[i].typed.iter().find(|(n, _, _)| n == field).map(|(_, slot, k)| (*slot, *k)),
+            _ => None,
+        }
+    }
+
+    /// Whether the compile predicts a typed field anywhere (a class's, an object type's).
+    pub(super) fn any_fields(&self) -> bool {
+        self.structs.typed_fields
     }
 
     /// The guarded field read `e` is, if it is one (see the module comment).
     pub(super) fn guard_of<'a>(&self, e: &'a Expr) -> Option<Guard<'a>> {
-        if self.structs.list.is_empty() {
+        if !self.any_fields() {
             return None;
         }
         let synthetic = matches!(unparen(e), Expr::Member(m) if m.span.lo.is_dummy());
@@ -609,12 +638,12 @@ impl Compiler {
     pub(super) fn elem_of<'a>(&self, e: &'a Expr) -> Option<ElemGuard<'a>> {
         let Expr::Member(m) = unparen(e) else { return None };
         let p = self.pred_of(&m.obj);
-        if !matches!(p, Pred::Dense(..) | Pred::Typed(_) | Pred::Elems(_) | Pred::Array | Pred::Str) {
+        if !matches!(p, Pred::Dense(..) | Pred::Typed(_) | Pred::ObjElems(_) | Pred::Array | Pred::Str) {
             return None;
         }
         let g = match (&m.prop, p) {
             // Any array's length and a typed array's (`GetLenW`).
-            (MemberProp::Ident(f), Pred::Dense(..) | Pred::Typed(_) | Pred::Elems(_) | Pred::Array | Pred::Str) if f.sym == "length" => ElemGuard { recv: &m.obj, index: None, kind: Ty::I32, op: Op::GetLenW },
+            (MemberProp::Ident(f), Pred::Dense(..) | Pred::Typed(_) | Pred::ObjElems(_) | Pred::Array | Pred::Str) if f.sym == "length" => ElemGuard { recv: &m.obj, index: None, kind: Ty::I32, op: Op::GetLenW },
             (MemberProp::Computed(c), Pred::Dense(k, _)) => {
                 let op = if k == Ty::I32 { Op::GetElemW } else { Op::GetElemF };
                 ElemGuard { recv: &m.obj, index: Some(&c.expr), kind: k, op }

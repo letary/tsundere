@@ -1072,7 +1072,7 @@ pub(crate) fn symbol_key_for(key: u32) -> Option<u32> {
 
 // Shapes live in `shape.rs`; their roots are part of the runtime state (`Runtime::roots`).
 pub use crate::shape::{ACCESSOR, FIXED, HIDDEN, Integrity, READONLY, Shape};
-pub(crate) use crate::shape::{RootKind, function_root, literal_shape, object_shape, root, root_shape, struct_shape};
+pub(crate) use crate::shape::{RootKind, function_root, literal_shape, object_shape, root, root_shape};
 
 #[cfg(test)]
 mod tests {

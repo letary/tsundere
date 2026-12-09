@@ -6,7 +6,7 @@
 //!
 //! How a call goes (`TypedFn::invoke`, one body per arity, monomorphised for the closure): the
 //! count of arguments against the required one, then every parameter *held* in order (the
-//! conversions, which may run JS: an object's `valueOf`, a getter of a struct's field; what one
+//! conversions, which may run JS: an object's `valueOf`, a getter of a typed field; what one
 //! throws is thrown on), then every one *lent* (the views of typed arrays borrowed by buffer,
 //! from here on no JS may run), the closure called, the views given back, its result made into a
 //! value (a `make` may run JS). A result that may borrow what was lent (`IntoJs::BORROWS`: text,
@@ -1128,7 +1128,7 @@ macro_rules! host_type {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Owned conversions: a callback's result, a struct's field
+// Owned conversions: a callback's result, a typed field
 
 /// A type a JS value converts into by the rules of the parameters, owned: what a
 /// [`Callback`](crate::Callback)'s result is read as (`()` takes any value and ignores it).

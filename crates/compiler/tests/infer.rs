@@ -43,13 +43,13 @@ fn typed(src: &str, name: &str, ops: &[&str], not: &[&str]) {
     }
 }
 
-const STRUCT: &str = "class P implements Struct { x: f64; y: f64; constructor(x: number, y: number) { this.x = x; this.y = y } }\n";
+const TYPED: &str = "class P { x: f64 = 0; y: f64 = 0; constructor(x: number, y: number) { this.x = x; this.y = y } }\n";
 
 #[test]
 fn a_tree_of_field_reads_types_its_local() {
     // `dx` is typed: the arithmetic on it is unchecked, its reads convert on a miss (each one
     // instruction, `GetFieldNF`).
-    let src = format!("{STRUCT}function f(a: P, b: P) {{ const dx = a.x - b.x; const dy = a.y - b.y; return dx * dx + dy * dy }}");
+    let src = format!("{TYPED}function f(a: P, b: P) {{ const dx = a.x - b.x; const dy = a.y - b.y; return dx * dx + dy * dy }}");
     typed(&src, "f", &["GetFieldNF", "SubF", "MulF", "AddF"], &["Sub", "Mul", "Add", "ToF64"]);
 }
 
@@ -60,8 +60,8 @@ fn a_lone_read_is_typed_only_where_every_use_is_arithmetic() {
     typed("function f(a: f64[], i: number) { const x = a[i]; return x ?? 0 }", "f", &["GetElem"], &["GetNumF"]);
     typed("function f(a: f64[], i: number, out: number[]) { const x = a[i]; out.push(x) }", "f", &["GetElem"], &["GetNumF"]);
     typed("function f(a: f64[], i: number) { const x = a[i]; return `${x}` }", "f", &["GetElem"], &["GetNumF"]);
-    // A struct's field and a dense element may belong to a plain object: no safe place.
-    typed(&format!("{STRUCT}function f(a: f64[], i: number, p: P) {{ const x = a[i]; p.x = x }}"), "f", &["GetElem"], &["GetNumF"]);
+    // A typed field and a dense element may belong to a plain object: no safe place.
+    typed(&format!("{TYPED}function f(a: f64[], i: number, p: P) {{ const x = a[i]; p.x = x }}"), "f", &["GetElem"], &["GetNumF"]);
     // A tree's value is the text's for every number and undefined: any use.
     typed("function f(a: f64[], i: number, out: number[]) { const x = a[i] * 2; out.push(x) }", "f", &["GetNumF", "MulKF"], &[]);
 }
@@ -102,7 +102,7 @@ fn counters_and_their_ranges() {
 
 #[test]
 fn functions_called_as_values_gate_their_parameters() {
-    let src = format!("{STRUCT}class Q {{ scale(k: f64): f64 {{ return k * 2 }} }}\nconst g = (a: i32) => a | 1;");
+    let src = format!("{TYPED}class Q {{ scale(k: f64): f64 {{ return k * 2 }} }}\nconst g = (a: i32) => a | 1;");
     typed(&src, "scale", &["ToF64", "MulKF"], &[]);
     typed(&src, "g", &["ToI32", "BitOrW"], &[]);
 }
@@ -110,10 +110,10 @@ fn functions_called_as_values_gate_their_parameters() {
 #[test]
 fn a_lone_field_read_is_one_instruction() {
     // `+p.x` in one instruction (`GetFieldNF`, an `i32` field `GetFieldNW`): no stub.
-    let src = "class P implements Struct { x: f64; n: i32; constructor(x: number, n: number) { this.x = x; this.n = n } }\nfunction f(a: P) { const x = a.x; const n = a.n; return x * 2 + n }";
+    let src = "class P { x: f64 = 0; n: i32 = 0; constructor(x: number, n: number) { this.x = x; this.n = n } }\nfunction f(a: P) { const x = a.x; const n = a.n; return x * 2 + n }";
     typed(src, "f", &["GetFieldNF", "GetFieldNW", "MulKF"], &["GetFieldF", "GetFieldW", "GetProp", "ToF64"]);
     // With a default, the read as written is a stub's.
-    let src = format!("{STRUCT}function f(a: P) {{ const x = a.x ?? 1; return x * 2 }}");
+    let src = format!("{TYPED}function f(a: P) {{ const x = a.x ?? 1; return x * 2 }}");
     typed(&src, "f", &["GetFieldF", "ToF64"], &["GetFieldNF"]);
 }
 
@@ -170,13 +170,13 @@ Math = {} as any", "f", &["GetProp"], &[]);
 fn a_helper_made_before_any_code_runs_folds_before_its_statement() {
     // The class's method calls `gx`, defined after the class: every statement up to the helper's
     // runs no code, so no call of the method can come before the helper is made.
-    let after = "class P implements Struct { x: f64; constructor(x: number) { this.x = x }\n  m(o: P): number { return gx(o) * 2 + this.x } }\nconst K = 3, gx = (p: any) => p.x ?? p[0]\n";
+    let after = "class P { x: f64 = 0; constructor(x: number) { this.x = x }\n  m(o: P): number { return gx(o) * 2 + this.x } }\nconst K = 3, gx = (p: any) => p.x ?? p[0]\n";
     // The fold is a guarded read of `o` (r1) in the region; its code as written keeps the call.
     let folded = |d: &str| d.lines().any(|l| l.contains("GetFieldF") && l.split_whitespace().nth(3) == Some("r1"));
     let d = dis(after, "m");
     assert!(folded(&d), "not folded:\n{d}");
     // A statement before the helper that can run code (a call) keeps the call as written.
-    let early = "class P implements Struct { x: f64; constructor(x: number) { this.x = x }\n  m(o: P): number { return gx(o) * 2 + this.x } }\nconst K = Math.max(1, 2)\nconst gx = (p: any) => p.x ?? p[0]\n";
+    let early = "class P { x: f64 = 0; constructor(x: number) { this.x = x }\n  m(o: P): number { return gx(o) * 2 + this.x } }\nconst K = Math.max(1, 2)\nconst gx = (p: any) => p.x ?? p[0]\n";
     let d = dis(early, "m");
     assert!(!folded(&d), "folded:\n{d}");
 }
@@ -200,12 +200,12 @@ fn a_typeof_test_is_one_instruction() {
 fn a_literal_stored_into_a_dense_field_is_made_dense_where_it_is_made() {
     // `new M([...], true)`: the constructor's first use of `src` on that path is the store into its
     // `f64[]` field, so the literal is made dense at the call (`ToDense` after it).
-    let m = "class M implements Struct { m: f64[]; constructor(src?: number[], own?: boolean) { if (own) { this.m = src as f64[]; return } this.m = [0, 0] } }\n";
+    let m = "class M { m: f64[]; constructor(src?: number[], own?: boolean) { if (own) { this.m = src as f64[]; return } this.m = [0, 0] } }\n";
     typed(&format!("{m}function f(x: f64) {{ return new M([x, 1, 2], true) }}"), "f", &["NewArr", "ToDense"], &[]);
     typed(&format!("{m}function f(x: f64) {{ return new M([x, 1, 2], !0) }}"), "f", &["ToDense"], &[]);
     // A class expression's own name inside it (a bundler's `let y = class Mat4 { ... }`), and its
     // binding outside.
-    let y = "let y = class M implements Struct { m: f64[]; constructor(src?: number[], own?: boolean) { if (own) { this.m = src as f64[]; return } this.m = [0, 0] }
+    let y = "let y = class M { m: f64[]; constructor(src?: number[], own?: boolean) { if (own) { this.m = src as f64[]; return } this.m = [0, 0] }
   mul(x: f64): M { return new M([x, 1, 2], !0) } }
 ";
     typed(y, "mul", &["NewArr", "ToDense"], &[]);
@@ -221,6 +221,6 @@ fn a_literal_stored_into_a_dense_field_is_made_dense_where_it_is_made() {
     typed(&format!("{m}const o = {{ from: (a: number[]) => new M(a, true) }}\nfunction f(x: f64) {{ return o.from([x, 1]) }}"), "f", &[], &["ToDense"]);
     typed(&format!("{m}let from = (a: number[]) => new M(a, true)\nfrom = (a) => new M(a, true)\nfunction f(x: f64) {{ return from([x, 1]) }}"), "f", &[], &["ToDense"]);
     typed("function sum(a: f64[]) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s }\nfunction f(x: f64) { return sum([x, 1]) }", "f", &[], &["ToDense"]);
-    let w = "class W implements Struct { m: f64[]; constructor(src: number[]) { src.push(1); this.m = src as f64[] } }\n";
+    let w = "class W { m: f64[]; constructor(src: number[]) { src.push(1); this.m = src as f64[] } }\n";
     typed(&format!("{w}function f(x: f64) {{ return new W([x, 1]) }}"), "f", &[], &["ToDense"]);
 }

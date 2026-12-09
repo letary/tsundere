@@ -291,7 +291,8 @@ impl Walker<'_> {
                 out.jump = Jump::Same;
                 out.fall = false;
             }
-            JmpIf | JmpIfNot | JmpNil | JmpNotNil => {
+            // `InitFields` writes the slots of R[A]'s object, none of the frame's registers.
+            JmpIf | JmpIfNot | JmpNil | JmpNotNil | InitFields => {
                 self.val(st, a)?;
                 out.jump = Jump::Same;
             }
@@ -546,9 +547,6 @@ impl Walker<'_> {
                 out.raise = Self::raise(st, handler);
                 st.regs[a] = Kind::Val;
             }
-            // A struct class's prototype, closed: any value (it tests for an object).
-            ClassClose => self.val(st, a)?,
-
             // Any value: it tests that it was given an object.
             SuperBase => {
                 self.val(st, b)?;
@@ -563,7 +561,7 @@ impl Walker<'_> {
             }
 
             // ---------------------------------------------------------------------------------
-            // A struct's fields (`interp/fields.rs`): the receiver is any value (the guard tests
+            // Typed fields (`interp/fields.rs`): the receiver is any value (the guard tests
             // it); the field's kind is the opcode's. The miss leaves R[A] as it was.
 
             GetFieldF | GetFieldW => {

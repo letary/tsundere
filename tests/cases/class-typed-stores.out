@@ -1,0 +1,17 @@
+made 2.5 number 0 3.5
+7 7 number 7 number
+true 1 number 1 number
+null 0 number 0 number
+undefined NaN number 0 number
+x NaN number 0 number
+[object Object] 4.5 number 4 number
+1099511627779 1099511627779 number 3 number
+-0.5 -0.5 number 0 number
+any field 5 number
+threw no 1
+builtins 1000 9 number
+initialisers 3 number 7 NaN
+early kid 0 undefined 5
+off 11 string
+deleted 4 string x,s,n
+setter 6 1.5 number _turn,angle

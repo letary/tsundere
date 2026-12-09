@@ -1,16 +1,16 @@
 // Converting reads that miss (compile/convert.rs): a local typed by inference whose guarded read
 // meets what it did not predict converts it as `+x` and goes on typed. Every case here is legal
-// TypeScript and prints what the untyped text does: a tuple where a struct is predicted (the
-// helper's `??` reads the element), a plain object of the struct's shape, an ordinary array and a
+// TypeScript and prints what the untyped text does: a tuple where an instance with typed fields is predicted (the
+// helper's `??` reads the element), a plain object of the instance's shape, an ordinary array and a
 // typed array where `f64[]` is declared, a hole, an index past the end, a getter (run once, in
 // order), a `length` of each kind of array.
 
 type Vec3Like = Vec3 | readonly [number, number, number] | number[]
 
-class Vec3 implements Struct {
-  x: f64
-  y: f64
-  z: f64
+class Vec3 {
+  x: f64 = 0
+  y: f64 = 0
+  z: f64 = 0
   constructor(x: number, y: number, z: number) {
     this.x = x
     this.y = y

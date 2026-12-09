@@ -1,0 +1,22 @@
+780 x,tag a
+10 x got x 6 set a
+x,tag a 3
+x obj a
+x mid a true
+x,tag 6
+x,tag,extra x,tag
+x,tag x,tag 13
+TypeError
+x,tag true
+calls 1 true
+x {"x":1}
+x {"x":2}
+x,y {"x":1,"y":0}
+x,y {"x":3,"y":4}
+x,kind {"x":1,"kind":"own"}
+x {"x":5}
+x,list {"x":2,"list":[]}
+x {"x":3}
+x,y {"x":4,"y":2}
+own sub 1
+true true true x,y x,y true

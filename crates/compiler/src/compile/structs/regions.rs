@@ -154,10 +154,10 @@ impl Compiler {
         Ok(())
     }
 
-    /// Notes a read the bundler made of a predicted struct's field that is compiled as a property
+    /// Notes a read the bundler made of a predicted typed field that is compiled as a property
     /// read: alone in untyped code (`TableReport::synthetic_property_reads`).
     pub(in crate::compile) fn note_lone_read(&mut self, e: &Expr) {
-        if !self.no_spec && !self.structs.list.is_empty() && self.guard_of(e).is_some_and(|g| g.synthetic) {
+        if !self.no_spec && self.any_fields() && self.guard_of(e).is_some_and(|g| g.synthetic) {
             self.structs.synthetic_lone += 1;
         }
     }

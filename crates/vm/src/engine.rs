@@ -175,9 +175,10 @@ pub(crate) struct Inner {
     /// What a build works with, kept for the next one (`Context::build`): its stacks, empty
     /// between builds, and the literals of the names objects were built with.
     pub(crate) building: RefCell<crate::build::Parts>,
-    /// The struct classes the host named (`Context::struct_class`): a context, the Rust type, its
-    /// constructor, and the maker of its instances once one was made (`host::StructMaker`, good
-    /// while the constructor is held here). A context's go when it is freed.
+    /// The classes the host named for `Struct` types (`Context::struct_class`): a context, the Rust
+    /// type, its constructor, and the maker of its instances once one was made
+    /// (`host::StructMaker`, good while the constructor is held here). A context's go when it is
+    /// freed.
     pub(crate) structs: RefCell<Vec<(u32, core::any::TypeId, Handle, Cell<Option<host::StructMaker>>)>>,
     /// The shapes of the plain objects a struct type's results are in a context (`host::Literal`,
     /// good while the context is), found once each. A context's go when it is freed.
@@ -515,7 +516,7 @@ impl Inner {
         }
     }
 
-    /// Lets go of the struct classes the host named in context `id` (`Context::struct_class`) and
+    /// Lets go of the classes the host named for `Struct` types in context `id` (`Context::struct_class`) and
     /// of the shapes of its struct results.
     fn forget_structs(&self, id: u32) {
         self.literals.borrow_mut().retain(|(c, _, _)| *c != id);
@@ -1152,18 +1153,20 @@ impl<'e> Context<'e> {
         Value::new(self.enter(false, |_| host::function(name, length, host)))
     }
 
-    /// Names the struct class `T` is in this context: `ctor` is the class's constructor (a class
-    /// that `implements Struct`, its number fields `T::FIELDS` in that order), whose instances a
-    /// typed function's `T` result is from now on (without one named, a `T` result is a plain
-    /// object of the fields). A TypeError when `ctor` is no such class. A later call replaces the
-    /// class; the context lets it go when it is dropped. See [`Struct`](crate::Struct).
+    /// Names the class `T` is in this context: `ctor` is the class's constructor (a class that
+    /// extends nothing, compiled from TypeScript or a bundler's tree, its fields exactly
+    /// `T::FIELDS`, in that order, each declared `f64` or `i32`: `x: f64 = 0`), whose instances a
+    /// typed function's `T` result is from now on (without one named, a
+    /// `T` result is a plain object of the fields). A TypeError when `ctor` is no such class. A
+    /// later call replaces the class; the context lets it go when it is dropped. See
+    /// [`Struct`](crate::Struct).
     pub fn struct_class<T: crate::Struct>(&self, ctor: &Value<'e>) -> Result<(), Exception<'e>> {
         let names = crate::structs::names::<T>(self);
         let fits = host::struct_fields(ctor.handle()).is_some_and(|fields| {
             fields.len() == names.len() && fields.iter().zip(names.iter()).all(|((name, number), want)| *number && *name == want.0)
         });
         if !fits {
-            let message = format!("{}: not the constructor of a struct class with the number fields {}", T::NAME, T::FIELDS.join(", "));
+            let message = format!("{}: not the constructor of a class with the number fields {}", T::NAME, T::FIELDS.join(", "));
             return Err(self.exception(self.error(ErrorKind::Type, &message).into_handle()));
         }
         let id = core::any::TypeId::of::<T>();
@@ -1184,7 +1187,7 @@ impl<'e> Context<'e> {
         Ok(())
     }
 
-    /// The maker of the instances of the struct class `T` named in this context, for `n` number
+    /// The maker of the instances of the class named for `T` in this context, for `n` number
     /// fields (`host::struct_maker`): found when the first is made, kept with the constructor.
     /// `None` when no class is named, or its instances are not made so (`host::new_struct`).
     pub(crate) fn struct_maker<T: 'static>(&self, n: usize) -> Option<host::StructMaker> {

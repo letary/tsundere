@@ -123,8 +123,13 @@ pub mod layout {
     pub const PROTO_INST_FN_SHAPE: i32 = offset_of!(crate::vm::Proto, inst_fn_shape) as i32;
     pub const PROTO_INST_PROTO_SLOT: i32 = offset_of!(crate::vm::Proto, inst_proto_slot) as i32;
     pub const PROTO_INST_FREE: i32 = offset_of!(crate::vm::Proto, inst_free) as i32;
+    pub const PROTO_INST_EPOCH: i32 = offset_of!(crate::vm::Proto, inst_epoch) as i32;
+    pub const PROTO_INST_EPOCH_AT: i32 = offset_of!(crate::vm::Proto, inst_epoch_at) as i32;
     pub const PROTO_INST_ZEROS: i32 = offset_of!(crate::vm::Proto, inst_zeros_at) as i32;
     pub const PROTO_INST_NZEROS: i32 = offset_of!(crate::vm::Proto, inst_nzeros) as i32;
+    /// `Proto::inst_whole`: a byte, whether the instance shape is the layout of the class's own
+    /// fields (`NewStruct` of an ordinary class).
+    pub const PROTO_INST_WHOLE: i32 = offset_of!(crate::vm::Proto, inst_whole) as i32;
     pub const SHAPE_PROTO: i32 = offset_of!(crate::rt::Shape, proto) as i32;
     /// The shape an add came from (`Shape::parent`): `SetPropAdd`'s cached shape is the child.
     pub const SHAPE_PARENT: i32 = offset_of!(crate::rt::Shape, parent) as i32;
@@ -168,6 +173,11 @@ pub mod kinds {
 
 /// A typed array's element type (`hdr.a`).
 pub use crate::typedarray::Elem;
+
+/// The bits of `DefField`'s last cache word (`define::op_deffield`), which compiled code reads.
+pub mod field_word {
+    pub use crate::interp::define::{FIELD_F64 as F64, FIELD_I32 as I32, FIELD_SLOT as SLOT, FIELD_THERE as THERE};
+}
 
 mod typed_arrays;
 mod props;

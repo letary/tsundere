@@ -33,7 +33,10 @@
 //!            code's streams); the debug section is the rest of the file, none when it ends there
 //! texts:     n, then each: n (length << 1 | wide), the units: a byte each, or two (wide, little-
 //!            endian)
-//! shapes:    n, then each: n inline slots, n k, k text indices (the keys, in slot order)
+//! shapes:    n, then each: n (inline slots << 1 | typed), n k, k text indices (the keys, in slot
+//!            order); typed (a literal of a typed layout: docs/objects.md, "Literal layouts"): then
+//!            k u8 kinds of the slots (0 any value, 1 `F64`, 2 `I32`), one of them a number's, and
+//!            at most `structs::MAX_FIELDS` keys
 //! slots:     n globals (how many of the first slots are the realm's), n, then each: the name's
 //!            text index, u8 type (0 any value, 1 f64, 2 i32, 3 a typed function: + n its index,
 //!            4 an import: + n its index in the host section)
@@ -52,8 +55,11 @@
 //!            opcodes, the operands that are a byte, the varints; then the four parts
 //! functions: n, then each:
 //!            the name's text index, u8 nparams, nregs, length, rest, flags, inst_slots
-//!            u8 flags: 1 it has a signature, 2 struct fields; then the signature: u8 result, n,
-//!            n u8 types; then the struct fields: n, then each: n its name's text index, u8 type
+//!            u8 flags: 1 it has a signature, 2 layout fields, 4 layout values;
+//!            then the signature: u8 result, n, n u8 types; then the layout fields: n, then each:
+//!            n its name's text index, u8 type (its kind: any value, `F64`, `I32`); then the layout values
+//!            (`Proto::layout_values`), one for each layout field, each as a template's value in
+//!            form 0
 //!            captured: n, then (u8 from a register, u8 index)
 //!            handlers: n, then (n start, n end - start, n target, u8 register)
 //!            constants: n, then n indices into the file's constants, each as z its difference
@@ -86,7 +92,9 @@
 //! finished right before its maker) and a jump's 24 bits a `z` (the third); then its AUX
 //! words (the third stream): a jump's offset `z`, a name its text index, a key `n` (a text index
 //! << 1, or a register << 1 | 1), a mode or a class's word `n`, a literal's shape its index, a
-//! struct field's name its text index and its miss offset `z`; the words of an inline cache, empty
+//! typed field's name its text index and its miss offset `z`, `NewStruct`'s constructor as a
+//! function (a `z`, as a closure's), its fields' arguments (an `n` of its two words, the second's
+//! bits the high ones), its dense fields `n` and its miss offset `z`; the words of an inline cache, empty
 //! in every file, are left out. A field the form does not use is
 //! no byte and reads as 0: the writer refuses a module where it is not 0, so a module read back
 //! writes the same bytes. Nor is a return's B (`Ret`, `RetUndef`), which the verifier requires to

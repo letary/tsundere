@@ -1,13 +1,13 @@
 // Locals with no declared type, typed by what flows into them (compile/infer.rs): literals, typed
-// arithmetic, typed parameters and calls, gates, `Math` calls, guarded reads of struct fields,
+// arithmetic, typed parameters and calls, gates, `Math` calls, guarded reads of typed fields,
 // dense and typed array elements, a branch narrowed by `typeof`, `let x;` assigned later, steps
 // and compound assignments; and locals that stay dynamic (a string, an untyped call, a `**`).
 // Every value printed is what the untyped text computes.
 
-class P implements Struct {
-  x: f64
-  y: f64
-  n: i32
+class P {
+  x: f64 = 0
+  y: f64 = 0
+  n: i32 = 0
   constructor(x: number, y: number, n: number) {
     this.x = x
     this.y = y

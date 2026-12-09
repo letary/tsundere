@@ -1,6 +1,6 @@
 // A compound assignment to a typed variable types as its expanded form: `s += p.x * p.m` is
 // accepted wherever `s = s + p.x * p.m` is, its guarded reads converting on a miss.
-class P implements Struct {
+class P {
   x: f64 = 0
   m: f64 = 0
   constructor(x: number, m: number) { this.x = x; this.m = m }

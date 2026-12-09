@@ -1,12 +1,12 @@
 // @jit: lenOf, sumField, pick, chainA, chainB, chainC, drive
-// Directly called callees whose guards miss: a struct method given an object of another shape (its
+// Directly called callees whose guards miss: a method of a class with typed fields given an object of another shape (its
 // field reads take their slow path, which redoes the read generically), an element read of a
 // typed array that is given a plain array, a holey one, a too short one. And a chain of compiled
 // functions that call each other directly, each with a loop, so that the fuel executors stop
 // compiled code inside every callee of the chain and the interpreter finishes each activation.
-class V implements Struct {
-  x: f64;
-  y: f64;
+class V {
+  x: f64 = 0;
+  y: f64 = 0;
   constructor(x: number, y: number) {
     this.x = x;
     this.y = y;

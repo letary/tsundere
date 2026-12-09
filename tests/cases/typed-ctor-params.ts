@@ -1,10 +1,10 @@
 // A class constructor declares f64 / i32 parameters as a method does: each is a gate at its entry
 // (docs/language.md, "Functions called as values"), so its body is typed code. Given numbers, as
 // here, the program is the untyped one's (node blesses it); typed-ctor-gates.ts has the rest.
-class V implements Struct {
-  x: f64
-  y: f64
-  n: i32
+class V {
+  x: f64 = 0
+  y: f64 = 0
+  n: i32 = 0
   constructor(x: f64, y: f64, n: i32) { this.x = x; this.y = y; this.n = n }
   len(): f64 { return Math.sqrt(this.x * this.x + this.y * this.y) }
 }
@@ -38,9 +38,9 @@ class Derived extends Base {
   }
 }
 // a class expression, a constructor that tests a typed parameter, a field initialiser
-const Pt = class implements Struct {
-  a: f64
-  b: f64
+const Pt = class {
+  a: f64 = 0
+  b: f64 = 0
   constructor(a: f64, flip: i32) {
     if (flip) { this.a = -a; this.b = a } else { this.a = a; this.b = -a }
   }

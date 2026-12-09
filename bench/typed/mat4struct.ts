@@ -1,10 +1,10 @@
-// bench/mat4struct.js with declared types: Mat4 and Vec3 are struct classes of f64 fields, the
+// bench/mat4struct.js with declared types: Mat4 and Vec3 are classes of f64 fields, the
 // methods and functions declare their parameters and results. `mul` and `transform` still return
 // new instances, as the untyped program does.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;
@@ -12,24 +12,24 @@ class Vec3 implements Struct {
   }
 }
 
-class Mat4 implements Struct {
+class Mat4 {
   // Column-major: m0..m3 the first column.
-  m0: f64;
-  m1: f64;
-  m2: f64;
-  m3: f64;
-  m4: f64;
-  m5: f64;
-  m6: f64;
-  m7: f64;
-  m8: f64;
-  m9: f64;
-  m10: f64;
-  m11: f64;
-  m12: f64;
-  m13: f64;
-  m14: f64;
-  m15: f64;
+  m0: f64 = 0;
+  m1: f64 = 0;
+  m2: f64 = 0;
+  m3: f64 = 0;
+  m4: f64 = 0;
+  m5: f64 = 0;
+  m6: f64 = 0;
+  m7: f64 = 0;
+  m8: f64 = 0;
+  m9: f64 = 0;
+  m10: f64 = 0;
+  m11: f64 = 0;
+  m12: f64 = 0;
+  m13: f64 = 0;
+  m14: f64 = 0;
+  m15: f64 = 0;
   constructor(
     m0: number, m1: number, m2: number, m3: number, m4: number, m5: number, m6: number, m7: number,
     m8: number, m9: number, m10: number, m11: number, m12: number, m13: number, m14: number, m15: number,

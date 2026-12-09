@@ -205,8 +205,8 @@ mod host {
     use std::cell::Cell;
     use tsundere_vm::{Context, FunctionOptions, Missing, Struct, Throw, Value};
 
-    /// A 3-vector result (`Struct`): an object of its fields, or the struct class the script
-    /// names with `host.structClass(C)`.
+    /// A 3-vector result (`Struct`): an object of its fields, or an instance of the class of `f64`
+    /// fields the script names with `host.structClass(C)`.
     #[derive(Clone, Copy)]
     struct V3 {
         x: f32,

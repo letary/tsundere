@@ -441,6 +441,72 @@ fn rejects_typed_functions_misused() {
     });
 }
 
+/// A class's `new` made without its call (`NewStruct`) and its fields defined at once
+/// (`InitFields`), and the values of its fields they write (`Proto::layout_values`): one for each
+/// layout field, no heap value (nothing counts it), a number's field's of its kind (the slot's
+/// invariant); and `NewStruct` names only a class with them, `InitFields` is only in its
+/// constructor.
+#[test]
+fn rejects_layout_values_misused() {
+    const SRC: &str = "class V { x: f64 = 0; n: i32 = 1; tag = 3; constructor(x: number) { this.x = x } }\nfunction f(a: number): V { return new V(a) }\nprint('s', f(1).tag);";
+    let v = |m: &Module| m.protos().iter().position(|p| p.name == "V").unwrap();
+    // The compiler's: the values, and the site.
+    {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = compile(SRC);
+        let p = &m.protos()[v(&m)];
+        assert_eq!((p.layout_fields.len(), p.layout_values.len()), (3, 3));
+        let _ = find(&m, "f", Op::NewStruct, 0);
+        let _ = find(&m, "V", Op::InitFields, 0);
+    }
+    // An `F64` field's value an int32, an `I32` field's a double: a typed read would take the
+    // slot for the other.
+    rejects(SRC, "no constant a field of kind F64", |m| {
+        let f = v(m);
+        unsafe { m.protos_mut()[f].layout_values[0] = Value::int(2) };
+    });
+    rejects(SRC, "no constant a field of kind I32", |m| {
+        let f = v(m);
+        unsafe { m.protos_mut()[f].layout_values[1] = Value::number(1.5) };
+    });
+    // A string (one of the module's constants): a heap value no count is held for.
+    rejects(SRC, "no constant a field of kind Dyn", |m| {
+        let f = v(m);
+        let s = m.protos().iter().flat_map(|p| p.k.iter()).copied().find(|k| k.is_string()).expect("a string constant in the module");
+        unsafe { m.protos_mut()[f].layout_values[2] = s };
+    });
+    // One value fewer than the fields.
+    rejects(SRC, "layout values for 3 layout fields", |m| {
+        let f = v(m);
+        unsafe { m.protos_mut()[f].layout_values = Box::new([Value::number(0.0), Value::int(1)]) };
+    });
+    // A class without the values: `NewStruct` and `InitFields` would write what nothing says.
+    rejects(SRC, "no base class", |m| {
+        let f = v(m);
+        unsafe { m.protos_mut()[f].layout_values = Box::new([]) };
+    });
+    // `InitFields` in a function that is no class's constructor with them.
+    rejects(SRC, "no base class's constructor with its fields' values", |m| {
+        let (f, pc) = find(m, "V", Op::InitFields, 0);
+        let w = m.protos()[f].code[pc];
+        let g = m.protos().iter().position(|p| p.name == "f").unwrap();
+        let k = m.protos()[g].code.iter().position(|&i| opcode::op_of(i) == Op::NewStruct).unwrap();
+        // The `NewStruct`'s first two words become an `InitFields` that jumps to the next word.
+        set(m, (g, k), (w & !0xff00) | (opcode::a(m.protos()[g].code[k]) as u32) << 8);
+        set(m, (g, k + 1), 0);
+    });
+    // A field given an argument past the window.
+    rejects(SRC, "takes argument", |m| {
+        let (f, pc) = find(m, "f", Op::NewStruct, 0);
+        set(m, (f, pc + 2), 0x0000_0001);
+    });
+    // A field given no argument that names one.
+    rejects(SRC, "takes no argument", |m| {
+        let (f, pc) = find(m, "f", Op::NewStruct, 0);
+        set(m, (f, pc + 2), 0x0000_0010);
+    });
+}
+
 /// What the verifier cannot prove is tested where the interpreter uses it. The fuzzer's first
 /// holes, 75 crashes of one shape: the new target of a `new` (then a copy of the callee the
 /// compiler made in the window's `this` slot) made a number, which a native constructor read

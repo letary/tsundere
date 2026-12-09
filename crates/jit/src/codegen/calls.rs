@@ -140,6 +140,7 @@ impl<'a> Gen<'a> {
         let sig = self.b.import_signature(sig);
         let vm = self.vm;
         let call = self.b.ins().call_indirect(sig, entry, &[nb, vm]);
+        self.prof_code();
         let r = self.b.inst_results(call)[0];
         // The callee's code stopped at its return: the return, here.
         let (retb, done) = (self.b.create_block(), self.b.create_block());
@@ -505,7 +506,9 @@ impl<'a> Gen<'a> {
         sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I64)]);
         sig.returns.push(AbiParam::new(I64));
         let sig = self.b.import_signature(sig);
+        self.prof_put(0, vmj::PROF_HOST);
         let call = self.b.ins().call_indirect(sig, fast, &[data, argv, argc]);
+        self.prof_code();
         let r = self.b.inst_results(call)[0];
         // What the call needs after it is made again from the frame's base (R[A] still holds the
         // callee): fewer values live across it, more registers for the rest of the function.
@@ -778,7 +781,9 @@ impl<'a> Gen<'a> {
         csig.returns.extend(ret);
         let sref = self.b.import_signature(csig);
         let callee = self.k64(sig.raw as u64);
+        self.prof_put(0, vmj::PROF_HOST);
         let call = self.b.ins().call_indirect(sref, callee, &args);
+        self.prof_code();
         let r = self.b.inst_results(call).first().copied();
         let st = self.b.ins().stack_load(I64, I32, status, 0);
         let threw = self.b.ins().icmp_imm_u(IntCC::NotEqual, st, 0);
@@ -1031,6 +1036,7 @@ impl<'a> Gen<'a> {
         let status = match entry {
             Err(StaticEntry::Itself) => {
                 let call = self.b.ins().call(self.self_ref.expect("a function's own code"), &[nb, vm]);
+                self.prof_code();
                 self.b.inst_results(call)[0]
             }
             Err(StaticEntry::At(e)) => self.call_fn(e, &[I64, I64], Some(I32), &[nb, vm]).unwrap(),
@@ -1040,6 +1046,7 @@ impl<'a> Gen<'a> {
                 sig.returns.push(AbiParam::new(I32));
                 let sig = self.b.import_signature(sig);
                 let call = self.b.ins().call_indirect(sig, entry, &[nb, vm]);
+                self.prof_code();
                 self.b.inst_results(call)[0]
             }
         };

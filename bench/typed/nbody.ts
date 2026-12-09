@@ -1,10 +1,10 @@
-// bench/nbody.js with declared types: the vectors are struct classes of f64 fields and the
-// bodies a struct class with two vector fields (docs/language.md, "Struct classes"). The force
+// bench/nbody.js with declared types: the vectors are classes of f64 fields and the bodies a
+// class with two vector fields (docs/language.md, "Typed fields"). The force
 // loop still makes a vector per operation, as the untyped program does.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;
@@ -12,10 +12,10 @@ class Vec3 implements Struct {
   }
 }
 
-class Body implements Struct {
+class Body {
   pos: Vec3;
   vel: Vec3;
-  mass: f64;
+  mass: f64 = 0;
   constructor(pos: Vec3, vel: Vec3, mass: number) {
     this.pos = pos;
     this.vel = vel;

@@ -2,7 +2,7 @@
 // Calls compiled code makes itself (a direct call: the callee's compiled code entered from the
 // caller's, on a frame above its registers): typed functions through their slots (`CallT`), their
 // own recursion and a mutual one, untyped functions through a local, a module const, a property,
-// a method of a struct class; a callee replaced between calls (the site's guard misses), arities
+// a method of a class with typed fields; a callee replaced between calls (the site's guard misses), arities
 // that differ from the parameters (the VM's call), `this` as a call and as a method call, and the
 // callees a direct call never enters (natives, bound functions, generators, async functions,
 // constructors called plainly). The `jit-all` executors compile the untyped callees too.
@@ -50,9 +50,9 @@ const api = {
     return this.k + a - b;
   },
 };
-class P implements Struct {
-  x: f64;
-  y: f64;
+class P {
+  x: f64 = 0;
+  y: f64 = 0;
   constructor(x: number, y: number) {
     this.x = x;
     this.y = y;

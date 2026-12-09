@@ -37,12 +37,20 @@ fn proto(out: &mut String, index: usize, p: &Proto, m: &Module) {
         Some(s) => format!(", sig {:?} -> {:?}", s.params, s.ret),
         None => String::new(),
     };
-    // A struct class's fields (`structs.rs`).
-    let fields = if p.struct_fields.is_empty() {
-        String::new()
+    // A class's layout with typed fields (`Proto::layout_fields`).
+    let fields = if p.layout_fields.iter().any(|(_, t)| *t != crate::vm::Ty::Dyn) {
+        let f: Vec<String> = p.layout_fields.iter().map(|(k, t)| if *t == crate::vm::Ty::Dyn { atom(*k) } else { format!("{}: {t:?}", atom(*k)) }).collect();
+        // The values its fields' initialisers give, for a `new` made without its call
+        // (`Proto::layout_values`).
+        let values = if p.layout_values.is_empty() {
+            String::new()
+        } else {
+            let v: Vec<String> = p.layout_values.iter().map(|v| format!("{v:?}")).collect();
+            format!(" = [{}]", v.join(", "))
+        };
+        format!(", layout {{{}}}{values}", f.join(", "))
     } else {
-        let f: Vec<String> = p.struct_fields.iter().map(|(k, t)| format!("{}: {t:?}", atom(*k))).collect();
-        format!(", struct {{{}}}", f.join(", "))
+        String::new()
     };
     // The real name a stack shows, when the function has one (`trace.rs`).
     let real = p.real_name.as_deref().map(|r| format!(" `{r}`")).unwrap_or_default();
@@ -115,13 +123,27 @@ fn proto(out: &mut String, index: usize, p: &Proto, m: &Module) {
                 Aux::Key => write!(out, " .{}", atom(w[1])),
                 Aux::Mode => write!(out, " mode {}", w[1]),
                 Aux::ClassInfo => write!(out, " aux {:#x}", w[1]),
-                Aux::Shape => write!(out, " shape {:#x}", w[1] as u64 | (w[2] as u64) << 32),
+                Aux::Shape => {
+                    let s = (w[1] as u64 | (w[2] as u64) << 32) as *const crate::rt::Shape;
+                    // A typed literal's keys and kinds (docs/objects.md, "Literal layouts"), when
+                    // the shape is one the registry knows (bytecode that was not verified may name
+                    // anything).
+                    let typed = crate::shape::is_literal_shape(s)
+                        .then(|| unsafe { (*s).kinds.as_deref().map(|k| (&(*s).keys, k)) })
+                        .flatten()
+                        .map(|(keys, kinds)| {
+                            let f: Vec<String> = keys.iter().zip(kinds).map(|(a, t)| if *t == crate::vm::Ty::Dyn { atom(*a) } else { format!("{}: {t:?}", atom(*a)) }).collect();
+                            format!(" typed {{{}}}", f.join(", "))
+                        })
+                        .unwrap_or_default();
+                    write!(out, " shape {:#x}{typed}", s as u64)
+                }
                 Aux::PropCache => write!(out, " .{}", atom(w[1])),
                 Aux::PrivCache => Ok(()),
                 Aux::PrivCheck => write!(out, " {}", atom(w[4])),
                 Aux::Field => write!(out, " .{} miss -> {}", atom(w[1]), pc as isize + len as isize + w[4] as i32 as isize),
                 Aux::FieldNum => write!(out, " .{}", atom(w[1])),
-                Aux::Struct => write!(out, " fn#{} args {:#x} dense {:#x} miss -> {}", w[1], w[2], w[3], pc as isize + len as isize + w[4] as i32 as isize),
+                Aux::Struct => write!(out, " fn#{} args {:#x} dense {:#x} miss -> {}", w[1], w[2] as u64 | (w[3] as u64) << 32, w[4], pc as isize + len as isize + w[5] as i32 as isize),
             };
         }
         out.push('\n');

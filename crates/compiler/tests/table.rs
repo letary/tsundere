@@ -1,7 +1,8 @@
 //! The declared types of a bundler's table (`compile_tree`, `check`; `src/compile/table.rs`): a
 //! table's type compiles as the annotation it was, one the tree does not bear out is dropped and
 //! never an error, the gates are known by their functions, and the check reports what the rules
-//! reject at its place in the source. The same for struct classes and their predictions
+//! reject at its place in the source. The same for the struct classes a bundler names (deprecated:
+//! classes whose listed fields are typed fields that start at zero) and their predictions
 //! (`src/compile/structs`).
 
 use std::collections::HashMap;
@@ -294,7 +295,8 @@ fn the_check_reports_what_the_rules_reject() {
 /// What a bundler does with struct classes before it links (chisel's `structs.rs`, for one
 /// module): a class that implements `Struct` goes to the table with its fields' types, a binding or
 /// a result declared with it (or with an alias of a union that has it) to the predictions; the
-/// annotations and the `implements` go off the tree.
+/// annotations and the `implements` go off the tree. (The table's struct classes are deprecated:
+/// the engine compiles one as a class whose listed fields are typed fields that start at zero.)
 fn strip_structs(tree: &mut Module, types: &mut TypeTable) {
     use std::collections::HashSet;
     use swc_ecma_visit::{Visit, VisitWith};
@@ -384,7 +386,8 @@ fn number(t: &TsTypeAnn) -> bool {
     matches!(&*t.type_ann, TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsNumberKeyword)
 }
 
-/// The SDK's style of vector math, a struct class with its helper and a union alias.
+/// The SDK's style of vector math, a struct class (its fields declared with no initialiser, as a
+/// struct's were) with its helper and a union alias.
 const VECTORS: &str = "type Vec3Like = Vec3 | readonly [number, number, number] | number[];
      const cx = (v: any): number => v.x ?? v[0];
      const cy = (v: any): number => v.y ?? v[1];
@@ -407,14 +410,17 @@ const VECTORS: &str = "type Vec3Like = Vec3 | readonly [number, number, number] 
      out.push(a.x, typeof a.x);
      throw out.join(' ');";
 
-/// A struct table compiles as the annotations it was: the same instructions, every struct and
-/// prediction taken, guarded reads and writes made.
+/// A struct table compiles as the class with typed fields it is now (`x: f64 = 0`, the zero the
+/// engine gives a listed field the tree defines with no initialiser): the same instructions as
+/// that class's annotations, every struct class and prediction taken, guarded reads and writes
+/// made.
 #[test]
-fn a_struct_table_is_its_annotations() {
+fn a_struct_table_is_its_class_with_typed_fields() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cm: Lrc<SourceMap> = Default::default();
-    let annotated = tsundere_compiler::parse(&cm, VECTORS, "/app.ts").unwrap_or_else(|e| panic!("{e}"));
-    let mut stripped = annotated.clone();
+    let source = VECTORS.replace(": f64;", ": f64 = 0;").replace(": i32;", ": i32 = 0;");
+    let annotated = tsundere_compiler::parse(&cm, &source, "/app.ts").unwrap_or_else(|e| panic!("{e}"));
+    let mut stripped = tsundere_compiler::parse(&cm, VECTORS, "/tree.ts").unwrap_or_else(|e| panic!("{e}"));
     let mut types = TypeTable::default();
     strip_structs(&mut stripped, &mut types);
     assert_eq!((types.structs.len(), types.predictions.len(), types.result_predictions.len()), (1, 4, 2));
@@ -425,12 +431,12 @@ fn a_struct_table_is_its_annotations() {
     assert!(used.field_reads >= 8 && used.folded_reads >= 4 && used.field_writes >= 1, "{used:?}");
     // Without the table the tree is the classes' ordinary code.
     let (untyped, _) = compile(&stripped, &cm, &TypeTable::default()).unwrap();
-    assert!(!untyped.contains("GetFieldF") && got.contains("GetFieldF") && got.contains("SetFieldF") && got.contains("ClassClose"));
+    assert!(!untyped.contains("GetFieldF") && got.contains("GetFieldF") && got.contains("SetFieldF") && got.contains("InitFields"));
 }
 
 /// The struct tree runs as its untyped text but for what goes around TypeScript (a field given a
-/// string becomes a number, a property added is a TypeError); a struct the rules do not let be
-/// one is dropped, never an error.
+/// string becomes a number while the instance keeps its layout); a field the table types as
+/// neither `f64` nor `i32` is an ordinary one, never an error.
 #[test]
 fn a_struct_tree_runs_as_its_untyped_text() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -440,19 +446,19 @@ fn a_struct_tree_runs_as_its_untyped_text() {
     strip_structs(&mut tree, &mut types);
     let typed = run(&tree, &cm, &types);
     let untyped = run(&tree, &cm, &TypeTable::default());
-    // node's, for the untyped text; the struct's last three differ by design, and so does the
-    // sum with `odd`, whose `x` is a string where the struct declares a number: arithmetic on a
-    // struct's fields reads them as numbers (6, where the text joins "15").
+    // node's, for the untyped text; the sum with `odd` differs by design, whose `x` is a string
+    // where the class declares a number: arithmetic on typed fields reads them as numbers (6,
+    // where the text joins "15"). A property added is the instance's (it then left its layout,
+    // so the string stored after it is kept), as in JS.
     assert_eq!(untyped, "5 7 11 6 8.602325267042627 15 19 7 3 7 added 9 string");
-    assert_eq!(typed, "5 7 11 6 8.602325267042627 6 19 7 3 7 true 9 number");
-    // A field the table types as neither: the class stays ordinary.
+    assert_eq!(typed, "5 7 11 6 8.602325267042627 6 19 7 3 7 added 9 string");
+    // A field the table types as neither: an ordinary field of the class, the others typed.
     let at = *types.structs.keys().next().unwrap();
     types.structs.get_mut(&at).unwrap()[2].1 = None;
     let (m, used) = tsundere_compiler::compile_tree(&tree, &cm, &globals(), &HashMap::new(), &types, &Default::default()).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!((used.structs, used.dropped.len()), (0, 1), "{used:?}");
-    assert!(used.dropped[0].1.contains("the field `n` of a struct class is declared f64 or i32"), "{:?}", used.dropped);
+    assert_eq!((used.structs, used.dropped.len()), (1, 0), "{used:?}");
     let mut vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
-    assert_eq!(vm.run_module(m).unwrap_err(), untyped);
+    assert_eq!(vm.run_module(m).unwrap_err(), typed);
 }
 
 /// What a bundler makes of `f64[]` / `i32[]` and of a typed array's class on a binding or a
@@ -545,6 +551,128 @@ fn a_dense_hint_is_an_annotation() {
     assert_eq!(typed, "12 6 [0,0] [4,5] 100,50,4");
 }
 
+/// What a bundler does with an ordinary class's fields before it links: a field declared `f64` /
+/// `i32` and not optional goes to the table's `field_types`, one declared `number` (or optional) to
+/// its `field_hints`; the annotations and the `?` go off the tree.
+struct StripFields(TypeTable);
+
+impl VisitMut for StripFields {
+    fn visit_mut_class(&mut self, c: &mut Class) {
+        let (mut types, mut hints) = (Vec::new(), Vec::new());
+        for m in &mut c.body {
+            let ClassMember::ClassProp(p) = m else { continue };
+            if let (false, PropName::Ident(id), Some(t)) = (p.is_static, &p.key, p.type_ann.as_deref()) {
+                let name = id.sym.to_string();
+                match num(t) {
+                    Some(n) if !p.is_optional => types.push((name, n)),
+                    Some(_) => hints.push((name, tsundere_compiler::Hint::Number)),
+                    None if number(t) => hints.push((name, tsundere_compiler::Hint::Number)),
+                    None => {}
+                }
+            }
+            p.type_ann = None;
+            p.is_optional = false;
+        }
+        if !types.is_empty() {
+            self.0.field_types.insert(c.span.lo, types);
+        }
+        if !hints.is_empty() {
+            self.0.field_hints.insert(c.span.lo, hints);
+        }
+        c.visit_mut_children_with(self);
+    }
+}
+
+/// The tree of `src`, and the same tree stripped with its table, its classes' fields included.
+fn field_trees(src: &str) -> (Module, Module, TypeTable, Lrc<SourceMap>) {
+    let (annotated, mut stripped, types, cm) = trees(src);
+    let mut strip = StripFields(types);
+    stripped.visit_mut_with(&mut strip);
+    (annotated, stripped, strip.0, cm)
+}
+
+const BODIES: &str = "class Body {
+  x: f64 = 0
+  y: f64 = 0
+  n: i32 = 1
+  hp: number = 10
+  name = 'b'
+  constructor(x, y) { this.x = x; this.y = y }
+  len2() { return this.x * this.x + this.y * this.y + this.hp }
+  step(dt: f64): void { this.x = this.x + dt * 2; this.n = this.n + 1 }
+}
+class Body3 extends Body {
+  z: f64 = 0.5
+  len3() { return this.len2() + this.z * this.z + this.n }
+}
+const b = new Body3(3, 4)
+for (let i = 0; i < 3; i++) b.step(0.25)
+const odd: any = new Body(1, 2)
+odd.x = '5'
+throw [b.len3(), b.x, b.n, odd.x, typeof odd.x, odd.len2()].join(' ');
+";
+
+/// An ordinary class's typed fields from the table (`TypeTable::field_types`) compile as the
+/// annotations they were: the same instructions (the layouts' kinds, the guarded reads and
+/// writes), nothing dropped; and the tree runs as its annotated source does.
+#[test]
+fn a_typed_field_table_is_its_annotations() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (annotated, stripped, types, cm) = field_trees(BODIES);
+    assert_eq!((types.field_types.len(), types.field_hints.len()), (2, 1));
+    let (want, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap_or_else(|e| panic!("{e}"));
+    let (got, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got, want);
+    assert!(used.dropped.is_empty(), "{used:?}");
+    assert!(got.contains("layout {x: F64, y: F64, n: I32, hp, name}") && got.contains("layout {z: F64}"), "{got}");
+    assert!(got.contains("GetFieldNF") && got.contains("SetFieldF") && got.contains("SetFieldW"), "{got}");
+    // Without the table the tree is the classes' ordinary code.
+    let (untyped, _) = compile(&stripped, &cm, &TypeTable::default()).unwrap();
+    assert!(!untyped.contains("GetFieldNF") && !untyped.contains("layout {"), "{untyped}");
+    // node's for the untyped text; the typed tree converts the string stored into `x` (by design).
+    assert_eq!(run(&stripped, &cm, &TypeTable::default()), "50.5 4.5 4 5 string 39");
+    assert_eq!(run(&stripped, &cm, &types), "50.5 4.5 4 5 number 39");
+    assert_eq!(run(&stripped, &cm, &types), run(&annotated, &cm, &TypeTable::default()));
+}
+
+/// A typed field that breaks its rules (no initialiser, optional) is a hint in a bundler's tree,
+/// never an error or a dropped entry: the class's other typed fields keep theirs. The check, and a
+/// strict compile of the source, report each at its place.
+#[test]
+fn a_typed_field_without_its_rules_is_a_hint() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "class P {
+  x: f64 = 1
+  y: f64
+  r?: i32 = 2
+  constructor(y) { this.y = y }
+  sum() { return this.x + this.y + (this.r ?? 0) }
+}
+const p: any = new P(3)
+const out = [p.sum()]
+p.y = 'a'
+p.x = '4'
+out.push(p.y, typeof p.x)
+throw out.join(' ');
+";
+    let (annotated, stripped, types, cm) = field_trees(src);
+    // The bundler lists `x` and `y` (not the optional `r`).
+    assert_eq!(types.field_types.values().next().map(|f| f.len()), Some(2));
+    let (dis, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{e}"));
+    assert!(used.dropped.is_empty(), "{used:?}");
+    assert!(dis.contains("layout {x: F64, y, r}"), "{dis}");
+    // `y` holds the string stored into it, `x` converts.
+    assert_eq!(run(&stripped, &cm, &types), "6 a number");
+    let check = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
+    assert_eq!(check.len(), 1, "{check:#?}");
+    assert!(check[0].starts_with("/app.ts:3:3: the field `y` is declared f64: a typed field has an initialiser"), "{check:#?}");
+    let check = tsundere_compiler::check(&annotated, &cm, &globals(), &TypeTable::default(), &HashMap::new(), &Default::default());
+    assert_eq!(check.len(), 2, "{check:#?}");
+    assert!(check[1].starts_with("/app.ts:4:3: the field `r` is declared i32: a typed field cannot be optional"), "{check:#?}");
+    let e = compile(&annotated, &cm, &TypeTable::default()).unwrap_err();
+    assert!(e.contains("/app.ts:3:3: the field `y` is declared f64: a typed field has an initialiser"), "{e}");
+}
+
 /// A local a bundler made of a struct's `f64` field (`TypeTable::field_locals`) is typed, whatever
 /// flows into it: a typed value as it is, any other converted where it is written, as the field's
 /// write converted it. No entry is dropped and nothing is refused.
@@ -575,4 +703,150 @@ fn a_field_written_out_as_a_local_is_typed_and_its_writes_convert() {
     // Without the entries the same tree is generic code.
     let (plain, _) = compile(&stripped, &cm, &TypeTable::default()).unwrap();
     assert!(plain.contains(" Mul ") || plain.contains("MulK "), "{plain}");
+}
+
+/// What a bundler does with object types before it links: a binding, a parameter, a result or a
+/// class's field declared with an object type goes to the table as its hint (`Hint::Object`), each
+/// property declared `f64` / `i32` and not optional as `Hint::Typed`, one declared `number` (or an
+/// optional one) as `Hint::Number`; the annotations go off the tree.
+struct StripObjects(TypeTable);
+
+fn object_hint(t: &TsType) -> Option<tsundere_compiler::Hint> {
+    let TsType::TsTypeLit(l) = t else { return None };
+    let props: Vec<(String, tsundere_compiler::Hint)> = l
+        .members
+        .iter()
+        .filter_map(|m| {
+            let TsTypeElement::TsPropertySignature(p) = m else { return None };
+            let Expr::Ident(id) = &*p.key else { return None };
+            let t = p.type_ann.as_deref()?;
+            let h = match num(t) {
+                Some(k) if !p.optional => tsundere_compiler::Hint::Typed(k),
+                Some(_) => tsundere_compiler::Hint::Number,
+                None if number(t) => tsundere_compiler::Hint::Number,
+                None => object_hint(&t.type_ann)?,
+            };
+            Some((id.sym.to_string(), h))
+        })
+        .collect();
+    (!props.is_empty()).then_some(tsundere_compiler::Hint::Object(props))
+}
+
+impl VisitMut for StripObjects {
+    fn visit_mut_binding_ident(&mut self, b: &mut BindingIdent) {
+        let Some(t) = b.type_ann.take() else { return };
+        if let Some(n) = num(&t) {
+            self.0.bindings.insert(b.id.span.lo, n);
+        } else if let Some(h) = object_hint(&t.type_ann) {
+            self.0.hints.insert(b.id.span.lo, h);
+        }
+    }
+    fn visit_mut_function(&mut self, f: &mut Function) {
+        if let Some(t) = f.return_type.take() {
+            if let Some(n) = num(&t) {
+                self.0.results.insert(f.span.lo, n);
+            } else if let Some(h) = object_hint(&t.type_ann) {
+                self.0.result_hints.insert(f.span.lo, h);
+            }
+        }
+        f.visit_mut_children_with(self);
+    }
+    fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
+        if let Some(h) = a.return_type.take().and_then(|t| object_hint(&t.type_ann)) {
+            self.0.result_hints.insert(a.span.lo, h);
+        }
+        a.visit_mut_children_with(self);
+    }
+    fn visit_mut_class(&mut self, c: &mut Class) {
+        let mut hints = Vec::new();
+        for m in &mut c.body {
+            let ClassMember::ClassProp(p) = m else { continue };
+            if let (PropName::Ident(id), Some(h)) = (&p.key, p.type_ann.as_deref().and_then(|t| object_hint(&t.type_ann))) {
+                hints.push((id.sym.to_string(), h));
+            }
+            p.type_ann = None;
+        }
+        if !hints.is_empty() {
+            self.0.field_hints.insert(c.span.lo, hints);
+        }
+        c.visit_mut_children_with(self);
+    }
+}
+
+/// The tree of `src`, and the same tree stripped with its table, its object types included.
+fn object_trees(src: &str) -> (Module, Module, TypeTable, Lrc<SourceMap>) {
+    let cm: Lrc<SourceMap> = Default::default();
+    let annotated = tsundere_compiler::parse(&cm, src, "/app.ts").unwrap_or_else(|e| panic!("{e}"));
+    let mut strip = StripObjects(TypeTable::default());
+    let mut stripped = annotated.clone();
+    stripped.visit_mut_with(&mut strip);
+    (annotated, stripped, strip.0, cm)
+}
+
+/// An object type's typed properties from the table (`Hint::Typed` in a `Hint::Object`) make its
+/// literals as the annotations did: the same instructions (the literals' typed layouts, the
+/// guarded reads and writes of the places declared with the type), nothing dropped; and the tree
+/// runs as its annotated source does.
+#[test]
+fn an_object_type_table_makes_its_literals_typed() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "function len(v: { x: f64; y: f64 }): number { return v.x * v.x + v.y * v.y }
+function make(k: number): { pos: { x: f64; y: f64 }; n: i32; tag: string } {
+  return { pos: { x: k, y: k + 1 }, n: k * 2, tag: 't' }
+}
+const at = (x: number): { x: f64; y: f64 } => ({ y: x, x })
+const a: { x: f64; y: f64; w: number } = { x: 3, y: '4' as any, w: 1 }
+const m = make(1.5)
+class Holder { at: { x: f64; y: f64 } = { x: 1, y: 2 } }
+const h = new Holder()
+const odd: any = a
+odd.y = '5'
+const loose: any = m
+loose.n = '7.5'
+throw [len(a), a.y, typeof a.y, JSON.stringify(m), m.n, len(m.pos), len(h.at), typeof h.at.x, len(at(2))].join(' ');
+";
+    let (annotated, stripped, types, cm) = object_trees(src);
+    assert_eq!((types.hints.len(), types.result_hints.len(), types.field_hints.len()), (2, 2, 1));
+    let (want, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap_or_else(|e| panic!("{e}"));
+    let (got, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got, want);
+    assert!(used.dropped.is_empty(), "{used:?}");
+    for typed in ["typed {x: F64, y: F64, w}", "typed {pos, n: I32, tag}", "typed {x: F64, y: F64}", "typed {y: F64, x: F64}"] {
+        assert!(got.contains(typed), "{typed}: {got}");
+    }
+    assert!(got.contains("GetFieldNF"), "{got}");
+    // Without the table the tree's literals are ordinary ones.
+    let (untyped, _) = compile(&stripped, &cm, &TypeTable::default()).unwrap();
+    assert!(!untyped.contains("typed {") && !untyped.contains("GetFieldNF"), "{untyped}");
+    // node's for the untyped text; the typed tree converts what is stored into a typed property
+    // (by design).
+    assert_eq!(run(&stripped, &cm, &TypeTable::default()), "34 5 string {\"pos\":{\"x\":1.5,\"y\":2.5},\"n\":\"7.5\",\"tag\":\"t\"} 7.5 8.5 5 number 8");
+    assert_eq!(run(&stripped, &cm, &types), "34 5 number {\"pos\":{\"x\":1.5,\"y\":2.5},\"n\":7,\"tag\":\"t\"} 7 8.5 5 number 8");
+    assert_eq!(run(&stripped, &cm, &types), run(&annotated, &cm, &TypeTable::default()));
+}
+
+/// A literal of an object type that lacks a typed property is an ordinary literal, in a bundler's
+/// tree and in the source as written: never an error or a dropped entry. A typed property declared
+/// optional is a hint.
+#[test]
+fn a_typed_literal_without_its_rules_is_a_hint() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "function f(): { x: f64; y: f64; r?: i32 } { return { x: 1 } as any }
+const p: { x: f64; y: f64 } = { y: 2 } as any
+const q: any = f()
+q.x = '3'
+;(p as any).y = '4'
+throw [q.x, typeof q.x, p.y, typeof p.y].join(' ');
+";
+    let (annotated, stripped, types, cm) = object_trees(src);
+    let (dis, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{e}"));
+    assert!(used.dropped.is_empty(), "{used:?}");
+    assert!(!dis.contains("typed {"), "{dis}");
+    assert_eq!(run(&stripped, &cm, &types), "3 string 4 string");
+    let check = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
+    assert!(check.is_empty(), "{check:#?}");
+    let check = tsundere_compiler::check(&annotated, &cm, &globals(), &TypeTable::default(), &HashMap::new(), &Default::default());
+    assert!(check.is_empty(), "{check:#?}");
+    let (dis, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!dis.contains("typed {"), "{dis}");
 }

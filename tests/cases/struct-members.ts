@@ -1,13 +1,13 @@
 // Wider predictions (docs/language.md, "How typed code is compiled"): an element of an array
-// declared `Vec3[]` is predicted a Vec3, so `pos[i].x` is a guarded read; a field a class (struct
-// or not) or an object type declares with a struct class or `f64[]` predicts what it holds, so
+// declared `Vec3[]` is predicted a Vec3, so `pos[i].x` is a guarded read; a field a class
+// or an object type declares with a class with typed fields or `f64[]` predicts what it holds, so
 // `this.vel.x` and `this.m[0]` are too: the receiver is read in the region with no code run
 // (`GetFieldV`, `GetElemV`) and misses where code would run. A getter on the path runs in the code
 // as written, once; an object of another shape computes what the untyped text does.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x = 0, y = 0, z = 0) {
     this.x = x;
     this.y = y;

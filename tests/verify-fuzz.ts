@@ -9,7 +9,8 @@
 // compiles it once and applies `--seeds` changes to its bytecode one at a time (`tsundere_core::fuzz`:
 // an operand, an opcode, an AUX word, a jump, two instructions swapped, the code cut, the
 // header's numbers, a handler, a captured variable's descriptor, a constant's kind, an array
-// template's value, a slot's type, a signature, the import table), verifying each; every change the verifier accepts is then run in a process
+// template's value, a slot's type, a signature, a class's field's kind, an object literal's slots'
+// kinds, the import table), verifying each; every change the verifier accepts is then run in a process
 // of its own (`tsun-dev fuzz-run`, an engine with tsun-dev's host functions and its bridge `test`), under the time limit and `TSUN_MAX_MB`, at most `--jobs` at a time.
 //
 // A run that ends is fine whatever it computed: exit 0, an uncaught exception (1), the tool's own

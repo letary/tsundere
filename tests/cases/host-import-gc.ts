@@ -1,5 +1,5 @@
 // @env: TSUN_HOST=1
-// Host imports and counts: results that are garbage at once (text, arrays, structs, typed
+// Host imports and counts: results that are garbage at once (text, arrays, instances with typed fields, typed
 // arrays), imports captured by closures that outlive their loop, a cycle through a closure that
 // holds an import, collections between them. The stats executors end with nothing live. Under node
 // (--bless) `host:test` is the model tests/host/test.mjs.

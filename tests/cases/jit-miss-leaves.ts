@@ -1,16 +1,16 @@
-// A guard on a declared struct that misses in compiled code (jit plan, `cold`): compiled code
+// A guard on a declared class that misses in compiled code (jit plan, `cold`): compiled code
 // leaves at the miss and the interpreter finishes that call, with the values computed before the
 // miss (a sum in a loop, the arguments already made, the first operands of the expression) as they
-// were. Legal TypeScript: a plain object of the struct's shape passes for it. The loops make each
+// were. Legal TypeScript: a plain object of the instance's shape passes for it. The loops make each
 // function compiled at its first call; `mix` and `dot` are entered directly from compiled code.
 // The guards with a miss as written are `mix`'s: the `new` itself, and a field with a default
 // (`c.y ?? 7`, a value); arithmetic on fields is converting reads, whose miss is the
 // instruction's own (`sum`, `mix`'s other arguments: a string in a number field is its number).
 
-class Vec3 implements Struct {
-  x: f64
-  y: f64
-  z: f64
+class Vec3 {
+  x: f64 = 0
+  y: f64 = 0
+  z: f64 = 0
   constructor(x: number, y: number, z: number) {
     this.x = x
     this.y = y
@@ -60,7 +60,7 @@ for (let at = -1; at < 6; at++) {
   for (let i = 0; i < 6; i++) list.push(i === at ? like(i, 0.5, -i) : new Vec3(i, 0.5, -i))
   out.push(at + ":" + sum(list, w) + "," + dots(list, w) + "," + mixes(list, w))
 }
-// The second operand misses, the first is a struct; then a value that is no number at all.
+// The second operand misses, the first is an instance with typed fields; then a value that is no number at all.
 out.push(String(sum([new Vec3(1, 1, 1)], like(2, 3, 4))))
 out.push(String(dots([like(1, 1, 1), new Vec3(1, 1, 1)], w)))
 out.push(String(sum([like("2" as unknown as number, 0, 0)], w)))

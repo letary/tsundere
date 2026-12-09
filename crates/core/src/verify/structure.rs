@@ -205,22 +205,41 @@ fn header(m: &ModuleInfo, p: &Proto) -> Result<(), Fail> {
             return bad(format!("a typed signature on a function with flags {f:#x}{}", if p.rest { " and a rest parameter" } else { "" }));
         }
     }
-    // A struct class's fields (`structs.rs`): the base class whose `new` makes the struct shape,
-    // within its size, each a name of its own (its kind a number's or a reference: any slot holds
-    // either).
-    if !p.struct_fields.is_empty() {
-        if f & CLASS == 0 || f & DERIVED != 0 {
-            return bad(format!("struct fields on a function with flags {f:#x}, not a base class's constructor"));
+    // A class's layout (`Proto::layout_fields`): a class's constructor, within the size `new` gives
+    // an instance, each a name of its own (its kind any: a typed layout's slots start as zeros of
+    // theirs, `func::alloc_object`, and every store converts).
+    if !p.layout_fields.is_empty() {
+        if f & CLASS == 0 {
+            return bad(format!("layout fields on a function with flags {f:#x}, not a class's constructor"));
         }
-        if p.struct_fields.len() > crate::structs::MAX_FIELDS {
-            return bad(format!("{} struct fields, past {}", p.struct_fields.len(), crate::structs::MAX_FIELDS));
+        if p.layout_fields.len() > crate::func::MAX_LAYOUT_FIELDS {
+            return bad(format!("{} layout fields, past {}", p.layout_fields.len(), crate::func::MAX_LAYOUT_FIELDS));
         }
-        for (i, &(key, _)) in p.struct_fields.iter().enumerate() {
+        for (i, &(key, _)) in p.layout_fields.iter().enumerate() {
             if key >= m.atoms || crate::rt::is_symbol_key(key) || key == crate::rt::ATOM_PROTO {
-                return bad(format!("struct field {i} is atom {key}, which is no field's name"));
+                return bad(format!("layout field {i} is atom {key}, which is no field's name"));
             }
-            if p.struct_fields[..i].iter().any(|(k, _)| *k == key) {
-                return bad(format!("struct field {i} has the name of one before it"));
+            if p.layout_fields[..i].iter().any(|(k, _)| *k == key) {
+                return bad(format!("layout field {i} has the name of one before it"));
+            }
+        }
+    }
+    // The values of a base class's fields once its initialisers ran (`Proto::layout_values`),
+    // which `NewStruct` and `InitFields` write into an instance's slots: one for each layout field, no heap
+    // value (nothing counts it), a number's field's a number of its kind (the slot's invariant,
+    // `structs.rs`).
+    if !p.layout_values.is_empty() {
+        if p.layout_values.len() != p.layout_fields.len() || f & DERIVED != 0 {
+            return bad(format!("{} layout values for {} layout fields on a function with flags {f:#x}", p.layout_values.len(), p.layout_fields.len()));
+        }
+        for (i, (v, (_, kind))) in p.layout_values.iter().zip(p.layout_fields.iter()).enumerate() {
+            let fits = match kind {
+                crate::vm::Ty::F64 => v.is_double(),
+                crate::vm::Ty::I32 => v.is_int(),
+                crate::vm::Ty::Dyn => true,
+            };
+            if !valid_element(*v) || !fits {
+                return bad(format!("layout value {i} ({v:?}) is no constant a field of kind {kind:?} holds"));
             }
         }
     }
@@ -277,6 +296,16 @@ fn aux(m: &ModuleInfo, p: &Proto, op: Op, w: &[u32]) -> Result<(), String> {
         if words.iter().all(|x| *x == 0) { Ok(()) } else { Err(format!("{what} is not empty at load")) }
     };
     match opcode::form(op).aux {
+        // `InitFields` writes the running constructor's `layout_values` into an object of its
+        // instance shape (`classes::init_fields`): a base class's constructor that has them.
+        Aux::Jump if op == Op::InitFields => {
+            let f = p.flags;
+            if f & (CLASS | CTOR) != CLASS | CTOR || f & (DERIVED | FORWARD) != 0 || p.layout_values.is_empty() {
+                Err(format!("in a function with flags {f:#x} and {} layout values: no base class's constructor with its fields' values", p.layout_values.len()))
+            } else {
+                Ok(())
+            }
+        }
         Aux::None | Aux::Jump => Ok(()),
         Aux::Atom => atom(w[1], "the name"),
         Aux::Key => {
@@ -341,40 +370,48 @@ fn aux(m: &ModuleInfo, p: &Proto, op: Op, w: &[u32]) -> Result<(), String> {
     }
 }
 
-/// `NewStruct`'s words (`calls::new_struct`): its constructor is a base class's of a struct of at
-/// most `NEW_STRUCT_FIELDS` fields; each field takes an argument of the window (B of them) or none,
-/// no argument two fields (a reference's count moves into its field); only a reference field makes
-/// an array dense, of one of the two kinds. The miss is a jump (`jump_target`).
+/// `NewStruct`'s words (`calls::new_struct`): its constructor is a base class's of a layout of at
+/// most `NEW_STRUCT_FIELDS` fields with their values (`Proto::layout_values`); each field takes an argument of the
+/// window (B of them) or none (its dense bits `NEW_STRUCT_NONE`, its argument's bits 0), no
+/// argument two fields (a reference's count moves into its field); only a reference field makes
+/// an array dense, of one of the two kinds; the bits past the fields are 0. The miss is a jump
+/// (`jump_target`).
 fn new_struct(m: &ModuleInfo, w: &[u32]) -> Result<(), String> {
     use crate::interp::{NEW_STRUCT_FIELDS, NEW_STRUCT_NONE};
     let f = w[1] as usize;
     let Some(q) = m.protos.get(f) else { return Err(format!("the constructor is function {f}, past the module's {}", m.protos.len())) };
-    let fields = &q.struct_fields;
-    if q.flags & (CLASS | CTOR) != CLASS | CTOR || q.flags & (DERIVED | FORWARD) != 0 || fields.is_empty() || fields.len() > NEW_STRUCT_FIELDS {
-        return Err(format!("fn#{f} is no base class of a struct of 1 to {NEW_STRUCT_FIELDS} fields"));
+    let fields = &q.layout_fields;
+    if q.flags & (CLASS | CTOR) != CLASS | CTOR || q.flags & (DERIVED | FORWARD) != 0 || q.layout_values.is_empty() || fields.len() > NEW_STRUCT_FIELDS {
+        return Err(format!("fn#{f} is no base class of a layout with its values of 1 to {NEW_STRUCT_FIELDS} fields"));
     }
     let nargs = opcode::b(w[0]) as u32;
-    let (map, dense) = (w[2], w[3]);
+    let (map, dense) = (w[2] as u64 | (w[3] as u64) << 32, w[4]);
     let mut taken = 0u32;
     for j in 0..NEW_STRUCT_FIELDS {
-        let (arg, d) = ((map >> (4 * j)) & 0xF, (dense >> (2 * j)) & 3);
+        let (arg, d) = (((map >> (4 * j)) & 0xF) as u32, (dense >> (2 * j)) & 3);
         if j >= fields.len() {
-            if arg != NEW_STRUCT_NONE || d != 0 {
+            if arg != 0 || d != 0 {
                 return Err(format!("field {j} of a struct of {}", fields.len()));
             }
             continue;
         }
-        if arg != NEW_STRUCT_NONE {
-            if arg >= nargs || taken & (1 << arg) != 0 {
-                return Err(format!("field {j} takes argument {arg} of {nargs}, or one another field takes"));
+        // No argument: its four bits 0.
+        if d == NEW_STRUCT_NONE {
+            if arg != 0 {
+                return Err(format!("field {j} takes no argument, but names argument {arg}"));
             }
-            taken |= 1 << arg;
+            continue;
         }
-        if d != 0 && (d > 2 || arg == NEW_STRUCT_NONE || fields[j].1 != crate::vm::Ty::Dyn) {
+        if arg >= nargs || taken & (1 << arg) != 0 {
+            return Err(format!("field {j} takes argument {arg} of {nargs}, or one another field takes"));
+        }
+        taken |= 1 << arg;
+        if d != 0 && fields[j].1 != crate::vm::Ty::Dyn {
             return Err(format!("field {j} makes no dense array of kind {d}"));
         }
     }
-    if dense >> (2 * NEW_STRUCT_FIELDS) != 0 {
+    // (Sixteen fields take the whole word.)
+    if dense.checked_shr(2 * NEW_STRUCT_FIELDS as u32).unwrap_or(0) != 0 {
         return Err(format!("the dense word {dense:#x} has bits that mean nothing"));
     }
     Ok(())

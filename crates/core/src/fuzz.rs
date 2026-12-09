@@ -1,7 +1,9 @@
 //! One random change to a compiled module's bytecode (an operand, an opcode, an AUX word, a jump,
 //! two instructions swapped, the code cut, the header's numbers, a handler, a captured
-//! variable's descriptor, a constant, an array template's value, a slot's type, a signature, the
-//! import table), chosen by a seed, and its undo: what the
+//! variable's descriptor, a constant, an array template's value, a slot's type, a signature, a
+//! class's field's kind or value, an object literal's slots' kinds, the import table), chosen by
+//! a seed, and
+//! its undo: what the
 //! verifier's mutation fuzzer (`tests/verify-fuzz.ts`, through `tsun-dev fuzz-scan` / `fuzz-run`)
 //! applies, one at a time, to see whether the verifier accepts anything the interpreter cannot
 //! run safely. Built only with the `fuzz` feature.
@@ -54,6 +56,7 @@ enum Undo {
     Array { f: usize, t: usize, j: usize, old: Value },
     Slot { s: usize, old: SlotTy },
     Sig { f: usize, old: Option<crate::vm::Sig> },
+    Fields { f: usize, layout: Box<[(u32, Ty)]>, values: Box<[Value]> },
     Imports { old: crate::imports::Imports },
     Nothing,
 }
@@ -141,6 +144,26 @@ pub unsafe fn mutate(m: &mut Module, seed: u64) -> Mutation {
             let old = words(p, &[pick]);
             p.code[pick] = (i & !0xff) | o as u32;
             (format!("fn#{f} {pick} {op:?} -> opcode {o}"), Undo::Words { f, words: old })
+        }
+        // An object literal's shape: another of the same keys and other kinds of slots (an
+        // ordinary literal's made a typed one, or the reverse, or other kinds): the values `NewObj`
+        // moves into a number's slot must be numbers of its kind.
+        52..=61 if op == Op::NewObj && len == opcode::len(Op::NewObj) && r.chance(40) => {
+            let s = (p.code[pick + 1] as u64 | (p.code[pick + 2] as u64) << 32) as *const crate::rt::Shape;
+            if !crate::shape::is_literal_shape(s) {
+                return unsafe { mutate(m, seed.wrapping_add(0x1_0000_0000)) };
+            }
+            // SAFETY: a literal's shape lives for good.
+            let (keys, cap) = unsafe { ((*s).keys.clone(), (*s).inline_cap) };
+            if keys.is_empty() || keys.len() > crate::structs::MAX_FIELDS {
+                return unsafe { mutate(m, seed.wrapping_add(0x1_0000_0000)) };
+            }
+            let fields: Vec<(u32, Ty)> = keys.iter().map(|k| (*k, [Ty::Dyn, Ty::F64, Ty::I32][r.below(3)])).collect();
+            let t = crate::build::typed_literal_shape(&fields, cap) as u64;
+            let old = words(p, &[pick + 1, pick + 2]);
+            (p.code[pick + 1], p.code[pick + 2]) = (t as u32, (t >> 32) as u32);
+            let kinds: Vec<String> = fields.iter().map(|f| format!("{:?}", f.1)).collect();
+            (format!("fn#{f} {pick} NewObj: the shape's kinds = [{}]", kinds.join(", ")), Undo::Words { f, words: old })
         }
         // An AUX word (a jump offset, an atom, a key, a cache word, a shape).
         52..=61 => {
@@ -350,6 +373,35 @@ pub unsafe fn mutate(m: &mut Module, seed: u64) -> Mutation {
             };
             (format!("slot {s} type = {:?}", types[s]), Undo::Slot { s, old })
         }
+        // A class's field's kind, of its layout: a typed layout's slots are the runtime's to keep
+        // numbers, whatever the kinds say. Or the values of a layout's fields (`NewStruct` and
+        // `InitFields` write them into an instance's slots): one of another kind, a string (a
+        // heap value nothing counts), the list made or dropped.
+        97..=98 if !p.layout_fields.is_empty() && r.chance(50) => {
+            let u = Undo::Fields { f, layout: p.layout_fields.clone(), values: p.layout_values.clone() };
+            let ty = [Ty::Dyn, Ty::F64, Ty::I32][r.below(3)];
+            let string = p.k.iter().copied().find(|v| v.is_string());
+            let what = if !p.layout_values.is_empty() && r.chance(50) {
+                let k = r.below(p.layout_values.len());
+                let v = match r.below(5) {
+                    0 => Value::int(r.next() as i32),
+                    1 => Value::number([0.0, -0.0, 1.5, f64::NAN, f64::INFINITY][r.below(5)]),
+                    2 => Value::prim(r.below(4) as u32),
+                    3 if string.is_some() => string.unwrap(),
+                    _ => Value::double(r.below(1000) as f64),
+                };
+                p.layout_values[k] = v;
+                format!("fn#{f} layout value {k} = {v:?}")
+            } else if !p.layout_fields.is_empty() && r.chance(20) {
+                p.layout_values = if p.layout_values.is_empty() { p.layout_fields.iter().map(|_| Value::int(r.below(3) as i32)).collect() } else { Box::new([]) };
+                format!("fn#{f} layout values = {:?}", p.layout_values)
+            } else {
+                let k = r.below(p.layout_fields.len());
+                p.layout_fields[k].1 = ty;
+                format!("fn#{f} layout field {k} kind = {ty:?}")
+            };
+            (what, u)
+        }
         // A signature.
         97..=98 => {
             let old = p.sig.clone();
@@ -472,6 +524,11 @@ pub unsafe fn undo(m: &mut Module, mutation: Mutation) {
                         }
                     }
                     Undo::Sig { f, old } => protos[f].sig = old,
+                    Undo::Fields { f, layout, values } => {
+                        protos[f].layout_fields = layout;
+                        // A string put there is a constant's, with no count of its own.
+                        protos[f].layout_values = values;
+                    }
                     Undo::Slot { .. } | Undo::Imports { .. } | Undo::Nothing => {}
                 }
             }

@@ -1,8 +1,8 @@
-// @engine: what goes around TypeScript differs from a browser here by design: a dense array (`f64[]`, `i32[]`) and a struct class's number field convert what is stored as a Float64Array element does, so a BigInt there is ToNumber's TypeError (node stores it); a method's typed parameter is a gate at its entry, which throws ToNumber's TypeError where node's text throws the one of mixing; making an array dense turns a BigInt element into NaN (0 for i32), as a symbol's, since the conversion runs no code.
+// @engine: what goes around TypeScript differs from a browser here by design: a dense array (`f64[]`, `i32[]`) and a class's typed field convert what is stored as a Float64Array element does, so a BigInt there is ToNumber's TypeError (node stores it); a method's typed parameter is a gate at its entry, which throws ToNumber's TypeError where node's text throws the one of mixing; making an array dense turns a BigInt element into NaN (0 for i32), as a symbol's, since the conversion runs no code.
 // @jit: store, storeW, field
-class V implements Struct {
-  x: f64;
-  n: i32;
+class V {
+  x: f64 = 0;
+  n: i32 = 0;
   constructor(x: any, n: any) {
     this.x = x;
     this.n = n;

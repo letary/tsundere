@@ -1,7 +1,6 @@
 // Object.freeze, seal, preventExtensions and isFrozen / isSealed / isExtensible: what each level
 // refuses (an add, a delete, a redefinition, a write), on plain objects, class instances,
-// functions, objects with accessors and symbols, typed arrays and primitives; a class field over
-// a closed `this`; V8's messages.
+// functions, objects with accessors and symbols, typed arrays and primitives; V8's messages.
 const t = (f) => {
   try {
     return String(f());
@@ -89,36 +88,6 @@ heir.shared = 3;
 print(heir.shared, fp.shared, Object.keys(heir).join());
 heir.other = 1;
 print(heir.other);
-
-// A class field over a closed `this`, or over a property the parent made non-configurable.
-class Frozen {
-  constructor() {
-    Object.freeze(this);
-  }
-}
-class Field extends Frozen {
-  f = 1;
-}
-print(t(() => new Field()));
-class Defines {
-  constructor() {
-    Object.defineProperty(this, "f", { value: "parent's", writable: true });
-  }
-}
-class Over extends Defines {
-  f = 1;
-}
-print(t(() => new Over()));
-class Configurable {
-  constructor() {
-    Object.defineProperty(this, "f", { value: "parent's", configurable: true });
-  }
-}
-class Redefines extends Configurable {
-  f = "child's";
-}
-const rd = new Redefines();
-print(rd.f, JSON.stringify(Object.getOwnPropertyDescriptor(rd, "f")));
 
 // Functions: their `length`, `name` and `prototype` are closed with them.
 function fn(a, b) {

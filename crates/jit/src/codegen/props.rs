@@ -1,5 +1,5 @@
 //! Named properties and fields: the inline forms a site's cache proves, the guarded field reads
-//! and writes of struct instances, and their misses (codegen's "Properties").
+//! and writes of instances of typed layouts, and their misses (codegen's "Properties").
 
 use super::*;
 
@@ -32,80 +32,74 @@ impl<'a> Gen<'a> {
         self.b.ins().iadd_imm_s(at, base as i64)
     }
 
-    /// `GetProp*`: an own inline slot, an own slot of the overflow array and a slot up the chain
-    /// inline (the cached forms `GetPropOwn`, `GetPropExtra`, `GetPropProto`), anything else
-    /// through `vmj::get_prop`.
+    /// `GetProp*`: one cached form inline, anything else through `vmj::get_prop`. The form is the
+    /// one the site has when the function is compiled: a slot up the chain (`GetPropProto`), an
+    /// own slot of the overflow array (`GetPropExtra`), the probe of the cache the sites that see
+    /// several shapes share (`GetPropPoly`, which a site then stays), else an own inline slot
+    /// (`GetPropOwn`: also the guess for a site that has not run yet). The site may rewrite itself
+    /// later, so the form is tested where it is used: a site that became another takes the VM's
+    /// read, which is right for every form. One form, not all of them one after another: a read
+    /// was 645 bytes of machine code, and a program's code past the cache is slower than the
+    /// interpreter (docs/jit.md, "Code size").
     ///
     /// Each test is its own branch (the shape, then the form): a compare joined to another by
     /// `band` is a flag made into a byte first, three instructions more on every read.
     pub(super) fn get_prop(&mut self, i: &Ins) {
         let x = self.bits(i.b());
         let pcp = self.code_at(i.pc);
-        let (w, op) = self.word_at(pcp);
-        let (objb, sameb, own, chain, slow, hit, join) = (
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-        );
+        let (objb, sameb, formb, slow, hit, join) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
         let got = self.b.append_block_param(hit, I64);
         let v = self.b.append_block_param(join, I64);
         let obj = self.is_object(x);
         let obj = self.guard(obj);
         self.b.ins().brif(obj, objb, &[], slow, &[]);
 
-        // Every cached form this reads inline is proved by the receiver's shape; a site that sees
-        // several shapes (`GetPropPoly`, which it then stays) by the cache such sites share.
         self.b.switch_to_block(objb);
         let xp = self.ptr(x);
-        if !poly_off() {
-            let (polyb, monob) = (self.b.create_block(), self.b.create_block());
+        let (w, op) = self.word_at(pcp);
+        // The site as it is now, when the function is compiled.
+        let form = opcode::op_of(self.p.code[i.pc]);
+        if form == Op::GetPropPoly && !poly_off() {
             let is_poly = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropPoly as i64);
-            self.b.ins().brif(is_poly, polyb, &[], monob, &[]);
-            self.b.switch_to_block(polyb);
+            self.b.ins().brif(is_poly, formb, &[], slow, &[]);
+            self.b.switch_to_block(formb);
             self.poly_probe(xp, self.p.code[i.pc + 1], hit, slow);
-            self.b.switch_to_block(monob);
+        } else {
+            let form = if matches!(form, Op::GetPropProto | Op::GetPropExtra) { form } else { Op::GetPropOwn };
+            let same = self.same_shape(xp, pcp, 2);
+            self.b.ins().brif(same, sameb, &[], slow, &[]);
+            self.b.switch_to_block(sameb);
+            let is_form = self.b.ins().icmp_imm_u(IntCC::Equal, op, form as i64);
+            self.b.ins().brif(is_form, formb, &[], slow, &[]);
+            self.b.switch_to_block(formb);
+            let r = match form {
+                Op::GetPropProto => {
+                    let fresh = self.b.create_block();
+                    let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::GetProp) as i32 - 1));
+                    let now = self.k64(vmj::proto_epoch() as u64);
+                    let now = self.b.ins().load(I32, mem(), now, 0);
+                    let ok = self.b.ins().icmp(IntCC::Equal, epoch, now);
+                    self.b.ins().brif(ok, fresh, &[], slow, &[]);
+                    self.b.switch_to_block(fresh);
+                    let at = self.b.ins().load(I64, raw(), pcp, 16);
+                    self.b.ins().load(I64, mem(), at, 0)
+                }
+                // An own property past the inline slots (a function's, a class's static method:
+                // `Mat4.compose`).
+                Op::GetPropExtra => {
+                    let extra = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
+                    let at = self.slot_c(extra, w, 0);
+                    self.b.ins().load(I64, mem(), at, 0)
+                }
+                _ => {
+                    let at = self.slot_c(xp, w, layout::INLINE);
+                    self.b.ins().load(I64, mem(), at, 0)
+                }
+            };
+            self.b.ins().jump(hit, &[r.into()]);
         }
-        let same = self.same_shape(xp, pcp, 2);
-        self.b.ins().brif(same, sameb, &[], slow, &[]);
-        self.b.switch_to_block(sameb);
-        let is_own = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropOwn as i64);
-        let next = self.b.create_block();
-        self.b.ins().brif(is_own, own, &[], next, &[]);
-        self.b.switch_to_block(next);
-        let is_proto = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropProto as i64);
-        let (protob, next2) = (self.b.create_block(), self.b.create_block());
-        self.b.ins().brif(is_proto, protob, &[], next2, &[]);
-        self.b.switch_to_block(protob);
-        let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::GetProp) as i32 - 1));
-        let now = self.k64(vmj::proto_epoch() as u64);
-        let now = self.b.ins().load(I32, mem(), now, 0);
-        let fresh = self.b.ins().icmp(IntCC::Equal, epoch, now);
-        self.b.ins().brif(fresh, chain, &[], slow, &[]);
-        // An own property past the inline slots (a function's, a class's static method:
-        // `Mat4.compose`), after the commoner forms.
-        self.b.switch_to_block(next2);
-        let is_extra = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropExtra as i64);
-        let extrab = self.b.create_block();
-        self.b.ins().brif(is_extra, extrab, &[], slow, &[]);
-        self.b.switch_to_block(extrab);
-        let extra = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
-        let at = self.slot_c(extra, w, 0);
-        let r = self.b.ins().load(I64, mem(), at, 0);
-        self.b.ins().jump(hit, &[r.into()]);
-
-        self.b.switch_to_block(own);
-        let at = self.slot_c(xp, w, layout::INLINE);
-        let r = self.b.ins().load(I64, mem(), at, 0);
-        self.b.ins().jump(hit, &[r.into()]);
-
-        self.b.switch_to_block(chain);
-        let at = self.b.ins().load(I64, raw(), pcp, 16);
-        let r = self.b.ins().load(I64, mem(), at, 0);
-        self.b.ins().jump(hit, &[r.into()]);
 
         // A value read inline gets its count here; the VM's comes with one.
         self.b.switch_to_block(hit);
@@ -177,7 +171,7 @@ impl<'a> Gen<'a> {
         self.b.ins().jump(hit, &[r.into()]);
     }
 
-    /// `SetProp*`: an own inline slot inline (`SetPropOwn`), a struct's field (`SetPropNum`), a
+    /// `SetProp*`: an own inline slot inline (`SetPropOwn`), a typed field (`SetPropNum`), a
     /// property added to a free inline slot (`SetPropAdd`), anything else through `vmj::set_prop`.
     pub(super) fn set_prop(&mut self, i: &Ins) {
         let x = self.bits(i.a());
@@ -232,7 +226,7 @@ impl<'a> Gen<'a> {
         self.set_at(at, 0, v);
         self.b.ins().jump(done, &[]);
 
-        // A struct's field (`SetPropNum`): a number stored as the slot's kind (the epoch word: 0
+        // A typed field (`SetPropNum`): a number stored as the slot's kind (the epoch word: 0
         // `F64`, 1 `I32`), as `structs::value_of_kind` makes it; a double into an `I32` slot and
         // anything but a number through the VM.
         self.b.switch_to_block(numb);
@@ -273,6 +267,175 @@ impl<'a> Gen<'a> {
         self.b.ins().jump(done, &[]);
 
         self.b.switch_to_block(done);
+    }
+
+    /// `DefField A B` (a class's instance field, a step to the plan: it reads R[A] and R[B] and
+    /// writes no register): the forms its cache proves inline, as `define::op_deffield` writes them,
+    /// anything else through `vmj::def_field`. The field there from the instance's `new` (a class's
+    /// layout, `FIELD_THERE`), proved by the receiver's shape itself: its slot takes the value, a
+    /// typed layout's number a number as its kind holds it (`structs::value_of_kind`: a double into
+    /// an `I32` slot and anything but a number through the VM, which converts); or an add into a
+    /// free inline slot, proved by the shape the cached one grew from (a definition looks nothing up
+    /// the chain: no epoch). Each form a branch of its own, as `set_prop`'s.
+    pub(super) fn def_field(&mut self, i: &Ins) {
+        use vmj::field_word as fw;
+        let x = self.peek_bits(i.a());
+        let v = self.peek_bits(i.b());
+        let pcp = self.code_at(i.pc);
+        let (objb, thereb, dynb, numb, f64b, i32b, intv, other, store, addb, addchild, addhit, slow, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.set_cold_block(slow);
+        let stored = self.b.append_block_param(store, I64);
+        let obj = self.is_object(x);
+        let obj = self.guard(obj);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let word = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::DefField) as i32 - 1));
+        let same = self.same_shape(xp, pcp, 2);
+        self.b.ins().brif(same, thereb, &[], addb, &[]);
+
+        // The field there: its slot (the word's low bits) takes the value.
+        self.b.switch_to_block(thereb);
+        let there = self.b.ins().band_imm_u(word, fw::THERE as i64);
+        let kind = self.b.ins().band_imm_u(word, (fw::F64 | fw::I32) as i64);
+        let slot = self.b.ins().band_imm_u(word, fw::SLOT as i64);
+        let slot = self.b.ins().uextend(I64, slot);
+        let off = self.b.ins().ishl_imm_u(slot, 3);
+        let at = self.b.ins().iadd(xp, off);
+        let at = self.b.ins().iadd_imm_s(at, layout::INLINE as i64);
+        let kindb = self.b.create_block();
+        self.b.ins().brif(there, kindb, &[], slow, &[]);
+        self.b.switch_to_block(kindb);
+        self.b.ins().brif(kind, numb, &[], dynb, &[]);
+
+        // Any value: counted, the old one released.
+        self.b.switch_to_block(dynb);
+        self.incref_if_heap(v);
+        self.set_at(at, 0, v);
+        self.b.ins().jump(done, &[]);
+
+        // A number's slot: nothing to count or release.
+        self.b.switch_to_block(numb);
+        let is_int = self.is_int(v);
+        let is_i32 = self.b.ins().icmp_imm_u(IntCC::Equal, kind, fw::I32 as i64);
+        self.b.ins().brif(is_i32, i32b, &[], f64b, &[]);
+        self.b.switch_to_block(i32b);
+        self.b.ins().brif(is_int, store, &[v.into()], slow, &[]);
+        self.b.switch_to_block(f64b);
+        self.b.ins().brif(is_int, intv, &[], other, &[]);
+        self.b.switch_to_block(intv);
+        let n = self.b.ins().ireduce(I32, v);
+        let f = self.b.ins().fcvt_from_sint(F64, n);
+        let f = self.b.ins().bitcast(I64, MemFlagsData::new(), f);
+        self.b.ins().jump(store, &[f.into()]);
+        self.b.switch_to_block(other);
+        let is_double = self.is_double(v);
+        self.b.ins().brif(is_double, store, &[v.into()], slow, &[]);
+        self.b.switch_to_block(store);
+        self.b.ins().store(mem(), stored, at, 0);
+        self.b.ins().jump(done, &[]);
+
+        // An add: the receiver's shape is the one the cached shape grew from; the value goes to
+        // the free slot the word names (nothing to release) and the receiver takes the new shape.
+        self.b.switch_to_block(addb);
+        let child = self.b.ins().load(I64, raw(), pcp, 8);
+        let there = self.b.ins().band_imm_u(word, fw::THERE as i64);
+        let addable = self.b.ins().icmp_imm_u(IntCC::Equal, there, 0);
+        let cached = self.b.ins().icmp_imm_u(IntCC::NotEqual, child, 0);
+        let addable = self.b.ins().band(addable, cached);
+        self.b.ins().brif(addable, addchild, &[], slow, &[]);
+        self.b.switch_to_block(addchild);
+        let parent = self.b.ins().load(I64, mem(), child, layout::SHAPE_PARENT);
+        let shape = self.b.ins().load(I64, mem(), xp, layout::SHAPE);
+        let from = self.b.ins().icmp(IntCC::Equal, shape, parent);
+        self.b.ins().brif(from, addhit, &[], slow, &[]);
+        self.b.switch_to_block(addhit);
+        self.incref_if_heap(v);
+        let slot = self.b.ins().uextend(I64, word);
+        let off = self.b.ins().ishl_imm_u(slot, 3);
+        let at = self.b.ins().iadd(xp, off);
+        self.b.ins().store(mem(), v, at, layout::INLINE);
+        self.b.ins().store(mem(), child, xp, layout::SHAPE);
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(slow);
+        let (vm, base) = (self.vm, self.base);
+        self.count("field definition through the VM", i.pc);
+        let r = self.call_fn(vmj::def_field as *const () as usize, &[I64, I64, I64, I64, I64], Some(I64), &[vm, base, pcp, x, v]).unwrap();
+        self.throw_if_exception(r, i.pc);
+        self.leave_if(r, i.pc);
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(done);
+    }
+
+    /// `InitFields A` + jump (`classes::op_initfields`; a step with a jump to the plan: it reads
+    /// R[A] and writes no register), inline: R[A] a plain object whose shape is the instance shape
+    /// this constructor's `new` caches (`Proto::inst_shape`, of this function, whose address is
+    /// known here) and the layout of exactly its fields (`Proto::inst_whole`): each slot takes its
+    /// field's value (`Proto::layout_values`, constants known here: a number's slot holds a number,
+    /// nothing to count; a slot of any value has its old value released) and the jump is taken;
+    /// else the fall-through, the definitions.
+    pub(super) fn init_fields(&mut self, i: &Ins) {
+        use tsundere_core::vm::Ty;
+        let x = self.peek_bits(i.a());
+        let p = self.p as *const Proto as u64;
+        let kinds: Vec<Ty> = self.p.layout_fields.iter().map(|f| f.1).collect();
+        let values: Vec<u64> = self.p.layout_values.iter().map(|v| v.bits()).collect();
+        let (objb, shapeb, hitb, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let took = self.b.append_block_param(join, I8);
+        let no = self.b.ins().iconst(I8, 0);
+        let obj = self.is_object(x);
+        let obj = self.guard(obj);
+        self.b.ins().brif(obj, objb, &[], join, &[no.into()]);
+
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
+        let plain = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::OBJECT as i64);
+        self.b.ins().brif(plain, shapeb, &[], join, &[no.into()]);
+
+        self.b.switch_to_block(shapeb);
+        let shape = self.b.ins().load(I64, mem(), xp, layout::SHAPE);
+        let pv = self.k64(p);
+        let inst = self.b.ins().load(I64, mem(), pv, layout::PROTO_INST_SHAPE);
+        let same = self.b.ins().icmp(IntCC::Equal, shape, inst);
+        let whole = self.b.ins().uload8(I32, mem(), pv, layout::PROTO_INST_WHOLE);
+        let whole = self.b.ins().icmp_imm_u(IntCC::NotEqual, whole, 0);
+        let ok = self.b.ins().band(same, whole);
+        self.b.ins().brif(ok, hitb, &[], join, &[no.into()]);
+
+        self.b.switch_to_block(hitb);
+        for (j, (k, v)) in kinds.iter().zip(&values).enumerate() {
+            let v = self.k64(*v);
+            let off = layout::INLINE + 8 * j as i32;
+            if *k == Ty::Dyn {
+                self.set_at(xp, off, v);
+            } else {
+                self.b.ins().store(mem(), v, xp, off);
+            }
+        }
+        let yes = self.b.ins().iconst(I8, 1);
+        self.b.ins().jump(join, &[yes.into()]);
+
+        self.b.switch_to_block(join);
+        self.branch(took, false);
     }
 
     /// The miss edge of a guarded read: R[A] as it was, stored; then the jump target.
@@ -336,18 +499,20 @@ impl<'a> Gen<'a> {
         self.reps = before;
     }
 
-    /// The cell of the struct in R[`r`] for a pooled field access (`plan/fields.rs`), proved to
-    /// hold its group's fields: a follower's with no test; a lead's after the group's one test
-    /// (the value's shape against the one the group proved last, else `vmj::prove_fields`), and
-    /// compiled code leaves before the instruction when the value is not such a struct. `None`
-    /// for an access that is in no group.
-    pub(super) fn pooled(&mut self, i: &Ins, r: usize) -> Option<ir::Value> {
-        let g = match self.plan.pooled.get(&i.pc)? {
-            Pooled::Follow => {
+    /// The cell of the object in R[`r`] for a pooled field access (`plan/fields.rs`), proved to
+    /// hold its group's fields, and the offset of the access's slot in it: a follower's with no
+    /// test; a lead's after the group's one test (the value's shape against the one the group
+    /// proved last, else `vmj::prove_fields`), and compiled code leaves before the instruction when
+    /// the value is not such an object. `None` for an access that is in no group.
+    pub(super) fn pooled(&mut self, i: &Ins, r: usize) -> Option<(ir::Value, i32)> {
+        let pooled = *self.plan.pooled.get(&i.pc)?;
+        let at = layout::INLINE + 8 * pooled.slot() as i32;
+        let g = match pooled {
+            Pooled::Follow(_) => {
                 let x = self.bits(r);
-                return Some(self.ptr(x));
+                return Some((self.ptr(x), at));
             }
-            Pooled::Lead(g) => self.groups[*g],
+            Pooled::Lead(g, _) => self.groups[g],
         };
         let x = self.bits(r);
         let (objb, proveb, out, hitb) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -373,15 +538,16 @@ impl<'a> Gen<'a> {
         self.exit(i.pc, false);
         self.reps = saved;
         self.b.switch_to_block(hitb);
-        Some(xp)
+        Some((xp, at))
     }
 
     /// `GetFieldF` / `W` / `V`: the cached shape inline, else the handler (which proves a new
-    /// shape and caches it, or takes the miss).
+    /// shape and caches it, or takes the miss). The slot is C as the site has it now: the one its
+    /// cached shape was proved for (`interp/fields.rs`).
     pub(super) fn get_field(&mut self, i: &Ins, kind: Kind, edges: &Edges) {
-        if let Some(xp) = self.pooled(i, i.b()) {
+        if let Some((xp, at)) = self.pooled(i, i.b()) {
             let ty = if kind == Kind::W { I32 } else { F64 };
-            let v = self.b.ins().load(ty, mem(), xp, layout::INLINE + 8 * i.c() as i32);
+            let v = self.b.ins().load(ty, mem(), xp, at);
             self.hit(i, kind, v, edges);
             return;
         }
@@ -410,13 +576,13 @@ impl<'a> Gen<'a> {
 
         self.b.switch_to_block(hitb);
         let before = self.reps.clone();
+        // C is the slot the site proved last (`prove` and `prove_data` rewrite it).
+        let (w, _) = self.word_at(pcp);
+        let at = self.slot_c(xp, w, layout::INLINE);
         let v = match kind {
-            Kind::F => self.b.ins().load(F64, mem(), xp, layout::INLINE + 8 * i.c() as i32),
-            Kind::W => self.b.ins().load(I32, mem(), xp, layout::INLINE + 8 * i.c() as i32),
+            Kind::F => self.b.ins().load(F64, mem(), at, 0),
+            Kind::W => self.b.ins().load(I32, mem(), at, 0),
             Kind::V => {
-                // C is the slot the site proved last (`prove_data` rewrites it).
-                let (w, _) = self.word_at(pcp);
-                let at = self.slot_c(xp, w, layout::INLINE);
                 let v = self.b.ins().load(I64, mem(), at, 0);
                 self.write_through(i.a(), v, false);
                 v
@@ -433,8 +599,7 @@ impl<'a> Gen<'a> {
     /// else the handler (which proves a new shape, or reads and converts the property), whose
     /// double R[A] then holds.
     pub(super) fn get_field_num(&mut self, i: &Ins, int: bool) {
-        if let Some(xp) = self.pooled(i, i.b()) {
-            let at = layout::INLINE + 8 * i.c() as i32;
+        if let Some((xp, at)) = self.pooled(i, i.b()) {
             let f = if int {
                 let n = self.b.ins().load(I32, mem(), xp, at);
                 self.b.ins().fcvt_from_sint(F64, n)
@@ -457,12 +622,14 @@ impl<'a> Gen<'a> {
         let same = self.guard(same);
         self.b.ins().brif(same, hitb, &[], slow, &[]);
         self.b.switch_to_block(hitb);
-        let at = layout::INLINE + 8 * i.c() as i32;
+        // C is the slot the site proved last.
+        let (w, _) = self.word_at(pcp);
+        let at = self.slot_c(xp, w, layout::INLINE);
         let f = if int {
-            let n = self.b.ins().load(I32, mem(), xp, at);
+            let n = self.b.ins().load(I32, mem(), at, 0);
             self.b.ins().fcvt_from_sint(F64, n)
         } else {
-            self.b.ins().load(F64, mem(), xp, at)
+            self.b.ins().load(F64, mem(), at, 0)
         };
         self.b.ins().jump(join, &[f.into()]);
         self.b.switch_to_block(slow);
@@ -532,8 +699,8 @@ impl<'a> Gen<'a> {
                 self.box_int(n)
             }
         };
-        if let Some(xp) = self.pooled(i, i.a()) {
-            self.b.ins().store(mem(), v, xp, layout::INLINE + 8 * i.c() as i32);
+        if let Some((xp, at)) = self.pooled(i, i.a()) {
+            self.b.ins().store(mem(), v, xp, at);
             let (fall, _) = self.succs();
             self.goto(fall);
             return;
@@ -549,8 +716,10 @@ impl<'a> Gen<'a> {
         self.b.ins().brif(same, hitb, &[], slow, &[]);
 
         self.b.switch_to_block(hitb);
-        // Nothing is released or counted: both are numbers.
-        self.b.ins().store(mem(), v, xp, layout::INLINE + 8 * i.c() as i32);
+        // Nothing is released or counted: both are numbers. C is the slot the site proved last.
+        let (w, _) = self.word_at(pcp);
+        let at = self.slot_c(xp, w, layout::INLINE);
+        self.b.ins().store(mem(), v, at, 0);
         let (fall, _) = self.succs();
         self.goto(fall);
 

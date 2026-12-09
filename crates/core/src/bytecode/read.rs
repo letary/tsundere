@@ -457,21 +457,34 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
     let n = r.count(2)?;
     let mut shapes = Vec::with_capacity(n);
     for _ in 0..n {
-        let cap = r.n32()?;
+        let head = r.n32()?;
+        let (cap, typed) = (head >> 1, head & 1 == 1);
         let k = r.count(1)?;
         if cap == 0 || cap > LITERAL_SLOTS || k as u32 > cap {
             return bad("an object literal's shape larger than the compiler makes");
         }
-        let mut keys = Vec::with_capacity(k);
+        if typed && k > crate::structs::MAX_FIELDS {
+            return bad("a typed object literal's shape larger than the compiler makes");
+        }
+        let mut keys: Vec<(u32, Ty)> = Vec::with_capacity(k);
         for _ in 0..k {
             let key = r.index(names.texts.len(), "a text index past the texts")?;
             let key = names.atom(key)?;
-            if keys.contains(&key) {
+            if keys.iter().any(|(a, _)| *a == key) {
                 return bad("an object literal's shape with a key twice");
             }
-            keys.push(key);
+            keys.push((key, Ty::Dyn));
         }
-        shapes.push(build::literal_shape(&keys, cap));
+        if typed {
+            for f in &mut keys {
+                f.1 = r.ty()?;
+            }
+            // One form for each shape: a literal of no number's slot is written untyped.
+            if keys.iter().all(|f| f.1 == Ty::Dyn) {
+                return bad("a typed object literal's shape with no number's slot");
+            }
+        }
+        shapes.push(build::typed_literal_shape(&keys, cap));
     }
 
     // The slots: the realm's globals first, then the module's own. A global of the file is
@@ -590,7 +603,7 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
             return bad("an unknown rest flag");
         }
         let parts = r.u8()?;
-        if parts & !3 != 0 {
+        if parts & !7 != 0 {
             return bad("an unknown signature flag");
         }
         let sig = if parts & 1 != 0 {
@@ -604,15 +617,25 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
         } else {
             None
         };
-        let mut struct_fields = Vec::new();
+        let mut layout_fields = Vec::new();
         if parts & 2 != 0 {
-            let n = r.count(2)?;
-            if n == 0 || n > crate::structs::MAX_FIELDS {
-                return bad("a struct of no fields or of too many");
+            let n = r.count(1)?;
+            if n == 0 || n > crate::func::MAX_LAYOUT_FIELDS {
+                return bad("a layout of no fields or of too many");
             }
             for _ in 0..n {
                 let t = r.index(names.texts.len(), "a text index past the texts")?;
-                struct_fields.push((names.atom(t)?, r.ty()?));
+                layout_fields.push((names.atom(t)?, r.ty()?));
+            }
+        }
+        // The values of the layout's fields, one for each (the verifier checks what they are).
+        let mut layout_values = Vec::new();
+        if parts & 4 != 0 {
+            if layout_fields.is_empty() {
+                return bad("layout values without a layout");
+            }
+            for _ in 0..layout_fields.len() {
+                layout_values.push(read_element(&mut r)?);
             }
         }
         let n = r.count(2)?;
@@ -747,9 +770,10 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
                         return bad("a function index past its word");
                     }
                     words[0] = f as u32;
-                    words[1] = nums.n32()?;
-                    words[2] = nums.n32()?;
-                    words[3] = nums.z(i32::MIN as i64, i32::MAX as i64)? as i32 as u32;
+                    let map = nums.n()?;
+                    (words[1], words[2]) = (map as u32, (map >> 32) as u32);
+                    words[3] = nums.n32()?;
+                    words[4] = nums.z(i32::MIN as i64, i32::MAX as i64)? as i32 as u32;
                 }
             }
         }
@@ -762,7 +786,8 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
         p.flags = flags;
         p.inst_slots = inst_slots;
         p.sig = sig;
-        p.struct_fields = struct_fields.into_boxed_slice();
+        p.layout_fields = layout_fields.into_boxed_slice();
+        p.layout_values = layout_values.into_boxed_slice();
         p.arrays = templates;
         protos.push(p);
     }

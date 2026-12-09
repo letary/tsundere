@@ -5,8 +5,8 @@
 // than the text converts it. The untyped text (node) prints, line by line: "51 51", "ab",
 // "get p, get q, valueOf p, valueOf q, sum" then 3, and 6 for the string's average.
 
-class P implements Struct {
-  x: f64
+class P {
+  x: f64 = 0
   constructor(x: number) {
     this.x = x
   }

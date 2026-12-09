@@ -520,13 +520,13 @@ fn structs_in_and_out() {
         def(&ctx, "up", |v: Vec3| Vec3 { y: v.y + 1.0, ..v });
         def(&ctx, "mid", |a: Vec3, b: Option<Vec3>| b.map(|b| Vec3 { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, z: (a.z + b.z) / 2.0 }));
         ctx.eval(
-            "class Vec3 implements Struct {\n  x: f64; y: f64; z: f64;\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n  sum(): f64 { return this.x + this.y + this.z }\n}\n\
+            "class Vec3 {\n  x: f64 = 0; y: f64 = 0; z: f64 = 0;\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n  sum(): f64 { return this.x + this.y + this.z }\n}\n\
              class Plain { a = 1 }\n\
              globalThis.Vec3 = Vec3; globalThis.Plain = Plain;",
             "math.ts",
         )
         .unwrap();
-        // In: a struct instance, an object of the fields, a tuple, a typed array, any object by
+        // In: an instance of the class, an object of the fields, a tuple, a typed array, any object by
         // `v.x ?? v[0]`.
         for (arg, want) in [
             ("new Vec3(2, 3, 6)", "7"),
@@ -545,19 +545,19 @@ fn structs_in_and_out() {
         assert_eq!(thrown(&ctx, "len(5)"), "TypeError: len: argument 1 is a number, not a Vec3");
         assert_eq!(thrown(&ctx, "len(() => 1)"), "TypeError: len: argument 1 is a function, not a Vec3");
         assert_eq!(thrown(&ctx, "len({ get x() { throw new Error('getter') } })"), "Error: getter");
-        // Out: a plain object of the fields until the struct class is named.
+        // Out: a plain object of the fields until the class is named.
         assert_eq!(text(&ctx, "JSON.stringify(up(new Vec3(1, 2, 3)))"), r#"{"x":1,"y":3,"z":3}"#);
         assert_eq!(text(&ctx, "up([0, 0, 0]) instanceof Vec3"), "false");
         assert_eq!(text(&ctx, "[mid([0, 0, 0]), JSON.stringify(mid([0, 0, 0], [2, 4, 6]))].join()"), r#",{"x":1,"y":2,"z":3}"#);
         let class = ctx.global().get(&ctx, "Vec3").unwrap();
         ctx.struct_class::<Vec3>(&class).unwrap();
         assert_eq!(text(&ctx, "(() => { const v = up(new Vec3(1, 2, 3)); return [v instanceof Vec3, v.sum(), JSON.stringify(v)].join(' ') })()"), r#"true 7 {"x":1,"y":3,"z":3}"#);
-        // The fast read of a struct's slots, on what the host made.
+        // The fast read of the instance's slots, on what the host made.
         assert_eq!(text(&ctx, "len(up(new Vec3(3, -1, 0)))"), "3");
-        // Only a struct class of these fields is taken.
+        // Only a class of these fields is taken.
         let plain = ctx.global().get(&ctx, "Plain").unwrap();
         let e = ctx.struct_class::<Vec3>(&plain).unwrap_err();
-        assert_eq!(e.to_string(), "TypeError: Vec3: not the constructor of a struct class with the number fields x, y, z");
+        assert_eq!(e.to_string(), "TypeError: Vec3: not the constructor of a class with the number fields x, y, z");
         assert!(ctx.struct_class::<Vec3>(&Value::from(1)).is_err());
         // Another context has its own: a plain object there.
         let other = engine.context();
@@ -574,7 +574,7 @@ fn structs_in_and_out() {
         // Made many times from one site (the function's fast entry), and after the class is named
         // anew: instances of the class named last.
         assert_eq!(text(&ctx, "(() => { let s = 0; for (let i = 0; i < 50; i++) { const v = up([i, 0, 1]); s += v instanceof Vec3 ? v.sum() : -1000 } return s })()"), "1325");
-        ctx.eval("class V2 implements Struct {\n  x: f64; y: f64; z: f64;\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n}\nglobalThis.V2 = V2;", "v2.ts").unwrap();
+        ctx.eval("class V2 {\n  x: f64 = 0; y: f64 = 0; z: f64 = 0;\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n}\nglobalThis.V2 = V2;", "v2.ts").unwrap();
         ctx.struct_class::<Vec3>(&ctx.global().get(&ctx, "V2").unwrap()).unwrap();
         assert_eq!(text(&ctx, "(() => { const f = () => up([1, 2, 3]); const a = f(), b = f(); return [a instanceof V2, b instanceof V2, b instanceof Vec3, JSON.stringify(b)].join(' ') })()"), r#"true true false {"x":1,"y":3,"z":3}"#);
         ctx.struct_class::<Vec3>(&class).unwrap();
@@ -583,6 +583,52 @@ fn structs_in_and_out() {
         let up = ctx.global().get(&ctx, "up").unwrap();
         let sig = up.signature().unwrap();
         assert_eq!((sig.params[0].kind, sig.params[0].elem, sig.result.kind), (TypeKind::Struct, 3, TypeKind::Struct));
+    }
+    drop(engine);
+    balanced();
+}
+
+/// A struct type's results of a class whose fields are exactly its numbers, which a host names in
+/// a context: instances made as `new` makes one, while the layout of the class's fields holds; a
+/// setter of a field's name put up the chain leaves the name out of the layout (the class's `new`
+/// calls it), and the results are plain objects of the fields until it is gone. Only a class that
+/// extends nothing, with exactly those fields, is taken.
+#[test]
+fn ordinary_classes_as_structs() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        def(&ctx, "up", |v: Vec3| Vec3 { y: v.y + 1.0, ..v });
+        ctx.eval(
+            "class Vec3 {\n  x: f64 = 0; y: f64 = 0; z: f64 = 0\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n  sum(): f64 { return this.x + this.y + this.z }\n}\n\
+             class Mixed { x: f64 = 0; y: f64 = 0; z: f64 = 0; name = 'm' }\n\
+             class Few { x: f64 = 0; y: f64 = 0 }\n\
+             class Hinted { x: number = 0; y: number = 0; z: number = 0 }\n\
+             class Sub extends Vec3 {}\n\
+             globalThis.Vec3 = Vec3; globalThis.Mixed = Mixed; globalThis.Few = Few; globalThis.Hinted = Hinted; globalThis.Sub = Sub;",
+            "math.ts",
+        )
+        .unwrap();
+        let class = ctx.global().get(&ctx, "Vec3").unwrap();
+        ctx.struct_class::<Vec3>(&class).unwrap();
+        let shown = "(() => { const v = up([1, 2, 3]); return [v instanceof Vec3, JSON.stringify(v), Object.keys(v).join()].join(' ') })()";
+        assert_eq!(text(&ctx, "(() => { const v = up(new Vec3(1, 2, 3)); return [v instanceof Vec3, v.sum(), JSON.stringify(v)].join(' ') })()"), r#"true 7 {"x":1,"y":3,"z":3}"#);
+        assert_eq!(text(&ctx, shown), r#"true {"x":1,"y":3,"z":3} x,y,z"#);
+        // Made many times from one site: the class's shape, kept by its function.
+        assert_eq!(text(&ctx, "(() => { let s = 0; for (let i = 0; i < 50; i++) { const v = up([i, 0, 1]); s += v instanceof Vec3 ? v.sum() : -1000 } return s })()"), "1325");
+        // A setter of `y` on the class's prototype: no instance of the layout, a plain object.
+        ctx.eval("Object.defineProperty(Vec3.prototype, 'y', { set(v) {}, get() { return -1 }, configurable: true })", "set.js").unwrap();
+        assert_eq!(text(&ctx, shown), r#"false {"x":1,"y":3,"z":3} x,y,z"#);
+        ctx.eval("delete Vec3.prototype.y", "unset.js").unwrap();
+        assert_eq!(text(&ctx, shown), r#"true {"x":1,"y":3,"z":3} x,y,z"#);
+        // A class of `number` fields is no class of these numbers; nor one of other fields, nor one
+        // that extends another.
+        for name in ["Mixed", "Few", "Hinted", "Sub"] {
+            let c = ctx.global().get(&ctx, name).unwrap();
+            let e = ctx.struct_class::<Vec3>(&c).unwrap_err();
+            assert_eq!(e.to_string(), "TypeError: Vec3: not the constructor of a class with the number fields x, y, z", "{name}");
+        }
     }
     drop(engine);
     balanced();
@@ -872,7 +918,7 @@ fn what_a_lent_view_still_refuses() {
             o.define(ctx, &k, v)?;
             Ok(())
         });
-        ctx.eval("globalThis.dense = (() => { const xs: f64[] = [1, 2]; return xs })();\nclass P implements Struct { x: f64; constructor(x: number) { this.x = x } }\nglobalThis.P = P;", "types.ts")
+        ctx.eval("globalThis.dense = (() => { const xs: f64[] = [1, 2]; return xs })();\nclass P { x: f64 = 0; constructor(x: number) { this.x = x } }\nglobalThis.P = P;", "types.ts")
             .unwrap();
         for code in [
             // A proxy: JS has its trap.
@@ -883,6 +929,8 @@ fn what_a_lent_view_still_refuses() {
             "defineIn(view, {}, { toString() { globalThis.ran = 2; return 'k' } }, 1)",
             // A dense array converts an object through its `valueOf`.
             "defineIn(view, dense, 0, { valueOf() { globalThis.ran = 3; return 3 } })",
+            // So does a typed field (an instance of its class's typed layout).
+            "defineIn(view, new P(1), 'x', { valueOf() { globalThis.ran = 5; return 2 } })",
         ] {
             assert!(panicked(&ctx, code).contains(BARRED), "{code}");
         }
@@ -899,8 +947,8 @@ fn what_a_lent_view_still_refuses() {
         assert_eq!(thrown(&ctx, "defineIn(view, Object.freeze({}), 'a', 1)"), "TypeError: Cannot define property a, object is not extensible");
         assert_eq!(thrown(&ctx, "defineIn(view, [1], 'length', 5)"), "TypeError: Cannot redefine property: length");
         assert_eq!(thrown(&ctx, "defineIn(view, 5, 'a', 1)"), "TypeError: Cannot define a property on a value that is no object");
-        // A struct's field is refused without converting the value.
-        assert_eq!(thrown(&ctx, "defineIn(view, new P(1), 'x', { valueOf() { globalThis.ran = 5; return 2 } })"), "TypeError: Cannot redefine property: x");
+        // A typed field given a number: defined, as its kind holds it.
+        assert_eq!(text(&ctx, "(() => { const p = new P(1); defineIn(view, p, 'x', '2.5'); return typeof p.x + p.x })()"), "number2.5");
         assert_eq!(text(&ctx, "typeof ran"), "undefined", "nothing ran");
         // With no view lent, what can run JS runs: the dense array converts the object.
         let dense = ctx.global().get(&ctx, "dense").unwrap();

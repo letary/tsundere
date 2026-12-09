@@ -1,12 +1,12 @@
 // @jit: twice, half
-// A struct field read alone into an inferred local is one instruction (`GetFieldNF` / `GetFieldNW`,
-// `interp/fields.rs`): the field on the struct's shape, anything else read as written and
+// A typed field read alone into an inferred local is one instruction (`GetFieldNF` / `GetFieldNW`,
+// `interp/fields.rs`): the field on the instance's shape, anything else read as written and
 // converted (`+x`): a plain object's property, a string, a getter (which runs once, and may throw),
 // undefined and null receivers (the TypeError the read raises), a `valueOf`. Each is what the
 // untyped text computes, so node prints the same.
-class P implements Struct {
-  x: f64
-  n: i32
+class P {
+  x: f64 = 0
+  n: i32 = 0
   constructor(x: number, n: number) {
     this.x = x
     this.n = n

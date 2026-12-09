@@ -1,15 +1,15 @@
 // @jit: sub, scale, step
-// A small function that makes a struct (`NewStruct`) is compiled whatever its parameters say
+// A small function that makes an instance with typed fields (`NewStruct`) is compiled whatever its parameters say
 // (`sub(a: Vec3, b: Vec3)`), so that typed code calls it directly. Its reads are plain property
 // reads, cached: every receiver they can meet comes through them, in the middle of a loop that
-// already ran them on struct instances: a plain object of another shape, an object whose `x` is a
-// getter, one whose prototype has it, a frozen struct (an ordinary shape), one whose field holds
+// already ran them on instances with typed fields: a plain object of another shape, an object whose `x` is a
+// getter, one whose prototype has it, a frozen instance (an ordinary shape), one whose field holds
 // a string or a BigInt (an untyped object), a property deleted, a prototype changed; and the
-// struct's conversions of what it is made of. A callee that throws leaves through the caller.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+// typed fields' conversions of what it is made of. A callee that throws leaves through the caller.
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;
@@ -30,7 +30,7 @@ function scale(a: Vec3, k: f64): Vec3 {
   return new Vec3(a.x * k, a.y * k, a.z * k);
 }
 const show = (v: any) => [v.x, v.y, v.z].join(",");
-// The loop: `others[j]` takes each kind of receiver in turn after the struct ones.
+// The loop: `others[j]` takes each kind of receiver in turn after the instance ones.
 function step(base: Vec3, others: any[], n: i32): f64 {
   let s: f64 = 0;
   for (let i: i32 = 0; i < n; i++) {
@@ -64,7 +64,7 @@ const kinds: any[] = [new Vec3(1, 2, 3), { x: 1, y: 2, z: 3 }, { z: 3, y: 2, x: 
 print(step(base, kinds, 50));
 // Each kind alone, after the loop made the sites polymorphic.
 for (const k of kinds) print(show(sub(base, k)), show(scale(k, 2)));
-// The struct converts what it is made of; the reads find the new shapes.
+// The instance converts what it is made of; the reads find the new shapes.
 const made = sub(new Vec3("4" as any, true as any, null as any), new Vec3(1, 1, 1));
 print(show(made), made instanceof Vec3);
 // A receiver that throws: a getter, a BigInt (the read converts: the field is declared a

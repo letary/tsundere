@@ -493,11 +493,12 @@ impl<'e> Value<'e> {
     /// read-only property inherited refuses), `define` neither runs a setter nor consults the
     /// prototype: the property is the object's own after it, whatever was there or inherited. A
     /// TypeError when `self` is no object, or refuses it (frozen, not extensible, a property that
-    /// is not configurable: an array's `length`, a struct's field). An array takes an index as its
+    /// is not configurable: an array's `length`). An array takes an index as its
     /// element (a dense array's converted to its kind, as an assignment does).
     ///
-    /// It runs no JS for a plain object, a function, or an array (but a dense array given an
-    /// object, which converts it), with a key that is no object: such a definition is allowed
+    /// It runs no JS for a plain object (but a typed field given an object, which converts it), a
+    /// function, or an array (but a dense array given an object, which converts it too), with a
+    /// key that is no object: such a definition is allowed
     /// while bytes are lent ([`with_bytes`](Value::with_bytes), a typed function's views), so a
     /// typed function that is lent a buffer can still build the object it returns. Anything else
     /// can run JS (a key that is an object converts through its `toString`; a proxy, whose trap
@@ -526,7 +527,7 @@ impl<'e> Value<'e> {
     pub fn define(&self, ctx: &Context<'e>, key: impl Key, value: impl Into<Value<'e>>) -> Result<(), Exception<'e>> {
         let v = value.into();
         let key = key.key();
-        // A plain object defines its own property (a struct's field refused, not converted);
+        // A plain object defines its own property (a typed field given an object converts it);
         // anything else goes the way of `Object.defineProperty` (a function's lazy `name`,
         // `length` and `prototype`, an array's elements and `length`).
         let plain = host::plain_define(&self.h, &v.h);

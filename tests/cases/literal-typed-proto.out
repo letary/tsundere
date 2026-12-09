@@ -1,0 +1,5 @@
+own 31679.011916 201 100 w,h,constructor,isPrototypeOf true
+setter before 331 7 0 w,h,constructor,isPrototypeOf
+setter after 42200 201 203 0 100
+data 400 1000
+restored 203 207 400 331 7 0

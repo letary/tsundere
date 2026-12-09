@@ -1,15 +1,15 @@
 // @jit: len2, dot, move, across, sum
-// The typed field accesses of one value are a group: the first proves the value a struct that
+// The typed field accesses of one value are a group: the first proves the value an instance with typed fields that
 // holds every field the group reads or writes, the others read their slot untested
-// (crates/jit/src/plan/fields.rs). What a group must survive: a receiver that is no struct (a
+// (crates/jit/src/plan/fields.rs). What a group must survive: a receiver that is no such instance (a
 // plain object, an array, a number, undefined: compiled code leaves at the group's first access
-// and the interpreter runs the function as written), two struct classes through one function, a
-// struct that code between two accesses moves to an ordinary shape (frozen, a WeakMap's key) and
+// and the interpreter runs the function as written), two classes with typed fields through one function, a
+// instance that code between two accesses moves to an ordinary shape (frozen, a WeakMap's key) and
 // whose field then holds a string, a write through the group, a value copied to another register.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;
@@ -19,11 +19,11 @@ class Vec3 implements Struct {
     return this.x * this.x + this.y * this.y + this.z * this.z;
   }
 }
-class Quat implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
-  w: f64;
+class Quat {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
+  w: f64 = 0;
   constructor(x: number, y: number, z: number, w: number) {
     this.x = x;
     this.y = y;
@@ -31,9 +31,9 @@ class Quat implements Struct {
     this.w = w;
   }
 }
-class Cell implements Struct {
-  n: i32;
-  k: i32;
+class Cell {
+  n: i32 = 0;
+  k: i32 = 0;
   constructor(n: number, k: number) {
     this.n = n;
     this.k = k;
@@ -63,7 +63,7 @@ function mixed(v: Vec3 | Quat): number {
   return v.x + v.y + v.z;
 }
 // Code between two accesses of one value: the group ends at the call, and the access after it
-// proves again (or reads as written when the object is no struct any more).
+// proves again (or reads as written when the object is no such instance any more).
 function across(v: Vec3, f: (v: any) => void): number {
   const a = v.x + v.y;
   f(v);
@@ -81,7 +81,7 @@ const a = new Vec3(1, 2, 3), b = new Vec3(4, 5, 6), q = new Quat(1, 2, 3, 4), c 
 for (let i = 0; i < 4; i++) {
   console.log(a.len2(), dot(a, b), move(a, c, 0.5), mixed(a), mixed(q), across(b, () => {}));
 }
-// Receivers that are no struct, in the middle of the calls on structs.
+// Receivers that are no such instance, in the middle of the calls on instances with typed fields.
 const plain: any = { x: 1, y: 2, z: 3 };
 const getter: any = { get x() { return 10; }, y: 20, z: 30 };
 const texts: any = { x: "1", y: "2", z: "3" };
@@ -92,7 +92,7 @@ for (const o of others) {
 }
 console.log(check(() => move(plain, c, 1)), plain.x, plain.y, plain.z);
 console.log(check(() => move(a, plain, 1)));
-// A struct that leaves its shape between two accesses of one function.
+// An instance with typed fields that leaves its shape between two accesses of one function.
 const keys = new WeakMap<object, number>();
 const moved = new Vec3(1, 2, 3);
 console.log(across(moved, (v) => { keys.set(v, 1); v.x = "40"; v.z = "2"; }));

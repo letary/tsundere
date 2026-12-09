@@ -163,6 +163,10 @@ pub struct Gen<'a> {
     groups: Vec<*mut vmj::FieldGroup>,
     /// This function's own code, for a direct call of itself (a typed function's recursion).
     self_ref: Option<ir::FuncRef>,
+    /// A measuring build's words of what compiled code does (`vmj::profile_jit`), and the
+    /// instruction being compiled as the second holds it (its pc and opcode; 255 outside one).
+    prof: Option<[usize; 2]>,
+    cur_op: u64,
     /// The bits of the double constant a `Float` register holds, written in the plan block being
     /// generated (`bits`).
     konst: Vec<Option<u64>>,
@@ -240,12 +244,16 @@ impl<'a> Gen<'a> {
             sites,
             groups,
             self_ref,
+            prof: vmj::profile_jit().map(|w| [w[0] as usize, w[1] as usize]),
+            cur_op: 255,
             konst: vec![None; n],
         }
     }
 
     pub fn run(mut self, config: TargetFrontendConfig) {
         self.b.switch_to_block(self.entry);
+        self.prof_code();
+        self.prof_put(1, 0);
         // With fuel, block 0 starts with a check that the entry skips: the counter counts the
         // boundaries between instructions compiled code executes.
         let start = if self.fuel.is_some() { self.b.create_block() } else { self.blocks[0] };
@@ -381,8 +389,27 @@ impl<'a> Gen<'a> {
                 f
             }
         };
+        self.prof_put(1, vmj::PROF_HELP | self.cur_op);
         let inst = self.b.ins().call(fref, args);
+        self.prof_put(1, 0);
+        self.prof_code();
         self.b.inst_results(inst).first().copied()
+    }
+
+    /// A measuring build: the word `which` of what compiled code does (`vmj::profile_jit`) is `v`
+    /// from here.
+    pub(super) fn prof_put(&mut self, which: usize, v: u64) {
+        if let Some(w) = self.prof {
+            let at = self.k64(w[which] as u64);
+            let v = self.k64(v);
+            self.b.ins().store(mem(), v, at, 0);
+        }
+    }
+
+    /// A measuring build: this function's machine code is the innermost compiled frame from here
+    /// (at its entry, after a call).
+    pub(super) fn prof_code(&mut self) {
+        self.prof_put(0, self.p as *const Proto as u64);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -390,6 +417,16 @@ impl<'a> Gen<'a> {
 
     fn load_slot(&mut self, r: usize) -> ir::Value {
         self.b.ins().load(I64, mem(), self.base, (8 * r) as i32)
+    }
+
+    /// `bits` of a register with its representation left as it is (a `Frame` one loaded, not
+    /// `Loaded`): what an instruction the plan runs as a step reads when it is written inline
+    /// (`def_field`, `init_fields`), the plan's registers being the step's.
+    fn peek_bits(&mut self, r: usize) -> ir::Value {
+        match self.reps[r] {
+            Rep::Frame => self.load_slot(r),
+            _ => self.bits(r),
+        }
     }
 
     /// The `Value` bits of a register; a `Frame` one is loaded and becomes `Loaded`, a compiled
@@ -984,6 +1021,7 @@ impl<'a> Gen<'a> {
     // Instructions
 
     fn ins(&mut self, i: &Ins, edges: &Edges) {
+        self.cur_op = (i.pc as u64 & 0xffff_ffff) << 8 | i.op() as u8 as u64;
         // `TSUN_DERE_SIZES=1`: the IR this instruction is given, counted under its opcode.
         if crate::sizes_on() {
             let before = self.b.func.dfg.num_insts();
@@ -1064,11 +1102,7 @@ impl<'a> Gen<'a> {
                 self.goto(s);
             }
             Class::StrCode => self.str_code(i, edges),
-            // The call as written follows, and computes what the instruction would.
-            Class::MathF => {
-                let (fall, _) = self.succs();
-                self.goto(fall);
-            }
+            Class::MathF => self.math_f(i, edges),
             Class::Move => {
                 let (a, b) = (i.a(), i.b());
                 match self.reps[b] {
@@ -1571,6 +1605,12 @@ impl<'a> Gen<'a> {
         }
         if i.op() == Op::IterInit {
             return self.iter_init(i);
+        }
+        if i.op() == Op::DefField {
+            return self.def_field(i);
+        }
+        if i.op() == Op::InitFields {
+            return self.init_fields(i);
         }
         if i.op() == Op::NewCell {
             // The cell from the VM's allocator by a plain call: nothing of the frame is read.

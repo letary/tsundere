@@ -1,11 +1,17 @@
-//! Struct classes (docs/objects.md, "Struct instances"): the instances of a class whose constructor
-//! lists its fields (`Proto::struct_fields`) have one closed shape for life (`shape::struct_shape`)
-//! whose slots each hold a number of one kind, a double (`F64`) or an int32 (`I32`), from the
-//! moment the object is made to its end. Three things make one: `new` (`func::new_this`: every
-//! slot a zero of its kind, then the constructor runs), `NewStruct`, a `new` made without its call
+//! Typed fields (docs/objects.md, "Class layouts", "Typed layouts"): a class's instance whose
+//! layout has fields declared `f64` / `i32` (`Proto::layout_fields`) gets a typed layout
+//! (`shape::layout`, "Typed layouts"), whose numbers' slots each hold a number of one kind, a
+//! double (`F64`) or an int32 (`I32`), from the moment the object is made for as long as it keeps
+//! that shape. Four things make one: `new` (`func::new_this`: every number's slot a zero of its
+//! kind, then the constructors run), `NewStruct`, a `new` made without its call
 //! (`interp::calls::new_struct`: each number field given its argument, which must already be a
-//! number, as its kind holds it), and a host's struct value (`host::new_struct`: the host's
-//! numbers as their slots hold them, the other fields zeros).
+//! number, as its kind holds it; a class whose instance shape is the layout of exactly its own
+//! fields, `is_layout_of`, any other field its initialiser's constant, `Proto::layout_values`,
+//! which the verifier proves of its kind), a host's value of a class (`host::new_struct`: the
+//! host's numbers as their slots hold them, the other fields zeros), and `NewObj` of an object
+//! literal made in a typed layout (docs/objects.md, "Literal layouts": `shape::literal_shape`
+//! with kinds; each value it moves into a number's slot a double or an int32 as the slot's kind
+//! says, which the verifier proves, in compiled code as in the interpreter).
 //!
 //! That invariant is what the typed field instructions read by (`interp/fields.rs`: a slot of a
 //! shape the guard matched is read as a raw double or int32), so every store into such a slot,
@@ -22,26 +28,35 @@
 //!   up each time;
 //! - `Object.defineProperty` of a field's value (`descriptor::define_own`): converted the same;
 //!   a builtin's definition (`property::define`) converts with no code run (NaN for an object);
+//! - a class's field definition (`DefField`, `interp/define.rs`): a number converted in place, any
+//!   other value with ToNumber first, then the definition with the number; a base class's fields
+//!   defined at once (`InitFields`, `interp/classes.rs`): its initialisers' constants, each of its
+//!   field's kind (`Proto::layout_values`, which the verifier proves);
 //! - the typed instructions (`SetFieldF` / `SetFieldW`): a value of the slot's kind already.
 //!
-//! What cannot keep it is refused or moves the object to an ordinary shape: a field is `FIXED`, so
-//! `delete` and a redefinition as an accessor are TypeErrors; the shape is not extensible, so an add
-//! is a TypeError (strict code) and so is a new prototype; `freeze`, a field made read-only and an
-//! internal key added (a private name, a `WeakMap` entry) move it to a shape without `kinds`, an
-//! ordinary object whose slots are still numbers.
+//! What cannot keep it moves the object to an ordinary shape, whose slots are still what they
+//! held: `freeze`, a field made read-only or an accessor, a property added (not an internal key: a
+//! private name, a `WeakMap` entry keep the kinds) or deleted, a new prototype, the object made a
+//! prototype.
 //!
-//! A field of kind `Dyn` is a reference (`pos: Vec3`, `m: f64[]`): a slot of the struct's shape
-//! like the others (`FIXED`, there from `new`, undefined until written) that holds any value, read
-//! and written as an ordinary data property's, never converted. `kind` does not name it: every
-//! path that converts asks `kind`, and a reference has nothing to convert.
+//! A field of kind `Dyn` is any other field (`pos: Vec3`, `m: f64[]`, a field of no number kind):
+//! a slot of the layout like the others (there from `new`,
+//! undefined until written) that holds any value, read and written as an ordinary data property's,
+//! never converted. `kind` does not name it: every path that converts asks `kind`, and such a
+//! field has nothing to convert.
+//!
+//! The slot of a typed field instruction is found when its guard is proved (`slot_of`): the
+//! receiver's shape's slot of that name, of the instruction's kind, which the instruction keeps
+//! with the shape it caches (its operand C). A class that extends another whose fields the
+//! compiler cannot count has its fields' slots known only so.
 
 use crate::number::to_int32;
 use crate::rt::Shape;
 use crate::value::Value;
 use crate::vm::Ty;
 
-/// The most fields a struct class has: its instances' inline slots, a size class of their own
-/// below `MAX_SMALL` (`func::MAX_INSTANCE_SLOTS`).
+/// The most fields a typed layout has (a class's, a literal's): an instance's inline slots, a size
+/// class of their own below `MAX_SMALL` (`func::MAX_INSTANCE_SLOTS`).
 pub const MAX_FIELDS: usize = 32;
 
 /// What a slot of `kind` starts as: `+0` of its kind, undefined for a reference.
@@ -75,8 +90,8 @@ pub(crate) fn value_of_kind(kind: Ty, v: Value) -> Option<Value> {
     }
 }
 
-/// The kind of slot `slot` of an object of `shape`, when that is a struct shape's field of a
-/// number kind (a reference's slot is an ordinary one's: nothing converts it).
+/// The kind of slot `slot` of an object of `shape`, when that is a typed layout's field of a
+/// number kind (any other field's slot is an ordinary one's: nothing converts it).
 ///
 /// # Safety
 ///
@@ -86,13 +101,51 @@ pub(crate) unsafe fn kind(shape: *const Shape, slot: usize) -> Option<Ty> {
     unsafe { (*shape).kinds.as_deref().and_then(|k| k.get(slot).copied()).filter(|k| *k != Ty::Dyn) }
 }
 
-/// Whether slot `slot` of objects of `shape` is a struct's field named `atom` of `kind`: what a
-/// typed field instruction's guard is proved by before it caches the shape.
+/// Whether slot `slot` of objects of `shape` is a typed field named `atom` of `kind`: what a field
+/// group of compiled code is proved by, its slots fixed when it was compiled
+/// (`interp::jit::prove_fields`).
 ///
 /// # Safety
 ///
 /// `shape` is a live shape.
 #[inline]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
 pub(crate) unsafe fn is_field(shape: *const Shape, slot: usize, atom: u32, kind: Ty) -> bool {
     unsafe { (&(*shape).keys).get(slot) == Some(&atom) && self::kind(shape, slot) == Some(kind) }
+}
+
+/// Whether `shape` is the layout of exactly `fields` (names and kinds, in slot order): no other
+/// key, each a plain data property (no flag) in an inline slot, each slot of the field's kind
+/// (`Dyn` for a shape without kinds). What a class's instance shape is proved by before `NewStruct`
+/// writes its fields by their places in the list (`Proto::inst_whole`, `func::new_this`).
+///
+/// # Safety
+///
+/// `shape` is a live shape.
+pub(crate) unsafe fn is_layout_of(shape: *const Shape, fields: &[(u32, Ty)]) -> bool {
+    unsafe {
+        let s = &*shape;
+        if s.dict || s.keys.len() != fields.len() || (s.inline_cap as usize) < fields.len() {
+            return false;
+        }
+        fields.iter().enumerate().all(|(i, &(atom, kind))| {
+            s.keys[i] == atom && s.flag(i) == 0 && s.kinds.as_deref().map_or(Ty::Dyn, |k| k.get(i).copied().unwrap_or(Ty::Dyn)) == kind
+        })
+    }
+}
+
+/// The slot of the typed field named `atom` of `kind` in objects of `shape`, if it has one: what a
+/// typed field instruction's guard is proved by before it caches the shape and the slot. A slot
+/// with a kind is one of the layout's, an inline one (`shape::layout`).
+///
+/// # Safety
+///
+/// `shape` is a live shape.
+#[inline]
+pub(crate) unsafe fn slot_of(shape: *const Shape, atom: u32, kind: Ty) -> Option<usize> {
+    unsafe {
+        (*shape).kinds.as_ref()?;
+        let slot = (*shape).find(atom)?;
+        (self::kind(shape, slot) == Some(kind)).then_some(slot)
+    }
 }

@@ -35,7 +35,8 @@
 //! - `counter`: the range proof that lets an `i32` loop counter step without a wrap.
 //! - `infer`: the types of the locals that declare none, decided before a function is compiled.
 //!   `convert`: the converting reads of the values that flow into them.
-//! - `structs`: struct classes: what the compiler predicts is a struct, and the guarded field
+//! - `structs`: the predictions: what the compiler predicts a value is (an instance of a class with
+//!   typed fields, a dense or typed array, an object of a type), and the guarded field
 //!   reads and writes, and the typed code around them, it makes from that.
 //! - `unsupported`: the forms rejected before compiling (generators, async, ...).
 //!
@@ -103,7 +104,7 @@ enum Patch {
     /// A conditional jump; the offset goes into the AUX word.
     Aux(usize),
     Jmp(usize),
-    /// A struct field's guard (`structs`): the miss offset is its last word.
+    /// A typed field's guard (`structs`): the miss offset is its last word.
     Field(usize),
     /// `NewStruct` (`fresh`): the miss offset is its last word.
     Struct(usize),
@@ -274,7 +275,7 @@ pub struct Compiler {
     /// How many object literals with a home object for `super` the module has had so far: each
     /// one's number names its binding (`objects`).
     literals: usize,
-    /// The struct classes, the predictions and what was made of them (`structs`).
+    /// The classes, the predictions and what was made of them (`structs`).
     structs: structs::Structs,
     /// The guards of the region being compiled typed (`structs::region`), whose misses go to the
     /// region's code as written.
@@ -294,9 +295,9 @@ pub struct Compiler {
     /// a constant of it is the number (`expr::math_const`).
     math_fixed: bool,
     walk: Option<infer::Walk>,
-    /// The constructor of each struct class whose instances get nothing but their fields (no
-    /// initialiser, no private member, no parent), by where its node starts: what a `NewStruct`
-    /// names (`fresh`).
+    /// The constructor of each class whose instances get nothing but its layout's fields with
+    /// constant initialisers (`fresh::Direct`), by where its node starts: what a `NewStruct` names
+    /// (`fresh`).
     struct_ctors: HashMap<BytePos, usize>,
     /// The `NewStruct`s of finished functions that name a constructor compiled after them: the
     /// function, where the instruction is, the class (`fresh::fix_new_structs`).

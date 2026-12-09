@@ -54,6 +54,21 @@ pub fn bigint(text: &str) -> Option<Value> {
 /// properties inline (the size `NewObj` allocates; `cap` >= the number of keys: a literal that
 /// defines more properties after its first ones keeps them inline too).
 pub fn literal_shape(keys: &[u32], cap: u32) -> *mut Shape {
+    let fields: Vec<(u32, crate::vm::Ty)> = keys.iter().map(|k| (*k, crate::vm::Ty::Dyn)).collect();
+    typed_literal_shape(&fields, cap)
+}
+
+/// `literal_shape` of a literal whose keys have kinds (docs/objects.md, "Literal layouts"): a key
+/// of `F64` / `I32` is a slot that holds a number of that kind from the object's creation, so the
+/// values `NewObj` takes for it are numbers of that kind (the verifier proves it). With a number's
+/// key, at most `structs::MAX_FIELDS` keys.
+pub fn typed_literal_shape(fields: &[(u32, crate::vm::Ty)], cap: u32) -> *mut Shape {
+    assert!(fields.len() <= cap as usize, "a literal's shape with more keys than inline slots");
+    assert!(
+        fields.len() <= crate::structs::MAX_FIELDS || fields.iter().all(|f| f.1 == crate::vm::Ty::Dyn),
+        "a typed literal of more than {} keys",
+        crate::structs::MAX_FIELDS
+    );
     let _rt = rt::lock();
-    rt::literal_shape(keys, cap)
+    rt::literal_shape(fields, cap)
 }

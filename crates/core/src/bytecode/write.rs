@@ -85,6 +85,10 @@ pub(super) enum Konst {
     Big(u32),
 }
 
+/// An object literal's shape as the file has it: its inline slots, its keys' texts and, for a
+/// typed literal's, its slots' kinds.
+pub(super) type LiteralShape = (u32, Vec<u32>, Option<Box<[Ty]>>);
+
 /// The file's tables while it is written, each item once, and how many times each is named.
 #[derive(Default)]
 pub(super) struct Tables {
@@ -92,7 +96,7 @@ pub(super) struct Tables {
     pub(super) text_ix: HashMap<Vec<u16>, u32>,
     pub(super) text_uses: Vec<u32>,
     pub(super) of_atom: HashMap<u32, u32>,
-    pub(super) shapes: Vec<(u32, Vec<u32>)>,
+    pub(super) shapes: Vec<LiteralShape>,
     /// Each shape's address, by its index.
     pub(super) shape_at: Vec<usize>,
     pub(super) shape_ix: HashMap<usize, u32>,
@@ -164,9 +168,9 @@ impl Tables {
             None => {
                 let shape = s as *const rt::Shape;
                 // SAFETY: the verifier saw that it is a literal's shape, which lives for good.
-                let (cap, keys) = unsafe { ((*shape).inline_cap, (*shape).keys.clone()) };
+                let (cap, keys, kinds) = unsafe { ((*shape).inline_cap, (*shape).keys.clone(), (*shape).kinds.clone()) };
                 let keys = keys.iter().map(|k| self.atom(*k)).collect();
-                self.shapes.push((cap, keys));
+                self.shapes.push((cap, keys, kinds));
                 self.shape_at.push(s);
                 self.shape_uses.push(0);
                 self.shape_ix.insert(s, self.shapes.len() as u32 - 1);
@@ -190,8 +194,8 @@ impl Tables {
         t.text_uses = vec![0; t.texts.len()];
         t.of_atom = self.of_atom.iter().map(|(atom, i)| (*atom, text_of[*i as usize])).collect();
         for (n, i) in by_uses(&self.shape_uses).into_iter().enumerate() {
-            let (cap, keys) = &self.shapes[i];
-            t.shapes.push((*cap, keys.iter().map(|k| text_of[*k as usize]).collect()));
+            let (cap, keys, kinds) = &self.shapes[i];
+            t.shapes.push((*cap, keys.iter().map(|k| text_of[*k as usize]).collect(), kinds.clone()));
             t.shape_at.push(self.shape_at[i]);
             t.shape_ix.insert(self.shape_at[i], n as u32);
         }
@@ -354,12 +358,12 @@ pub(super) fn instruction(c: &mut Code, t: &mut Tables, op: Op, w: &[u32], func:
             o.n(t.atom(w[1]) as u64);
         }
         // The constructor as a function index is (from this one, as `Closure`'s), the fields'
-        // arguments, the dense fields, the miss.
+        // arguments (one number of their two words), the dense fields, the miss.
         Aux::Struct => {
             o.z(func as i64 - 1 - w[1] as i64);
-            o.n(w[2] as u64);
-            o.n(w[3] as u64);
-            o.z(w[4] as i32 as i64);
+            o.n(w[2] as u64 | (w[3] as u64) << 32);
+            o.n(w[4] as u64);
+            o.z(w[5] as i32 as i64);
         }
     }
     Ok(())
@@ -377,7 +381,7 @@ pub(super) fn functions<'m>(module: &'m Module, t: &mut Tables) -> Result<(Out, 
         for b in [p.nparams, p.nregs, p.length, p.rest as u8, p.flags, p.inst_slots] {
             f.u8(b);
         }
-        f.u8(p.sig.is_some() as u8 | (!p.struct_fields.is_empty() as u8) << 1);
+        f.u8(p.sig.is_some() as u8 | (!p.layout_fields.is_empty() as u8) << 1 | (!p.layout_values.is_empty() as u8) << 2);
         if let Some(sig) = &p.sig {
             f.u8(ty_byte(sig.ret));
             f.len(sig.params.len());
@@ -385,11 +389,18 @@ pub(super) fn functions<'m>(module: &'m Module, t: &mut Tables) -> Result<(Out, 
                 f.u8(ty_byte(*ty));
             }
         }
-        if !p.struct_fields.is_empty() {
-            f.len(p.struct_fields.len());
-            for (key, ty) in &p.struct_fields {
+        if !p.layout_fields.is_empty() {
+            f.len(p.layout_fields.len());
+            for (key, ty) in &p.layout_fields {
                 f.n(t.atom(*key) as u64);
                 f.u8(ty_byte(*ty));
+            }
+        }
+        // The values of the layout's fields (the verifier saw one for each, numbers and
+        // primitives only): as an array template's, with no count (the layout's).
+        if !p.layout_values.is_empty() {
+            for v in &p.layout_values {
+                element(&mut f, *v);
             }
         }
         f.len(p.upvals.len());
@@ -620,11 +631,14 @@ pub fn write(module: &Module, globals: usize, debug: bool) -> Result<Vec<u8>, St
     w.b.extend_from_slice(&0u32.to_le_bytes());
     texts(&mut w, &t.texts);
     w.len(t.shapes.len());
-    for (cap, keys) in &t.shapes {
-        w.n(*cap as u64);
+    for (cap, keys, kinds) in &t.shapes {
+        w.n((*cap as u64) << 1 | kinds.is_some() as u64);
         w.len(keys.len());
         for k in keys {
             w.n(*k as u64);
+        }
+        for k in kinds.iter().flatten() {
+            w.u8(ty_byte(*k));
         }
     }
     w.len(globals);

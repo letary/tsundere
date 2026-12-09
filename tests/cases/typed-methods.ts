@@ -1,14 +1,14 @@
 // @jit: scaled, inner, lerp, mix
 // Functions called as values may declare f64 / i32 parameters and results (compile/objects.rs,
-// `gated`): a method of a struct class or an ordinary one, an object literal's method, an arrow,
+// `gated`): a method of a class with typed fields or an ordinary one, an object literal's method, an arrow,
 // a function expression, a function declared in a function. A typed parameter is a gate at the
 // entry (`+x` / `x | 0`); the result is held to its type. Called with numbers, they compute what
 // the untyped text does; a typed method's result read on a predicted instance is a number
 // (compile/convert.rs).
 
-class V implements Struct {
-  x: f64
-  y: f64
+class V {
+  x: f64 = 0
+  y: f64 = 0
   constructor(x: number, y: number) {
     this.x = x
     this.y = y

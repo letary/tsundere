@@ -1,0 +1,13 @@
+fresh 95487.5 51 103 95487.5 51 103
+added 95487.5 51 103 x,y,n,tag,more
+deleted y NaN 51 103 false x,n,tag
+deleted tag 95487.5 51 103 x,y,n
+new prototype 95487.5 51 103 1
+frozen TypeError 1 8
+sealed 95487.5 51 103 true
+closed 95487.5 51 103 false
+accessor 7350 4 103 10301
+read-only TypeError
+read-only 95487.5 51 103
+a prototype 95487.5 51 103 51 2708
+strings 20.50.5 511 string string

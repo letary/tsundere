@@ -1,15 +1,15 @@
 // @jit: viaModule, typedNew
-// `new C(...)` of a struct class whose constructor, on the path the call's constant arguments
+// `new C(...)` of a class with typed fields whose constructor, on the path the call's constant arguments
 // choose, only stores its parameters into its fields (`NewStruct`, `fresh.rs`): no call, the
 // instance made with its fields given. What a program computes is JS's: the instance's prototype,
 // its fields and their order, the array a reference field takes (the same object, not a copy), a
 // number field given a number, and every other path as written: the constructor's other branches,
 // a number field given no number (compared with the same `new` through `Reflect.construct`, which
-// always runs the constructor: the conversions and their `valueOf` order are the struct's own),
+// always runs the constructor: the conversions and their `valueOf` order are the instance's own),
 // fewer arguments than a store takes, a class whose instances get more than their fields (an
 // initialiser), a class with no constructor, `new.target` read on another path, a throw after it;
 // compiled and interpreted.
-class M implements Struct {
+class M {
   m: f64[];
   constructor(src?: number[], own?: boolean) {
     if (own) { this.m = src as f64[]; return; }
@@ -24,27 +24,27 @@ class M implements Struct {
 }
 const fromArray = (m: f64[]): M => new M(m, true);
 
-class P implements Struct {
-  x: f64;
-  y: f64;
+class P {
+  x: f64 = 0;
+  y: f64 = 0;
   tag: f64[];
   constructor(x: number, y: number, tag: number[]) { this.y = y; this.x = x; this.tag = tag as f64[]; }
   sum(): f64 { return this.x + this.y; }
 }
 
-class Q implements Struct {
-  a: f64;
-  b: i32;
+class Q {
+  a: f64 = 0;
+  b: i32 = 0;
 }
 
-class R implements Struct {
-  a: f64;
+class R {
+  a: f64 = 0;
   b: f64 = 7;
   constructor(a: number) { this.a = a; }
 }
 
-class N implements Struct {
-  v: f64;
+class N {
+  v: f64 = 0;
   constructor(v: number, log?: boolean) {
     if (log) print("ctor ran", typeof new.target);
     this.v = v;
@@ -98,7 +98,7 @@ print(Object.keys(q).join(","), q instanceof Q);
 const r = new R(3);
 print(r.a, r.b);
 print(new N(5).v, new N(6, true).v);
-// A struct made in a loop many times, kept: each one its own.
+// An instance with typed fields made in a loop many times, kept: each one its own.
 const kept: M[] = [];
 for (let i = 0; i < 100; i++) kept.push(fromArray([i, i, i, i]));
 print(kept[0].m[0], kept[99].m[3], kept[50] !== kept[51], kept[7].m !== kept[8].m);

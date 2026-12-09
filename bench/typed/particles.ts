@@ -1,9 +1,9 @@
-// bench/particles.js with declared types: Vec3 and Particle are struct classes (f64 fields, two
-// vector fields), the locals are f64.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+// bench/particles.js with declared types: Vec3 and Particle are classes with typed fields (f64
+// fields, two vector fields: docs/language.md, "Typed fields"), the locals are f64.
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;
@@ -11,10 +11,10 @@ class Vec3 implements Struct {
   }
 }
 
-class Particle implements Struct {
+class Particle {
   pos: Vec3;
   vel: Vec3;
-  mass: f64;
+  mass: f64 = 0;
   constructor(pos: Vec3, vel: Vec3, mass: number) {
     this.pos = pos;
     this.vel = vel;

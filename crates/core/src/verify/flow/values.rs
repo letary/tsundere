@@ -205,6 +205,15 @@ impl Walker<'_> {
             NewObj => {
                 // The C values move into the object (the shape's room for them: `structure`).
                 self.vals(st, b, c, "the values")?;
+                // A typed literal's number slots take numbers of their kinds (docs/objects.md,
+                // "Literal layouts"): the typed instructions read them untested.
+                let shape = (code[pc + 1] as u64 | (code[pc + 2] as u64) << 32) as *const crate::rt::Shape;
+                // SAFETY: `structure` proved it a literal's shape, which lives for good.
+                if let Some(kinds) = unsafe { (*shape).kinds.as_deref() } {
+                    for (j, k) in kinds.iter().enumerate().take(c) {
+                        self.typed_val(st, b + j, *k)?;
+                    }
+                }
                 for k in &mut st.regs[b..b + c] {
                     *k = Kind::Val;
                 }

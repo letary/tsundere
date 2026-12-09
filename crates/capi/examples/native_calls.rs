@@ -1,7 +1,8 @@
 //! What a native function's call from JS costs, by the way it is declared: an untyped one that
 //! decodes its arguments by hand (the generated bridges of a host this API grew from), the typed
 //! forms of the same, a view of a typed array and a copy of one, a plain array in and out, a
-//! 3-vector in each shape a typed function returns one, a matrix written into a view (plain,
+//! 3-vector in each shape a typed function returns one (a plain object of its fields, an instance
+//! of the class of `f64` fields the host names), a matrix written into a view (plain,
 //! nullable, with a second view read), an object built while a view is lent, a
 //! kept callback called by the host, the typed functions imported from a bridge (`import { set4 }
 //! from "host:b"`: a typed call, and a plain one where nothing is declared), and the C API's
@@ -41,13 +42,14 @@ function loop_nat2(n: i32): void { const f = nat2; for (let i: i32 = 0; i < n; i
 function loop_natb(n: i32): void { const f = natb; for (let i: i32 = 0; i < n; i++) f(i, true); }
 function loop_set4g(n: i32): void { for (let i: i32 = 0; i < n; i++) set4(i, 1.5, 2.5, 3.5); }
 function loop_set4p(n: i32): void { for (let i: i32 = 0; i < n; i++) api4.set4(i, 1.5, 2.5, 3.5); }
-class Vec3 implements Struct {
-  x: f64; y: f64; z: f64;
+// The 3-vector as a class of `f64` fields (docs/language.md, \"Typed fields\").
+class Vec3 {
+  x: f64 = 0; y: f64 = 0; z: f64 = 0;
   constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }
 }
 // JS functions a compiled loop calls: untyped ones (compiled only under TSUN_DERE_ALL=1) through a
 // local, a module-level const and a property; typed ones (always compiled) through their module
-// slot; a method of a struct class's instance; a function that calls itself.
+// slot; a method of an instance of a class of `f64` fields; a function that calls itself.
 function u0() {}
 function u2(a, b) {}
 function u4(a, b, c, d) {}
@@ -58,8 +60,8 @@ function t2(a: f64, b: f64): f64 { return a + b }
 function t4(a: f64, b: f64, c: f64, d: f64): f64 { return a + b + c + d }
 function fibt(n: i32): i32 { if (n < 2) return n; return i32(fibt(i32(n - 1)) + fibt(i32(n - 2))) }
 function fibu(n) { if (n < 2) return n; return fibu(n - 1) + fibu(n - 2) }
-class P3 implements Struct {
-  x: f64; y: f64; z: f64;
+class P3 {
+  x: f64 = 0; y: f64 = 0; z: f64 = 0;
   constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }
   length(): f64 { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z) }
 }

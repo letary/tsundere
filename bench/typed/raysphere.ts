@@ -1,9 +1,9 @@
-// bench/raysphere.js with declared types: Vec3 and Sphere are struct classes, the methods and
+// bench/raysphere.js with declared types: Vec3 and Sphere are classes with typed fields, the methods and
 // functions declare their parameters and results. Every operation still makes a new vector.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;
@@ -30,9 +30,9 @@ class Vec3 implements Struct {
   }
 }
 
-class Sphere implements Struct {
+class Sphere {
   center: Vec3;
-  radius: f64;
+  radius: f64 = 0;
   constructor(center: Vec3, radius: number) {
     this.center = center;
     this.radius = radius;

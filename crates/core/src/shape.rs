@@ -94,18 +94,29 @@
 //! Past `DICT_LIMIT` properties an object has a shape of its own, changed in place, which no
 //! cache is ever proved by: `shape/dict.rs`.
 //!
-//! # Struct shapes
+//! # Typed layouts
 //!
-//! The instances of a struct class (`Proto::struct_fields`; docs/objects.md, "Struct instances")
-//! have one shape for life (`struct_shape`): the fields as their first keys, in inline slots, each
-//! `FIXED`, the shape not extensible, and `kinds` saying what each slot holds: a double (`F64`) or
-//! an int32 (`I32`), always (`structs.rs` keeps every store to it so). It is a transition of its
-//! own in the tree of the class's prototype, so the class's instances share it and the shapes are
-//! freed with the rest of that tree. An internal key added (a private name, a `WeakMap`'s entry:
-//! no program sees it) keeps the kinds, the key's slot past the fields'. No other transition
-//! passes them on: every other change of such an object's shape (`freeze`, a field made
-//! read-only, the object made a prototype) leaves it an ordinary object of the same layout, its
-//! slots still numbers, which no guard of a struct's field matches any more.
+//! A class's layout (`layout`; docs/objects.md, "Class layouts") is the shape `new` gives its
+//! instances: its fields as their first keys, in inline slots. When some field is declared a
+//! number (`f64` / `i32`), the layout is a transition of its own from the shape the same keys
+//! arrive at, which carries `kinds`: what each slot holds, a double (`F64`), an int32 (`I32`) or
+//! any value (`Dyn`), from the moment the object is made (`structs.rs` keeps every store to a
+//! number's slot so). It is a shape of the tree of the class's prototype, so the class's instances
+//! share it and the shapes are freed with the rest of that tree.
+//!
+//! An object literal whose type declares properties `f64` / `i32` (docs/objects.md, "Literal
+//! layouts") has the same: its keys in the literal's order, with the kinds its type gives them,
+//! the typed layout grown from the root of plain objects (`literal_shape`, not counted), which
+//! `NewObj` makes it with. Its keys are its own from its creation in JS too, so nothing up its
+//! prototype chain bears on the layout: it is the module's, made once (`with_proto` moves it into
+//! the tree of the realm's `Object.prototype` when the module is loaded), with no epoch.
+//!
+//! An internal key added (a private name, a `WeakMap`'s entry: no program sees it) keeps the
+//! kinds, the key's slot past the fields'. No other transition passes them on: every other change
+//! of such an object's shape (a property added or deleted, an accessor or a read-only field made
+//! of a field, `freeze`, a new prototype, the object made a prototype) leaves it an ordinary
+//! object of the same keys, its slots still what they held, which no guard of a typed field
+//! matches any more.
 //!
 //! What holds only today:
 //! - A child copies its parent's key list, so a chain of n keys holds O(n^2) keys, up to
@@ -219,7 +230,8 @@ pub struct Shape {
     /// shape may prove is keyed by, the global object's (`interp::base::get_global`): an address
     /// would not do (see `dict.rs`). 0 for a tree shape.
     pub(crate) stamp: u64,
-    /// A struct shape's slot kinds, one for each key ("Struct shapes"); `None` for every other.
+    /// A typed layout's slot kinds, one for each of its fields ("Typed layouts"); `None` for every
+    /// other shape.
     pub(crate) kinds: Option<Box<[Ty]>>,
 }
 
@@ -356,8 +368,9 @@ impl Shape {
             let s = Shape::new((*this).proto, (*this).inline_cap, keys, fl, (*this).counted, (*this).root, (*this).kind, (*this).is_proto);
             (*s).parent = this;
             (*s).extensible = (*this).extensible;
-            // A struct's object that takes an internal key (a private name, a `WeakMap`'s entry)
-            // keeps its fields' kinds: the key is past them ("Struct shapes").
+            // A typed layout's object that takes an internal key (a private name, a `WeakMap`'s
+            // entry) keeps its fields' kinds: the key is past them ("Typed layouts"). Any other
+            // add leaves it an ordinary object.
             if crate::rt::is_internal_key(atom) {
                 (*s).kinds = (*this).kinds.clone();
             }
@@ -497,7 +510,8 @@ pub(crate) unsafe fn rebased(this: *const Shape, proto: *mut Obj, counted: bool)
 
 /// The same keys and flags as `shape` (a root's descendant), over the root of plain objects with
 /// prototype `proto` (not counted) and the same inline capacity: an object literal's shape in the
-/// realm that runs it (`Proto::literals_in_realm`).
+/// realm that runs it (`Proto::literals_in_realm`). A typed literal's (`literal_shape` with a
+/// number's slot) is the typed layout of the same keys and kinds there.
 ///
 /// # Safety
 ///
@@ -507,7 +521,14 @@ pub(crate) unsafe fn with_proto(shape: *mut Shape, proto: *mut Obj) -> *mut Shap
         if (*shape).proto == proto {
             return shape;
         }
-        replay(root_shape(proto, (*shape).inline_cap), shape, usize::MAX)
+        let root = root_shape(proto, (*shape).inline_cap);
+        match (*shape).kinds.as_deref() {
+            Some(kinds) => {
+                let fields: Vec<(u32, Ty)> = (*shape).keys.iter().copied().zip(kinds.iter().copied()).collect();
+                layout_from(root, &fields)
+            }
+            None => replay(root, shape, usize::MAX),
+        }
     }
 }
 
@@ -549,25 +570,49 @@ pub(crate) unsafe fn free_dead_roots(alive: impl Fn(*mut Obj) -> bool) -> usize 
     }
 }
 
-/// The shape of the instances of a struct class whose prototype is `proto` (counted): its fields
-/// (atom and kind, in slot order) as `FIXED` data properties in inline slots, closed, with their
-/// kinds ("Struct shapes"). The same shape for the same prototype and fields.
-pub(crate) fn struct_shape(proto: *mut Obj, fields: &[(u32, Ty)]) -> *mut Shape {
+/// The layout of a class's instances whose prototype is `proto` (counted), with `cap` inline
+/// slots (at least as many as the fields): its fields (atom and kind, in slot order) as data
+/// properties in inline slots ("Typed layouts"): the shape the same definitions arrive at, or,
+/// when some field is a number's, a transition of its own from it with its kinds (the same keys,
+/// flags and extensibility). The same shape for the same arguments.
+pub(crate) fn layout(proto: *mut Obj, cap: u32, fields: &[(u32, Ty)]) -> *mut Shape {
+    unsafe { layout_from(root(proto, cap, RootKind::Object, true), fields) }
+}
+
+/// `layout`, grown from the root `root`: a class's prototype's (counted), or the root of an object
+/// literal's (not counted: `literal_shape`, `with_proto`).
+///
+/// # Safety
+///
+/// `root` is a live root of plain objects with at least as many inline slots as `fields`.
+unsafe fn layout_from(root: *mut Shape, fields: &[(u32, Ty)]) -> *mut Shape {
+    debug_assert!(fields.len() <= unsafe { (*root).inline_cap } as usize);
+    debug_assert!(fields.len() <= crate::structs::MAX_FIELDS || fields.iter().all(|f| f.1 == Ty::Dyn));
     unsafe {
-        let mut s = root(proto, fields.len() as u32, RootKind::Object, true);
+        let mut s = root;
         for (atom, _) in fields {
-            s = Shape::child_with(s, *atom, FIXED);
+            s = Shape::child_with(s, *atom, 0);
         }
-        // Keyed apart from the adds (an atom), a changed flag and closing, and by the kinds: a new
-        // prototype at a dead one's address finds the dead one's tree (`root`), whose class may
-        // have had fields of these names and other kinds.
-        let kinds = fields.iter().enumerate().fold(0u64, |b, (i, f)| b | ((f.1 == Ty::I32) as u64) << i);
-        let key = 1 << 42 | kinds;
+        if fields.iter().all(|f| f.1 == Ty::Dyn) {
+            return s;
+        }
+        // Keyed apart from the adds (an atom), a changed flag and closing (none of which sets the
+        // top bit), and by the kinds, three to a field (at most 3^32 < 2^51): a new prototype at a
+        // dead one's address finds the dead one's tree (`root`), whose class may have had fields
+        // of these names and other kinds. (Bit 62 is never set: it once told a closed layout.)
+        let kinds = fields.iter().rev().fold(0u64, |b, f| {
+            b * 3
+                + match f.1 {
+                    Ty::Dyn => 0,
+                    Ty::F64 => 1,
+                    Ty::I32 => 2,
+                }
+        });
+        let key = 1 << 63 | kinds;
         if let Some(t) = (*s).transitions.get(key) {
             return t;
         }
         let t = Shape::new((*s).proto, (*s).inline_cap, (*s).keys.clone(), (*s).flags.clone(), (*s).counted, (*s).root, (*s).kind, (*s).is_proto);
-        (*t).extensible = false;
         (*t).kinds = Some(fields.iter().map(|f| f.1).collect());
         (*s).transitions.insert(key, t);
         t
@@ -647,19 +692,20 @@ pub(crate) fn function_root(proto: *mut Obj, counted: bool) -> *mut Shape {
     root(proto, 0, RootKind::Function, counted)
 }
 
-/// The shape of an object literal with these keys, all stored inline, with room for `cap`
-/// properties inline (`cap` >= the number of keys).
-pub(crate) fn literal_shape(keys: &[u32], cap: u32) -> *mut Shape {
-    let mut s = root_shape(core::ptr::null_mut(), cap);
-    for k in keys {
-        s = unsafe { Shape::child(s, *k) };
-    }
+/// The shape of an object literal with these keys, each with the kind of its slot (`Dyn` for any
+/// value), all stored inline, with room for `cap` properties inline (`cap` >= the number of keys).
+/// With no key of a number's kind, the shape the same definitions arrive at; with one, the typed
+/// layout of the keys ("Typed layouts", `layout`; at most `structs::MAX_FIELDS` keys), whose
+/// numbers' slots `NewObj` fills with numbers of their kinds (the verifier proves it).
+pub(crate) fn literal_shape(fields: &[(u32, Ty)], cap: u32) -> *mut Shape {
+    let s = unsafe { layout_from(root_shape(core::ptr::null_mut(), cap), fields) };
     unsafe { (*rt()).literals.get_or_insert_with(Default::default).insert(s as usize) };
     s
 }
 
 /// Whether `p` is the address of a shape `literal_shape` made: a tree shape with no prototype,
-/// plain data properties only, never freed. `NewObj` names one (the verifier asks).
+/// plain data properties only (perhaps with kinds), never freed. `NewObj` names one (the verifier
+/// asks).
 pub(crate) fn is_literal_shape(p: *const Shape) -> bool {
     unsafe { (*rt()).literals.as_ref().is_some_and(|l| l.contains(&(p as usize))) }
 }

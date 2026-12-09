@@ -2,10 +2,10 @@
 // What the gates do with what TypeScript would refuse. The untyped text (node) prints, line by
 // line: {"x":"3","y":4,"n":1.9}; "3" + 1 is "31"; valueOf runs where the body uses the value,
 // after the field initialisers; 2.5; the branch of a truthy 0.5; undefined fields; the class error.
-class V implements Struct {
-  x: f64
-  y: f64
-  n: i32
+class V {
+  x: f64 = 0
+  y: f64 = 0
+  n: i32 = 0
   constructor(x: f64, y: f64, n: i32) { this.x = x; this.y = y; this.n = n }
 }
 // a string is a number from the entry on, an i32 given 1.9 holds 1
@@ -23,16 +23,16 @@ class O {
 }
 new O({ valueOf() { log.push("valueOf"); return 7 } } as any)
 print(log.join(", "))
-// `new` of a struct class made without its call (`NewStruct`) converts as the constructor does:
+// `new` of a class with typed fields made without its call (`NewStruct`) converts as the constructor does:
 // an i32 parameter stored into an f64 field holds 2
-class W implements Struct {
-  a: f64
+class W {
+  a: f64 = 0
   constructor(n: i32) { this.a = n }
 }
 print(new W(2.5 as any).a)
 // a test of an i32 parameter sees the converted value
-class T implements Struct {
-  v: f64
+class T {
+  v: f64 = 0
   constructor(on: i32) {
     if (on) this.v = 1
     else this.v = 2

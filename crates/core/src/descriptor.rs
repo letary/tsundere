@@ -350,7 +350,7 @@ pub(crate) unsafe fn define_own(js: Js, x: Value, key: Value, d: &Descriptor) ->
                 make_function_slot(o, atom);
             }
         }
-        // A struct's field takes a number of its kind (`structs.rs`): a value is converted first
+        // A typed field takes a number of its kind (`structs.rs`): a value is converted first
         // (ToNumber can run the program's code, which may have changed the object), then the
         // definition is made again with the number.
         if let Some(v) = &d.value
@@ -525,7 +525,7 @@ unsafe fn define_slot(o: *mut Obj, atom: u32, d: &Descriptor) -> Option<Refused>
         } else {
             if d.value.is_some() {
                 match crate::structs::kind(shape, slot) {
-                    // A struct's field: `define_own` converted the value to a number.
+                    // A typed field: `define_own` converted the value to a number.
                     Some(kind) => *p = crate::structs::value_of_kind(kind, owned(&d.value)).unwrap_or(crate::structs::zero(kind)),
                     None => crate::interp::set(p, owned(&d.value)),
                 }

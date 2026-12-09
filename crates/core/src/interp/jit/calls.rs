@@ -150,7 +150,11 @@ pub(super) unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs:
             callee_compile(cl as *mut Closure, nargs);
         }
         if let Some(entry) = (*cl).direct {
+            #[cfg(feature = "profile")]
+            let jit_was = crate::profile::jit_get();
             let r = entry(nb, vm);
+            #[cfg(feature = "profile")]
+            crate::profile::jit_put(jit_was);
             // It returned itself: the rest of the window, and the slot's count on the callee, are
             // the caller's to release.
             if r & JIT_DONE != 0 && r != crate::object::JIT_LEAVE {
@@ -170,6 +174,9 @@ pub(super) unsafe fn run_nested(s: St) -> u32 {
     unsafe {
         let vm = s.vm;
         (*vm).nesting += 1;
+        #[cfg(feature = "profile")]
+        let r = crate::profile::nested(s.base, || crate::interp::run(s));
+        #[cfg(not(feature = "profile"))]
         let r = crate::interp::run(s);
         (*vm).nesting -= 1;
         if r == Value::EXCEPTION.0 { CALL_THREW } else { CALL_DONE }
@@ -215,12 +222,6 @@ pub unsafe extern "C" fn new_struct(base: *mut Value, pc: *const u32) -> u32 {
     }
 }
 
-/// What a struct's field of `kind` starts as (`structs::zero`): the bits compiled code stores into
-/// a new instance's slot that `NewStruct` gives no argument.
-pub fn field_zero(kind: Ty) -> u64 {
-    crate::structs::zero(kind).0
-}
-
 /// The function `f` of the module of `p` (`NewStruct`'s constructor): compiled code compares a
 /// closure's proto with it.
 pub fn module_proto(p: &Proto, f: usize) -> *const Proto {
@@ -233,6 +234,23 @@ pub fn module_proto(p: &Proto, f: usize) -> *const Proto {
 pub unsafe extern "C" fn finish(vm: *mut Vm, base: *mut Value, pc: *const u32, r: u32) -> u32 {
     unsafe { entered(vm, base.add(a(*pc)), r) }
 }
+
+/// `MathF`'s work for compiled code (`math::compute`): what the function `f` of `MATH_FNS` gives
+/// for the arguments `x` and `y` (values; `y` unused by a function of one argument) when the
+/// module whose slots are `slots` has the realm's `Math`, untouched, and they are numbers; else
+/// the bits no value has (`MATH_NONE`: the call as written is to be made). Runs no code of the
+/// program and reads no frame.
+pub unsafe extern "C" fn math_f(slots: *const Value, f: u32, x: u64, y: u64) -> u64 {
+    unsafe {
+        let args = [Value(x), Value(y)];
+        match crate::interp::math::compute(slots, f as usize, args.as_ptr()) {
+            Some(v) => v.bits(),
+            None => MATH_NONE,
+        }
+    }
+}
+/// `math_f`'s answer for a call it does not compute.
+pub const MATH_NONE: u64 = Value::EXCEPTION.bits();
 
 /// `StrCodeAt`'s work for compiled code (`strcode::code_at`): the unit the number `ix` names in
 /// the string `x` when `String.prototype.charCodeAt` is the realm's, else -1 (the call as written

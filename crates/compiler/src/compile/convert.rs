@@ -3,7 +3,7 @@
 //! the read as written, then `+x` (`ToF64`), and execution goes on in typed code. Nothing restarts
 //! and no untyped copy of the tree is needed, so typed code spans statements.
 //!
-//! - **What a read is read as** (`conv_read_ty`): a struct's field, a dense array's or a typed
+//! - **What a read is read as** (`conv_read_ty`): a typed field, a dense array's or a typed
 //!   array's element as a double (an `i32` field widened: a miss gives `+x`, which keeps what
 //!   arithmetic does with `undefined`, where `x | 0` would not), a dense array's `length` as an
 //!   int32 (every array, typed array and string has an int32 length, so a miss converts nothing a
@@ -100,15 +100,15 @@ impl Compiler {
     }
 
     /// Whether `e`, whose value goes to no typed place, is arithmetic that reads a number by its
-    /// declaration (a property declared one, `num_prop`; a number field of a predicted struct,
+    /// declaration (a property declared one, `num_prop`; a typed field of a predicted instance,
     /// `guard_of`) and is typed once its reads convert: compiled as a converting tree.
     /// Its operands are numbers by their declarations, and arithmetic converts each anyway, so the
     /// tree computes what the text does; without it such code (`this.x + this.vx * dt`) would stay
-    /// generic, a read at a time, and a struct's (`new Mat4(b.m0 * a.m0 + ..., ...)`) would be a
+    /// generic, a read at a time, and a class's (`new Mat4(b.m0 * a.m0 + ..., ...)`) would be a
     /// region: typed code and a copy of each expression as written for the guards' misses, where
     /// a converting read's miss is the instruction's own slow path. What differs from the text is
     /// what the declarations rule out (docs/language.md, "Number hints"): an object that passes
-    /// for the struct with a string or a BigInt in a number field (`+` adds where it would join).
+    /// for the instance with a string or a BigInt in a number field (`+` adds where it would join).
     /// Not in the copy of a region that is the code as written.
     pub(super) fn num_tree(&mut self, e: &Expr) -> bool {
         if self.conv_view || self.spec.is_some() || self.no_spec || !self.may_convert() {
@@ -147,7 +147,7 @@ impl Compiler {
         typed
     }
 
-    /// Whether a leaf of the arithmetic `e` is a guarded read of a predicted struct's number field.
+    /// Whether a leaf of the arithmetic `e` is a guarded read of a predicted typed field.
     fn has_field_read(&self, e: &Expr) -> bool {
         if self.guard_of(e).is_some() {
             return true;
@@ -202,7 +202,6 @@ impl Compiler {
     /// Where the function of the method `name` of what `obj` is predicted to be starts.
     fn method_of(&self, obj: &Expr, name: &str) -> Option<BytePos> {
         match self.pred_of(obj) {
-            Pred::Inst(s) => self.structs.list[s].methods.get(name).copied(),
             Pred::Obj(i) => self.structs.objs[i].methods.get(name).copied(),
             _ => None,
         }

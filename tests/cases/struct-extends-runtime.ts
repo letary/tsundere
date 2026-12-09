@@ -1,16 +1,19 @@
-// @engine: a struct class cannot be extended: where the build does not see it, making the subclass throws (node makes one)
-// A heritage the build cannot tell is a struct class: the class is refused when it is made.
+// @engine: a typed field converts what is stored into it (docs/language.md, "Typed fields"), where node keeps the string
+// A former class with typed fields (`implements Struct` is an interface's name, nothing more) is an ordinary
+// class: extended where the build cannot tell (a heritage that is a call), its subclass's
+// instance has the fields of both, typed where they are declared so. A class with private members
+// keeps its layout (an internal key keeps the kinds).
 class V implements Struct {
   x: f64 = 1
 }
 const id = (c: any) => c
-try {
-  class W extends id(V) {}
-  print("made", new W().x)
-} catch (e) {
-  print("TypeError", e instanceof TypeError, (e as Error).message)
+class W extends id(V) {
+  y: f64 = 2
 }
-// A struct class with private members is one (an internal key keeps its shape a struct's).
+const w: any = new W()
+print("made", w.x, w.y, w instanceof V, Object.keys(w).join())
+w.x = "7"
+print(w.x, typeof w.x)
 class P implements Struct {
   #secret = 5
   x: f64 = 2

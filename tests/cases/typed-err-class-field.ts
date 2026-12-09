@@ -1,6 +1,6 @@
 // @error: typed fields are not supported yet
-// A field's declared type is a struct class's only (struct-fields.ts): on any other class it would
-// be trusted by nothing, so it is rejected.
+// A static field's declared type is trusted by nothing (an instance's field declared `f64` is a
+// typed field: class-typed-fields.ts), so it is rejected.
 class V {
-  x: f64 = 0;
+  static x: f64 = 0;
 }

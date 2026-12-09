@@ -1,28 +1,73 @@
-//! What a compile knows before it compiles: the module's struct classes, the hints of its
+//! What a compile knows before it compiles: the module's classes, the hints of its
 //! annotations (a script's own: a bundler's tree brings a table) and of the table, the helpers.
 
 use super::*;
+use swc_common::DUMMY_SP;
 
-/// A class of the module, at any depth: what the struct table needs of it.
+/// A class of the module, at any depth: what the predictions need of it.
 pub(super) struct Found {
     pos: BytePos,
     /// Its declaration's name (a type name the annotations can use).
     name: Option<String>,
-    implements: bool,
-    /// Its instance fields as written, with a plain name, and their kinds.
-    written: Vec<(String, Option<Ty>)>,
     /// Its instance fields with a plain name and a type annotation (for their hints).
     typed: Vec<(String, TsType)>,
     methods: HashMap<String, BytePos>,
     /// Its instance methods' results declared `f64` / `i32`, by where each function starts.
     results: Vec<(BytePos, Ty)>,
+    /// The class it extends, when that is a name.
+    heritage: Option<String>,
+    /// Its layout's names and whether every field is among them (`class::layout_names`).
+    layout: Vec<String>,
+    whole: bool,
+    /// Its instance fields declared `f64` / `i32` that keep it (`typed_contracts`).
+    contracts: Vec<(String, Ty)>,
+    /// Its instance fields with a plain name, and whether each has an initialiser.
+    values: Vec<(String, bool)>,
+    /// The names its prototype has (methods and accessors), which no layout gives an instance.
+    members: Vec<String>,
 }
 
-pub(super) struct Classes(Vec<Found>);
+pub(super) struct Classes<'z>(Vec<Found>, &'z HashMap<BytePos, Vec<(String, Ty)>>);
 
-impl Classes {
+impl Classes<'_> {
+    /// A class as the compile sees it (`zero_fields`).
+    fn visit(&mut self, c: &Class, name: Option<String>) {
+        match self.1.get(&c.span.lo) {
+            Some(f) => self.found(&zero_fields(c, f), name),
+            None => self.found(c, name),
+        }
+    }
+
     fn found(&mut self, c: &Class, name: Option<String>) {
-        let written = written_fields(c).into_iter().filter_map(|(n, t, _)| Some((n?, (t != Ty::Dyn).then_some(t)))).collect();
+        let (layout, whole) = crate::compile::class::layout_names(c);
+        let contracts = typed_contracts(c, whole);
+        let values = c
+            .body
+            .iter()
+            .filter_map(|m| match m {
+                ClassMember::ClassProp(p) if !p.is_static && !p.declare && !p.is_abstract => match &p.key {
+                    PropName::Ident(id) => Some((id.sym.to_string(), p.value.is_some())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let heritage = c.super_class.as_deref().and_then(|h| match unparen(h) {
+            Expr::Ident(id) => Some(id.sym.to_string()),
+            _ => None,
+        });
+        let members = c
+            .body
+            .iter()
+            .filter_map(|m| match m {
+                ClassMember::Method(m) if !m.is_static => match &m.key {
+                    PropName::Ident(id) => Some(id.sym.to_string()),
+                    PropName::Str(s) => s.value.as_str().map(String::from),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         let typed = c
             .body
             .iter()
@@ -54,42 +99,176 @@ impl Classes {
             })
             .filter(|(_, t)| *t != Ty::Dyn)
             .collect();
-        self.0.push(Found { pos: c.span.lo, name, implements: implements_struct(c), written, typed, methods, results });
+        self.0.push(Found {
+            pos: c.span.lo,
+            name,
+            typed,
+            methods,
+            results,
+            heritage,
+            layout,
+            whole,
+            contracts,
+            values,
+            members,
+        });
     }
 }
 
-impl Visit for Classes {
-    fn visit_class_decl(&mut self, d: &ClassDecl) {
-        self.found(&d.class, Some(d.ident.sym.to_string()));
-        d.class.visit_children_with(self);
+/// `typed_contracts` of a class a bundler's table gives the fields' types of (`TypeTable::
+/// field_types`): those of its fields the tree defines with an initialiser, in a layout of plain
+/// names.
+fn table_contracts(values: &[(String, bool)], whole: bool, types: &[(String, NumType)]) -> Vec<(String, Ty)> {
+    if !whole {
+        return Vec::new();
     }
-    fn visit_class_expr(&mut self, e: &ClassExpr) {
-        self.found(&e.class, None);
-        e.class.visit_children_with(self);
-    }
+    types.iter().filter(|(n, _)| n != "__proto__" && values.iter().any(|(m, v)| m == n && *v)).map(|(n, t)| (n.clone(), t.ty())).collect()
 }
 
-/// Whether the class says `implements Struct` (by name, as `f64` is read).
-pub(super) fn implements_struct(c: &Class) -> bool {
-    c.implements.iter().any(|i| matches!(&*i.expr, Expr::Ident(id) if id.sym == "Struct") && i.type_args.is_none())
-}
-
-/// The instance fields of a class as written: each one's name (none for a key that is not a plain
-/// name) and its declared kind.
-pub(super) fn written_fields(c: &Class) -> Vec<(Option<String>, Ty, Span)> {
+/// The instance fields of an ordinary class declared `f64` / `i32` that keep that contract
+/// (docs/language.md, "Typed fields"): under a plain name, with an initialiser, not optional, in a
+/// layout of plain names (`whole`: a field under a computed name is defined after the instance
+/// is made, which leaves its typed layout). A strict compile reports the others
+/// (`rules::typed_field_rules`).
+pub(super) fn typed_contracts(c: &Class, whole: bool) -> Vec<(String, Ty)> {
+    if !whole {
+        return Vec::new();
+    }
     c.body
         .iter()
         .filter_map(|m| match m {
-            ClassMember::ClassProp(p) if !p.is_static && !p.declare && !p.is_abstract => {
-                let name = match &p.key {
-                    PropName::Ident(id) => Some(id.sym.to_string()),
-                    _ => None,
-                };
-                Some((name, ann_ty(p.type_ann.as_deref()), p.span))
+            ClassMember::ClassProp(p) if !p.is_static && !p.declare && !p.is_abstract && !p.is_optional && p.value.is_some() => {
+                let PropName::Ident(id) = &p.key else { return None };
+                let t = ann_ty(p.type_ann.as_deref());
+                (t != Ty::Dyn && id.sym != "__proto__").then(|| (id.sym.to_string(), t))
             }
             _ => None,
         })
         .collect()
+}
+
+/// The names `Object.prototype` has, which no class's layout gives an instance (nor `__proto__`).
+const OBJECT_NAMES: &[&str] = &[
+    "__proto__", "constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable",
+    "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+];
+
+/// What the compile guesses of a class's instances (`func::layout_shape` makes them): its layout,
+/// those of the classes of its chain the module declares by name (`by_name`) first, each name with
+/// the kind the furthest class gives it. A name up the prototype chain (a method's,
+/// `Object.prototype`'s) is left out, as it is at run time. Where the chain
+/// leaves the module the guess is the classes the module has.
+fn chain_of(classes: &[Found], at: usize, by_name: &HashMap<&str, usize>) -> Vec<(String, Ty)> {
+    let mut chain = vec![at];
+    while chain.len() < 32 {
+        let Some(&up) = classes[*chain.last().unwrap()].heritage.as_deref().and_then(|h| by_name.get(h)) else { break };
+        if chain.contains(&up) {
+            break;
+        }
+        chain.push(up);
+    }
+    let mut layout: Vec<(String, Ty)> = Vec::new();
+    for &k in chain.iter().rev() {
+        let f = &classes[k];
+        for n in &f.layout {
+            if !layout.iter().any(|(m, _)| m == n) {
+                let t = f.contracts.iter().find(|(m, _)| m == n).map_or(Ty::Dyn, |(_, t)| *t);
+                layout.push((n.clone(), t));
+            }
+        }
+    }
+    let taken = |n: &str| OBJECT_NAMES.contains(&n) || chain.iter().any(|&k| classes[k].members.iter().any(|m| m == n));
+    layout.retain(|(m, _)| !taken(m));
+    layout
+}
+
+/// How many times the module declares each name (a binding, a function, a class, at any depth).
+struct Declared(HashMap<String, usize>);
+
+impl Declared {
+    fn note(&mut self, name: &str) {
+        *self.0.entry(name.to_string()).or_default() += 1;
+    }
+}
+
+impl Visit for Declared {
+    fn visit_binding_ident(&mut self, b: &BindingIdent) {
+        self.note(b.id.sym.as_str());
+    }
+    fn visit_fn_decl(&mut self, d: &FnDecl) {
+        self.note(d.ident.sym.as_str());
+        d.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, d: &ClassDecl) {
+        self.note(d.ident.sym.as_str());
+        d.visit_children_with(self);
+    }
+    fn visit_fn_expr(&mut self, f: &FnExpr) {
+        if let Some(id) = &f.ident {
+            self.note(id.sym.as_str());
+        }
+        f.visit_children_with(self);
+    }
+    fn visit_class_expr(&mut self, c: &ClassExpr) {
+        if let Some(id) = &c.ident {
+            self.note(id.sym.as_str());
+        }
+        c.visit_children_with(self);
+    }
+}
+
+impl Visit for Classes<'_> {
+    fn visit_class_decl(&mut self, d: &ClassDecl) {
+        self.visit(&d.class, Some(d.ident.sym.to_string()));
+        d.class.visit_children_with(self);
+    }
+    fn visit_class_expr(&mut self, e: &ClassExpr) {
+        self.visit(&e.class, None);
+        e.class.visit_children_with(self);
+    }
+}
+
+/// The class `c` of a bundler's table's struct classes (`TypeTable::structs`, deprecated: their
+/// fields `fields`, each with its number kind) as it is compiled: an ordinary class whose listed
+/// fields are typed fields that start as a zero of their kind, as a struct class's did. A listed field
+/// the tree defines with no initialiser is given `= 0`; one the tree does not define is defined
+/// first, `= 0`, in the table's order.
+pub(in crate::compile) fn zero_fields(c: &Class, fields: &[(String, Ty)]) -> Class {
+    let zero = |span: Span| Some(Box::new(Expr::Lit(Lit::Num(Number { span, value: 0.0, raw: None }))));
+    let listed = |p: &ClassProp| !p.is_static && !p.declare && !p.is_abstract && matches!(&p.key, PropName::Ident(id) if fields.iter().any(|(n, _)| id.sym == *n));
+    let mut c = c.clone();
+    for m in &mut c.body {
+        if let ClassMember::ClassProp(p) = m
+            && listed(p)
+            && p.value.is_none()
+        {
+            p.value = zero(p.span);
+        }
+    }
+    let defined = |n: &str| c.body.iter().any(|m| matches!(m, ClassMember::ClassProp(p) if listed(p) && matches!(&p.key, PropName::Ident(id) if id.sym == n)));
+    let missing: Vec<ClassMember> = fields
+        .iter()
+        .filter(|(n, _)| !defined(n))
+        .map(|(n, _)| {
+            ClassMember::ClassProp(ClassProp {
+                span: DUMMY_SP,
+                key: PropName::Ident(IdentName::new(n.as_str().into(), DUMMY_SP)),
+                value: zero(DUMMY_SP),
+                type_ann: None,
+                is_static: false,
+                decorators: Vec::new(),
+                accessibility: None,
+                is_abstract: false,
+                is_optional: false,
+                is_override: false,
+                readonly: false,
+                declare: false,
+                definite: false,
+            })
+        })
+        .collect();
+    c.body.splice(0..0, missing);
+    c
 }
 
 /// The field a helper's body reads of its parameter `p`: `p.x ?? e` or `p.x`.
@@ -116,19 +295,81 @@ pub(super) fn helper_of(params: &[Pat], body: Option<&Expr>) -> Option<String> {
 /// The hints a module's own annotations give (a script: a bundler's tree has none left), read by
 /// name as `f64` is: each binding and result declared with a type that is a hint's, through the
 /// module's type aliases, interfaces and unions.
-pub(super) struct Annotations<'s> {
-    /// The struct classes by name (their places), and every other class by name.
-    structs: HashMap<String, BytePos>,
+pub(super) struct Annotations {
+    /// The classes by name.
     classes: HashMap<String, BytePos>,
-    aliases: HashMap<String, TsType>,
-    interfaces: HashMap<String, Vec<(String, TsType)>>,
+    types: TypeNames,
     /// The classes with fields declared with hints (a type naming one is a `Class` hint).
-    hinted_classes: &'s HashSet<BytePos>,
+    hinted_classes: HashSet<BytePos>,
     bindings: Vec<(BytePos, Hint)>,
     results: Vec<(BytePos, Hint)>,
+    /// The results declared with an object type, as written, by where their functions start:
+    /// what the rules of a literal one returns read (`object_rules`).
+    result_types: Vec<(BytePos, TsType)>,
 }
 
-impl Annotations<'_> {
+/// A property of an object type or an interface with a plain name and a type: its name, its type,
+/// and whether it is optional (`x?: T`).
+#[derive(Clone)]
+pub(super) struct Member {
+    pub(super) name: String,
+    pub(super) ty: TsType,
+    pub(super) optional: bool,
+}
+
+/// The type aliases and the interfaces a module declares, by name (a module as written: a
+/// bundler's tree has none left).
+#[derive(Default)]
+pub(super) struct TypeNames {
+    aliases: HashMap<String, TsType>,
+    interfaces: HashMap<String, Vec<Member>>,
+}
+
+impl TypeNames {
+    /// `f64` / `i32`, by name or through an alias.
+    pub(super) fn num(&self, t: &TsType, depth: usize) -> Option<NumType> {
+        if depth > 8 {
+            return None;
+        }
+        let TsType::TsTypeRef(r) = t else { return None };
+        let TsEntityName::Ident(id) = &r.type_name else { return None };
+        match id.sym.as_str() {
+            "f64" => Some(NumType::F64),
+            "i32" => Some(NumType::I32),
+            n => self.num(self.aliases.get(n)?, depth + 1),
+        }
+    }
+
+    /// The properties of the object type `t` (an object type literal or an interface, through the
+    /// aliases, parentheses, `readonly` and a union's one member that is an object type), as
+    /// `Annotations::hint` reads an object's hint.
+    pub(super) fn members(&self, t: &TsType, depth: usize) -> Option<Vec<Member>> {
+        if depth > 8 {
+            return None;
+        }
+        match t {
+            TsType::TsTypeLit(l) => Some(l.members.iter().filter_map(prop_signature).collect()),
+            TsType::TsTypeRef(r) if r.type_params.is_none() => {
+                let TsEntityName::Ident(id) = &r.type_name else { return None };
+                let name = id.sym.as_str();
+                match self.aliases.get(name) {
+                    Some(a) => self.members(a, depth + 1),
+                    None => self.interfaces.get(name).cloned(),
+                }
+            }
+            TsType::TsParenthesizedType(p) => self.members(&p.type_ann, depth + 1),
+            TsType::TsTypeOperator(o) if o.op == TsTypeOperatorOp::ReadOnly => self.members(&o.type_ann, depth + 1),
+            TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) => {
+                let mut objects = u.types.iter().filter_map(|m| self.members(m, depth + 1));
+                let one = objects.next()?;
+                objects.next().is_none().then_some(one)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Annotations {
     /// The hint `t` is (see `table::Hint`).
     fn hint(&self, t: &TsType, depth: usize) -> Option<Hint> {
         if depth > 8 {
@@ -144,16 +385,13 @@ impl Annotations<'_> {
                         _ => None,
                     };
                 }
-                if let Some(p) = self.structs.get(name) {
-                    return Some(Hint::Struct(*p));
-                }
                 if let Some(p) = self.classes.get(name).filter(|p| self.hinted_classes.contains(p)) {
                     return Some(Hint::Class(*p));
                 }
-                if let Some(a) = self.aliases.get(name) {
+                if let Some(a) = self.types.aliases.get(name) {
                     return self.hint(a, depth + 1);
                 }
-                if let Some(fields) = self.interfaces.get(name) {
+                if let Some(fields) = self.types.interfaces.get(name) {
                     return self.object(fields, depth + 1);
                 }
                 TypedArray::of_name(name).map(Hint::TypedArray)
@@ -164,7 +402,7 @@ impl Annotations<'_> {
             TsType::TsTypeOperator(o) if o.op == TsTypeOperatorOp::ReadOnly => self.hint(&o.type_ann, depth + 1),
             TsType::TsParenthesizedType(p) => self.hint(&p.type_ann, depth + 1),
             TsType::TsTypeLit(l) => {
-                let fields: Vec<(String, TsType)> = l.members.iter().filter_map(prop_signature).collect();
+                let fields: Vec<Member> = l.members.iter().filter_map(prop_signature).collect();
                 self.object(&fields, depth + 1)
             }
             TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) => {
@@ -175,13 +413,13 @@ impl Annotations<'_> {
         }
     }
 
-    /// The hint of an array whose elements are `e`: `f64` / `i32` (a dense array), a struct
-    /// class (its instances), or anything else (an array: its `length`).
+    /// The hint of an array whose elements are `e`: `f64` / `i32` (a dense array), a class whose
+    /// instances are predicted (its instances), or anything else (an array: its `length`).
     fn array(&self, e: &TsType, depth: usize) -> Option<Hint> {
         match self.num(e, depth) {
             Some(k) => Some(Hint::DenseArray(k)),
             None => match self.hint(e, depth) {
-                Some(Hint::Struct(p)) => Some(Hint::StructArray(p)),
+                Some(Hint::Class(p)) => Some(Hint::ClassArray(p)),
                 _ => Some(Hint::Array),
             },
         }
@@ -189,20 +427,23 @@ impl Annotations<'_> {
 
     /// `f64` / `i32`, by name or through an alias.
     fn num(&self, t: &TsType, depth: usize) -> Option<NumType> {
-        if depth > 8 {
-            return None;
-        }
-        let TsType::TsTypeRef(r) = t else { return None };
-        let TsEntityName::Ident(id) = &r.type_name else { return None };
-        match id.sym.as_str() {
-            "f64" => Some(NumType::F64),
-            "i32" => Some(NumType::I32),
-            n => self.num(self.aliases.get(n)?, depth + 1),
-        }
+        self.types.num(t, depth)
     }
 
-    fn object(&self, fields: &[(String, TsType)], depth: usize) -> Option<Hint> {
-        let fields: Vec<(String, Hint)> = fields.iter().filter_map(|(n, t)| Some((n.clone(), self.field_hint(t, depth)?))).collect();
+    /// The hint of an object type: each property's. A property declared `f64` / `i32` and not
+    /// optional is a contract (`Hint::Typed`: docs/language.md, "Typed fields"), an optional one a
+    /// hint.
+    fn object(&self, fields: &[Member], depth: usize) -> Option<Hint> {
+        let fields: Vec<(String, Hint)> = fields
+            .iter()
+            .filter_map(|m| {
+                let h = match self.num(&m.ty, depth) {
+                    Some(k) if !m.optional => Hint::Typed(k),
+                    _ => self.field_hint(&m.ty, depth)?,
+                };
+                Some((m.name.clone(), h))
+            })
+            .collect();
         (!fields.is_empty()).then_some(Hint::Object(fields))
     }
 
@@ -222,7 +463,7 @@ impl Annotations<'_> {
             TsType::TsKeywordType(k) => k.kind == TsKeywordTypeKind::TsNumberKeyword,
             TsType::TsParenthesizedType(p) => self.number(&p.type_ann, depth + 1),
             TsType::TsTypeRef(r) if r.type_params.is_none() => match &r.type_name {
-                TsEntityName::Ident(id) => matches!(id.sym.as_str(), "f64" | "i32") || self.aliases.get(id.sym.as_str()).is_some_and(|a| self.number(a, depth + 1)),
+                TsEntityName::Ident(id) => matches!(id.sym.as_str(), "f64" | "i32") || self.types.aliases.get(id.sym.as_str()).is_some_and(|a| self.number(a, depth + 1)),
                 _ => false,
             },
             TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) => {
@@ -234,7 +475,7 @@ impl Annotations<'_> {
     }
 }
 
-/// What a union predicts: its one member that is an instance (a struct's, a class's, an object
+/// What a union predicts: its one member that is an instance (a class's, an object
 /// type's), else its one member of any other hint (`Vec3Like = Vec3 | readonly [number, number,
 /// number] | number[]` is a `Vec3`).
 pub(in crate::compile) fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
@@ -242,7 +483,7 @@ pub(in crate::compile) fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
     // An object type that says only which properties are numbers (`{ x: number; m: number }`)
     // yields to a class beside it: `P | { x: number; m: number }` is a `P`, as it was before
     // numbers were hints.
-    let (plain, inst): (Vec<Hint>, Vec<Hint>) = inst.into_iter().partition(|h| matches!(h, Hint::Object(ps) if ps.iter().all(|(_, h)| *h == Hint::Number)));
+    let (plain, inst): (Vec<Hint>, Vec<Hint>) = inst.into_iter().partition(|h| matches!(h, Hint::Object(ps) if ps.iter().all(|(_, h)| matches!(h, Hint::Number | Hint::Typed(_)))));
     let one = |mut v: Vec<Hint>| {
         v.dedup();
         (v.len() == 1).then(|| v.pop().unwrap())
@@ -257,13 +498,13 @@ pub(in crate::compile) fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
 }
 
 /// A property signature of an object type or an interface with a plain name and a type.
-pub(super) fn prop_signature(m: &TsTypeElement) -> Option<(String, TsType)> {
+pub(super) fn prop_signature(m: &TsTypeElement) -> Option<Member> {
     let TsTypeElement::TsPropertySignature(p) = m else { return None };
     let Expr::Ident(id) = &*p.key else { return None };
-    Some((id.sym.to_string(), (*p.type_ann.as_ref()?.type_ann).clone()))
+    Some(Member { name: id.sym.to_string(), ty: (*p.type_ann.as_ref()?.type_ann).clone(), optional: p.optional })
 }
 
-impl Visit for Annotations<'_> {
+impl Visit for Annotations {
     fn visit_binding_ident(&mut self, b: &BindingIdent) {
         if let Some(t) = &b.type_ann
             && let Some(h) = self.field_hint(&t.type_ann, 0)
@@ -275,6 +516,9 @@ impl Visit for Annotations<'_> {
         if let Some(t) = &f.return_type
             && let Some(h) = self.field_hint(&t.type_ann, 0)
         {
+            if matches!(h, Hint::Object(_)) {
+                self.result_types.push((f.span.lo, (*t.type_ann).clone()));
+            }
             self.results.push((f.span.lo, h));
         }
         f.visit_children_with(self);
@@ -283,6 +527,9 @@ impl Visit for Annotations<'_> {
         if let Some(t) = &a.return_type
             && let Some(h) = self.field_hint(&t.type_ann, 0)
         {
+            if matches!(h, Hint::Object(_)) {
+                self.result_types.push((a.span.lo, (*t.type_ann).clone()));
+            }
             self.results.push((a.span.lo, h));
         }
         a.visit_children_with(self);
@@ -290,7 +537,7 @@ impl Visit for Annotations<'_> {
 }
 
 /// The type aliases and the interfaces a module declares, by name.
-pub(super) struct Aliases(HashMap<String, TsType>, HashMap<String, Vec<(String, TsType)>>);
+pub(super) struct Aliases(HashMap<String, TsType>, HashMap<String, Vec<Member>>);
 
 impl Visit for Aliases {
     fn visit_ts_type_alias_decl(&mut self, d: &TsTypeAliasDecl) {
@@ -517,6 +764,45 @@ pub(super) fn helpers(stmts: &[Stmt]) -> HashMap<String, Helper> {
     out
 }
 
+/// The module-level functions an object literal passed to may be made in the layout of its
+/// parameter's type (docs/objects.md, "Literal layouts"): a function declaration, or a `const` /
+/// `let` initialised with an arrow or a function expression, declared once and never assigned by
+/// the module (`infer::module_writes`), so that a call of its name where no local of the name is
+/// between calls it. Each one's parameters: a plain one's place and annotation.
+pub(super) fn arg_places(stmts: &[Stmt]) -> HashMap<String, Vec<Option<(BytePos, Option<TsType>)>>> {
+    let place = |p: &Pat| match p {
+        Pat::Ident(id) => Some((id.id.span.lo, id.type_ann.as_deref().map(|t| (*t.type_ann).clone()))),
+        _ => None,
+    };
+    let mut found: Vec<(String, Vec<Option<(BytePos, Option<TsType>)>>)> = Vec::new();
+    for st in stmts {
+        match st {
+            Stmt::Decl(Decl::Fn(f)) => found.push((f.ident.sym.to_string(), f.function.params.iter().map(|p| place(&p.pat)).collect())),
+            Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => {
+                for d in &v.decls {
+                    let (Pat::Ident(id), Some(init)) = (&d.name, &d.init) else { continue };
+                    let params = match unparen(init) {
+                        Expr::Arrow(a) => a.params.iter().map(place).collect(),
+                        Expr::Fn(f) => f.function.params.iter().map(|p| place(&p.pat)).collect(),
+                        _ => continue,
+                    };
+                    found.push((id.id.sym.to_string(), params));
+                }
+            }
+            _ => {}
+        }
+    }
+    if found.is_empty() {
+        return HashMap::new();
+    }
+    let written = crate::compile::infer::module_writes(stmts);
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (n, _) in &found {
+        *seen.entry(n.clone()).or_default() += 1;
+    }
+    found.into_iter().filter(|(n, _)| seen[n] == 1 && !written.contains(n)).collect()
+}
+
 /// The expression a body of one `return e` returns.
 pub(super) fn returned(stmts: &[Stmt]) -> Option<&Expr> {
     match stmts {
@@ -540,110 +826,134 @@ impl Visit for TypedNews {
 }
 
 impl Compiler {
-    /// What the compile knows of the module's struct classes, its predictions and its helpers
+    /// What the compile knows of the module's classes, its predictions and its helpers
     /// (`stmts`: the module's statements, as `module` compiles them).
     pub(in crate::compile) fn prepare_structs(&mut self, stmts: &[Stmt]) {
         let mut s = Structs::default();
-        let mut classes = Classes(Vec::new());
-        stmts.visit_with(&mut classes);
         let table = self.table.types().clone();
+        // A bundler's struct classes (`TypeTable::structs`, deprecated): ordinary classes whose
+        // listed fields of a number kind are typed fields that start at zero (`zero_fields`).
+        let mut zero: HashMap<BytePos, Vec<(String, Ty)>> = HashMap::new();
+        for (pos, fields) in &table.structs {
+            if !pos.is_dummy() && !self.table.is_dropped(*pos) {
+                zero.insert(*pos, fields.iter().filter_map(|(n, t)| Some((n.clone(), t.as_ref()?.ty()))).filter(|(n, _)| n != "__proto__").collect());
+            }
+        }
+        let mut found = {
+            let mut v = Classes(Vec::new(), &zero);
+            stmts.visit_with(&mut v);
+            v.0
+        };
+        s.zero_fields = zero;
         let mut aliases = Aliases(HashMap::new(), HashMap::new());
         stmts.visit_with(&mut aliases);
-        for c in &classes.0 {
-            let pos = c.pos;
-            if pos.is_dummy() || self.table.is_dropped(pos) {
-                continue;
-            }
-            let fields: Vec<(String, Option<Ty>)> = match table.structs.get(&pos) {
-                Some(f) => f.iter().map(|(n, t)| (n.clone(), t.map(|t| t.ty()))).collect(),
-                None if c.implements => c.written.clone(),
-                None => continue,
-            };
-            let id = s.list.len();
-            s.list.push(StructInfo { pos, fields, refs: HashMap::new(), methods: c.methods.clone() });
-            s.at.insert(pos, id);
-            if let Some(n) = &c.name {
-                s.names.insert(n.clone(), id);
-            }
-        }
         // The annotations of a script read by name (a bundler's tree has none left).
-        let struct_names: HashMap<String, BytePos> = s.names.iter().map(|(n, id)| (n.clone(), s.list[*id].pos)).collect();
-        let class_names: HashMap<String, BytePos> = classes.0.iter().filter_map(|c| Some((c.name.clone()?, c.pos))).collect();
-        let empty = HashSet::new();
-        let read = Annotations {
-            structs: struct_names,
+        let class_names: HashMap<String, BytePos> = found.iter().filter_map(|c| Some((c.name.clone()?, c.pos))).collect();
+        let mut read = Annotations {
             classes: class_names,
-            aliases: aliases.0,
-            interfaces: aliases.1,
-            hinted_classes: &empty,
+            types: TypeNames { aliases: aliases.0, interfaces: aliases.1 },
+            hinted_classes: HashSet::new(),
             bindings: Vec::new(),
             results: Vec::new(),
+            result_types: Vec::new(),
         };
-        // Each class's fields declared with hints: the table's, else the annotations'.
-        let mut class_hints: Vec<(BytePos, Vec<(String, Hint)>)> = Vec::new();
-        for c in &classes.0 {
-            if c.pos.is_dummy() || s.at.contains_key(&c.pos) {
+        // The fields of a class declared `f64` / `i32` that keep that contract (docs/language.md,
+        // "Typed fields"): a bundler's struct class's listed ones, the table's (a bundler's tree
+        // has no annotations left), else the annotations'.
+        for c in found.iter_mut() {
+            if c.pos.is_dummy() || self.table.is_dropped(c.pos) {
+                c.contracts.clear();
                 continue;
             }
-            let hints: Vec<(String, Hint)> = match table.field_hints.get(&c.pos) {
-                Some(f) => f.clone(),
-                None => c.typed.iter().filter_map(|(n, t)| Some((n.clone(), read.field_hint(t, 0)?))).collect(),
-            };
-            if !hints.is_empty() {
-                class_hints.push((c.pos, hints));
+            if let Some(f) = s.zero_fields.get(&c.pos) {
+                // Each listed field is defined with an initialiser (`zero_fields`).
+                c.contracts = if c.whole { f.iter().filter(|(n, _)| c.values.iter().any(|(m, v)| m == n && *v)).cloned().collect() } else { Vec::new() };
+                s.compiled += 1;
+                if self.table.mode == Mode::Lenient {
+                    self.table.used.insert(c.pos);
+                }
+            } else if let Some(f) = table.field_types.get(&c.pos) {
+                c.contracts = table_contracts(&c.values, c.whole, f);
+                if self.table.mode == Mode::Lenient {
+                    s.hinted.insert(c.pos);
+                }
+            }
+            if !c.contracts.is_empty() {
+                s.field_kinds.insert(c.pos, c.contracts.clone());
             }
         }
+        // What a class's instance is predicted to have: its fields' hints (the table's, else the
+        // annotations'), and its typed fields and those of the classes it extends that the module
+        // declares, with their slots where the compile guesses them (`chain_of`; each read proves
+        // its slot at run time). A heritage is the class of that name only where the module
+        // declares nothing else of the name. A field declared with a class is predicted its
+        // instance where that class's instances are predicted something: found again until no
+        // class is added.
+        let mut declared = Declared(HashMap::new());
+        stmts.visit_with(&mut declared);
+        let by_name: HashMap<&str, usize> = found
+            .iter()
+            .enumerate()
+            .filter_map(|(k, c)| Some((c.name.as_deref()?, k)))
+            .filter(|(n, _)| declared.0.get(*n) == Some(&1))
+            .collect();
+        let mut class_hints: Vec<(BytePos, Vec<(String, Hint)>, Vec<(String, usize, Ty)>, HashMap<String, BytePos>)> = Vec::new();
+        for _ in 0..8 {
+            class_hints.clear();
+            for (k, c) in found.iter().enumerate() {
+                if c.pos.is_dummy() {
+                    continue;
+                }
+                let mut hints: Vec<(String, Hint)> = match table.field_hints.get(&c.pos) {
+                    Some(f) => f.clone(),
+                    None => c.typed.iter().filter_map(|(n, t)| Some((n.clone(), read.field_hint(t, 0)?))).collect(),
+                };
+                let layout = chain_of(&found, k, &by_name);
+                let typed: Vec<(String, usize, Ty)> = layout.iter().enumerate().filter(|(_, (_, t))| *t != Ty::Dyn).map(|(slot, (n, t))| (n.clone(), slot, *t)).collect();
+                // A typed field, its own or of a class it extends, is read as a number where it is
+                // not proved one.
+                for n in c.contracts.iter().map(|(n, _)| n).chain(typed.iter().map(|(n, _, _)| n)) {
+                    if !hints.iter().any(|(m, _)| m == n) {
+                        hints.push((n.clone(), Hint::Number));
+                    }
+                }
+                if !hints.is_empty() || !typed.is_empty() {
+                    class_hints.push((c.pos, hints, typed, c.methods.clone()));
+                }
+            }
+            let now: HashSet<BytePos> = class_hints.iter().map(|h| h.0).collect();
+            if now == read.hinted_classes {
+                break;
+            }
+            read.hinted_classes = now;
+        }
         // Their objects first (a field may name another such class), then the fields' predictions.
-        for (pos, _) in &class_hints {
-            let methods = classes.0.iter().find(|c| c.pos == *pos).map(|c| c.methods.clone()).unwrap_or_default();
-            s.objs.push(ObjInfo { fields: Vec::new(), nums: HashSet::new(), methods });
+        for (pos, _, typed, methods) in &class_hints {
+            s.typed_fields |= !typed.is_empty();
+            s.objs.push(ObjInfo { fields: Vec::new(), nums: HashSet::new(), methods: methods.clone(), typed: typed.clone(), kinds: Vec::new() });
             s.class_obj.insert(*pos, s.objs.len() - 1);
         }
-        for (pos, hints) in &class_hints {
+        for (pos, hints, _, _) in &class_hints {
             let fields = hints.iter().map(|(n, h)| (n.clone(), s.pred_of_hint(h))).filter(|(_, p)| !matches!(p, Pred::None | Pred::Num)).collect();
             let i = s.class_obj[pos];
             s.objs[i].fields = fields;
-            s.objs[i].nums = hints.iter().filter(|(_, h)| *h == Hint::Number).map(|(n, _)| n.clone()).collect();
+            s.objs[i].nums = hints.iter().filter(|(_, h)| matches!(h, Hint::Number | Hint::Typed(_))).map(|(n, _)| n.clone()).collect();
             if self.table.mode == Mode::Lenient && table.field_hints.contains_key(pos) {
                 s.hinted.insert(*pos);
             }
         }
-        // A struct class's fields declared with a hint are references (a slot that holds any
-        // value), each predicted what the hint says.
-        for c in &classes.0 {
-            let Some(&id) = s.at.get(&c.pos) else { continue };
-            let hints: Vec<(String, Hint)> = match table.field_hints.get(&c.pos) {
-                Some(f) => f.clone(),
-                None => c.typed.iter().filter_map(|(n, t)| Some((n.clone(), read.hint(t, 0)?))).collect(),
-            };
-            for (name, h) in hints {
-                // An array of anything and a string say only what a `length` is: no reference a
-                // struct may hold (its fields are numbers and the references the rules name).
-                if matches!(h, Hint::Array | Hint::String) {
-                    continue;
-                }
-                let p = s.pred_of_hint(&h);
-                let info = &mut s.list[id];
-                if let Some(f) = info.fields.iter_mut().find(|(n, k)| *n == name && k.is_none()) {
-                    f.1 = Some(Ty::Dyn);
-                }
-                if !matches!(p, Pred::None | Pred::Num) {
-                    info.refs.insert(name, p);
-                }
-            }
-            if self.table.mode == Mode::Lenient && table.field_hints.contains_key(&c.pos) {
-                s.hinted.insert(c.pos);
-            }
-        }
-        // The table's predictions, of the struct classes this compile has, and its hints.
+        // The table's predictions (deprecated: a class's instance, as `Hint::Class` predicts it),
+        // and its hints.
         for (at, class) in &table.predictions {
-            if let Some(id) = s.at.get(class) {
-                s.bindings.insert(*at, Pred::Inst(*id));
+            if let Some(i) = s.class_obj.get(class).filter(|_| !at.is_dummy()) {
+                s.bindings.insert(*at, Pred::Obj(*i));
+                s.from_predictions.insert(*at);
             }
         }
         for (at, class) in &table.result_predictions {
-            if let Some(id) = s.at.get(class) {
-                s.results.insert(*at, Pred::Inst(*id));
+            if let Some(i) = s.class_obj.get(class).filter(|_| !at.is_dummy()) {
+                s.results.insert(*at, Pred::Obj(*i));
+                s.from_predictions.insert(*at);
             }
         }
         for (at, h) in &table.hints {
@@ -661,10 +971,13 @@ impl Compiler {
             }
         }
         // The module's own annotations (a script; a bundler's tree has none left).
-        let hinted_classes: HashSet<BytePos> = s.class_obj.keys().copied().collect();
-        let mut a = Annotations { hinted_classes: &hinted_classes, ..read };
+        read.hinted_classes = s.class_obj.keys().copied().collect();
+        let mut a = read;
         stmts.visit_with(&mut a);
         let (bindings, results) = (core::mem::take(&mut a.bindings), core::mem::take(&mut a.results));
+        // What the rules of a literal made in a typed layout read of its type (a module as written).
+        s.result_types = core::mem::take(&mut a.result_types).into_iter().collect();
+        s.types = core::mem::take(&mut a.types);
         for (at, h) in bindings {
             let p = s.pred_of_hint(&h);
             if p != Pred::None {
@@ -684,10 +997,10 @@ impl Compiler {
                 Ty::Dyn => self.table_ty(id.id.span.lo),
                 t => t,
             };
-            s.dense_callees = crate::compile::fresh::dense_callees(stmts, &s, &param_ty);
+            s.dense_callees = crate::compile::fresh::dense_callees(stmts, &s, &param_ty, self.infer_on);
         }
         // The methods' declared results: the table's, else the annotations'.
-        for c in &classes.0 {
+        for c in &found {
             for (at, t) in &c.results {
                 s.method_results.insert(*at, *t);
             }
@@ -702,6 +1015,9 @@ impl Compiler {
         }
         if self.table.mode != Mode::Lenient {
             s.short_lengths = short_lengths(stmts, &s.bindings);
+        }
+        if s.objs.iter().any(|o| !o.kinds.is_empty()) {
+            s.arg_places = arg_places(stmts);
         }
         let mut news = TypedNews(false);
         stmts.visit_with(&mut news);

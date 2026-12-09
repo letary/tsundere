@@ -50,18 +50,21 @@ enter `lazy_entry`, whose `JIT_LEAVE` would make the caller leave its compiled c
 **What `plan::analyze` compiles**: the code reachable from pc 0, when
 
 - at least a tenth of its instructions are typed (`..F` / `..W`, the guarded accesses, the gates;
-  a `NewStruct`, a `GetNumsF` / `GetElems` run count as the reads they stand for), and its typed
+  a `NewStruct`, a `GetNumsF` / `GetElems` run count as the reads they stand for; in the
+  constructor of a class with typed fields, `Proto::layout_fields`, its stores and its fields'
+  definitions, `DefField` / `InitFields`, which are converting stores into a typed layout's
+  slots, inline in compiled code), and its typed
   work is worth more than its calls of functions that stay interpreted cost: a typed instruction
   counts 1, a host import's typed call (`CallI`) 24, each such call 8 (a `Call` whose callee it
   read from a module slot that holds, when it is compiled, a closure of a function the JIT does
   not compile; only those before its first branch, which every call makes, and none in a function
   with a loop, whose compiled loop saves more than its typed instructions say: `interpreted_calls`);
   or
-- it is a struct class's constructor, whatever its instructions, or
 - it is a typed function (`Proto::sig`) of at most 24 instructions: its callers are typed code,
   which calls it directly once both are compiled;
-- it makes a struct (`NewStruct`) in at most 24 instructions, whatever its parameters say (a
-  vector's `sub(a: Vec3, b: Vec3)`): for the same reason.
+- it makes an instance without its constructor's call (`NewStruct`) in at most 24
+  instructions, whatever its parameters say (a vector's `sub(a:
+  Vec3, b: Vec3)`): for the same reason.
 
 The rules are the costs measured (x64, `perf stat`, instructions): untyped code runs about as fast
 compiled as interpreted (its instructions become inline paths that do what the handlers do, or
@@ -143,24 +146,33 @@ frame or boxed; a register no instruction reads before writing it is dead and no
 - **Guarded field reads** compare the receiver's shape with the instruction's cache word, read
   from the code at run time (the cache is empty when the function is compiled); a miss calls the
   handler, which proves the new shape and caches it, or takes the miss jump.
-- **The miss of a guard on a declared struct is not compiled.** A `GetField*` or a `NewStruct`
-  tests what the source declares, and its miss is the expression as written: generic code, a copy
+- **The miss of a guard on a declared typed field is not compiled.** A `GetField*` or a `NewStruct`
+  tests what the source declares (and, a `NewStruct`, that nothing up the class's prototype chain
+  has a property of a field's name), and its miss is the expression as written: generic code, a copy
   of every guarded expression, which a program that keeps its declarations never runs. Compiled
   code leaves there (one block per miss, where the registers are stored once) and the interpreter
   finishes that call. `Mat4.mul`, sixteen sums of four products: 189 KB of machine code and 26 ms
   of compiling with its misses, 79 KB and 14.5 ms without. The misses of element reads (a hole, an
-  index past the end) are what a correct program does, and stay compiled.
+  index past the end) are what a correct program does, and stay compiled. An instance that left
+  its layout ([language.md](language.md), "Typed fields") misses every typed
+  field guard: each call that reads it so leaves compiled code there, the price of that change.
 - **Field groups** (`plan/fields.rs`): the typed field accesses of one value with no code of
-  the program run between them are one group. Its first access proves the value a struct whose
-  shape holds every field the group reads or writes (`vmj::prove_fields`, the shape kept in the
-  group: one compare), and the others read or write their slot with no test; a value that fails
-  the proof is not what the source declared, and compiled code leaves there, as at a struct
-  guard's miss. Before, each access tested the value against its own cache: `a.x * b.x + a.y *
-  b.y + a.z * b.z` twelve loads, six compares and six branches for two values; `len2()` of a
-  vector 1568 bytes of machine code, now 336; twelve field reads of two structs in a loop 4.8 ns,
-  now 1.2 (the arithmetic alone on locals: 0.5). A group ends at any instruction that may run
-  code (a call, a generic read, a conversion): only code can move a struct off its shape
-  (`Object.freeze`, an internal key).
+  the program run between them are one group. Its first access proves the value an object whose
+  shape holds every field the group reads or writes, each at the slot the group fixed for it
+  (`vmj::prove_fields`, the shape kept in the group: one compare), and the others read or write
+  their slot with no test; a value that fails the proof is not what the source declared, and
+  compiled code leaves there, as at a typed field guard's miss. Before, each access tested the value
+  against its own cache: `a.x * b.x + a.y * b.y + a.z * b.z` twelve loads, six compares and six
+  branches for two values; `len2()` of a vector 1568 bytes of machine code, now 336; twelve field
+  reads of two instances in a loop 4.8 ns, now 1.2 (the arithmetic alone on locals: 0.5). A group
+  ends at any instruction that may run code (a call, a generic read, a conversion): only code can
+  move an object off its shape (`Object.freeze`, an internal key, a property added).
+- **Slots.** A typed field instruction proves its slot at run time with the shape and keeps it
+  in its C ([objects.md](objects.md), "Class layouts"). A group fixes each field's slot when it
+  is compiled (the C of an access of it the interpreter proved, else the compiler's guess), so
+  its loads have constant offsets and its proof is of those slots; a lone access reads C from the
+  instruction with the shape it compares, at run time. A group's proved shape is forgotten when
+  shapes are freed (`interp::jit::forget_groups`), as every cache is.
 - **Dense and typed array elements** test the array's kind, element type and the index inline. A
   register that holds the same value throughout (`this` or a parameter no executed instruction
   writes) and is a typed array at the entry has its kind, element type, data pointer and length
@@ -169,10 +181,10 @@ frame or boxed; a register no instruction reads before writing it is dead and no
 - **Generic arithmetic and comparisons** on numbers are inline; `typeof x === "..."` (`JTypeOf`)
   is a tag test.
 - **Named properties** (`get_prop`, `set_prop`): the forms a site caches that a shape proves are
-  inline (an own slot, a slot up the chain under the prototype epoch, a struct's field, a property
-  added to a free inline slot: `SetPropAdd`); anything else calls `vmj::get_prop` / `set_prop`,
-  which read the site's other forms and the shared cache before the generic path. An inherited
-  getter or setter that the site or the shared cache holds is entered as a call is
+  inline (an own slot, a slot up the chain under the prototype epoch, a typed field's store, a
+  property added to a free inline slot: `SetPropAdd`); anything else calls `vmj::get_prop` /
+  `set_prop`, which read the site's other forms and the shared cache before the generic path. An
+  inherited getter or setter that the site or the shared cache holds is entered as a call is
   (`vmj::accessor`): a frame above the caller's registers, its compiled code called at once or the
   interpreter run nested on it, the result taken from the callee slot. Through the generic path
   (the lookup again, then a native's nested call) a setter called from a compiled loop cost 865
@@ -193,11 +205,23 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   when the callee is that builtin (its `Native::f`, so what a program does to `Math` cannot fool
   it) and the arguments are numbers: the builtin's result to the bit. Anything else makes the call.
   The interpreter's `MathF` before such a call ([bytecode.md](bytecode.md), "Math calls") is passed
-  over: compiled code goes on to the call as written, which is this.
+  over: compiled code goes on to the call as written, which is this. A `MathF` of any other
+  function (`atan2`, `hypot`, `pow`, `tan`, `acos`, `exp`, `log`...) is the VM's own computation
+  of it (`vmj::math_f`, what the interpreter's instruction does) called with the arguments as
+  values, with no window stored: `Math.hypot(i, 3)` in a loop 41 ns an iteration as the call as
+  written, 6 now (14 interpreted).
 - **Allocation** (`codegen`, "Allocation"): array and object literals, `new` of a class whose
-  constructor caches its instance shape, `NewStruct`, and `new T(n)` of a typed array take a cell
+  constructor caches its instance shape, `NewStruct` (under the cache's epoch and
+  `Proto::inst_whole`), and `new T(n)` of a typed array take a cell
   off the heap's free list in machine code, and call the VM only when the list is empty. A literal
   that the next instruction makes dense is made dense at once.
+- **Field definitions** (`codegen/props.rs`): a class's `DefField` writes its cached forms
+  inline (the field there from `new`, its slot given the value as its kind holds it; an add into
+  a free inline slot), anything else through the VM (`vmj::def_field`, which converts and caches);
+  `InitFields` tests the instance's shape against its constructor's cached one and writes its
+  fields' constants inline. A `Mat4`'s constructor, sixteen fields defined and assigned: 70 ns a
+  `new` with each definition a step through the VM, 59 with them inline, 57 with `InitFields`
+  (the struct class it was: 56; x64, a `check-fast` build).
 - **Typed arrays' builtins** (`plan::natives`): `T.from(x)`, `t.set(x)`, `Array.from(t)` call the
   VM's lean forms, guarded the same way as the intrinsics.
 
@@ -304,7 +328,44 @@ fast entry instead.
 
 Not built: the raw call of a function reached as a value (`api.set4(...)`: its signature is not
 known when the caller is compiled), and a fast entry for parameters that are strings, values,
-structs, host types or callbacks.
+`Struct` values, host types or callbacks.
+
+## Code size
+
+Machine code that does not fit the processor's cache runs slower than the interpreter, whose
+handlers and bytecode always fit. Measured with `TSUN_DERE_ALL=1` on generated programs of N small
+untyped functions (32 instructions each, 14.6 KiB of machine code each), every function called once
+a round, nanoseconds a call:
+
+| functions | interpreted | compiled |
+|---|---|---|
+| 10 | 70 | 95 |
+| 50 | 68 | 99 |
+| 500 | 70 | 685 |
+| 5000 | 74 | 2574 |
+
+The same instructions in one hot loop are faster compiled (a property read 0.6 ns against 1.1, a
+store 0.2 against 0.9, an array literal 5.5 against 9.9): the loss is the volume alone. An untyped
+instruction is given every one of its cached forms inline, each with its counts and its release of
+the register's old value: bytes of machine code for one instruction, measured on functions of ten
+of a kind (`TSUN_DERE_LOG=1`):
+
+| instruction | bytes |
+|---|---|
+| `GetProp` | 645 (338 with one form, below) |
+| `SetProp` | 590 |
+| `GetElem` | 600 |
+| `SetElem` | 1340 |
+| `Add` on untyped values | 290 |
+| `JLt` on untyped values | 536 |
+| a call with its callee's read and arguments | 1700 to 2080 |
+| a function's entry and return | 280 to 456 |
+
+Compiling takes time in proportion (4.5 ms for the 32 instructions). So an untyped function is
+compiled only under `TSUN_DERE_ALL`, and a typed function's untyped instructions are what its code
+is mostly made of. What is done about it so far: a property read is compiled as the one cached
+form its site has when the function is compiled, tested where it is used (a site that became
+another form takes the VM's read), not as every form one after another.
 
 ## Cranelift's own stack
 
@@ -333,12 +394,13 @@ instruction cache coherent).
 | Variable | Effect |
 |---|---|
 | `TSUN_DERE=0` | the JIT is not installed: the plain interpreter, same binary |
+| `TSUN_DERE_SHARE=n` | a function is compiled when at least n % of its instructions are typed (10 without it): a measurement's switch ("Code size") |
 | `TSUN_DERE_ALL=1` | compile every function, typed or not, at its first call |
 | `TSUN_DERE_LOG=1` | list what was compiled (where it can leave, what it steps through) or refused, with the compile time |
 | `TSUN_DERE_CLIF=1` | also print the optimised IR and the machine code |
 | `TSUN_DERE_COUNT=1` | count, at each site, the steps, calls, slow paths and exits, and print the busiest at exit |
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
-| `TSUN_DERE_COLD=0` | compile the misses of the guards on declared structs too (a comparison) |
+| `TSUN_DERE_COLD=0` | compile the misses of the guards on declared typed fields too (a comparison) |
 | `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
 | `TSUN_DERE_POLY=0` | a property read at a site that sees several shapes goes through the VM, not the compiled probe of the shared cache (a comparison) |

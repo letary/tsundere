@@ -16,7 +16,7 @@ op:8 sJ:24            Jmp
 
 An instruction may be followed by AUX words: a conditional jump's offset (counted in words from
 the instruction after the jump and its AUX word), a property name's atom, a literal's shape, a
-struct field's name and miss, and the words of an inline cache ([objects.md](objects.md), "Inline
+typed field's name and miss, and the words of an inline cache ([objects.md](objects.md), "Inline
 caches"). Registers are 8 bits: a function has at most 250 (the compiler refuses one that needs
 more: there is no wide form), and at most 255 captured variables.
 
@@ -32,7 +32,7 @@ Conventions of the names, which the table keeps:
 | `AddIW`, `SubIW` | a proved int32 step, a loop counter's (a RangeError if it overflows anyway) |
 | `AddWrap`, `SubWrap`, `MulWrap` | `i32(a op b)`: wraps as `| 0` does |
 | `ToF64`, `ToI32` | the gates `f64(x)`, `i32(x)` |
-| `GetFieldNF`, `GetFieldNW`, `GetPropN` | a read and `+x` of it in one instruction: a struct's field, a property declared `number` ([language.md](language.md), "Number hints") |
+| `GetFieldNF`, `GetFieldNW`, `GetPropN` | a read and `+x` of it in one instruction: a typed field (a class's, an object type's), a property declared `number` ([language.md](language.md), "Number hints") |
 | `GetProp*`, `SetProp*` | a property access with its 7-word cache; the generic form rewrites itself |
 | `MathF` | `Math.f(x)` computed in place, with the offset of the code after the call as written ("Math calls", below) |
 | `StrCodeAt` | `s.charCodeAt(i)` taken in place, with the offset of the code after the call as written ("String calls", below) |
@@ -41,7 +41,10 @@ Conventions of the names, which the table keeps:
 
 A function is a `Proto` (`crates/core/src/vm.rs`): its code, constants, register and parameter
 counts, exception handlers, captured-variable descriptors, array templates (`NewArrK`), its
-typed signature (`Proto::sig`) or struct fields (`Proto::struct_fields`), and its positions for
+typed signature (`Proto::sig`) or a class's layout (`Proto::layout_fields`, each field with its
+kind: [objects.md](objects.md), "Class layouts", and the values of the fields for a `new` made
+without its call and for their definitions at once, `Proto::layout_values`),
+and its positions for
 stacks. A `Module` is its functions, the index of `main`, its module slots by name with their
 types (`SlotTy`: any value, `F64`, `I32`, `Fn(f)`, the slot of typed function `f`, or `Host(i)`,
 the slot of the host function it imports as import `i`), and its import table
@@ -178,11 +181,12 @@ debug          the rest of the file, optional: sources, positions, real names
 
 - **Nothing of the process is in it.** A property name is an index into the file's texts,
   interned when read; a string constant an index too, its cell made when read; an object
-  literal's shape an index into the file's key lists, built when read; a module slot is known by
-  its name, so a file loads into a realm that has more globals than the one it was compiled for
-  (one that names a global the engine lacks is refused by that name). Inline caches are empty in
-  every file and their words are left out: `write` verifies the module first, and the verifier
-  refuses a filled cache.
+  literal's shape an index into the file's key lists (with its slots' kinds, for a literal made
+  in a typed layout: [objects.md](objects.md), "Literal layouts"), built when read; a module slot
+  is known by its name, so a file loads into a realm that has more globals than the one it was
+  compiled for (one that names a global the engine lacks is refused by that name). Inline caches
+  are empty in every file and their words are left out: `write` verifies the module first, and
+  the verifier refuses a filled cache.
 - **Compact.** After the fixed words everything is LEB128 varints (zigzag for signed numbers). An
   instruction is its opcode byte and only the fields its form uses, split into three streams
   (opcodes, byte operands, varints), which compress better apart. Texts, constants and shapes
@@ -210,7 +214,10 @@ A file belongs to the engine that wrote it. Its header carries:
 
 - **`VERSION`** (`bytecode`, 12 at this commit): changed by hand when the layout changes, or
   when an opcode keeps its name and form but not its meaning, and with each format the engine
-  releases (11: `StrCodeAt`; 12: `IterNextPair`);
+  releases (11: `StrCodeAt`; 12: `IterNextPair`, a function's layout fields with their kinds
+  and its layout values, an object literal's shape with its slots' kinds, `NewStruct` of six
+  words, of any class with its layout's values, a field given no argument by its two bits of
+  the dense word, and `InitFields`; no struct class's fields any more, nor `ClassClose`);
 - **the opcode table's fingerprint** (`bytecode::opcodes`): an FNV-1a hash of every opcode's name,
   length and form, in order. Adding, removing, reordering or reshaping an opcode changes it with
   nobody having to remember a number.
@@ -240,14 +247,18 @@ What it proves, in short:
   instructions, operands within bounds (registers below the frame's count, constants, slots,
   functions, captured variables, templates, atoms that exist), jumps and handlers on instruction
   boundaries, caches empty, no VM-only opcode (`Halt`, `GetterEnd`, `SetterEnd`), constants a
-  literal could be (a NaN only the canonical one), a header the call rules can use.
+  literal could be (a NaN only the canonical one), a header the call rules can use; a class's
+  layout values constants of their fields' kinds, no heap value, which `NewStruct` names only for
+  a base class of at most 16 fields that has them and `InitFields` appears only in such a
+  class's constructor.
 - **Registers** (`verify/flow.rs`, a forward dataflow over every edge: fall-through, jumps, the
   exception edge into the first handler that covers an instruction, a generator's resumption).
   Each register has a kind (`verify/kind.rs`): a program value, an `f64`, an `i32`, a cell of one
   of those, an iterator's pair, a `for..in`'s state, a fresh array or object, a typed function,
   or nothing. Every read is checked against what its handler assumes: written before read; a
   cell read only as a cell; typed operands doubles / int32s on every path, re-derived from the
-  bytecode alone; an iterator's pair the one `IterInit` made.
+  bytecode alone; an iterator's pair the one `IterInit` made; each value `NewObj` moves into a
+  number's slot of a typed literal's shape a double or an int32, as the slot's kind says.
 - **Frames:** a call clobbers everything above its window ("everything above a call window is
   dead", [interpreter.md](interpreter.md), "Frames", as a property of the caller); `Yield` and
   `Resume` run only in a frame a generator resumed; a return releases exactly the frame.
@@ -267,8 +278,12 @@ argument and the result in the representation its type says, and compiled code c
 it finds there when it is compiled, guarded by the same one test.
 
 **Tested at run time** (the bytecode cannot say it): `new`'s new target is a constructor,
-`NewStruct`'s callee is the closure it names and each number field's argument a number,
-`DefProp`'s receiver is an object, a private name is a private symbol.
+`NewStruct`'s callee is the closure it names and each number field's argument a number (and the
+instance shape the layout of exactly the class's fields, `Proto::inst_whole`, which `InitFields`
+tests too),
+`DefProp`'s receiver is an object, a private name is a private symbol, a typed field
+instruction's slot (its C, any byte in a file: a cache, which only the proof of the receiver's
+shape writes, with the shape).
 
 **Trusted:** for a file, nothing. In the process that compiled a module: that a string constant's
 pointer is a live string the `Proto` owns, and that atoms and literal shapes are this process's
@@ -285,8 +300,8 @@ the `tree` executor through a bundler's tree.
 case of the net, `tsun-dev fuzz-scan` compiles it once and applies seeded changes to its bytecode
 one at a time (`crates/core/src/fuzz.rs`: an operand, an opcode, an AUX word, a jump, two
 instructions swapped, the code cut, the header's numbers, a handler, a captured variable's
-descriptor, a constant, an array template's value, a slot's type, a signature, the import table),
-verifying each.
+descriptor, a constant, an array template's value, a slot's type, a signature, a class's field's
+kind or value, an object literal's slots' kinds, the import table), verifying each.
 Every change the verifier accepts runs in a process of its own (`tsun-dev fuzz-run`) under a time
 limit and `TSUN_MAX_MB`. A run may end any way a program can (normally, with an uncaught
 exception, at the memory or time limit); a crash (an access violation, an abort, a panic) is a

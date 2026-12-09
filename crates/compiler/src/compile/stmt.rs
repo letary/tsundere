@@ -209,13 +209,26 @@ impl Compiler {
             e if self.const_prim(e) == Some(Value::UNDEFINED) => self.ret_undef(span),
             e => {
                 let m = self.mark();
-                let r = self.expr_any(e)?;
+                let r = self.result_any(e)?;
                 let dense = self.dense_result();
                 self.dense_store(r, dense);
                 self.ret(r);
                 self.release(m);
                 Ok(())
             }
+        }
+    }
+
+    /// `expr_any` of what the function returns: a literal of the type its result is declared with
+    /// made in that type's layout (`objects::object_lit_in`).
+    fn result_any(&mut self, e: &Expr) -> R<usize> {
+        match self.result_literal(e) {
+            Some((o, place)) => {
+                let t = self.alloc(1, o.span)?;
+                self.object_lit_in(o, t, Some(place))?;
+                Ok(t)
+            }
+            None => self.expr_any(e),
         }
     }
 
@@ -347,7 +360,7 @@ impl Compiler {
                 // A class binding is a `let`: in its dead zone until the declaration runs.
                 Stmt::Decl(Decl::Class(c)) => {
                     self.declare(c.ident.sym.as_str(), Ty::Dyn, Kind::Let, false, c.ident.span)?;
-                    let p = self.class_pred(&c.class, self.struct_of_class(&c.class));
+                    let p = self.class_pred(&c.class);
                     self.set_pred(c.ident.sym.as_str(), p);
                 }
                 _ => {}
@@ -429,7 +442,7 @@ impl Compiler {
             match &d.name {
                 Pat::Ident(id) => {
                     let (ty, from) = self.binding_ty(id);
-                    // A struct's field a bundler wrote out as a local: its field's type, a write
+                    // A typed field a bundler wrote out as a local: its field's type, a write
                     // converted (`typed::stored_to`); with no initialiser it starts as NaN.
                     let stored = if ty == Ty::Dyn { self.field_local(id) } else { None };
                     let (ty, from) = stored.map_or((ty, from), |(t, at)| (t, Some(at)));
@@ -542,11 +555,17 @@ impl Compiler {
                     Some(e) if undef(self, e) => None,
                     Some(e) if copy => {
                         let t = self.alloc(1, r.span)?;
-                        if ret != Ty::Dyn { self.texpr_to(e, t, ret, "the result", &blame)? } else { self.expr_to(e, t)? }
+                        if ret != Ty::Dyn {
+                            self.texpr_to(e, t, ret, "the result", &blame)?
+                        } else if let Some((o, place)) = self.result_literal(e) {
+                            self.object_lit_in(o, t, Some(place))?
+                        } else {
+                            self.expr_to(e, t)?
+                        }
                         Some(t)
                     }
                     Some(e) if ret != Ty::Dyn => Some(self.texpr_any(e, ret, "the result", &blame)?),
-                    Some(e) => Some(self.expr_any(e)?),
+                    Some(e) => Some(self.result_any(e)?),
                     None if ret != Ty::Dyn => {
                         let msg = format!("`return` without a value in a function that returns {}", ret.name());
                         self.type_note(r.span, &msg, blame)?;
@@ -696,7 +715,7 @@ impl Compiler {
             }
             // A type the inference decided (`infer`): its flows are the inference's.
             let inferred = self.find(name).is_some_and(|(l, _)| l.inf.inferred);
-            // A struct's field a bundler wrote out (`declare_vars`): its type is the binding's.
+            // A typed field a bundler wrote out (`declare_vars`): its type is the binding's.
             let stored = self.find(name).is_some_and(|(l, _)| l.inf.stored);
             let ty = if inferred || stored { self.var_ty(name) } else { ty };
             let decided = self.f().inferred.get(&(id as *const BindingIdent as usize)).copied().filter(|_| inferred);
@@ -723,7 +742,11 @@ impl Compiler {
                     // generic instructions, an int32 while it fits.
                     Some(e) if self.find(name).is_some_and(|(l, _)| l.inf.numeric) && self.plain_arith(e) => self.int_arith_to(e, r)?,
                     Some(e) => {
-                        self.expr_to_named(e, r, name)?;
+                        // A literal of the type the binding is declared with, in that type's layout.
+                        match self.binding_literal(name, e, id.type_ann.as_deref()) {
+                            Some((o, place)) => self.object_lit_in(o, r, Some(place))?,
+                            None => self.expr_to_named(e, r, name)?,
+                        }
                         self.dense_store(r, dense);
                     }
                     None => {
@@ -739,6 +762,10 @@ impl Compiler {
                             t
                         } else if ty != Ty::Dyn {
                             self.texpr_any(e, ty, &place, &blame)?
+                        } else if let Some((o, at)) = self.binding_literal(name, e, id.type_ann.as_deref()) {
+                            let t = self.alloc(1, o.span)?;
+                            self.object_lit_in(o, t, Some(at))?;
+                            t
                         } else {
                             self.expr_any_named(e, name)?
                         };

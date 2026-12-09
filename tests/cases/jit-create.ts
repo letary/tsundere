@@ -1,6 +1,6 @@
 // @jit: throwing, drain, Odd, Tagged
 // Creation in compiled code (`codegen.rs`, "Allocation", `new_inline`): array literals (a dense one
-// made dense at once, a template's, a long one), object literals, `new` of struct classes and of
+// made dense at once, a template's, a long one), object literals, `new` of classes with typed fields and of
 // ordinary classes with the instance made inline and the constructor (compiled when it is called
 // twice; a `NewStruct` of `V2` runs none) entered from compiled code; a constructor that throws, caught in the compiled caller
 // and outside it; one that reads `new.target`; a class whose prototype is replaced (the cache no
@@ -8,9 +8,9 @@
 // allows; the free lists drained (every allocation the VM's) and refilled. Under the fuel modes
 // every third allocation takes the VM's path; under `TSUN_GC_STRESS` the collector runs at every
 // native call between them.
-class V2 implements Struct {
-  x: f64
-  y: f64
+class V2 {
+  x: f64 = 0
+  y: f64 = 0
   constructor(x: number, y: number) {
     this.x = x
     this.y = y
@@ -19,8 +19,8 @@ class V2 implements Struct {
     return new V2(this.x + o.x, this.y + o.y)
   }
 }
-class Odd implements Struct {
-  n: i32
+class Odd {
+  n: i32 = 0
   ref: f64[]
   constructor(n: number) {
     if (n < 0) throw new RangeError("negative " + n)
@@ -28,8 +28,8 @@ class Odd implements Struct {
     this.ref = [n, n + 0.5]
   }
 }
-class Tagged implements Struct {
-  k: f64
+class Tagged {
+  k: f64 = 0
   constructor(k: number) {
     this.k = new.target === Tagged ? k : -k
   }

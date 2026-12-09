@@ -6,10 +6,10 @@
 
 type Vec3Like = V3 | readonly [number, number, number] | number[]
 
-class V3 implements Struct {
-  x: f64
-  y: f64
-  z: f64
+class V3 {
+  x: f64 = 0
+  y: f64 = 0
+  z: f64 = 0
   constructor(x: number, y: number, z: number) {
     this.x = x
     this.y = y
@@ -46,7 +46,7 @@ function twice(v: f64): f64 {
   return v * 2
 }
 
-// Dynamic: a struct's field and a dense array's element are predictions, and the object may be a
+// Dynamic: a typed field and a dense array's element are predictions, and the object may be a
 // plain one (a parameter declared `f64[]` given a `number[]`), which would take NaN for undefined.
 function fields(a: f64[], i: number, v: V3, out: f64[]) {
   const x = a[i]

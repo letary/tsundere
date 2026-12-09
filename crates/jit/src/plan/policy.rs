@@ -16,10 +16,10 @@ pub fn typed_in(p: &Proto) -> usize {
 }
 
 /// Whether `analyze` may compile `p`, by a look at its instructions that makes no plan: an
-/// instruction that counts as typed there, a struct class's constructor, a typed function. Only a
+/// instruction that counts as typed there, a constructor of a class with typed fields, a typed function. Only a
 /// function of none of these is refused for sure ("no typed opcode"), and never waited for.
 pub fn may_compile(p: &Proto) -> bool {
-    if !p.struct_fields.is_empty() || p.sig.as_ref().is_some_and(|s| s.typed()) {
+    if typed_class(p) || p.sig.as_ref().is_some_and(|s| s.typed()) {
         return true;
     }
     let mut pc = 0;
@@ -32,6 +32,15 @@ pub fn may_compile(p: &Proto) -> bool {
         pc += opcode::len(op);
     }
     false
+}
+
+/// Whether `p` is the constructor of a class whose layout has a field of a number kind
+/// (`Proto::layout_fields`; docs/language.md, "Typed fields"): its fields' definitions and its
+/// stores are converting stores into a typed layout's slots, which `analyze` counts as typed (the
+/// equivalent of what the struct classes' constructors were, which were compiled whatever they
+/// did).
+pub fn typed_class(p: &Proto) -> bool {
+    p.flags & tsundere_core::func::CLASS != 0 && p.layout_fields.iter().any(|f| f.1 != tsundere_core::Ty::Dyn)
 }
 
 /// Whether some instruction of `p` jumps back to itself or before it: a loop, which compiled code

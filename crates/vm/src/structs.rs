@@ -1,5 +1,5 @@
-//! A Rust type as a struct class's value: [`Struct`], a parameter and a result of typed
-//! functions.
+//! A Rust type as the value of a class of numbers (a class whose fields are `f64` / `i32`):
+//! [`Struct`], a parameter and a result of typed functions.
 
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
@@ -11,23 +11,25 @@ use tsundere_core::host::{self, TypeDesc, TypeKind};
 use crate::typed::{Bad, Call, Empty, FromJs, IntoJs, NoRaw, Param, number};
 use crate::{Context, Exception, Name, Value};
 
-/// The most fields a struct has (a struct class's: `tsundere_core::structs::MAX_FIELDS`).
+/// The most fields a `Struct` has (a typed layout's: `tsundere_core::structs::MAX_FIELDS`).
 const MAX_FIELDS: usize = 32;
 
-/// A Rust type that is the value of a struct class of the program: a class that `implements
-/// Struct` and declares these number fields ("Struct classes" in the repository's
+/// A Rust type that is the value of a class of the program whose fields are these numbers: a
+/// class that extends nothing and declares them `f64` / `i32` ("Typed fields" in the repository's
 /// docs/language.md), the SDK's `Vec3 { x, y, z }`. Implemented by hand, it makes the type a
 /// parameter and a result of typed functions:
 ///
-/// - **a parameter** takes an object and reads its fields: an instance of the struct class (or an
+/// - **a parameter** takes an object and reads its fields: an instance of the class (or an
 ///   object literal of the fields in their order) with no lookup; an array or a typed array by
 ///   its elements in the fields' order (the SDK's `Vec3Like` tuples); any other object by the
 ///   rule of the SDK's helpers, `v.x ?? v[0]` for each field, then ToNumber (a getter, a
 ///   `valueOf` runs). Anything else is a TypeError naming the struct.
-/// - **a result** is an instance of the struct class when the host has named it in the function's
+/// - **a result** is an instance of the class when the host has named it in the function's
 ///   context ([`Context::struct_class`]: made as `new` makes one, its constructor not run, its
 ///   fields these numbers), and a plain object of the fields otherwise (the shape every object of
-///   those fields shares).
+///   those fields shares), the class's too while its instances do not get the layout of its
+///   fields (a property of a field's name up its prototype chain: "Class layouts" in
+///   docs/objects.md).
 ///
 /// ```
 /// use tsundere_vm::{Engine, Struct};
@@ -55,7 +57,7 @@ const MAX_FIELDS: usize = 32;
 /// let ctx = engine.context();
 /// let up = ctx.function("up", |v: Vec3| Vec3 { y: v.y + 1.0, ..v });
 /// ctx.global().set(&ctx, "up", up)?;
-/// // A tuple in, an object of the fields out (no struct class named in this context).
+/// // A tuple in, an object of the fields out (no class named in this context).
 /// ctx.eval("globalThis.r = JSON.stringify(up([1, 2, 3]));", "app.js")?;
 /// assert_eq!(ctx.global().get(&ctx, "r")?.to_string(&ctx)?, r#"{"x":1,"y":3,"z":3}"#);
 /// let e = ctx.eval("up(5)", "app.js").unwrap_err();
@@ -66,7 +68,7 @@ const MAX_FIELDS: usize = 32;
 ///
 /// What a derive would write later is this impl: the name of the type (or of the class, given),
 /// the fields in declaration order, and the two conversions of each field through `f64` (`as`
-/// for the numbers of Rust). The struct class's constructor stays the host's to name.
+/// for the numbers of Rust). The class's constructor stays the host's to name.
 pub trait Struct: Sized + 'static {
     /// The class's name, which a refusal names.
     const NAME: &'static str;
@@ -180,7 +182,10 @@ pub(crate) fn make<'e, T: Struct>(ctx: &Context<'e>, t: &T) -> Result<Value<'e>,
     t.to_fields(fields);
     if let Some(maker) = ctx.struct_maker::<T>(n) {
         // SAFETY: the maker of this context's class, found for these fields (`struct_maker`).
-        return Ok(Value::new(ctx.made(|| unsafe { host::new_struct_in(maker, fields) })));
+        // None: an ordinary class whose instances no longer get the layout of its fields.
+        if let Some(made) = ctx.made(|| unsafe { host::new_struct_in(maker, fields) }) {
+            return Ok(Value::new(made));
+        }
     }
     let names = names::<T>(ctx);
     if let Some(literal) = ctx.struct_literal::<T>(core_names(names)) {

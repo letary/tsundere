@@ -18,7 +18,7 @@ a11f661, node v24.15.0, QuickJS 2026-06-04.
 ## The programs
 
 Milliseconds, the best of 7 rounds, timed inside the program. The first nine programs have a
-source with declared types (`bench/typed/*.ts`: struct classes, `f64` / `i32`), which is what
+source with declared types (`bench/typed/*.ts`: classes of `f64` fields, `f64` / `i32`), which is what
 both tsundere columns run; the other engines run the plain JavaScript (`bench/*.js`). The last
 eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has nothing to say.
 
@@ -67,7 +67,7 @@ What each program stresses: `mandelbrot`, `intloop`, `fib` arithmetic, loops and
 
 tsundere runs the program it is given: it inlines no method and removes no object. That is a
 bundler's work, done before the engine sees the code: [chisel](https://github.com/letary/chisel)
-writes a struct class's methods out at their calls and replaces a vector that does not escape by
+writes a vector class's methods out at their calls and replaces a vector that does not escape by
 its three numbers, and [`tsun`](https://github.com/den59k/tsun) runs a project through it. The
 table above is the engine alone. These are the four programs that make an object per operation,
 as written and through chisel (the typed source bundled, then run; V8 runs the JavaScript chisel
@@ -150,6 +150,11 @@ what each run spent outside `main` among them); an engine whose binary is missin
 `has` by kind of key, `for..of` over a map's values, keys and entries, `[k, v]` of maps, sets and
 arrays of pairs), in nanoseconds per
 operation and minus the same loop without the call; `node bench/micro/collections.js` gives
-V8's.
+V8's. `tsun-dev run bench/micro/fields.ts` times a method on fields declared numbers, a class's
+and a derived class's typed fields and the same declared `number`
+([language.md](language.md), "Typed fields"), in nanoseconds per call (`TSUN_DERE=0` on the
+`dere` build: interpreted); `bench/micro/literals.ts` the same of functions given object literals
+made in a typed layout, an instance of a class with the same `f64` fields, a literal of `number`
+hints and an ordinary literal through the typed declaration, and the making of each.
 `bench/run.ts` is the quick table of the interpreter's own variants. On a phone (arm64 Android):
 `bash bench/phone/push.sh`, then `adb shell sh /data/local/tmp/tsun-dev/run.sh`.

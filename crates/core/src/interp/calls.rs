@@ -1,7 +1,7 @@
 //! Calls: of a JS function (a jump to its first instruction, no native recursion), of a native
 //! one (`natives.rs`), of a bound function (nested, `func.rs`), of a typed function through its
-//! slot (`CallT`), the return, `new` (and `NewStruct`, the `new` of a struct class whose
-//! constructor only stores its arguments) and `instanceof`.
+//! slot (`CallT`), the return, `new` (and `NewStruct`, the `new` of a class whose constructor
+//! only stores its arguments and whose field initialisers are constants) and `instanceof`.
 //!
 //! `new` of a JS function is a call too: `New` makes the object (unless the constructor is a
 //! derived class's, whose `this` comes from `super(...)`) and enters the constructor's frame as a
@@ -380,7 +380,11 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
         crate::profile::on_call(s.vm, nb, (*cl).proto);
         s.pc = match (*cl).entry {
             Some(entry) => {
+                #[cfg(feature = "profile")]
+                let jit_was = crate::profile::jit_get();
                 let r = entry(nb, s.vm);
+                #[cfg(feature = "profile")]
+                crate::profile::jit_put(jit_was);
                 // Nothing done (`JIT_LEAVE`): the interpreter runs the frame from the start.
                 if r == crate::object::JIT_LEAVE {
                     s.pc = (*cl).code;
@@ -605,25 +609,31 @@ pub(super) unsafe fn op_newend(s: &mut St, i: u32) -> Ctl {
     }
 }
 
-/// The words of `NewStruct`: the instruction, the constructor, the fields' arguments, the dense
-/// fields, the miss.
+/// The words of `NewStruct`: the instruction, the constructor, the fields' arguments (two words),
+/// the dense fields, the miss.
 pub(crate) const NEW_STRUCT_LEN: usize = crate::opcode::len(crate::opcode::Op::NewStruct);
-/// A field `NewStruct` gives no argument (the four bits of its argument).
-pub const NEW_STRUCT_NONE: u32 = 0xF;
-/// The fields one `NewStruct` names: eight of four bits in its word.
-pub const NEW_STRUCT_FIELDS: usize = 8;
+/// A field `NewStruct` gives no argument: its two bits of the word of dense fields (its four bits
+/// of arguments 0).
+pub const NEW_STRUCT_NONE: u32 = 3;
+/// The fields one `NewStruct` names: sixteen of four bits in its two words of arguments (any of
+/// sixteen arguments), two bits each in its word of dense fields.
+pub const NEW_STRUCT_FIELDS: usize = 16;
 
 /// `NewStruct A B C` + the constructor F (a function of the module), the fields' arguments, the
 /// dense fields, the miss: `new R[A](...)` with the B arguments of the window at R[A] (as
 /// `NewSelf`), where the compiler proved that F's constructor, given the arguments' constant
-/// tests, only stores its parameters into its struct's fields and returns: when R[A] is a
-/// closure of F, R[C] = the instance `new` makes (`func::new_this`), each field given the
-/// argument its four bits name (a reference's count moves out of the window; a number's field takes
-/// a number, converted to its kind; a field declared `f64[]` / `i32[]` makes the array dense first,
-/// as the constructor's store would), and nothing above R[A] is read again. Anything else (another
-/// callee, a number field given no number, an instance that is no struct's) jumps to the miss,
-/// having done nothing: the `new` as written (`NewSelf`, `NewEnd`). Neither path raises or runs
-/// code of the program: an instance made before its constructor runs is something no code sees.
+/// tests, only stores its parameters into its fields and returns (and that its field initialisers
+/// are the constants `Proto::layout_values` holds): when R[A] is a closure
+/// of F, R[C] = the instance `new` makes (`func::new_this`), each field given the argument its
+/// four bits name, unless its two bits of the dense word say it takes none (`NEW_STRUCT_NONE`)
+/// (a reference's count moves out of the window; a number's field takes a number,
+/// converted to its kind; a field declared `f64[]` / `i32[]` makes the array dense first, as the
+/// constructor's store would) or, a field given none, its constant; nothing above R[A] is read
+/// again. Anything else (another callee, a number field given no number, an instance whose shape
+/// is not the layout of its own fields: `Proto::inst_whole`) jumps to the miss, having done
+/// nothing: the `new` as
+/// written (`NewSelf`, `NewEnd`). Neither path raises or runs code of the program: an instance
+/// made before its constructor runs is something no code sees.
 #[inline(always)]
 pub(super) unsafe fn op_newstruct(s: &mut St, i: u32) -> Ctl {
     unsafe {
@@ -641,8 +651,9 @@ pub(super) unsafe fn op_newstruct(s: &mut St, i: u32) -> Ctl {
 ///
 /// # Safety
 ///
-/// The instruction is a verified `NewStruct` of the running function (its constructor a struct
-/// class's of at most `NEW_STRUCT_FIELDS` fields, its arguments inside the window).
+/// The instruction is a verified `NewStruct` of the running function (its constructor a base
+/// class's with a layout of at most `NEW_STRUCT_FIELDS` fields and its `layout_values`; its
+/// arguments inside the window).
 #[inline(never)]
 pub(crate) unsafe fn new_struct(k: *const Value, fp: *mut Value, pc: *const u32, save: *mut Value) -> bool {
     unsafe {
@@ -655,26 +666,75 @@ pub(crate) unsafe fn new_struct(k: *const Value, fp: *mut Value, pc: *const u32,
         if (*f.ptr::<Closure>()).proto != p {
             return false;
         }
-        let (map, dense) = (*pc.add(2), *pc.add(3));
-        let fields = &(*p).struct_fields;
-        let arg = |j: usize| (map >> (4 * j)) & 0xF;
-        for (j, &(_, kind)) in fields.iter().enumerate() {
-            if arg(j) != NEW_STRUCT_NONE && kind != Ty::Dyn && crate::structs::value_of_kind(kind, *fp.add(4 + arg(j) as usize)).is_none() {
-                return false;
-            }
-        }
-        let this = func::new_this(f);
-        let o = this.ptr::<crate::object::Object>();
-        if (*(*o).obj.shape).kinds.as_deref().map(|k| k.len()) != Some(fields.len()) {
-            decref(this);
+        let (map, dense) = (*pc.add(2) as u64 | (*pc.add(3) as u64) << 32, *pc.add(4));
+        let fields: &[(u32, Ty)] = &(*p).layout_fields;
+        // The fields given no argument: both of their dense bits set, the low one of each kept.
+        // None in the usual `new` (every field its argument), whose loops then test nothing more:
+        // the test in them cost the interpreter some 3 ns a `new` of three fields (x64).
+        let nones = dense & (dense >> 1) & 0x5555_5555;
+        let none = |j: usize| nones & (1 << (2 * j)) != 0;
+        let fit = if nones == 0 { struct_args_fit(fields, fp, map, |_| false) } else { struct_args_fit(fields, fp, map, none) };
+        if !fit {
             return false;
         }
-        let slots = crate::object::inline_slots(o);
-        for (j, &(_, kind)) in fields.iter().enumerate() {
-            if arg(j) == NEW_STRUCT_NONE {
+        // The layout of exactly its fields, under the proofs `new` keeps it by (its `prototype`,
+        // the epoch), else the `new` as written: a name left out for a property up the chain (a
+        // setter there runs), a class above it.
+        let cl = f.ptr::<Closure>();
+        let this = match func::cached_shape(cl) {
+            Some(shape) if (*p).inst_whole != 0 => func::alloc_object(shape),
+            Some(_) => return false,
+            None => {
+                let this = func::new_this(f);
+                if func::cached_shape(cl).map(|s| s as *const _) != Some((*this.ptr::<crate::object::Obj>()).shape) || (*p).inst_whole == 0 {
+                    decref(this);
+                    return false;
+                }
+                this
+            }
+        };
+        let slots = crate::object::inline_slots(this.ptr::<crate::object::Object>());
+        if nones == 0 {
+            struct_fill(slots, p, fp, map, dense, |_| false);
+        } else {
+            struct_fill(slots, p, fp, map, dense, none);
+        }
+        set(save, this);
+        true
+    }
+}
+
+/// Whether each number field of `fields` that `NewStruct` gives an argument (its four bits of
+/// `map`; `none(j)`: the field `j` takes none) is given a number.
+///
+/// # Safety
+///
+/// `fp` is the window of a verified `NewStruct` whose fields are `fields`.
+#[inline(always)]
+unsafe fn struct_args_fit(fields: &[(u32, Ty)], fp: *mut Value, map: u64, none: impl Fn(usize) -> bool) -> bool {
+    unsafe {
+        fields.iter().enumerate().all(|(j, &(_, kind))| none(j) || kind == Ty::Dyn || crate::structs::value_of_kind(kind, *fp.add(4 + ((map >> (4 * j)) & 0xF) as usize)).is_some())
+    }
+}
+
+/// `NewStruct`'s stores into the slots of the instance it made (`slots`) of the constructor `p`:
+/// each field its argument (a reference's count moved out of the window, an array made dense as
+/// its dense bits say, a number as its kind holds it), or (`none(j)`) its initialiser's constant.
+///
+/// # Safety
+///
+/// The instance is of `p`'s layout and the window of a verified `NewStruct` of `p`, whose
+/// arguments `struct_args_fit` found numbers where they must be.
+#[inline(always)]
+unsafe fn struct_fill(slots: *mut Value, p: *const crate::vm::Proto, fp: *mut Value, map: u64, dense: u32, none: impl Fn(usize) -> bool) {
+    unsafe {
+        for (j, &(_, kind)) in (*p).layout_fields.iter().enumerate() {
+            if none(j) {
+                // Its initialiser's constant (no heap value: nothing to count, nothing to release).
+                *slots.add(j) = (*p).layout_values[j];
                 continue;
             }
-            let at = fp.add(4 + arg(j) as usize);
+            let at = fp.add(4 + ((map >> (4 * j)) & 0xF) as usize);
             let v = *at;
             // The slot holds its zero (undefined for a reference, a number else): nothing to release.
             if kind == Ty::Dyn {
@@ -689,8 +749,6 @@ pub(crate) unsafe fn new_struct(k: *const Value, fp: *mut Value, pc: *const u32,
                 *slots.add(j) = crate::structs::value_of_kind(kind, v).unwrap_unchecked();
             }
         }
-        set(save, this);
-        true
     }
 }
 

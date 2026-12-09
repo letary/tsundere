@@ -174,9 +174,8 @@ impl Compiler {
             AssignOp::ExpAssign => Some(BinaryOp::Exp),
             AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => return self.logical_assign(a, dst),
         };
-        self.check_proto_write(&a.left)?;
         self.check_dense_write(&a.left)?;
-        // A struct's field written with a typed value, an element of a predicted dense or typed
+        // A typed field written with a typed value, an element of a predicted dense or typed
         // array (`structs`).
         if self.field_store(a, op, dst)? || self.elem_store(a, op, dst)? {
             return Ok(());

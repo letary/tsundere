@@ -230,7 +230,7 @@ pub fn function_data(f: &Handle) -> Option<*mut c_void> {
 
 /// Reads the first `names.len()` properties of `v` into `out` when `v` is an ordinary object
 /// whose shape's first keys are those names, in order, each an inline data slot that holds a
-/// number: a struct class's instance, or an object literal of those names. False, `out` partly
+/// number: a class's instance with those fields first, or an object literal of those names. False, `out` partly
 /// written, for anything else (the caller reads the properties the generic way). No JS runs.
 pub fn numbers_of(v: &Handle, names: &[crate::native::Name], out: &mut [f64]) -> bool {
     let x = v.raw();
@@ -259,62 +259,75 @@ pub fn numbers_of(v: &Handle, names: &[crate::native::Name], out: &mut [f64]) ->
     }
 }
 
-/// The fields of a struct class (docs/language.md, "Struct classes"), when `ctor` is its
-/// constructor: each field's name and whether it holds a number (`f64` / `i32`, not a
-/// reference), in slot order. `None` for any other value. No JS runs.
-pub fn struct_fields(ctor: &Handle) -> Option<Vec<(crate::native::Name, bool)>> {
-    let v = ctor.raw();
-    if !v.is_object() {
-        return None;
-    }
+/// The class a host makes values of from numbers (`struct_fields`, `new_struct`): a base class's
+/// constructor with a layout (a class of a TypeScript source or a bundler's tree: docs/objects.md,
+/// "Class layouts"), whose fields are the ones it lists itself. Its function and those fields.
+///
+/// # Safety
+///
+/// `c` is a live value.
+unsafe fn value_class(c: Value) -> Option<(*mut crate::vm::Proto, &'static [(u32, crate::vm::Ty)])> {
+    use crate::func::{CLASS, DERIVED};
     unsafe {
-        if (*v.ptr::<Header>()).kind != crate::object::KIND_CLOSURE {
+        if !c.is_object() || (*c.ptr::<Header>()).kind != crate::object::KIND_CLOSURE {
             return None;
         }
-        let p = (*v.ptr::<crate::object::Closure>()).proto;
+        let p = (*c.ptr::<crate::object::Closure>()).proto as *mut crate::vm::Proto;
         if p.is_null() {
             return None;
         }
-        let fields = &(*p).struct_fields;
-        if fields.is_empty() {
-            return None;
-        }
+        // The function lives as long as the closure: so does its list.
+        let base = (*p).flags & (CLASS | DERIVED) == CLASS && !(&(*p).layout_fields).is_empty();
+        base.then(|| (p, &*(&raw const *(*p).layout_fields)))
+    }
+}
+
+/// The fields of a class whose values a host makes from numbers (`value_class`: a base class with a
+/// layout), when `ctor` is its constructor: each field's name and whether it holds a number (a
+/// typed field, `f64` / `i32`), in slot order. `None` for any other value. No JS runs.
+pub fn struct_fields(ctor: &Handle) -> Option<Vec<(crate::native::Name, bool)>> {
+    unsafe {
+        let (_, fields) = value_class(ctor.raw())?;
         Some(fields.iter().map(|&(atom, ty)| (crate::native::Name(atom), ty != crate::vm::Ty::Dyn)).collect())
     }
 }
 
-/// A new instance of the struct class `ctor` (`struct_fields` gives its fields) as `new` makes
-/// one, of the context that is current, its constructor not run: its first fields these numbers,
-/// each as its slot holds one (a double, or the int32 `x | 0`), any other field at its zero. What
-/// a host makes when it returns a struct class's value. `None` when `ctor` is no struct class's
-/// constructor, has fewer number fields first than `values`, or its instances get another shape
-/// (its `prototype` is no object). No JS runs.
+/// A new instance of the class `ctor` (`struct_fields` gives its fields) as `new` makes one, of the
+/// context that is current, its constructor not run: its first fields these numbers, each as its
+/// slot holds one (a double, or the int32 `x | 0`), any other field at its zero (undefined for one
+/// that holds any value). What a host makes when it returns a class's value. `None` when `ctor` is
+/// no such class's constructor, has fewer number fields first than `values`, or its instances get
+/// another shape: its `prototype` is no object, or (its layout is proved under the prototype
+/// epoch) the layout `new` gives them now is not that of exactly its fields, a name left out for a
+/// property up its prototype chain, a class above it in the chain (docs/objects.md, "Class
+/// layouts"). No JS runs.
 pub fn new_struct(ctor: &Handle, values: &[f64]) -> Option<Handle> {
-    let c = ctor.raw();
-    if !c.is_object() {
-        return None;
-    }
+    unsafe { make_value(ctor.raw(), values) }
+}
+
+/// `new_struct` of the constructor `c` (borrowed).
+///
+/// # Safety
+///
+/// `c` is a live value.
+unsafe fn make_value(c: Value, values: &[f64]) -> Option<Handle> {
     unsafe {
-        if (*c.ptr::<Header>()).kind != crate::object::KIND_CLOSURE {
+        let (p, fields) = value_class(c)?;
+        if fields.len() < values.len() || fields[..values.len()].iter().any(|(_, ty)| *ty == crate::vm::Ty::Dyn) {
             return None;
         }
-        let p = (*c.ptr::<crate::object::Closure>()).proto;
-        if p.is_null() {
-            return None;
-        }
-        let fields = &(*p).struct_fields;
-        if fields.is_empty() || fields.len() < values.len() || fields[..values.len()].iter().any(|(_, ty)| *ty == crate::vm::Ty::Dyn) {
-            return None;
-        }
-    }
-    unsafe {
-        let o = crate::func::new_this(ctor.raw());
+        let o = crate::func::new_this(c);
         let h = Handle::from_raw(o);
         if (*o.ptr::<Header>()).kind != crate::object::KIND_OBJECT {
             return None;
         }
         let obj = o.ptr::<crate::object::Object>();
         let shape = (*obj).obj.shape;
+        // An instance has its fields where they are listed only in the layout of exactly them
+        // (`Proto::layout_fields`).
+        if !crate::structs::is_layout_of(shape, &(*p).layout_fields) {
+            return None;
+        }
         let kinds = (*shape).kinds.as_deref()?;
         if kinds.len() < values.len() {
             return None;
@@ -326,44 +339,106 @@ pub fn new_struct(ctor: &Handle, values: &[f64]) -> Option<Handle> {
     }
 }
 
-/// How a host makes the instances of a struct class fast (`struct_maker`, `new_struct_in`): their
-/// shape, found once. It is good while the constructor it was found for lives, in the context it
-/// was found in: the shape's prototype is the class's `prototype`, which a class cannot replace,
-/// and a context's shapes go only once it is freed.
+/// How a host makes the instances of a class (`new_struct`) fast (`struct_maker`, `new_struct_in`):
+/// their shape, found once, good while the constructor it was found for lives, in the context it
+/// was found in (the shape's prototype is the class's `prototype`, which a class cannot replace,
+/// and a context's shapes go only once it is freed), while (a base class's layout depends on
+/// nothing but its `prototype` and the properties of the prototype chain: `func::layout_shape`)
+/// its constructor's cache holds that shape
+/// under the epoch it was proved under (`Proto::inst_shape`: its prototype is this class's, so
+/// the cache is this class's; any `new` of it proves the cache again), or else while the cache
+/// as `new` reads it says the layout of exactly its fields holds. (Two words: a third made each
+/// result some 6 ns slower, x64, as the maker is copied out of its cell.)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct StructMaker(*const crate::shape::Shape);
+pub struct StructMaker {
+    shape: *const crate::shape::Shape,
+    /// The class's constructor.
+    class: *mut crate::object::Closure,
+}
 
 /// The maker of the instances `new_struct(ctor, values)` makes for `n` values, found by making one
 /// (and freeing it); `None` where `new_struct` makes none. Of the current context. No JS runs.
 pub fn struct_maker(ctor: &Handle, n: usize) -> Option<StructMaker> {
     let zeros = [0.0; crate::structs::MAX_FIELDS];
     let made = new_struct(ctor, zeros.get(..n)?)?;
-    // SAFETY: an object `new_struct` made, alive while `made` is.
-    Some(StructMaker(unsafe { (*made.raw().ptr::<crate::object::Obj>()).shape }))
+    // SAFETY: an object `new_struct` made, alive while `made` is; the constructor is a closure
+    // (`value_class`).
+    unsafe {
+        let shape = (*made.raw().ptr::<crate::object::Obj>()).shape;
+        Some(StructMaker { shape, class: ctor.raw().ptr::<crate::object::Closure>() })
+    }
 }
 
-/// A new instance as `new_struct` makes one, of the class `maker` was found for: its first
-/// fields these numbers (each as its slot holds one), any other at its zero. No JS runs.
+/// A new instance as `new_struct` makes one, of the class `maker` was found for: its first fields
+/// these numbers (each as its slot holds one), any other at its zero. `None` where `new_struct`
+/// makes none now: a class whose instances no longer get the layout of exactly its fields (a
+/// property of a field's name put up its prototype chain since; the host makes the value another
+/// way). No JS runs.
 ///
 /// # Safety
 ///
 /// `maker` is good (`StructMaker`) in the current context, and was found for at least as many
 /// values.
 #[inline]
-pub unsafe fn new_struct_in(maker: StructMaker, values: &[f64]) -> Handle {
+pub unsafe fn new_struct_in(maker: StructMaker, values: &[f64]) -> Option<Handle> {
+    unsafe {
+        let p = (*maker.class).proto;
+        if (*p).inst_shape as *const crate::shape::Shape == maker.shape && *(*p).inst_epoch_at == (*p).inst_epoch {
+            return Some(value_of_shape(maker.shape as *mut crate::shape::Shape, values));
+        }
+        class_value(maker.class, values)
+    }
+}
+
+/// `new_struct_in` of a class whose constructor's cache is another's now (its epoch
+/// moved, another evaluation of the class made an instance): the shape
+/// `new` gives the class's instances now, while it is the layout of exactly its fields (the cache
+/// `new` keeps: `func::cached_shape`, `Proto::inst_whole`); else what `new_struct` makes, which
+/// proves the layout anew (and fills the cache), or nothing.
+///
+/// # Safety
+///
+/// `class` is a live closure of a class's constructor (`value_class`).
+#[cold]
+#[inline(never)]
+unsafe fn class_value(class: *mut crate::object::Closure, values: &[f64]) -> Option<Handle> {
+    unsafe {
+        match crate::func::cached_shape(class) {
+            Some(s) if (*(*class).proto).inst_whole != 0 => Some(value_of_shape(s, values)),
+            _ => make_value(Value::object(class as *const Header), values),
+        }
+    }
+}
+
+/// A new instance of `shape` (a class's layout, of its numbers' kinds first, at least as many as
+/// `values`): its first fields these numbers (each as its slot holds one), any other at its zero.
+///
+/// # Safety
+///
+/// `shape` is a live shape of the current context's, with at least `values.len()` number fields
+/// first.
+#[inline(always)]
+unsafe fn value_of_shape(shape: *mut crate::shape::Shape, values: &[f64]) -> Handle {
     use crate::object::{KIND_OBJECT, OBJECT_HEAD, Obj, Object, incref, inline_slots};
     unsafe {
-        let shape = maker.0;
         let cap = (*shape).inline_cap as usize;
         let o = rt::alloc_cell(OBJECT_HEAD + 8 * cap) as *mut Object;
         o.write(Object { obj: Obj { hdr: Header { rc: 1, kind: KIND_OBJECT, a: 0, b: 0, c: 0 }, shape }, extra: core::ptr::null_mut() });
-        if let Some(kinds) = (*shape).kinds.as_deref() {
-            let slots = inline_slots(o);
-            for (i, k) in kinds.iter().enumerate() {
-                *slots.add(i) = match values.get(i) {
-                    Some(x) => crate::structs::of_kind(*k, *x),
-                    None => crate::structs::zero(*k),
-                };
+        let slots = inline_slots(o);
+        match (*shape).kinds.as_deref() {
+            Some(kinds) => {
+                for (i, k) in kinds.iter().enumerate() {
+                    *slots.add(i) = match values.get(i) {
+                        Some(x) => crate::structs::of_kind(*k, *x),
+                        None => crate::structs::zero(*k),
+                    };
+                }
+            }
+            // (A layout of no number's field: no value is written to it.)
+            None => {
+                for i in 0..(*shape).keys.len() {
+                    *slots.add(i) = Value::UNDEFINED;
+                }
             }
         }
         if (*shape).counted {
@@ -650,19 +725,19 @@ pub fn array_element(v: &Handle, i: u32) -> Option<Handle> {
 
 /// Whether defining an own data property of `o` with the value `v` (CreateDataProperty, of a key
 /// that is no object) can run none of the program's code and write no bytes of a buffer: true for
-/// a plain object (by `Cx::create_data_property`, which refuses a struct's field without
-/// converting `v`), for a function and an array but a dense one given an object (by
-/// `Cx::define_property` with a data descriptor; a dense array's element converts `v` through its
-/// `valueOf`), and for a value that is no object (refused); false for a proxy (JS gives it a
-/// `defineProperty` trap), a typed array (an element converts `v`, into its bytes), and a dense
-/// array given an object. No JS runs.
+/// a plain object but one of a typed layout given an object (by `Cx::create_data_property`; a
+/// typed field converts `v` through its `valueOf`), for a function and an array but a dense one
+/// given an object (by `Cx::define_property` with a data descriptor; a dense array's element
+/// converts `v` the same way), and for a value that is no object (refused); false for a proxy (JS
+/// gives it a `defineProperty` trap), a typed array (an element converts `v`, into its bytes), a
+/// typed layout's object and a dense array given an object. No JS runs.
 pub fn plain_define(o: &Handle, v: &Handle) -> bool {
     let x = o.raw();
     if !x.is_object() {
         return true;
     }
     match unsafe { (*x.ptr::<Header>()).kind } {
-        crate::object::KIND_OBJECT => true,
+        crate::object::KIND_OBJECT => !v.raw().is_object() || unsafe { (*(*x.ptr::<crate::object::Obj>()).shape).kinds.is_none() },
         crate::object::KIND_ARRAY => !v.is_object() || unsafe { crate::dense::kind(x.ptr()) }.is_none(),
         kind => crate::object::is_function_kind(kind),
     }

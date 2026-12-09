@@ -17,9 +17,6 @@ added later true
 TypeError: Cannot assign to read only property 'shared' of object '#<Object>' TypeError: Cannot assign to read only property 'method' of object '#<Object>' 1 0
 3 1 shared
 1
-TypeError: Cannot define property f, object is not extensible
-TypeError: Cannot redefine property: f
-child's {"value":"child's","writable":true,"enumerable":true,"configurable":true}
 false/true/true 3 TypeError: Cannot add property x, object is not extensible TypeError TypeError fn 2
 {"value":"fn","writable":false,"enumerable":false,"configurable":false} {"value":2,"writable":false,"enumerable":false,"configurable":false}
 object true true

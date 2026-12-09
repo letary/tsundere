@@ -15,8 +15,8 @@
 //!   in its methods) is that class, at any depth (`DenseCallees::classes`).
 //! - **The flow**: on the path the call's constant arguments choose through the callee's tests of
 //!   its parameters (`if (own)`, `if (!own)`), the first statement that names the parameter is its
-//!   store into a dense place: in a constructor `this.f = p`, `f` a struct's reference field or a
-//!   hinted class's field declared `f64[]` / `i32[]`; in any of them `new C(..., p, ...)` /
+//!   store into a dense place: in a constructor `this.f = p`, `f` a hinted class's field declared
+//!   `f64[]` / `i32[]`; in any of them `new C(..., p, ...)` /
 //!   `g(..., p, ...)` (returned, or a statement of its own, or an arrow's body), a callee of the
 //!   same kind whose parameter at that place is such a flow given that call's own constant
 //!   arguments, `p` named by no other argument. The SDK's `new Mat4([...16], true)`, which the
@@ -36,21 +36,26 @@
 //!   would throw where JS makes a hole). A `slice()` or `new Array(n)` passed: not provably fresh
 //!   (`slice` may be any method), and the place's own `ToDense` converts it in place as before.
 //!
-//! The same walk gives `new` of a struct class without its call (`NewStruct`, `calls::new_struct`
-//! in the VM): a struct class whose instances get nothing but their fields (no parent, no field
-//! initialiser, no private member), whose constructor's path, chosen by the call's constant
-//! arguments through its tests of its parameters' truthiness, does nothing but store parameters
-//! into fields (`this.f = p`, in statements, blocks and comma expressions) up to its end or a
-//! `return;` (`StorePath`). At such a `new` of a class known at the call (as above), every
-//! argument still made, the instance is made with each field given its argument: `NewStruct`
-//! names the constructor's function and which argument each field takes, and misses (to the `new`
-//! as written, placed after the statement as a converting read's stub is) when the callee is no
-//! closure of that function or a number field's argument is no number. Why it is the same
-//! program: the constructor would run nothing but those stores (a number given to a number field
-//! stored as its kind, a reference as it is, an array given to an `f64[]` / `i32[]` field made dense
-//! first, as its store makes it), and an instance no code saw yet cannot tell when it was made. A
-//! hoisted function compiled before the class names its constructor once it is compiled
-//! (`fix_new_structs`).
+//! The same walk gives `new` of a class without its call (`NewStruct`, `calls::new_struct` in the
+//! VM): a class compiled with its layout whose instances get nothing but the fields its layout
+//! lists, each initialiser a constant (`Direct`: no parent, no private member, no field under a
+//! computed name), whose constructor's path, chosen by the call's constant arguments through its
+//! tests of its parameters' truthiness, does nothing but store parameters into fields (`this.f =
+//! p`, in statements, blocks and comma expressions) up to its end or a `return;` (`StorePath`). At
+//! such a `new` of a class known at the call (as above), every argument still made, the instance
+//! is made with each field given its argument, its other fields their initialisers' constants
+//! (`Proto::layout_values`): `NewStruct` names the constructor's function and which argument each
+//! field takes (by the layout's place of the field), and misses (to the `new` as written, placed
+//! after the statement as a converting read's stub is) when the callee is no closure of that
+//! function, a number field's argument is no number or the instance's shape is not the layout of
+//! exactly its own fields (a name its layout leaves out for a property up the prototype chain: a
+//! setter there, which the constructor's assignment calls; the constructor's cache,
+//! `Proto::inst_whole`). Why it is the same program: the constructor would run nothing but those
+//! stores (a number given to a number field stored as its kind, a reference as it is, an array
+//! given to an `f64[]` / `i32[]` field made dense first, as its store makes it) after its
+//! initialisers (each a constant into its own slot, which a definition there writes), and an
+//! instance no code saw yet cannot tell when it was made. A hoisted function compiled before the
+//! class names its constructor once it is compiled (`fix_new_structs`).
 
 use std::collections::HashMap;
 
@@ -58,6 +63,7 @@ use swc_common::BytePos;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use tsundere_core::Value;
 use tsundere_core::opcode::{Op, enc_abc};
 
 use super::convert::Stub;
@@ -81,9 +87,10 @@ pub(super) struct DenseParam {
 /// The module's functions and classes whose parameters take arrays made dense: by name, functions
 /// (`calls`) and classes (`news`); and every class whose constructor's do, by where its node
 /// starts (`classes`: what a class expression's own name, bound inside it, calls). And for
-/// `NewStruct`: the module's classes by name (`class_at`, under the same rules as `news`), and
-/// the paths of each struct class's constructor that only store its parameters (`stores`, by where
-/// the class's node starts).
+/// `NewStruct`: the module's classes by name (`class_at`, under the same rules as `news`), each
+/// class whose instances get nothing but its layout's fields with constant initialisers
+/// (`direct`, by where its node starts), and the paths of such a class's constructor that only
+/// store its parameters (`stores`, by the same).
 #[derive(Default)]
 pub(super) struct DenseCallees {
     pub(super) calls: HashMap<String, Vec<DenseParam>>,
@@ -91,10 +98,87 @@ pub(super) struct DenseCallees {
     pub(super) classes: HashMap<BytePos, Vec<DenseParam>>,
     pub(super) class_at: HashMap<String, BytePos>,
     pub(super) stores: HashMap<BytePos, Vec<StorePath>>,
+    pub(super) direct: HashMap<BytePos, Direct>,
 }
 
-/// A path through a struct class's constructor, from its entry to its end, on which it does nothing
-/// but store its parameters into its struct's fields (`NewStruct`, `calls::new_struct` in the VM):
+/// A class whose `new` may be made without its call (`NewStruct`; see the module
+/// comment): one that extends nothing, compiled with its layout (`Proto::layout_fields`: a
+/// TypeScript source's, a bundler's tree's), whose instances get nothing at their `new` but the
+/// fields its layout lists (`class::layout_names`: no field under a computed name, no private
+/// member, no `accessor`), each initialiser a constant of no heap value (`constant`). Its
+/// layout's names in order with their kinds (`Structs::field_kinds`: `F64` / `I32` a typed
+/// field's, `Dyn` any other), and the value each holds once the initialisers ran
+/// (`Proto::layout_values`, which `class.rs` gives the constructor's proto).
+pub(super) struct Direct {
+    pub(super) fields: Vec<(String, Option<Ty>)>,
+    pub(super) values: Vec<Value>,
+}
+
+/// The value of a field's initialiser that is a constant of no heap value, as the field holds it
+/// once defined: a number literal (signed or in parentheses: `const_num`) as the compiler makes
+/// it (`Value::literal`: -0 a double), `true`, `false`, `null`, `void` of a literal; for a field
+/// of kind `F64` / `I32`, only a number, converted as `DefField` converts it (`+x`, `x | 0`).
+fn constant(e: &Expr, kind: Ty) -> Option<Value> {
+    if let Some(n) = super::expr::const_num(e) {
+        return Some(match kind {
+            Ty::F64 => Value::number(n),
+            Ty::I32 => Value::int(tsundere_core::number::to_int32(n)),
+            Ty::Dyn => Value::literal(n),
+        });
+    }
+    if kind != Ty::Dyn {
+        return None;
+    }
+    match unparen(e) {
+        Expr::Lit(Lit::Bool(b)) => Some(if b.value { Value::TRUE } else { Value::FALSE }),
+        Expr::Lit(Lit::Null(_)) => Some(Value::NULL),
+        Expr::Unary(u) if u.op == UnaryOp::Void && matches!(unparen(&u.arg), Expr::Lit(Lit::Num(_) | Lit::Bool(_) | Lit::Null(_))) => Some(Value::UNDEFINED),
+        _ => None,
+    }
+}
+
+/// The class `c` as an ordinary class whose `new` may be made without its call (`Direct`), when it
+/// is one: `s` knows its typed fields.
+fn direct_class(c: &Class, s: &Structs) -> Option<Direct> {
+    if c.super_class.is_some() {
+        return None;
+    }
+    let (names, whole) = super::class::layout_names(c);
+    if !whole || names.is_empty() || names.len() > tsundere_core::func::MAX_LAYOUT_FIELDS {
+        return None;
+    }
+    let kinds = s.field_kinds.get(&c.span.lo);
+    let kind = |n: &str| kinds.and_then(|k| k.iter().find(|(m, _)| m == n)).map_or(Ty::Dyn, |(_, t)| *t);
+    let mut values: Vec<Value> = vec![Value::UNDEFINED; names.len()];
+    for m in &c.body {
+        match m {
+            ClassMember::ClassProp(p) if p.is_static || p.declare || p.is_abstract => {}
+            ClassMember::ClassProp(p) => {
+                // Each field under a name the layout lists (`__proto__` is none), defined in order:
+                // a name given twice holds the later initialiser's value.
+                let name = match &p.key {
+                    PropName::Ident(i) => i.sym.to_string(),
+                    PropName::Str(s) => s.value.as_str()?.to_string(),
+                    _ => return None,
+                };
+                let j = names.iter().position(|n| *n == name)?;
+                values[j] = match &p.value {
+                    Some(e) => constant(e, kind(&name))?,
+                    None if kind(&name) == Ty::Dyn => Value::UNDEFINED,
+                    None => return None,
+                };
+            }
+            ClassMember::PrivateProp(p) if !p.is_static => return None,
+            ClassMember::PrivateMethod(p) if !p.is_static => return None,
+            ClassMember::AutoAccessor(_) => return None,
+            _ => {}
+        }
+    }
+    Some(Direct { fields: names.iter().map(|n| (n.clone(), Some(kind(n)))).collect(), values })
+}
+
+/// A path through a class's constructor, from its entry to its end, on which it does nothing but
+/// store its parameters into its fields (`NewStruct`, `calls::new_struct` in the VM):
 /// the truthiness of the parameters its tests take on the way, and the stores, each a field (its
 /// slot) and the parameter it takes.
 #[derive(Clone, Debug, PartialEq)]
@@ -181,11 +265,11 @@ fn store_paths(stmts: &[Stmt], k: &[&[Stmt]], params: &[Option<String>], fields:
     }
 }
 
-/// The store paths of the constructor of the struct class `c` (`fields`: its fields in slot order):
-/// none when the class extends one, defines anything for its instances besides its fields (a
-/// field's initialiser, a private member), or its constructor takes anything but plain parameters
-/// or names `arguments` or `eval`. A class without a constructor has the one path that stores
-/// nothing.
+/// The store paths of the constructor of the class `c` (`fields`: its layout's fields, whose
+/// initialisers are constants, `direct_class`): none when the class extends one, defines anything
+/// for its instances besides its fields (a private member), or its constructor takes anything but
+/// plain parameters or names `arguments` or `eval`. A class without a constructor has the one path
+/// that stores nothing.
 ///
 /// A constructor's typed parameter is a gate at its entry (`objects::gated`), which `NewStruct`
 /// does not run, so a path is kept only where the gates change nothing: each typed parameter is
@@ -196,8 +280,8 @@ fn class_store_paths(c: &Class, fields: &[(String, Option<Ty>)], param_ty: Param
     if c.super_class.is_some() {
         return Vec::new();
     }
+    // (Its initialisers are constants: `direct_class`.)
     let instance_init = c.body.iter().any(|m| match m {
-        ClassMember::ClassProp(p) => !p.is_static && p.value.is_some(),
         ClassMember::PrivateProp(p) => !p.is_static,
         ClassMember::PrivateMethod(p) => !p.is_static,
         ClassMember::AutoAccessor(_) => true,
@@ -525,7 +609,7 @@ fn class_candidate<'a>(name: &str, c: &'a Class, s: &Structs, param_ty: ParamTy)
 
 /// The module-level functions and classes whose parameters take arrays made dense (see the module
 /// comment), from the module's statements and what `structs` knows of its classes.
-pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs, param_ty: ParamTy) -> DenseCallees {
+pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs, param_ty: ParamTy, layouts: bool) -> DenseCallees {
     let mut cands: Vec<Candidate> = Vec::new();
     // The module's classes by name, for `NewStruct` (the same rules as `cands`, below).
     let mut class_at: Vec<(String, BytePos)> = Vec::new();
@@ -613,23 +697,27 @@ pub(super) fn dense_callees(stmts: &[Stmt], s: &Structs, param_ty: ParamTy) -> D
     }
     // Every class of the module, at any depth, by its node: what its own name calls (a constant
     // bound inside it to the class itself), given the callees found.
-    let mut all = AllClasses { s, known: &known, param_ty, out: HashMap::new(), stores: HashMap::new() };
+    let mut all = AllClasses { s, known: &known, param_ty, layouts, out: HashMap::new(), stores: HashMap::new(), direct: HashMap::new() };
     stmts.visit_with(&mut all);
-    let (classes, stores) = (all.out, all.stores);
+    let (classes, stores, direct) = (all.out, all.stores, all.direct);
     known.classes = classes;
     known.stores = stores;
+    known.direct = direct;
     known.class_at = class_at.into_iter().collect();
     known
 }
 
 /// Every class of the module, at any depth: its constructor's parameters that take arrays made
-/// dense, by where its node starts; and a struct class's store paths.
+/// dense, by where its node starts; and what makes a class a `Direct` (`layouts`: the compile
+/// gives classes their layouts), with its constructor's store paths.
 struct AllClasses<'a> {
     s: &'a Structs,
     known: &'a DenseCallees,
     param_ty: ParamTy<'a>,
+    layouts: bool,
     out: HashMap<BytePos, Vec<DenseParam>>,
     stores: HashMap<BytePos, Vec<StorePath>>,
+    direct: HashMap<BytePos, Direct>,
 }
 
 impl Visit for AllClasses<'_> {
@@ -640,11 +728,17 @@ impl Visit for AllClasses<'_> {
                 self.out.insert(c.span.lo, found);
             }
         }
-        if let Some(id) = self.s.at.get(&c.span.lo) {
-            let paths = class_store_paths(c, &self.s.list[*id].fields, self.param_ty);
+        // A bundler's struct class as it is compiled (`structs::zero_fields`).
+        let zeroed = self.s.zero_fields.get(&c.span.lo).map(|f| super::structs::zero_fields(c, f));
+        let as_compiled = zeroed.as_ref().unwrap_or(c);
+        if self.layouts
+            && let Some(d) = direct_class(as_compiled, self.s)
+        {
+            let paths = class_store_paths(as_compiled, &d.fields, self.param_ty);
             if !paths.is_empty() {
                 self.stores.insert(c.span.lo, paths);
             }
+            self.direct.insert(c.span.lo, d);
         }
         c.visit_children_with(self);
     }
@@ -690,13 +784,14 @@ impl Compiler {
     }
 
     /// A `new` of `callee` with `args` that is a `NewStruct` (see `StorePath`): the constructor's
-    /// function, its fields' arguments and its dense fields, when the callee is a struct class
-    /// known at the call (as `dense_args` knows one) whose constructor's path, given the arguments'
-    /// constant tests, only stores arguments the call gives into fields. `dense`: the arguments
+    /// function, its fields' arguments (four bits a field, in two words) and its dense fields, when
+    /// the callee is a class (`Direct`) of at most `NEW_STRUCT_FIELDS` fields known at the call (as
+    /// `dense_args` knows one) whose constructor's path, given the arguments' constant tests, only
+    /// stores arguments the call gives into fields. `dense`: the arguments
     /// made dense where made already (their fields need not make them so again). Not in a
     /// generator or an async function, where the miss's code placed after the statement could
     /// hold a `yield` (`convert`), nor in a stub's own code.
-    pub(super) fn new_struct_site(&self, callee: &Expr, args: &[ExprOrSpread], dense: &[(usize, Ty)]) -> Option<(BytePos, u32, u32)> {
+    pub(super) fn new_struct_site(&self, callee: &Expr, args: &[ExprOrSpread], dense: &[(usize, Ty)]) -> Option<(BytePos, u64, u32)> {
         let f = self.fns.last()?;
         if f.generator || f.asynk || self.no_spec || self.conv_view {
             return None;
@@ -711,22 +806,25 @@ impl Compiler {
             Some((l, _)) if matches!(l.b, Binding::Slot(_)) && l.kind != Kind::Global => *d.class_at.get(name)?,
             _ => return None,
         };
-        let sid = *self.structs.at.get(&pos)?;
-        self.struct_fields(sid)?;
+        // The class's layout (`Direct`).
+        let fields: &[(String, Option<Ty>)] = &d.direct.get(&pos)?.fields;
         let truthy = |j: usize| match args.get(j) {
             Some(a) => self.const_truthy(&a.expr),
             None => Some(false),
         };
         let path = d.stores.get(&pos)?.iter().find(|p| p.conds.iter().all(|(j, t)| truthy(*j) == Some(*t)))?;
-        let nfields = self.structs.list[sid].fields.len();
-        if nfields > tsundere_core::interp::NEW_STRUCT_FIELDS || path.stores.iter().any(|(_, p)| *p >= args.len() || *p >= tsundere_core::interp::NEW_STRUCT_NONE as usize) {
+        let nfields = fields.len();
+        if nfields > tsundere_core::interp::NEW_STRUCT_FIELDS || path.stores.iter().any(|(_, p)| *p >= args.len() || *p >= tsundere_core::interp::NEW_STRUCT_FIELDS) {
             return None;
         }
         let dense_fields = self.structs.dense_fields(pos);
-        let (mut map, mut bits) = (u32::MAX, 0u32);
+        // Every field takes no argument (its dense bits `NEW_STRUCT_NONE`) until a store names one.
+        let none = tsundere_core::interp::NEW_STRUCT_NONE;
+        let (mut map, mut bits) = (0u64, (0..nfields).fold(0u32, |b, j| b | none << (2 * j)));
         for &(field, p) in &path.stores {
-            map = (map & !(0xF << (4 * field))) | (p as u32) << (4 * field);
-            let fname = &self.structs.list[sid].fields[field].0;
+            map |= (p as u64) << (4 * field);
+            bits &= !(3 << (2 * field));
+            let fname = &fields[field].0;
             if dense.iter().any(|(j, _)| *j == p) {
                 continue;
             }
@@ -742,7 +840,7 @@ impl Compiler {
     /// `NewStruct` of the window `w` with `n` arguments, the object in `save` (`new_struct_site`'s
     /// `site`); its miss is the `new` as written (`NewSelf`, `NewEnd`), placed after the statement
     /// as a converting read's stub is (`convert::flush_stubs`).
-    pub(super) fn new_struct(&mut self, w: usize, n: usize, save: usize, site: (BytePos, u32, u32)) -> R<()> {
+    pub(super) fn new_struct(&mut self, w: usize, n: usize, save: usize, site: (BytePos, u64, u32)) -> R<()> {
         let (class, map, bits) = site;
         let pos = self.emit(enc_abc(Op::NewStruct, w as u32, n as u32, save as u32));
         // A constructor compiled after this function (a hoisted declaration's `new`) is named once
@@ -754,7 +852,8 @@ impl Compiler {
                 self.emit(0);
             }
         }
-        self.emit(map);
+        self.emit(map as u32);
+        self.emit((map >> 32) as u32);
         self.emit(bits);
         self.emit(0);
         let back = self.here();
@@ -767,8 +866,8 @@ impl Compiler {
     }
 
     /// Once every function is compiled: the `NewStruct`s that name a constructor compiled after
-    /// them get its function; one whose class did not become such a struct after all (its rules
-    /// failed) becomes a jump to its miss (the `new` as written), its other words jumps to the next.
+    /// them get its function; one whose class got no layout's values after all becomes a jump to
+    /// its miss (the `new` as written), its other words jumps to the next.
     pub(super) fn fix_new_structs(&mut self) -> R<()> {
         let len = tsundere_core::opcode::len(Op::NewStruct);
         for (f, pc, class) in core::mem::take(&mut self.struct_fixups) {

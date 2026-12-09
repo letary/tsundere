@@ -1,7 +1,7 @@
 // @env: TSUN_HOST=1
 // Host imports of each kind of signature but numbers: text (`&str`, `String`), views of typed
 // arrays (read, written), a callback, an optional parameter, a boolean, results that are an array,
-// a typed array, a struct (an object of its fields, then the struct class the script names), text;
+// a typed array, an instance with typed fields (an object of its fields, then the class with typed fields the script names), text;
 // and a function the host declares no signature for, imported with none declared. Under node
 // (--bless) `host:test` is the model tests/host/test.mjs.
 declare module "host:test" {
@@ -20,10 +20,10 @@ declare module "host:test" {
 }
 import { len, upper, sumf, fill, apply, orZero, text, vec, arr3, structClass, last4, set4 } from "host:test";
 import { loose } from "host:test";
-class V3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+class V3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;

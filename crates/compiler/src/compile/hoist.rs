@@ -20,7 +20,7 @@
 //!   module's code waits for it. Not so a generator or an async function, which the module's code
 //!   resumes later: they read the slot each time.
 //! - **Predicted an object the typed code reads** (`structs::Pred`): a typed array, a dense
-//!   array, an array, a struct's instance or a hinted class's. A function, a class and a number
+//!   array, an array, an array of a class's instances or a class's instance. A function, a class and a number
 //!   are read as they were (a call by name and a `new` know their slot; a typed constant is its
 //!   value).
 //! - **Read by this function alone**: a name an inner function reads would be a cell, and a name
@@ -142,7 +142,7 @@ impl Compiler {
             };
             let pred = match l.pred {
                 Pred::Dense(k, _) => Pred::Dense(k, false),
-                p @ (Pred::Typed(_) | Pred::Array | Pred::Elems(_) | Pred::Inst(_) | Pred::Likely(_) | Pred::Obj(_)) => p,
+                p @ (Pred::Typed(_) | Pred::Array | Pred::ObjElems(_) | Pred::Obj(_)) => p,
                 _ => continue,
             };
             if !constant || l.ty != Ty::Dyn || self.is_typed_fn(l.b) {

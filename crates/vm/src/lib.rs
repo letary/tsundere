@@ -131,7 +131,7 @@
 //! | [`List<T>`] (`T` a number type, `bool`, `String`, `Value`, an `Option` of one: a [`ListItem`]) | an array, a typed array, any other object with a `length` | each element by `T`'s rule, in order, copied (reading a hole or an array-like's index, or converting an element, may run JS); a primitive is refused, as is an element `T` refuses (`sum: element 1 of argument 1 is a symbol, not a number`) |
 //! | [`Callback<A, R>`] | a function | kept for later calls |
 //! | [`Persistent`] | any value | kept |
-//! | `T` a [`Struct`] | an object | a struct instance's fields, an array's elements, or `v.x ?? v[0]` per field |
+//! | `T` a [`Struct`] | an object | an instance's fields, an array's elements, or `v.x ?? v[0]` per field |
 //! | `&T` (`T` declared with [`host_type!`]) | an instance of a [`Class<T>`] | its `T` lent, the object held |
 //! | `&Context` | nothing | the context the function was made in |
 //! | [`This<P>`] | `this` | `P`'s rule |
@@ -172,7 +172,7 @@
 //! | `[T; N]`, `Vec<T>`, `Box<[T]>` (`T` an [`Elem`]) | a new typed array of `T` (`[f32; 2]` a `Float32Array` of 2) |
 //! | [`List<T>`] (`T` a result type) | a new plain array, each element by `T`'s rule |
 //! | a tuple of results (up to four) | a new array |
-//! | `T` a [`Struct`] | an instance of the struct class named ([`Context::struct_class`]), else an object of the fields |
+//! | `T` a [`Struct`] | an instance of the class named ([`Context::struct_class`]: a class of those `f64` / `i32` fields), else an object of the fields |
 //! | [`Make`] ([`make`]), [`Persistent`], [`Callback`] | the value made in the call's context, or kept |
 //!
 //! So `Vec<f32>` is a `Float32Array` both ways and `List<f32>` a plain array both ways.
@@ -235,7 +235,8 @@
 //!
 //! A JS function kept for later is a [`Callback`]: typed arguments and result, and a distinct
 //! answer for a function whose context the host has dropped since ([`CallError::ContextGone`]).
-//! A Rust type that is a struct class's value implements [`Struct`].
+//! A Rust type that is the value of a class of numbers (its fields `f64` / `i32`) implements
+//! [`Struct`].
 //!
 //! # Call JS
 //!
@@ -685,14 +686,14 @@
 //!
 //! The engine believes some of TypeScript's annotations, and they make code faster: much faster
 //! compiled by the JIT (the `dere` feature). To TypeScript they are ordinary (`f64` and `i32` are
-//! aliases of `number`, `Struct` an empty interface), so the same source type-checks with `tsc` and
+//! aliases of `number`), so the same source type-checks with `tsc` and
 //! runs anywhere. Code that declares none of them is ordinary JavaScript, neither checked nor
 //! slowed.
 //!
 //! | Write | What it is to the engine |
 //! |---|---|
 //! | `x: f64`, `n: i32` on a `let` / `const`, a parameter, a result | a double, an int32, and nothing else: proven when compiled, its arithmetic on unboxed numbers. Locals that declare nothing are inferred from what flows into them. |
-//! | `class V implements Struct { x: f64; y: i32 }` | one layout for life, each field a number in an inline slot; read and written unchecked where the program predicts a `V` (a variable declared `V`, `new V(...)`, `this`), behind one guard |
+//! | `class V { x: f64 = 0; y: i32 = 0 }` | typed fields: while an instance keeps its class's layout, each a number of its kind in an inline slot; read and written unchecked where the program predicts a `V` (a variable declared `V`, `new V(...)`, `this`), behind one guard |
 //! | `f64[]`, `i32[]` (on a variable, a field, a result) | a dense array: numbers of one kind, no holes; its elements read and written unchecked behind one guard |
 //! | `f64(x)`, `i32(x)` | the gates: `+x` and `x \| 0`, the one place typed code converts a value |
 //!
@@ -703,8 +704,8 @@
 //! |---|---|---|---|---|
 //! | `mandelbrot`: doubles in nested loops | 152 | 84.2 | 14.8 | 13.5 |
 //! | `intloop`: integer loops, an array by index | 115 | 113 | 25.1 | 13.7 |
-//! | `particles`: 4000 particles of two `Vec3` struct fields, in place | 205 | 152 | 64.3 | 16.0 |
-//! | `vecmath`: a `Vec3` struct class, a new vector per operation | 209 | 167 | 128 | 16.9 |
+//! | `particles`: 4000 particles of two `Vec3` fields (a class of `f64` fields), in place | 205 | 152 | 64.3 | 16.0 |
+//! | `vecmath`: a `Vec3` class of `f64` fields, a new vector per operation | 209 | 167 | 128 | 16.9 |
 //!
 //! Integer loops gain little interpreted (an int32 pair is already one test: 115 to 113 ms)
 //! and much compiled (25). On arm64 (Android), typed Mandelbrot runs in 175 ms interpreted and 42
@@ -719,24 +720,24 @@
 //!   an `f64` unless the program wraps it, `i32(a + b)`: never a silent wrap. A function with
 //!   typed parameters is called directly by name; one used as a value (a method, an arrow, what the
 //!   host calls) converts its typed parameters at its entry, as the gates do.
-//! - **A struct class's fields and a dense array's elements** are predictions behind a guard: an
+//! - **A class's typed fields and a dense array's elements** are predictions behind a guard: an
 //!   object that is not the predicted kind takes the code as written, with the same result. Every
 //!   store converts, from any code (`v.x = "2.5"` stores 2.5, an `i32` field takes 1.9 as 1, `push("3")`
-//!   on an `f64[]` pushes 3). Adding a property to a struct instance or deleting its field is a
-//!   TypeError, and a field not written yet reads 0; a write that would leave a hole in a dense
-//!   array is a TypeError (`delete a[i]` a compile error), and `new Array(n)` there is n zeros.
+//!   on an `f64[]` pushes 3), while the instance keeps its class's layout (a property added or
+//!   deleted, a new prototype, `freeze` make it an ordinary object, as JS does); a typed field has
+//!   an initialiser (`x: f64 = 0`). A write that would leave a hole in a dense array is a
+//!   TypeError (`delete a[i]` a compile error), and `new Array(n)` there is n zeros.
 //! - **The gates** never fail: `f64(x)` converts as `+x` does (a string parsed, an object's
 //!   `valueOf` run, `undefined` NaN), `i32(x)` as `x | 0`.
 //!
 //! **In [`Context::eval`] and [`compile`]**, a source whose name ends in `.ts` is TypeScript: its
-//! annotations are read and its locals inferred. `f64`, `i32`, `Struct` and the gates need no
+//! annotations are read and its locals inferred. `f64`, `i32` and the gates need no
 //! declaration there. A project that type-checks with `tsc` declares them once, which the engine
 //! accepts and ignores:
 //!
 //! ```ts
 //! type f64 = number
 //! type i32 = number
-//! interface Struct {}
 //! declare function f64(x: unknown): f64
 //! declare function i32(x: unknown): i32
 //! ```
@@ -752,8 +753,8 @@
 //! let ctx = engine.context();
 //! ctx.eval(
 //!     r#"
-//! class Body implements Struct {
-//!   x: f64; v: f64
+//! class Body {
+//!   x: f64 = 0; v: f64 = 0
 //!   constructor(x = 0, v = 0) { this.x = x; this.v = v }   // stores convert: no types here
 //! }
 //!

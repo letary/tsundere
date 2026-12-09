@@ -1,4 +1,4 @@
-// @engine: a struct's fields and a dense array's elements convert what is stored into them (docs/language.md, "Struct classes", "Dense arrays"), where node stores the value: the expected output is the interpreter's, which compiled code must give on every executor.
+// @engine: typed fields and a dense array's elements convert what is stored into them (docs/language.md, "Typed fields", "Dense arrays"), where node stores the value: the expected output is the interpreter's, which compiled code must give on every executor.
 // @jit: dot, fill, gray, total, lens, copyInto
 // Elements in compiled code: dense arrays (`f64[]`, `i32[]`) read and written by the guarded
 // instructions, the gates of an element (`GetNumF`) on every kind of array, untyped reads and

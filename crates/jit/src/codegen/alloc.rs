@@ -328,6 +328,12 @@ impl<'a> Gen<'a> {
         let cs = self.b.ins().load(I64, mem(), fp, layout::SHAPE);
         let same = self.b.ins().icmp(IntCC::Equal, fs, cs);
         next(self, same);
+        // The shape still holds (a class's layout is proved under the prototype epoch).
+        let ea = self.b.ins().load(I64, mem(), p, layout::PROTO_INST_EPOCH_AT);
+        let now = self.b.ins().load(I32, raw(), ea, 0);
+        let then = self.b.ins().load(I32, mem(), p, layout::PROTO_INST_EPOCH);
+        let stands = self.b.ins().icmp(IntCC::Equal, now, then);
+        next(self, stands);
         let slot = self.b.ins().uload32(mem(), p, layout::PROTO_INST_PROTO_SLOT);
         let extra = self.b.ins().load(I64, mem(), fp, layout::EXTRA);
         let off = self.b.ins().ishl_imm_u(slot, 3);
@@ -362,7 +368,7 @@ impl<'a> Gen<'a> {
         self.b.ins().store(mem(), shape, cell, layout::SHAPE);
         let zero = self.k64(0);
         self.b.ins().store(mem(), zero, cell, layout::EXTRA);
-        // A struct's fields: each a zero of its kind.
+        // A layout's fields: each a zero of its kind (`Proto::inst_zeros`).
         let nz = self.b.ins().uload32(mem(), p, layout::PROTO_INST_NZEROS);
         let zs = self.b.ins().load(I64, mem(), p, layout::PROTO_INST_ZEROS);
         let (head, body, out) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -417,21 +423,24 @@ impl<'a> Gen<'a> {
     /// instruction names (a function of the module, whose fields are known here), each number
     /// field's argument a number, then the arrays of the dense fields made dense (`to_dense`), the
     /// instance made inline as `new_inline` makes it (the constructor's cached instance shape, its
-    /// prototype the one that shape was made for, a cell off its free list) and its fields stored:
-    /// R[C] holds it, a reference's count moved out of the window. Any other callee, a number
-    /// field given no number, miss before anything is done (the `new` as written); an empty cache
-    /// or free list goes to the VM's `new_struct`, which makes it or misses, and so does every
-    /// third pass in the fuel mode.
+    /// prototype the one that shape was made for, a cell off its free list, under the epoch it was
+    /// proved under, and the layout of its own fields: `Proto::inst_whole`) and its fields stored:
+    /// R[C] holds it, a reference's count moved out of the window, a field given no argument its
+    /// initialiser's constant (`Proto::layout_values`). Any other callee, a number field given no number, miss
+    /// before anything is done (the `new` as written); an empty or stale cache, an empty free
+    /// list, go to the VM's `new_struct`, which makes it or misses, and so does every third pass in
+    /// the fuel mode.
     pub(super) fn new_struct(&mut self, i: &Ins, edges: &Edges) {
         use tsundere_core::vm::Ty;
         let (a, n, c) = (i.a(), i.b(), i.c());
-        let (map, dense) = (self.p.code[i.pc + 2], self.p.code[i.pc + 3]);
+        let (map, dense) = (self.p.code[i.pc + 2] as u64 | (self.p.code[i.pc + 3] as u64) << 32, self.p.code[i.pc + 4]);
         let q = vmj::module_proto(self.p, self.p.code[i.pc + 1] as usize);
-        // SAFETY: the verifier proved the function a struct class's constructor of the module.
-        let field_kinds: Vec<Ty> = unsafe { (*q).struct_fields.iter().map(|f| f.1).collect() };
+        // SAFETY: the verifier proved the function a base class's constructor of the module with a
+        // layout and its fields' values.
+        let (field_kinds, values): (Vec<Ty>, Vec<u64>) = unsafe { ((*q).layout_fields.iter().map(|f| f.1).collect(), (*q).layout_values.iter().map(|v| v.bits()).collect()) };
         let arg = |j: usize| -> Option<usize> {
-            let x = (map >> (4 * j)) & 0xF;
-            (x != tsundere_core::interp::NEW_STRUCT_NONE).then_some(a + 4 + x as usize)
+            let x = ((map >> (4 * j)) & 0xF) as usize;
+            ((dense >> (2 * j)) & 3 != tsundere_core::interp::NEW_STRUCT_NONE).then_some(a + 4 + x)
         };
         let f = self.bits(a);
         // The plan reads every argument (`plan::step`).
@@ -497,6 +506,16 @@ impl<'a> Gen<'a> {
         let cs = self.b.ins().load(I64, mem(), fp, layout::SHAPE);
         let same = self.b.ins().icmp(IntCC::Equal, fs, cs);
         next(self, same, slow);
+        // The layout is proved under the prototype epoch, and must be the layout of exactly the
+        // class's own fields, which the stores below take by their places.
+        let ea = self.b.ins().load(I64, mem(), qv, layout::PROTO_INST_EPOCH_AT);
+        let now = self.b.ins().load(I32, raw(), ea, 0);
+        let then = self.b.ins().load(I32, mem(), qv, layout::PROTO_INST_EPOCH);
+        let stands = self.b.ins().icmp(IntCC::Equal, now, then);
+        next(self, stands, slow);
+        let whole = self.b.ins().uload8(I32, mem(), qv, layout::PROTO_INST_WHOLE);
+        let whole = self.b.ins().icmp_imm_u(IntCC::NotEqual, whole, 0);
+        next(self, whole, slow);
         let slot = self.b.ins().uload32(mem(), qv, layout::PROTO_INST_PROTO_SLOT);
         let extra = self.b.ins().load(I64, mem(), fp, layout::EXTRA);
         let off = self.b.ins().ishl_imm_u(slot, 3);
@@ -530,10 +549,11 @@ impl<'a> Gen<'a> {
         self.b.ins().store(mem(), shape, cell, layout::SHAPE);
         let zero = self.k64(0);
         self.b.ins().store(mem(), zero, cell, layout::EXTRA);
-        // Each field: its argument as the slot's kind holds it (`structs::value_of_kind`), or its zero.
+        // Each field: its argument as the slot's kind holds it (`structs::value_of_kind`), or its
+        // initialiser's constant (no heap value).
         for (j, k) in field_kinds.iter().enumerate() {
             let v = match arg(j) {
-                None => self.k64(vmj::field_zero(*k)),
+                None => self.k64(values[j]),
                 Some(r) => match (*k, self.reps[r]) {
                     (Ty::Dyn, _) => val(r),
                     (Ty::F64, Rep::Float) => val(r),

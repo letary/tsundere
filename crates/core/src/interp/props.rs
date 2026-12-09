@@ -132,7 +132,7 @@ impl Site {
         unsafe { requicken(self.pc, self.poly_op, 0) }
     }
 
-    /// A write to a struct's field in inline slot `slot` (`structs.rs`): the site's own cache
+    /// A write to a typed field in inline slot `slot` (`structs.rs`): the site's own cache
     /// only, `SetPropNum` with the slot's kind in the epoch word (0 `F64`, 1 `I32`). A site that
     /// has seen another shape asks the shared cache, which is never filled for such a slot: the
     /// write is looked up there each time.
@@ -524,7 +524,7 @@ pub(super) unsafe fn op_setpropown(s: &mut St, i: u32) -> Ctl {
     }
 }
 
-/// A struct's field in inline slot C (`structs.rs`), when the receiver has the cached shape and
+/// A typed field in inline slot C (`structs.rs`), when the receiver has the cached shape and
 /// the value is a number: stored as the slot's kind (the epoch word: 0 an `F64`, 1 an `I32`).
 /// Nothing is released (the slot holds a number). Any other value converts on the generic path.
 #[inline(always)]
@@ -599,7 +599,7 @@ pub(super) unsafe fn set_prop_slow(vm: *mut Vm, base: *mut Value, pc: *mut u32, 
         let shape = (*o).shape;
         let site = Site::of(pc, shape, O::SetProp, O::SetPropPoly);
         let cap = (*shape).inline_cap as usize;
-        // A struct's field (`structs.rs`): a number stored as its kind, cached as `SetPropNum`;
+        // A typed field (`structs.rs`): a number stored as its kind, cached as `SetPropNum`;
         // any other value is converted by the generic path, which then writes the number.
         if (*shape).kinds.is_some()
             && let Some(slot) = (*shape).find(atom)

@@ -1,13 +1,14 @@
-//! Guarded writes (a struct's field, an element of a dense or typed array) and the stores that
+//! Guarded writes (a typed field, an element of a dense or typed array) and the stores that
 //! make an array dense.
 
 use super::*;
 
 impl Compiler {
-    /// `p.x = e` / `p.x op= e` written to a predicted struct's field, guarded, when the value is a
-    /// region of the field's kind (see the module comment). `false`: nothing compiled.
+    /// `p.x = e` / `p.x op= e` written to a predicted typed field (a class's, an object type's), guarded,
+    /// when the value is a region of the field's kind (see the module comment). `false`: nothing
+    /// compiled.
     pub(in crate::compile) fn field_store(&mut self, a: &AssignExpr, op: Option<BinaryOp>, dst: Option<usize>) -> R<bool> {
-        if self.spec.is_some() || self.no_spec || self.structs.list.is_empty() {
+        if self.spec.is_some() || self.no_spec || !self.any_fields() {
             return Ok(false);
         }
         let AssignTarget::Simple(SimpleAssignTarget::Member(mem)) = &a.left else { return Ok(false) };
@@ -282,7 +283,6 @@ impl Compiler {
     pub(in crate::compile) fn dense_member(&self, obj: &Expr, f: &str) -> Option<Ty> {
         let p = match self.pred_of(obj) {
             Pred::Obj(i) => self.structs.objs[i].fields.iter().find(|(n, _)| n == f)?.1,
-            Pred::Inst(s) => *self.structs.list[s].refs.get(f)?,
             _ => return None,
         };
         match p {

@@ -1,6 +1,6 @@
-// console.log of a struct class's instance and of dense arrays: what node prints of the same
+// console.log of a typed class's instance and of dense arrays: what node prints of the same
 // objects (an instance by its class, its fields in their order; a dense array as an array).
-class V implements Struct {
+class V {
   x: f64 = 0
   y: f64 = 0
   n: i32 = 0

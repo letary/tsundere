@@ -1,0 +1,10 @@
+made {"pos":{"x":1,"y":2},"vx":1.5,"vy":-0.5,"hits":0,"name":"a"} {"name":"b","hits":2,"vy":2,"vx":0,"pos":{"y":-1,"x":3}} {"pos":{"x":3,"y":6},"vx":0.75,"vy":1,"hits":3,"name":"m3"} {"pos":{"x":0.5,"y":0.25},"vx":2,"vy":2,"hits":1,"name":"d"}
+keys pos,vx,vy,hits,name name,hits,vy,vx,pos y,x
+total 943012.5
+after 76 -23 200 3 202 56 100.5 200 51
+cloud 1331334000
+args 134761687.5
+ship 460 -130 {"at":{"x":460,"y":-130},"speed":3}
+counter 300 11310 c n,step,bump,label
+super 2
+mixed 2147483647 2147483647 true 4294967294

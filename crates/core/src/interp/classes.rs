@@ -1,7 +1,8 @@
 //! The opcodes of classes and constructors: making a class (`Class`), what a constructor's frame
 //! knows (`LoadCallee`, `NewTarget`), `this` in a derived constructor (`CheckThis`, `DerivedRet`),
-//! `super.x` (`GetSuper`), and the base of a `super` reference that is written with the read and
-//! the write through it (`SuperBase`, `GetRecv`, `SetRecv`).
+//! `super.x` (`GetSuper`), the base of a `super` reference that is written with the read and the
+//! write through it (`SuperBase`, `GetRecv`, `SetRecv`), and a base class's constant fields
+//! defined at once (`InitFields`).
 //!
 //! A class is a constructor closure (`Proto::flags` say what kind: `func.rs`) with a prototype
 //! object, both made at once: `Class` gives the closure its parent (its shape's prototype, which
@@ -13,7 +14,7 @@
 //! told apart: `super(...)` (a `New` of the parent with this frame's new target) gives it a value,
 //! and the compiler checks it where JS does.
 
-use super::{Ctl, St, next, reg, set};
+use super::{Ctl, St, branch, next, reg, set};
 use crate::error::Kind;
 use crate::func::{self, CLASS};
 use crate::js::Js;
@@ -335,13 +336,6 @@ unsafe fn make_class(vm: *mut Vm, base: *mut Value, f: Value, heritage: Option<V
                     let msg = format!("Class extends value {} is not a constructor or null", crate::error::describe(h));
                     return (*vm).throw_type_error(&msg);
                 }
-                // A struct class has one shape for its instances (`structs.rs`): nothing extends it.
-                if (*h.ptr::<Header>()).kind == crate::object::KIND_CLOSURE && !(&(*(*h.ptr::<Closure>()).proto).struct_fields).is_empty() {
-                    let name = func::function_name(h.ptr());
-                    let msg = format!("Class extends value {} is a struct class, which cannot be extended", convert::display(name));
-                    decref_if_heap(name);
-                    return (*vm).throw_type_error(&msg);
-                }
                 let pp = crate::interp::get_atom(Js::frame(vm, base), h, ATOM_PROTOTYPE);
                 if pp == Value::EXCEPTION {
                     return pp;
@@ -375,16 +369,49 @@ unsafe fn make_class(vm: *mut Vm, base: *mut Value, f: Value, heritage: Option<V
     }
 }
 
-/// `ClassClose A`: a struct class's prototype (R[A], made by `Class`, its members defined) closed
-/// for good, as `Object.freeze` closes it: no method is replaced, added or deleted from here, so a
-/// method found on it stays the one found (docs/language.md, "Struct classes").
+const _: () = assert!(crate::opcode::len(crate::opcode::Op::InitFields) == super::JUMP_WORDS);
+
+/// `InitFields A` + AUX: the instance fields of the running constructor's class defined on R[A]
+/// (`this`) at once (docs/objects.md, "Class layouts"): when R[A] is a plain object whose shape is
+/// the instance shape the constructor's `new` caches (`Proto::inst_shape`) and that shape is the
+/// layout of exactly the class's fields (`Proto::inst_whole`), each of its slots takes its field's
+/// value (`Proto::layout_values`) and the jump skips the field definitions; else nothing happens
+/// and they run. The compiler puts it before the definitions of a base class whose initialisers
+/// are all constants, and nothing else. It does what they would: each field is a plain data
+/// property of the object already, which a definition writes (a typed one's value a number of
+/// its kind, as the definition converts it); a name the constructor only assigns has undefined in
+/// its slot, as the object `new` just made has (no code saw it yet). No code runs, nothing raises.
 #[inline(always)]
-pub(super) unsafe fn op_classclose(s: &mut St, i: u32) -> Ctl {
+pub(super) unsafe fn op_initfields(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let p = *reg(s, a(i));
-        if p.is_object() {
-            crate::closing::freeze_plain(p.ptr());
+        let p = (*callee(s).ptr::<Closure>()).proto;
+        branch(s, init_fields(p, *reg(s, a(i))))
+    }
+}
+
+/// `InitFields`'s work on `x` for the constructor `p` (see `op_initfields`): whether it wrote the
+/// fields.
+///
+/// # Safety
+///
+/// `p` is the running function's, verified: a base class's constructor with its `layout_values`.
+#[inline(always)]
+pub(crate) unsafe fn init_fields(p: *const Proto, x: Value) -> bool {
+    unsafe {
+        if !x.is_object() || (*x.ptr::<Header>()).kind != crate::object::KIND_OBJECT {
+            return false;
         }
-        next(s)
+        let o = x.ptr::<crate::object::Object>();
+        if (*o).obj.shape != (*p).inst_shape as *const _ || (*p).inst_whole == 0 {
+            return false;
+        }
+        let slots = crate::object::inline_slots(o);
+        for (j, v) in (*p).layout_values.iter().enumerate() {
+            // No heap value: nothing to count.
+            let old = *slots.add(j);
+            *slots.add(j) = *v;
+            decref_if_heap(old);
+        }
+        true
     }
 }

@@ -94,7 +94,7 @@ pub(super) unsafe fn set_named(js: Js, o: *mut Obj, atom: u32, v: Value) -> Valu
             if (*shape).flag(slot) & READONLY != 0 {
                 return read_only(js, x, atom);
             }
-            // A struct's field (`structs.rs`) holds a number of its kind: anything else is
+            // A typed field (`structs.rs`) holds a number of its kind: anything else is
             // converted first (ToNumber can run the program's code, which may have changed the
             // object), then written again as the number.
             if let Some(kind) = crate::structs::kind(shape, slot) {

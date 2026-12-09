@@ -101,7 +101,7 @@ guard. The forms:
 | `SetPropAdd` | shape (the child's parent) + epoch | a new property into a free inline slot, no setter or read-only property of that name up the chain |
 | `GetPropGetter` / `SetPropSetter` | shape + epoch | an inherited accessor, entered as a frame ([interpreter.md](interpreter.md)) |
 | `GetArrLen` | the receiver's kind | an array's `length`; anything else takes the generic read |
-| `SetPropNum` | shape | a struct field's converting store |
+| `SetPropNum` | shape | a typed field's converting store (a typed layout's) |
 | `GetPropPoly` / `SetPropPoly` | the shared table | a site that met a second shape |
 
 A site's own cache holds one shape. A cached form that misses on another becomes the `Poly` form
@@ -112,9 +112,10 @@ accessor, a name some receivers answer without their shape: `length`, `name`, `p
 inline capacity, to a prototype or to a dictionary is not cached. The `no-ic` feature of
 `tsundere-core` keeps every site generic, for measuring what the caches give.
 
-An object literal is one instruction, `NewObj`, whose final shape the compiler computed; a class's
-public field is defined by `DefField`, which caches the shape the add leads to. The private-name
-instructions cache (shape, key) the same way (`interp/private.rs`).
+An object literal is one instruction, `NewObj`, whose final shape the compiler computed (a typed
+one's with its slots' kinds: "Literal layouts"); a class's public field is defined by `DefField`,
+which caches the shape the add leads to. The private-name instructions cache (shape, key) the same
+way (`interp/private.rs`).
 
 Shape pointers and atoms in a cache are this process's: the bytecode file writes every property
 instruction in its generic form with its cache words left out ([bytecode.md](bytecode.md)).
@@ -206,23 +207,120 @@ its bytes, so the element paths read and write them with no conversion but the e
   methods are checked by a brand, one more private name every instance gets. An internal key is
   left out of every listing, copy, spread and JSON, and of closing.
 
-## Struct instances
+## Class layouts
 
-The runtime side of struct classes ([language.md](language.md), "Struct classes"):
-`crates/core/src/structs.rs` and `shape.rs`, "Struct shapes".
+An instance of a class compiled from TypeScript or from a bundler's tree has its class's
+properties from its `new` (`func::layout_shape`, `Proto::layout_fields`), each undefined until
+the code that defines or assigns it runs, a typed field a zero of its kind
+([language.md](language.md), "Typed fields"). JavaScript text keeps JS's order: a property is
+there once it is defined.
 
-- A struct class's constructor lists its fields (`Proto::struct_fields`). `new` gives the instance
-  the struct shape: the fields its first keys, in inline slots, each `FIXED`, not extensible, and
-  `kinds` saying each slot holds an `F64` or an `I32`, every slot a zero of its kind. Reference
-  fields are slots of any value.
-- **The invariant** the typed field instructions read by: a slot of a struct shape holds a raw
-  number of its kind, always. So every store converts first: the generic write (ToNumber, then the
-  write again), the cached `SetPropNum`, `defineProperty` of a value. The shared cache is never
-  filled for such a slot.
-- What cannot keep it is refused (`delete`, an accessor, a new property, a new prototype: shape
-  rules) or moves the object to an ordinary shape of the same layout (`freeze`, a field made
-  read-only, the object made a prototype). An internal key (a private name, a `WeakMap` entry)
-  keeps the kinds.
+- **What a class lists** (the compiler, `class.rs`): its public fields under plain names, in
+  order, up to the first field under a computed name; then, when every field is listed, the
+  properties its constructor's own statements assign (`this.x = v;`), in order. That is the
+  order a `new` makes them in when nothing else adds a property in between.
+- **What `new` gives**: the lists of the new target's class and of the classes it extends (its
+  constructor's prototypes, up to the first class that extends nothing, whatever that one's own
+  prototype is: its constructor calls no other), the furthest one's first (a name two classes list
+  keeps its first place and the furthest one's kind), as one shape (`shape::layout`): the shape the same definitions arrive at one after
+  another; or, when a field is typed, a transition of its own from that shape with the slots'
+  kinds (`shape.rs`, "Typed layouts"), whose numbers' slots hold a number of their kind and
+  start as a zero of it (`structs.rs` converts every store). Nothing about the object is special
+  afterwards: a property added, deleted or redefined, a new prototype, closing, moves it to
+  another shape as it moves any object, a typed layout's object to an ordinary shape with no
+  kinds (only an internal key, a private name or a `WeakMap`'s entry, keeps them), and every
+  cache is proved as before. `DefField` of a field that is there writes its slot (a second cached
+  form: the shape itself, not the shape an add arrives at), a typed one's converted to its kind.
+- **A name up the prototype chain is left out.** With the property the instance's own from the
+  start, `this.x = v` in a constructor would write it where JS calls a setter of the chain, and a
+  read would find undefined where JS finds a prototype's default. So a name any object of the
+  instance's prototype chain has a property of is not given at `new`; it comes when the
+  program defines it. The other fields keep their kinds: an assignment that reaches a setter adds
+  nothing, so the instance keeps its typed layout; a definition of the name (a field over a
+  prototype's property) is an add, which moves the instance to an ordinary shape then. The shape is proved under the
+  prototype epoch, as an add is, and is made again when a prototype changed (a setter put on the
+  prototype later is called). A proxy on the chain or more fields than an instance's inline
+  slots (32): no layout.
+- **Why:** every instance of a class has one shape whichever branch its constructor took, so a
+  site that reads them stays a site of one shape (x64, a field assigned after a branch, read off
+  sixteen instances: compiled 7.0 ns before, 4.7 now; interpreted 9.3 and 9.0), and it is where a
+  field of a declared number kind gets its slot. A `new` costs what it did.
+- **Slots.** A field's slot depends on the classes above its class in the chain, which the
+  compiler may not see: a typed field instruction proves the slot from the receiver's shape when
+  it proves the shape (`structs::slot_of`) and keeps it in its C, as a property cache keeps its
+  slot ([language.md](language.md), "Typed fields").
+- **`new` without its call** (`NewStruct`: [language.md](language.md), "Typed fields"). The compiler gives a class that extends nothing, whose instances get nothing
+  but its layout's fields, each initialiser a constant, the values they hold once defined
+  (`Proto::layout_values`: no heap value, a number's of its kind, which the verifier checks).
+  Writing a field by its place in the class's list is right only when the instance's shape is the
+  layout of exactly those fields: when `new` caches its instance shape on the constructor's
+  `Proto` it notes whether it is (`Proto::inst_whole`, `structs::is_layout_of`: every name there,
+  in order, of its kind, as a plain data property in an inline slot). `NewStruct` makes the
+  instance from that shape under the proofs the cache keeps it by (the closure's shape, its
+  `prototype`, still a prototype, the epoch), and misses when the shape is no such layout (a name
+  left out); compiled code tests the same words. The constructor of such a class, called,
+  defines its fields at once by the same proof (`InitFields`: the instance's shape the cached
+  one, and `inst_whole`): each slot its value, the definitions skipped; else they run.
+- **What differs from JS**, all of it before the constructors are done or in the order of the
+  keys (`tests/cases/class-fields-differs.js` has each as JS has it; `class-layout.ts` what stays
+  the same): a field of a derived class is there, undefined, while its parent's constructor runs
+  (`"x" in this`, `Object.keys(this)` see it); a property a constructor adds under a condition,
+  in a loop or in a method it calls comes after the fields of the classes that extend it, not
+  before; a field over a `this` its parent froze is a redefinition's TypeError, and over one the
+  parent only closed (`preventExtensions`) no error.
+
+## Literal layouts
+
+An object literal that is the value of a place declared with an object type (a type alias of an
+object type literal, an interface) whose properties are declared `f64` / `i32` is made in a typed
+layout too ([language.md](language.md), "Typed fields"): the places are a `const` / `let`
+declared with the type, a function's result (`return { ... }`, an arrow's expression body), an
+instance field (`at: Vec2 = { ... }`), a parameter of the module's function the literal is passed
+to (by the function's name, which only its declaration binds and the module never assigns) and a
+property of such a literal whose own type is one.
+
+- **The shape** (`shape::literal_shape`, the function a class's layout comes from:
+  `shape::layout`): the literal's keys in its own order, each with the kind its type gives it (a
+  property declared otherwise, or not in the type, any value), the typed transition of those keys
+  from the root of plain objects. The compiler makes it with no prototype; loading moves it into
+  the tree of the realm's `Object.prototype` (`with_proto`), as an ordinary literal's shape. Two
+  literals of one type with their keys in two orders are two layouts: a typed field instruction
+  proves its slot by name ("Class layouts", "Slots"), so a site that meets both has two shapes,
+  as it would for two ordinary literals.
+- **`NewObj`** makes it with its values: each typed property's value converted to its kind right
+  after it is made, before the next property's (`ToF64` / `ToI32`, `+x` / `x | 0`; a typed value
+  as it is, a literal as the slot holds it), as a store converts. The verifier proves each value
+  moved into a number's slot a double or an int32 ([bytecode.md](bytecode.md), "The verifier"),
+  and the file keeps the kinds with the shape's keys. From then on it is an object of a typed
+  layout as a class's instance is: every store converts (`structs.rs`), and every change of its
+  shape leaves it an ordinary object.
+- **Nothing up the chain matters.** A literal defines its properties (CreateDataProperty): in JS
+  each is its own from the start, whatever `Object.prototype` holds (a setter of the name, a data
+  property, a method such as `constructor`), and so it is here. So no name is left out, unlike a
+  class's layout, whose properties JS makes later by assignment, and no proof waits on the
+  prototype epoch: the shape is the module's, made once.
+- **Which literals** (`compile/structs/rules.rs`, `literal_layout`): one whose properties are all
+  plain (a name or a number given once with a value, a shorthand, a method: no spread, computed
+  key, getter, setter or `__proto__`), at most 32 of them (`structs::MAX_FIELDS`), with each
+  property its type declares `f64` / `i32` as a value or a shorthand. Any other is an ordinary
+  literal, as before. Not yet: a literal passed to a method or a constructor, or written into an
+  array, which is made as before.
+
+## The invariant of a typed layout
+
+The runtime side of typed fields ([language.md](language.md), "Typed fields"): `crates/core/src/structs.rs`
+and `shape.rs`, "Typed layouts". (The struct classes, whose closed layout refused what would
+break it, are gone: language.md, "Struct classes (removed)".)
+
+- **The invariant** the typed field instructions read by: a number's slot of a typed layout holds
+  a raw number of its kind, for as long as the object has the shape. So every store converts
+  first: the generic write (ToNumber, then the write again), the cached `SetPropNum`,
+  `defineProperty` of a value, `DefField`, `InitFields` (constants of their kinds, which the
+  verifier proves). The shared cache is never filled for such a slot.
+- What cannot keep it moves the object to an ordinary shape of the same layout, whose slots are
+  still what they held: a property added or deleted, an accessor, a new prototype, `freeze`, a
+  field made read-only, the object made a prototype. An internal key (a private name, a `WeakMap`
+  entry) keeps the kinds.
 
 ## Objects with native data
 

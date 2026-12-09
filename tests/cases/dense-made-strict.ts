@@ -42,7 +42,7 @@ function convert(a: f64[]): string {
 }
 print("converted:", convert([1, 2, 3]), convert([1, "2" as any, 3]));
 
-class M implements Struct {
+class M {
   m: f64[];
   constructor(src: number[], own?: boolean) {
     if (own) { this.m = src as f64[]; return; }
@@ -50,7 +50,7 @@ class M implements Struct {
     this.m = src as f64[];
   }
 }
-class A implements Struct {
+class A {
   m: f64[];
   constructor(src: number[]) {
     arguments[0][4] = 9;

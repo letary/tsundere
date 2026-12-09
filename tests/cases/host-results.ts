@@ -1,12 +1,12 @@
 // @env: TSUN_HOST=1
 // Typed host functions of number arguments whose results are no number, called from `CallH`
 // sites (tsun-dev's `host`, TSUN_HOST=1): a 3-vector `Struct` (an object of its fields, then an
-// instance of the struct class the script names), a `Float32Array`, a string. The fast entry makes
+// instance of the class with typed fields the script names), a `Float32Array`, a string. The fast entry makes
 // them as the ordinary call does. Under node (--bless) `host` is a model in JS: the expected output.
-class V3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+class V3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;
@@ -44,7 +44,7 @@ twice(() => {
   return a.constructor.name + " " + a.length + " " + a.join(",");
 });
 twice(() => host.text(-1, "x") + " " + host.text(2 ** 32 + 7, 0) + " " + typeof host.text(1, 1));
-// From here the results are instances of the struct class.
+// From here the results are instances of the class with typed fields.
 host.structClass(V3);
 twice(() => {
   const v = host.vec(3);

@@ -93,10 +93,10 @@ Two types the engine understands, `f64` and `i32`, which to TypeScript are alias
 is no type: a place declared so holds any value, and code that declares neither is not checked.
 It is a hint ("Number hints", below).
 
-- **Where.** On a `let` / `const`, a parameter, a function's result; a class's fields only in a
-  struct class (below). A `.ts` source needs no declaration of the names; a project that
+- **Where.** On a `let` / `const`, a parameter, a function's result, a class's instance field
+  and a property of an object type ("Typed fields", below). A `.ts` source needs no declaration of the names; a project that
   type-checks with `tsc` declares them (`type f64 = number`, `declare function f64(x: unknown):
-  f64`, `interface Struct {}`), which the engine accepts and ignores.
+  f64`), which the engine accepts and ignores.
 - **Proved, never guarded.** A typed variable, parameter or result holds that representation on
   every path: a raw double, or an int32. The compiler accepts a flow into a typed place only from
   a literal that fits, another typed place, arithmetic on typed values, a typed function's result
@@ -135,23 +135,137 @@ the entry, earlier than the untyped text would (`tests/cases/typed-methods-gates
 `typed-ctor-gates.ts` print each case). A `new` made without its call (`NewStruct`, below) is
 made so only where the gates would change nothing (`compile/fresh.rs`).
 
-## Struct classes
+## Typed fields
 
-A class that `implements Struct` (an empty interface) and declares its fields `f64` / `i32` has
-one layout for life ([objects.md](objects.md), "Struct instances"): each field an inline slot
-that always holds a number of its kind, a field without an initialiser 0 until written.
+`f64` / `i32` on an instance field of any class (`x: f64 = 0`; one that extends another, one
+that others extend) is a contract the engine keeps: from the instance's `new`, for as long as the
+instance keeps its class's layout ([objects.md](objects.md), "Class layouts"), the field's slot
+holds a number of that kind, and a typed read of it has no test but its guard ("How typed code is
+compiled"). The same on a property of an object type, for the object literals made for places of
+the type ("Object literals", below). `number` stays a hint ("Number hints").
 
-- **Every store converts**, from any code (`v.x = "2.5"` stores 2.5; an `i32` field takes 1.9 as
-  1), as a `Float64Array` element's does.
-- **The layout is closed:** adding a property, deleting a field, redefining one as an accessor
-  or setting the prototype is a TypeError. `freeze` and the like move the instance to an
-  ordinary shape (its slots still numbers), which no typed read matches any more.
-- **Reference fields:** a field declared with a hint (`pos: Vec3`, `m: f64[]`, a typed array)
-  is a slot of any value, never converted, `undefined` until written; it predicts what it holds.
-- **The rules** (compile errors in a module as written): every field `f64`, `i32` or a hint,
-  under a plain name; the class extends nothing and nothing extends it; no `delete` of a field
-  and no assignment to `C.prototype.m` where the compiler sees them. The prototype is closed
-  once its members are defined (`ClassClose`), so a method found on it stays the one found.
+- **Every store converts** (`o.x = "2.5"` stores 2.5; an `i32` field takes 1.9 as 1), from any
+  code: the field's initialiser, the constructor's assignment, a generic write, `Reflect.set`,
+  `Object.assign`, `defineProperty` of a value.
+- **The rules** (compile errors in a module as written, `compile/structs/rules.rs`; a bundler's
+  tree leaves a field that breaks one a hint, with no error): a typed field has an initialiser
+  (`x: f64;` and the constructor's `this.x = x` is an error: `x: f64 = 0`) and is not optional
+  (`x?: f64`). A static or a private field is not typed (an error).
+- **Nothing is closed.** An instance may get a property, lose one (a typed field too), have a
+  field redefined as an accessor or made read-only, get another prototype, be frozen or become a
+  prototype: each does what JS does, and the instance is from then on an ordinary object, whose
+  stores convert nothing and whose typed reads take their generic paths, which are slow (compiled
+  code leaves the function there: [jit.md](jit.md), "Typed code and guards").
+- **A name something up the prototype chain has** (an accessor of the class or of one it
+  extends, a default its prototype holds, a property of `Object.prototype`) is not given at
+  `new`. A constructor's `this.x = v` that reaches a setter leaves the instance its typed layout,
+  the other fields their contracts. A field declared over such a name is defined when JS defines
+  it, an add: the instance is an ordinary object from there on.
+- **Where no field keeps its contract** (every one is an ordinary property, every read a generic
+  one): a class with a field under a computed name, an instance with a proxy on its chain. A name
+  more than one class of a chain declares has the kind the furthest one gives it.
+- **Slots.** Where a field is in an instance depends on what the classes it extends declare,
+  which the compiler may not see (a class made by a function from the class it is given, a
+  heritage that is a call): each typed instruction proves its slot at run time, from the
+  receiver's shape, and keeps it with the shape it caches.
+- **`new` without its call** ("How typed code is compiled"): a class that
+  extends nothing, whose field initialisers are constants (a number; `true`, `false`, `null` for
+  a field of no number kind), with no private member, whose constructor on the path the call's
+  constant arguments choose only stores its parameters into its fields (`this.x = x`), is made at
+  `new C(...)` (by its name, the module's binding or its own inside it) with no frame: each field
+  its argument or its initialiser's value (`Proto::layout_values`). It is made so only while the
+  instance's shape is the layout of exactly the class's fields, proved with the shape `new` caches
+  under the prototype epoch ([objects.md](objects.md), "Class layouts"): a name left out for a
+  property up the chain (a setter the constructor's assignment calls), a number field given no
+  number, a class extended or given another prototype since change nothing it computes, the
+  first two take the `new` as written. A host makes instances of such a class from numbers
+  ([native-calls.md](native-calls.md), "Results").
+- **Its fields defined at once:** such a class's constructor (one that extends nothing, its
+  initialisers constants), when it is called, defines its fields with one instruction
+  (`InitFields`) where the instance is the layout of exactly its fields, which writes each field's
+  value into its slot; else (a name left out for a property up the chain) the definitions run one
+  by one. The same as the definitions: each field is a data property of the instance already.
+- **What differs from JS** (`tests/cases/class-typed-stores.ts` prints each): a store converts
+  where JS keeps the value; a typed field read before its initialiser ran (a parent's constructor
+  calling a method the class overrides) is 0 where JS reads undefined.
+- **What it costs:** x64, ns a call of a method that reads six fields of `this` and computes with
+  them, and of one that adds to three of them (`bench/micro/fields.ts`): compiled, a class with
+  `f64` fields 5.4 and 9.9, the fields split between a class and the class that extends it 5.4
+  and 9.8, the same fields declared `number` 9.6 and 18.0; interpreted 25.7 and 23.1, 25.7 and
+  22.8, 27.3 and 24.6 (the struct classes that were, 5.4 and 9.8 compiled, 25.4 and 22.9
+  interpreted). An instance that left its layout: 54 and 33 compiled (each call leaves compiled
+  code at its first typed read), 51 and 31 interpreted. Making one, ns a `new` of a 3-vector whose
+  constructor stores its arguments (the same file): compiled, a class with `f64` fields 9.3, the
+  fields declared `number` 9.3 (26.5); interpreted 21.0, 21.3 (34.2). Through a binding the
+  compiler cannot prove, the constructor is called: 21.1 compiled and 32.0 interpreted since its
+  fields are defined at once (`InitFields`; 29.3 and 37.0 before, a `check-fast` build).
+
+**Object literals.** `f64` / `i32` on a property of an object type (a `type` alias of an object
+type literal, an `interface`) is the same contract for an object literal that is the value of a
+place declared with the type: a `const` / `let`, a function's result (`return { ... }`, an arrow's
+expression body), an instance field (`at: Vec2 = { x: 0, y: 0 }`), a parameter of the module's
+function the literal is passed to (`dist({ x: 1, y: 2 })`: a function declared once and never
+assigned, called by its name), a property of such a literal whose own type is one. The literal is
+made in its type's layout ([objects.md](objects.md), "Literal layouts"), its keys in its own
+order; two literals of one type in two orders are two layouts, which the typed reads tell apart by
+name.
+
+- **Every store converts**, as into a class's field, the literal's own values included: each
+  right after it is made, before the next property's (a `valueOf` runs there; a BigInt is the
+  TypeError ToNumber raises).
+- **What it takes** (`compile/structs/rules.rs`; no compile error): the literal has each
+  property its type declares `f64` / `i32`, as a value or a shorthand. One without (`{ x: 1 } as
+  P` of `{ x: f64; y: f64 }`, which TypeScript lets through) is an ordinary object. A property
+  declared optional (`r?: i32`) is a hint, as `r?: number` is: no contract, and the literal is
+  typed by its other properties.
+- **Which literals:** plain ones. A literal with a spread, a computed key, a getter or a setter,
+  `__proto__: v`, a key given twice, a method named like a typed property or more than 32
+  properties is an ordinary object, with no error (a spread or a computed key may give the
+  property).
+- **Nothing is closed**, as for an instance: the object may get a property, lose one, be frozen,
+  get another prototype or become one; it is then an ordinary object, whose stores convert
+  nothing.
+- **No name is left out.** A literal defines its properties: a name `Object.prototype` has (its
+  `constructor`, a setter the program put there) is the literal's own from the start, in JS as
+  here, so its layout is the same whatever the chain holds.
+- **Reads and writes:** a place declared with the type (a parameter, a binding, a result) reads
+  and writes its typed properties as a class's typed fields, through guards. An object of the type
+  made any other way (an ordinary literal, `JSON.parse`, a spread's copy, a literal passed to a
+  method or a constructor, one that left its layout) misses every guard and takes the generic
+  paths, which are slower than a `number` hint's (below).
+- **Not yet:** a literal passed to a method, to a constructor or to a function the module does not
+  declare, an array's element, an assignment `p = { ... }`, a static field: each is an ordinary
+  literal.
+- **What differs from JS** (`tests/cases/literal-typed-stores.ts` prints each): a store converts
+  where JS keeps the value.
+- **What it costs:** a typed literal runs the code a class's typed fields run. x64, ns a call of a
+  function that reads six properties of the object it is given and computes with them, and of one
+  that adds to three of them (`bench/micro/literals.ts`): compiled, a typed literal 3.8 and 9.9, an
+  instance of a class with the same `f64` fields 3.8 and 9.9, a literal of the same properties
+  declared `number` 9.9 and 18.6; interpreted 25.6 and 22.6, 25.6 and 22.7, 28.3 and 25.5. An
+  ordinary literal given to the same functions: 56.3 and 33.2 compiled, 54.2 and 30.7 interpreted.
+  Making one: 11.0 compiled (the `number` literal 11.1), 23.9 interpreted (22.0: the conversions).
+
+## Struct classes (removed)
+
+There is no struct class any more: a class with `f64` / `i32` fields is an ordinary class whose
+typed fields keep their contract ("Typed fields"), with the same code and the same speed. A class
+that says `implements Struct` is such a class (`Struct` is an interface's name, which TypeScript
+erases); what a struct class was, and what replaces each part:
+
+- **Its fields** `x: f64;` were 0 until written: a typed field has an initialiser, `x: f64 = 0`
+  (`x: f64;` is a compile error in a module as written; a bundler's tree leaves it a hint).
+- **Its closed layout** (an added property, a deleted field, an accessor, a new prototype each a
+  TypeError) is an open one: each does what JS does, and the instance is an ordinary object from
+  then on, whose stores convert nothing. Its prototype is no longer frozen (`ClassClose` is gone).
+- **Its rules** (no `extends` either way, every field a number or a hint, no `delete` of a field,
+  no assignment to `C.prototype.m`) are gone with it: a class with typed fields extends and is
+  extended, and has fields of any type.
+- **Its reference fields** (`pos: Vec3`, `m: f64[]`) are fields declared with hints, which predict
+  what they hold as before; `Vec3[]` predicts its elements a `Vec3`'s instances.
+- **What a bundler names a struct class** (`TypeTable::structs`, deprecated: "Types from a
+  bundler") is compiled as such a class, its listed fields typed and given `= 0` where the tree
+  defines them without an initialiser.
 
 ## Dense arrays
 
@@ -178,8 +292,8 @@ The runtime side is `crates/core/src/dense.rs`.
 predicted the same way and read and written by the guarded element instructions below; the
 BigInt arrays are not hints. A variable with no declared type that starts with one made by its class's
 name (`const scratch = new Float32Array(4)`, a `let` alike, at the module's level or in a
-function) is predicted one too, as one that starts with `new C(...)` of a struct class is
-predicted its instance: the name must be the realm's (no binding of the program's). As with a
+function) is predicted one too, as one that starts with `new C(...)` of a class with typed fields
+is predicted its instance: the name must be the realm's (no binding of the program's). As with a
 declaration, an element then read into typed code is converted where it is read: a variable later
 given an object whose elements are no numbers adds numbers where the text joins strings.
 
@@ -223,9 +337,9 @@ turns it off.
 
 `number` says what TypeScript checked and the engine cannot prove, so it types nothing, but it is
 read: a variable, a parameter or a result declared `number`, a property of an object type or an
-interface, a field of an ordinary class (`hp: number`, `hp = 100`; `f64` / `i32` there too, which
-are types only in a struct class), `number | undefined` and an optional property alike. A hint
-never fails a compile.
+interface, a field of an ordinary class (`hp: number`, `hp = 100`; also one declared `f64` /
+`i32` where it keeps no contract: "Typed fields"), `number | undefined` and an optional property
+alike. A hint never fails a compile.
 
 - **What it does.** Arithmetic (`+ - * / %`, unary `-`) that reads a property hinted so off an
   object predicted to have it (`this.hp`, `hit.amount`, `cfg.gravity`: "How typed code is
@@ -266,9 +380,9 @@ never fails a compile.
   little, and loses nothing: a property's read and its conversion are one instruction, as many as
   the generic read (when they were two, the same three ran in 33, 29 and 29), and a hinted
   variable's conversion is the one instruction a tree adds. A bundler hands the hints over where
-  it is asked to (chisel's `number_hints`). A struct class with `f64` fields runs the same code
-  as fast (13 compiled, 26 interpreted); what it adds is the proof: its fields are doubles with
-  no test, in every instruction that reads them.
+  it is asked to (chisel's `number_hints`). A class with `f64` fields runs the same code as fast
+  (13 compiled, 26 interpreted); what it adds is the proof: its fields are doubles with no test,
+  in every instruction that reads them, while the instance keeps its layout.
 
 ## The counter proof
 
@@ -281,12 +395,15 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
 
 ## How typed code is compiled
 
-- **Predictions** (`compile/structs`): a variable, parameter or result declared with a struct
-  class, a dense array, a typed array, `Vec3[]`, an object type or an ordinary class whose fields
-  carry hints (a number's among them: "Number hints"); `new C(...)`; `this` in the class's
-  methods. A prediction is a hint, never a type.
-- **Guarded reads:** `p.x` of a predicted struct is `GetFieldF` / `GetFieldW`: the receiver's
-  shape compared with the one the instruction caches, the slot read raw, a jump on a miss.
+- **Predictions** (`compile/structs`): a variable, parameter or result declared with a dense
+  array, a typed array, an object type, a class whose fields carry hints or types or an array of
+  its instances (`Vec3[]`; a field declared with such a class too) (a number's among them: "Number hints"; the typed fields of the classes it
+  extends that the module declares under a name of their own too, and an object type's properties
+  declared `f64` / `i32`: "Typed fields"); `new
+  C(...)`; `this` in the class's methods. A prediction is a hint, never a type.
+- **Guarded reads:** `p.x` of a predicted instance's typed field is
+  `GetFieldF` / `GetFieldW`: the receiver's shape compared with the one the instruction caches,
+  the slot it was proved for read raw, a jump on a miss.
   Elements are `GetElemF` / `GetElemW`, `GetTypedF` / `GetTypedW`, a length `GetLenW`; the outer
   read of `this.vel.x` is `GetFieldV` / `GetElemV`, which misses wherever program code could run.
 - **An array's `length`:** a place declared any array or a tuple (`Enemy[]`, `unknown[]`,
@@ -305,13 +422,13 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
   variables is compiled twice, typed and as written; every miss jumps to the start of the second
   copy. Nothing before the last guard has an effect, so a program whose annotations lied computes
   exactly what its untyped text computes.
-- **Arithmetic on a struct's fields is no region.** `+ - * / %` and unary `-` whose value goes
+- **Arithmetic on typed fields is no region.** `+ - * / %` and unary `-` whose value goes
   to no typed place (`new Mat4(b.m0 * a.m0 + b.m1 * a.m4, ...)`) is a converting tree, as
   arithmetic on hinted properties is ("Number hints"): each field is read by `GetFieldNF` /
   `GetFieldNW`, whose miss is the instruction's own slow path (the read as written, then `+x`),
   so there is no second copy. `Mat4.mul` as regions was 1781 words of bytecode, 629 as a tree;
   compiled, 189 KB of machine code and 61. The deviation is the hints': an object that passes for
-  the struct with a string in a number field adds where the text joins, and a BigInt there is a
+  the instance with a string in a number field adds where the text joins, and a BigInt there is a
   TypeError. What stays a region: a tree in a generator or an async function, a field with a
   default or read through a helper alone (`p.x ?? d`), a bitwise tree of `i32` fields, a gate's.
 - **Guarded writes:** `SetFieldF` / `SetFieldW`, `SetElemF` / `SetElemW`, `SetTypedF` /
@@ -320,9 +437,11 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
 - **Element gates:** `f64(a[i])` is one instruction, `GetNumF` (`GetNumFI` with a small index), and
   consecutive gates of one array into consecutive registers grow into `GetNumsF` (a `Mat4`'s
   sixteen reads).
-- **`new` without its call** (`NewStruct`, `compile/fresh.rs`): a struct class whose constructor
-  only stores its arguments into fields is made at the `new` with no frame, missing to the `new`
-  as written when the callee is not that class.
+- **`new` without its call** (`NewStruct`, `compile/fresh.rs`): a class that extends nothing
+  whose field initialisers are constants ("Typed fields"), whose constructor only stores its
+  arguments into fields (up to 16 of them, of 16 arguments), is made at the `new` with no frame,
+  missing to the `new` as written when the callee is not that class, a number field's argument is
+  no number or its instances do not get the layout of exactly its fields.
 - **Dense where made** (`compile/fresh.rs`): an array literal passed to a known function or class
   that stores it into a dense place is made dense right after it is made.
 
@@ -336,6 +455,32 @@ dropped (compiled untyped) and the tree compiled again, so types never fail a bu
 the minifier's names are recognised by their declaration (`return +x` / `return x | 0`). The
 author's errors come from `bundler::check`, which compiles each module as written, strictly, and
 reports every error at its place.
+
+**A class's typed fields.** A bundler hands an ordinary class's fields declared `f64` / `i32`
+(not optional) over by the class's place (`TypeTable::field_types`); each keeps its contract
+where the tree defines it with an initialiser, and is a hint where it does not ("Typed fields":
+the rules), with no error and nothing dropped. The check reports such a field at its place.
+
+**Struct classes (deprecated).** A bundler that still hands over struct classes
+(`TypeTable::structs`: a class by its place, its fields with their number types;
+`TypeTable::predictions` / `result_predictions`: a binding or a result declared with one;
+`Hint::Struct`, `Hint::StructArray`) gets what the same class declared with `f64` / `i32`
+fields gets, with no error and nothing dropped: each listed field of a number type is a typed
+field of the class, and one the tree defines with no initialiser (or not at all) is given `= 0`
+(defined first, in the table's order, where the tree does not define it), as a struct's field
+started at 0; a field the table types as neither is an ordinary one. A prediction is
+`Hint::Class`'s, `Hint::StructArray` `Hint::ClassArray`'s (an array of the class's instances).
+These entries go once the bundler sends `field_types`, `field_hints` and the class hints instead;
+the report counts them as before (`TableReport::structs`: the struct classes the tree has,
+`predictions`: those taken).
+
+**An object type's typed properties.** A bundler hands a property of an object type declared
+`f64` / `i32` and not optional over as `Hint::Typed` in the type's `Hint::Object` (a `number` one,
+or an optional one, as `Hint::Number`), wherever the type is a place's hint (`TypeTable::hints`,
+`result_hints`, `field_hints`, a property's in another). A literal of such a place is made in the
+type's layout where the tree's literal holds the rules ("Typed fields", "Object literals"), and is
+an ordinary one where it does not, with no error and nothing dropped. The check reports a literal
+that lacks such a property at its place.
 
 **A field written out as a local.** A bundler that removes an object which does not escape writes
 its fields out as locals: `new Vec3(a, b, c)` becomes `const v_x = a, v_y = b, v_z = c`. With

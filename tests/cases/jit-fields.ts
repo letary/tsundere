@@ -1,22 +1,22 @@
-// @engine: a struct's fields and a dense array's elements convert what is stored into them (docs/language.md, "Struct classes", "Dense arrays"), where node stores the value: the expected output is the interpreter's, which compiled code must give on every executor.
+// @engine: typed fields and a dense array's elements convert what is stored into them (docs/language.md, "Typed fields", "Dense arrays"), where node stores the value: the expected output is the interpreter's, which compiled code must give on every executor.
 // @jit: sumX, scaleAll, pull, readM
-// Struct fields in compiled code: the guarded reads and writes hit on the struct, and miss on every
-// other receiver (a plain object with the same fields, another struct with the field in another
+// Struct fields in compiled code: the guarded reads and writes hit on the instance, and miss on every
+// other receiver (a plain object with the same fields, another class's instance with the field in another
 // slot, an array, an object whose field is a getter that counts and throws), where the code as
-// written runs. Untyped writes of a struct's fields from compiled code (`SetPropNum`) convert as the
-// struct's slots do. A getter that throws inside a compiled loop is caught in the same function and
+// written runs. Untyped writes of typed fields from compiled code (`SetPropNum`) convert as the
+// slots do. A getter that throws inside a compiled loop is caught in the same function and
 // outside it.
-class V implements Struct {
-  x: f64;
-  y: f64;
+class V {
+  x: f64 = 0;
+  y: f64 = 0;
   constructor(x: number, y: number) {
     this.x = x;
     this.y = y;
   }
 }
-class W implements Struct {
-  k: i32;
-  x: f64;
+class W {
+  k: i32 = 0;
+  x: f64 = 0;
   constructor(k: number, x: number) {
     this.k = k;
     this.x = x;
@@ -63,7 +63,7 @@ function scaleAll(vs: V[], k: f64): number {
 reads = 1;
 const many: any[] = [new V(1, 1), { x: 2, y: 2 }, getterObj, new V(3, 3), Object.freeze({ x: 4, y: 4 })];
 print(scaleAll(many as V[], 2), many[0].x, many[0].y, many[1].x, many[1].y, many[3].x, many[4].x, reads);
-// Writes of untyped values into a struct's fields from compiled code: converted as its slots
+// Writes of untyped values into typed fields from compiled code: converted as its slots
 // convert them (a string becomes a number, an i32 field truncates).
 function pull(w: W, vals: any[]): number {
   let s = 0;
@@ -77,7 +77,7 @@ function pull(w: W, vals: any[]): number {
 const w = new W(0, 0);
 print(pull(w, [1, 2.75, "3.5", -1.5, true, null]), w.k, w.x);
 // A reference field (`m: f64[]`) read through `this` and its elements written.
-class M implements Struct {
+class M {
   m: f64[];
   constructor(n: number) {
     this.m = [];

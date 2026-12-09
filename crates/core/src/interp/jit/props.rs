@@ -129,6 +129,20 @@ pub unsafe extern "C" fn set_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
     }
 }
 
+/// `DefField` at `pc`: the field of `x` defined with `v` (both borrowed), `UNDEFINED`, `EXCEPTION`
+/// or `LEAVE`: what compiled code does not write inline, as the handler does it
+/// (`define::op_deffield`, whose slow path fills the cache). A typed layout's number given no
+/// number converts it first (ToNumber, the program's `valueOf` run nested): when the native stack
+/// is low, the interpreter does it.
+pub unsafe extern "C" fn def_field(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64, v: u64) -> u64 {
+    unsafe {
+        if native_stack_low() {
+            return LEAVE;
+        }
+        crate::interp::define::def_field(vm, base, pc, Value(x), Value(v)).0
+    }
+}
+
 /// An inherited getter or setter `f` (a closure `accessors::enterable` with its arguments) that a
 /// property instruction of compiled code meets, entered as `call` enters a callee: on a frame
 /// above the registers of the frame at `base` (as the interpreter's accessor frame is, but with
@@ -202,7 +216,9 @@ pub struct GroupField {
 /// The typed field accesses compiled code makes of one value with no code run between them (the
 /// plan's `fields`): the shape proved last to hold every one of them (`shape`, which compiled code
 /// compares the value's with: one test for the group, where each access had its own), and the
-/// fields. Lives as long as the code. The shape is a struct's, which is never freed.
+/// fields, each in the slot the code reads it at. Lives as long as the code. The shape is a class's
+/// layout, freed with its prototype's tree when a context goes (`shape::free_dead_roots`): every
+/// group forgets it then (`forget_groups`), since a new shape may take its address.
 #[repr(C)]
 pub struct FieldGroup {
     pub shape: *const rt::Shape,
@@ -210,15 +226,28 @@ pub struct FieldGroup {
     pub fields: *const GroupField,
 }
 
+/// Every group made, which lives as long as the process (its code may).
+static GROUPS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
 /// A group of `fields`, with nothing proved yet.
 pub fn field_group(fields: &[GroupField]) -> *mut FieldGroup {
     let list: &'static [GroupField] = Box::leak(fields.to_vec().into_boxed_slice());
-    Box::leak(Box::new(FieldGroup { shape: core::ptr::null(), n: list.len(), fields: list.as_ptr() }))
+    let g = Box::leak(Box::new(FieldGroup { shape: core::ptr::null(), n: list.len(), fields: list.as_ptr() }));
+    GROUPS.lock().unwrap_or_else(|e| e.into_inner()).push(g as *mut FieldGroup as usize);
+    g
 }
 
-/// Whether `x` is a struct whose shape holds every field of `g`, each in its slot under its name
-/// and of its kind (`structs::is_field`, what each access's own guard is proved by); the shape is
-/// then the group's. Runs no code of the program.
+/// Every group's proof forgotten: shapes were freed (`Vm::forget_shapes`).
+pub(crate) fn forget_groups() {
+    for &g in GROUPS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: a group `field_group` made, never freed.
+        unsafe { (*(g as *mut FieldGroup)).shape = core::ptr::null() };
+    }
+}
+
+/// Whether `x` is an object whose shape holds every field of `g`, each in its slot under its name
+/// and of its kind (`structs::is_field`); the shape is then the group's. Runs no code of the
+/// program.
 ///
 /// # Safety
 ///

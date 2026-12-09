@@ -16,8 +16,8 @@
 //!          elements
 //! define   defining properties (classes, literals), object spread, `in`, `delete`
 //! natives  calling a native function, and the entry points of `Cx` into the property paths
-//! typed    the opcodes of the declared types f64 / i32; fields: the guarded field reads and
-//!          writes of struct classes; elements: the guarded element reads and writes of dense
+//! typed    the opcodes of the declared types f64 / i32; fields: the guarded reads and writes of
+//!          typed fields; elements: the guarded element reads and writes of dense
 //!          arrays and typed arrays
 //! ops      `**`, `==`, the nullish tests and `typeof` tests; iter: for..of / for..in, destructuring;
 //!          spread: spread calls and arrays, rest parameters; collections: maps and sets read
@@ -454,7 +454,7 @@ macro_rules! for_each_op {
             SetFieldF(5, abc(Reg, Reg, Mode).aux(Aux::Field)) => fields::op_setfieldf,
             SetFieldW(5, abc(Reg, Reg, Mode).aux(Aux::Field)) => fields::op_setfieldw,
             SetPropNum(7, abc(Reg, Reg, Mode).aux(Aux::PropCache)) => props::op_setpropnum,
-            ClassClose(1, abc(Reg, No, No)) => classes::op_classclose,
+            InitFields(2, abc(Reg, No, No).aux(Aux::Jump)) => classes::op_initfields,
             DefField(7, abc(Reg, Reg, No).aux(Aux::PropCache)) => define::op_deffield,
             ToDense(1, abc(Reg, Mode, No)) => elements::op_todense,
             GetElemF(2, abc(Reg, Reg, Reg).aux(Aux::Jump)) => elements::op_getelemf,
@@ -478,7 +478,7 @@ macro_rules! for_each_op {
             JNTypeOf(2, abc(Reg, Mode, No).aux(Aux::Jump)) => ops::op_jntypeof,
             SetNumF(1, abc(Reg, Reg, Reg)) => elements::op_setnumf,
             SetNumW(1, abc(Reg, Reg, Reg)) => elements::op_setnumw,
-            NewStruct(5, abc(Reg, Count, Reg).aux(Aux::Struct)) => calls::op_newstruct,
+            NewStruct(6, abc(Reg, Count, Reg).aux(Aux::Struct)) => calls::op_newstruct,
             GetNumsF(1, abc(Reg, Reg, Mode)) => elements::op_getnumsf,
             GetElems(1, abc(Reg, Reg, Mode)) => elems::op_getelems,
             Incr(1, abc(Reg, Reg, Imm)) => numbers::op_incr,

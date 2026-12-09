@@ -58,12 +58,18 @@ enters the VM:
   | `c NATIVE CALLER N` | a native's stacks by the JS function that called it |
   | `pairs N`, `pair BEFORE NAME N` | a `profile-pairs` build only, every tenth dump: the instructions of those ten dumps, and how many times NAME ran right after BEFORE (the 400 most run) |
   | `op NAME SAMPLES N` | a `profile-ops` build only: the samples that fell in JS code while an instruction of this opcode ran, and how many of them ran |
+  | `jit code N help N host N` | with `dere`: the samples that fell in compiled code's own machine code, in a helper of the VM it called, and in a host function it called itself |
+  | `jf KEY N` | the samples in the machine code of the function KEY |
+  | `jh NAME BELOW N` | the samples in a helper called for an instruction of this opcode, by what ran below it (`vm`: the helper itself; `builtin`, `host`, `gc`...: what it called) |
+  | `js KEY PC NAME BELOW N` | the same by call site (the function and the instruction's pc), the 100 sites with the most samples |
 
   Measured on a game at 155 frames a second: the phases with sampling on stay within 3 % of an
   unprofiled run, and the sampled split of a frame agrees with the timed one within 2 %.
 
-Compiled code (`dere`) calls JS and host functions itself, past these counts: take a profile with
-`TSUN_DERE=0`. The time is wall time.
+Compiled code (`dere`) calls JS and host functions itself, past these counts: take the
+per-function profile with `TSUN_DERE=0`. What compiled code itself costs is in the `jit`, `jf`,
+`jh` and `js` lines: it keeps two words up to date (its function, and the instruction whose
+helper it called), a store or two around each call it makes. The time is wall time.
 
 The engine builds on nightly Rust only (the pinned nightly of `rust-toolchain.toml`): the
 interpreter's dispatch needs guaranteed tail calls. `tsundere-core`'s build script stops a build
@@ -142,8 +148,9 @@ ran it.
   program needs; a typed call of one has no lookup and, from compiled code, no guard but the slot's
   presence ([host-imports.md](host-imports.md)). `Program::imports` and `file::imports` list what a
   program needs before it is loaded.
-- **`Struct`**: a Rust type that is the value of a struct class ([language.md](language.md)): a
-  parameter reads its fields, a result makes an instance. Implemented by hand.
+- **`Struct`**: a Rust type that is the value of a class of `f64` / `i32` fields
+  ([language.md](language.md), "Typed fields"): a parameter reads its fields, a result makes an
+  instance of the class the host names (`Context::struct_class`). Implemented by hand.
 - **Host classes** (`Context::class::<T>`): JS objects that own a Rust `T`, dropped exactly once
   when JS and the host are done with the object: native resources with no `dispose()`. Methods and
   accessors get the instance's `&T`. `host_type!` declares `T` so that `&T` is a parameter of any

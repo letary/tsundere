@@ -40,11 +40,19 @@
 //! target the constructor's (`%nt` in a cell: `Captures` sees the arrow), and `this` and `%init`
 //! are reached as the arrow reaches any binding of it.
 //!
-//! A struct class (`structs`) is one with three differences: its constructor's proto lists its
-//! fields (`Proto::struct_fields`: `new` gives the instance its struct shape, each field 0), a
-//! field without an initialiser defines nothing (one with an initialiser is written, converted, in
-//! `%init`), and its prototype is closed once its members are defined (`ClassClose`). Its methods
-//! and constructor predict `this` to be an instance of it.
+//! A class of a TypeScript source or a bundler's tree lists its layout (`Proto::layout_fields`,
+//! `layout_names`), each field with its kind: a typed field's (docs/language.md, "Typed fields":
+//! an `f64` / `i32` field that keeps the rules, `structs::typed_field_rules`), any value for the
+//! others. A typed field is defined as any field is (`DefField`, which converts its value); the
+//! class's methods and constructor predict `this` to be an instance with those fields, and those
+//! of the classes it extends that the module declares. One that extends nothing and whose
+//! instances get nothing but those fields, each initialiser a constant, also has the values they
+//! hold once defined (`Proto::layout_values`): a `new` of it may store its constructor's arguments
+//! into them with no call (`fresh`, `Direct`), and its constructor defines them all at once where
+//! the instance is that layout (`InitFields`, before the definitions it skips). A class that says
+//! `implements Struct` is one like any other (`Struct` is an interface's name); a bundler's struct
+//! class (`TypeTable::structs`, deprecated) is compiled with its listed fields given zero
+//! initialisers (`structs::zero_fields`).
 //!
 //! Not supported (a compile error): decorators, parameter properties, `accessor` fields.
 
@@ -78,8 +86,8 @@ pub(super) struct FnClass {
     pub(super) ctor: Option<CtorInfo>,
     /// The body reads `new.target` (`objects::fn_prologue` takes it).
     pub(super) reads_new_target: bool,
-    /// What `this` is predicted to be: in a struct class's methods and constructor an instance of
-    /// it, in those of a class with fields declared with hints an object with them (`structs`).
+    /// What `this` is predicted to be: in the methods and the constructor of a class with fields
+    /// declared with hints or types an object with them (`structs`).
     pub(super) this_pred: Pred,
     /// A constructor that defines its class's instance fields in its own code (`inline_fields`).
     pub(super) inline_init: Option<Rc<InlineInit>>,
@@ -92,8 +100,9 @@ pub(super) struct InlineInit {
     members: Vec<ClassMember>,
     /// The class whose brand the instances get first.
     brand: Option<usize>,
-    /// A struct class's fields are written (`struct_field_init`).
-    sid: Option<usize>,
+    /// The fields are its layout's with the values its proto holds (`Proto::layout_values`): one
+    /// `InitFields` defines them at once where the instance is that layout.
+    direct: bool,
 }
 
 impl InlineInit {
@@ -186,29 +195,23 @@ impl Compiler {
         if let Some(d) = c.decorators.first() {
             return Err(self.err(d.span, "decorators are not supported yet"));
         }
-        // A struct class (`structs`), when it keeps the rules.
-        let sid = match self.struct_of_class(c) {
-            Some(s) if self.struct_rules(c, s)? => Some(s),
-            _ => None,
-        };
-        if let Some(h) = &c.super_class {
-            self.check_extends(h)?;
-        }
+        // A bundler's struct class: its listed fields start at zero (`structs::zero_fields`).
+        let zeroed = self.structs.zero_fields.get(&c.span.lo).map(|f| super::structs::zero_fields(c, f));
+        let c = zeroed.as_ref().unwrap_or(c);
         let m = self.mark();
         self.f().scopes.push(Vec::new());
-        let this_pred = self.this_pred(c, sid);
+        let this_pred = self.this_pred(c);
         if let Some(n) = inner {
             self.declare(n, Ty::Dyn, Kind::Const, false, c.span)?;
-            let p = self.class_pred(c, sid);
+            let p = self.class_pred(c);
             self.set_pred(n, p);
             if let Some(l) = self.f().scopes.last_mut().and_then(|s| s.iter_mut().rev().find(|l| l.name == n)) {
                 l.class_of = Some(c.span.lo);
             }
         }
-        let (fields, statics) = self.class_fields(c, sid.is_some())?;
-        // A struct's fields are its instances' slots from the start: one without an initialiser
-        // defines nothing.
-        let fields: Vec<Field> = if sid.is_some() { fields.into_iter().filter(|f| f.value().is_some()).collect() } else { fields };
+        // A class's typed fields keep their rules (`structs::typed_field_rules`).
+        self.typed_field_rules(c)?;
+        let (fields, statics) = self.class_fields(c)?;
         let privates = self.private_decls(c)?;
         // The instances get the class's brand in `%init`, the class its own before its statics.
         let brand = has_brand(&privates, false);
@@ -230,6 +233,14 @@ impl Compiler {
             self.set_ready(name);
         }
         let derived = c.super_class.is_some();
+        // A class's layout (docs/objects.md, "Class layouts"), which `new` gives an instance at
+        // once: a TypeScript source's and a bundler's tree's classes only (JavaScript text keeps its
+        // fields absent until they are defined). With the values its fields hold once defined, for
+        // one that extends nothing whose instances get nothing but these fields, each initialiser
+        // a constant (`fresh::Direct`): a `new` of it may store its constructor's arguments into
+        // them with no call (`fresh`), and its constructor defines them at once (`InitFields`).
+        let layout = (self.infer_on && layout_names(c).0.len() <= tsundere_core::func::MAX_LAYOUT_FIELDS).then(|| layout_names(c).0);
+        let direct = layout.is_some() && !derived && self.structs.dense_callees.direct.contains_key(&c.span.lo);
         let heritage = self.alloc(1, c.span)?;
         if let Some(h) = &c.super_class {
             self.expr_to(h, heritage)?;
@@ -248,23 +259,32 @@ impl Compiler {
                     Field::Private(p) => ClassMember::PrivateProp(p.clone()),
                 })
                 .collect();
-            Rc::new(InlineInit { members, brand: brand.then_some(id), sid })
+            Rc::new(InlineInit { members, brand: brand.then_some(id), direct })
         });
         let proto = self.constructor(ctor, name, info, this_pred, init, c.span)?;
-        if let Some(fields) = sid.and_then(|s| self.struct_fields(s)) {
-            self.protos[proto].struct_fields = fields.into_boxed_slice();
-            // Its instances get nothing but their fields: a `new` of it may store them (`fresh`).
-            if !has_init && !derived {
+        // The layout's fields, each with its kind: a typed field's that keeps its contract
+        // (docs/language.md, "Typed fields"), any value for the others.
+        if let Some(names) = layout {
+            let kinds = self.structs.field_kinds.get(&c.span.lo);
+            let kind = |n: &str| kinds.and_then(|k| k.iter().find(|(m, _)| m == n)).map_or(tsundere_core::Ty::Dyn, |(_, t)| t.to_vm());
+            self.protos[proto].layout_fields = names.iter().map(|n| (tsundere_core::build::intern(n), kind(n))).collect();
+            if direct {
+                let d = &self.structs.dense_callees.direct[&c.span.lo];
+                debug_assert!(d.fields.iter().map(|f| &f.0).eq(names.iter()));
+                self.protos[proto].layout_values = d.values.clone().into_boxed_slice();
                 self.struct_ctors.insert(c.span.lo, proto);
             }
         }
         self.closure(f, proto)?;
         let members = c.body.iter().filter(|m| matches!(m, ClassMember::Method(cm) if !cm.is_static)).count() + 1;
+        // The properties its instances get: its fields, and what its constructor assigns to `this`
+        // (a name of a field once).
         let mut own = fields.len() + brand as usize;
         if let Some(body) = ctor.and_then(|k| k.body.as_ref()) {
             let mut w = ThisWrites(HashSet::new());
             body.visit_with(&mut w);
-            own += w.0.len();
+            let named = |n: &String| fields.iter().any(|f| matches!(f, Field::Public(p) if static_key(&p.key).is_some_and(|(_, t)| t == *n)));
+            own += w.0.iter().filter(|n| !named(n)).count();
         }
         self.emit(enc_abc(Op::Class, f as u32, heritage as u32, members.min(60) as u32));
         self.emit(derived as u32 | (own.min(255) as u32) << 8);
@@ -278,12 +298,8 @@ impl Compiler {
                 _ => {}
             }
         }
-        // A struct class's prototype is closed: a method found on it stays the one found.
-        if sid.is_some() {
-            self.emit(enc_abc(Op::ClassClose, (f + 1) as u32, 0, 0));
-        }
         if has_init && !inline {
-            let init = self.fields_fn(&fields, brand.then_some(id), sid, this_pred, c.span)?;
+            let init = self.fields_fn(&fields, brand.then_some(id), this_pred, c.span)?;
             let t = self.alloc(1, c.span)?;
             self.closure(t, init)?;
             self.store_hidden("%init", t)?;
@@ -318,8 +334,8 @@ impl Compiler {
     }
 
     /// The class's instance fields (public and private) and its static fields and blocks, in
-    /// order; rejects the members that are not supported. A struct class's fields are typed.
-    fn class_fields<'a>(&self, c: &'a Class, is_struct: bool) -> R<(Vec<Field<'a>>, Vec<&'a ClassMember>)> {
+    /// order; rejects the members that are not supported.
+    fn class_fields<'a>(&self, c: &'a Class) -> R<(Vec<Field<'a>>, Vec<&'a ClassMember>)> {
         let mut fields = Vec::new();
         let mut statics = Vec::new();
         for member in &c.body {
@@ -329,8 +345,10 @@ impl Compiler {
                     if let Some(d) = p.decorators.first() {
                         return Err(self.err(d.span, "decorators are not supported yet"));
                     }
-                    if ann_ty(p.type_ann.as_deref()) != Ty::Dyn && (p.is_static || !is_struct) {
-                        return Err(self.err(p.span, "typed fields are not supported yet: a field is dynamic (but a struct class's)"));
+                    // An instance's field declared `f64` / `i32` is a typed field (docs/language.md,
+                    // "Typed fields"); a static one is not supported.
+                    if ann_ty(p.type_ann.as_deref()) != Ty::Dyn && p.is_static {
+                        return Err(self.err(p.span, "typed fields are not supported yet: a static field is dynamic"));
                     }
                     if p.is_static { statics.push(member) } else { fields.push(Field::Public(p)) }
                 }
@@ -652,9 +670,8 @@ impl Compiler {
     }
 
     /// `%init`: the brand of the class `brand` names, if it has one, then each instance field
-    /// defined on `this`, in order (undefined without an initialiser). A struct class's (`sid`)
-    /// writes them: they are its instance's slots already.
-    fn fields_fn(&mut self, fields: &[Field], brand: Option<usize>, sid: Option<usize>, this_pred: Pred, span: Span) -> R<usize> {
+    /// defined on `this`, in order (undefined without an initialiser).
+    fn fields_fn(&mut self, fields: &[Field], brand: Option<usize>, this_pred: Pred, span: Span) -> R<usize> {
         let exprs: Vec<&Expr> = fields.iter().filter_map(|f| f.value()).collect();
         self.synth_fn("<init>", "%home", this_pred, &exprs, &[], span, |c| {
             let o = c.alloc(1, span)?;
@@ -664,7 +681,6 @@ impl Compiler {
             }
             for f in fields {
                 match *f {
-                    Field::Public(p) if sid.is_some() => c.struct_field_init(o, p)?,
                     Field::Public(p) => c.field(o, p, true)?,
                     Field::Private(p) => c.private_field(o, p)?,
                 }
@@ -674,7 +690,9 @@ impl Compiler {
     }
 
     /// The instance fields defined in the constructor's own code (`FnClass::inline_init`), as
-    /// `fields_fn` defines them: the brand, then each field on `this`, in order.
+    /// `fields_fn` defines them: the brand, then each field on `this`, in order. A class whose
+    /// fields' values its proto holds (`InlineInit::direct`) first tries them all at once:
+    /// `InitFields`, which skips the definitions where the instance is the class's layout.
     fn inline_fields(&mut self, init: &InlineInit, span: Span) -> R<()> {
         let m = self.mark();
         let o = self.alloc(1, span)?;
@@ -682,25 +700,22 @@ impl Compiler {
         if let Some(id) = init.brand {
             self.add_brand(o, id, false, span)?;
         }
+        let skip = init.direct.then(|| {
+            let at = self.emit(enc_abc(Op::InitFields, o as u32, 0, 0));
+            self.emit(0);
+            at
+        });
         for member in &init.members {
             match member {
-                ClassMember::ClassProp(p) if init.sid.is_some() => self.struct_field_init(o, p)?,
                 ClassMember::ClassProp(p) => self.field(o, p, true)?,
                 ClassMember::PrivateProp(p) => self.private_field(o, p)?,
                 _ => unreachable!("a field's member"),
             }
         }
-        self.release(m);
-        Ok(())
-    }
-
-    /// A struct's field with an initialiser: written to R[o] (converted as every write to it is).
-    fn struct_field_init(&mut self, o: usize, p: &ClassProp) -> R<()> {
-        let (Some((atom, text)), Some(e)) = (static_key(&p.key), &p.value) else { return Ok(()) };
-        let m = self.mark();
-        let v = self.alloc(1, p.span)?;
-        self.expr_to_named(e, v, &text)?;
-        self.set_prop(o, atom, v);
+        if let Some(at) = skip {
+            let here = self.here();
+            self.patch(super::Patch::Aux(at), here)?;
+        }
         self.release(m);
         Ok(())
     }
@@ -735,7 +750,12 @@ impl Compiler {
         let v = self.alloc(1, p.span)?;
         let mut mode = 0;
         match (&p.value, &text) {
-            (Some(e), Some(text)) => self.expr_to_named(e, v, text)?,
+            // An instance field's literal of the type the field is declared with, in that type's
+            // layout (`objects::object_lit_in`).
+            (Some(e), Some(text)) => match instance.then(|| self.field_literal(text, e, p.type_ann.as_deref())).flatten() {
+                Some((o, place)) => self.object_lit_in(o, v, Some(place))?,
+                None => self.expr_to_named(e, v, text)?,
+            },
             (Some(e), None) => {
                 self.expr_to(e, v)?;
                 if anonymous_fn(e) {
@@ -802,6 +822,61 @@ impl Compiler {
             Ok(())
         })
     }
+}
+
+/// The names of a class's layout (docs/objects.md, "Class layouts"), in the order a `new` makes
+/// them when nothing else adds a property in between: its public instance fields under plain
+/// names, in order, up to the first under a computed name (one is defined where it stands: those
+/// after it keep their place behind it); then, when every field is in (the second result), the
+/// properties its constructor's own statements assign to `this` (`this.x = v;`), in order. Each
+/// name once, never `__proto__`.
+pub(in crate::compile) fn layout_names(c: &Class) -> (Vec<String>, bool) {
+    let mut names: Vec<String> = Vec::new();
+    let mut whole = true;
+    for m in &c.body {
+        let ClassMember::ClassProp(p) = m else { continue };
+        if p.is_static || p.declare || p.is_abstract {
+            continue;
+        }
+        let name = match &p.key {
+            PropName::Ident(i) => i.sym.as_str(),
+            PropName::Str(s) => match s.value.as_str() {
+                Some(s) => s,
+                None => {
+                    whole = false;
+                    break;
+                }
+            },
+            _ => {
+                whole = false;
+                break;
+            }
+        };
+        if name != "__proto__" && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    // What the constructor assigns comes after every field: only when all of them are in.
+    let ctor = c.body.iter().find_map(|m| match m {
+        ClassMember::Constructor(k) => k.body.as_ref(),
+        _ => None,
+    });
+    if whole && let Some(body) = ctor {
+        for s in &body.stmts {
+            let Stmt::Expr(e) = s else { continue };
+            let Expr::Assign(a) = &*e.expr else { continue };
+            if a.op != AssignOp::Assign {
+                continue;
+            }
+            let AssignTarget::Simple(SimpleAssignTarget::Member(m)) = &a.left else { continue };
+            let (Expr::This(_), MemberProp::Ident(prop)) = (&*m.obj, &m.prop) else { continue };
+            let name = prop.sym.as_str();
+            if name != "__proto__" && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    (names, whole)
 }
 
 /// Whether the instance fields can be defined by the constructor's own code instead of `%init`'s

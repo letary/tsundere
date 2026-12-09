@@ -65,7 +65,9 @@
 //!   tree shape with no prototype and plain data keys, never freed), with one of the C values it
 //!   moves in for each key, in its inline slots (`op_newobj` writes C slots; an object releases
 //!   its keys'). `op_newobj`, `literals_in_realm`. Proved against the runtime's registry of
-//!   literal shapes.
+//!   literal shapes. A typed literal's shape (`kinds`: docs/objects.md, "Literal layouts") takes
+//!   for each number's slot a value of that kind, a double for `F64`, an int32 for `I32`: the
+//!   typed field instructions read the slots untested. Proved in `flow.rs`, as a typed operand.
 //! - The header: `nregs >= 1 + nparams` (a call fills or gathers parameters inside the frame:
 //!   `fill_missing`, `pack_rest`, `spread_params`), a rest parameter has a parameter to be,
 //!   at most 255 captured variables, known flags in consistent combinations, a signature of
@@ -161,11 +163,26 @@
 //!   `construct` tests it, one compare when it is the callee (the fuzzer found this one: see
 //!   docs/bytecode.md, "The fuzzer").
 //! - `NewStruct`'s callee is a closure of the constructor it names (`calls::new_struct` compares
-//!   the closure's proto, else it misses), and a number field's argument a number. Its words are
-//!   proved (`structure.rs`): the constructor a base class's of a struct of at most eight fields,
-//!   each field's argument inside the window and no argument taken twice (a reference's count
-//!   moves into its field), only a reference field making an array dense; its window like
-//!   `NewSelf`'s, and spent after it as after a call (`flow.rs`).
+//!   the closure's proto, else it misses), and a number field's argument a number; the class's
+//!   instance shape, the layout of exactly the class's own fields (`Proto::inst_whole`,
+//!   proved of the shape when the constructor's cache is filled: `structs::is_layout_of`), under
+//!   the proofs `new` keeps its cache by (the closure's `prototype`, the prototype epoch), else it
+//!   misses. Its words are proved (`structure.rs`): the constructor a base class's of a layout
+//!   of at most sixteen fields with the values of its fields
+//!   (`Proto::layout_values`: one for each, no heap value, a number's field's a number of its
+//!   kind: `header`), each field's argument inside the window and no argument taken twice (a
+//!   reference's count moves into its field), only a reference field making an array dense; its
+//!   window like `NewSelf`'s, and spent after it as after a call (`flow.rs`). `InitFields` (a
+//!   base class's fields defined at once, `classes::init_fields`) is only in such a class's
+//!   constructor, and writes the values only into an object of the constructor's cached instance
+//!   shape that is the layout of exactly its fields (`Proto::inst_whole`).
+//! - A typed field instruction's slot (`GetFieldF` ... `GetFieldNW`: C, any byte): the cache, not
+//!   the bytecode, says it. Only the proof of a receiver's shape writes C, with the shape
+//!   (`interp/fields.rs`, `structs::slot_of`: an inline slot of that name and kind), and a hit
+//!   reads C only for the shape it was written with: a file's caches are empty (`structure.rs`),
+//!   and freed shapes empty them (`Vm::forget_shapes`). Compiled code's field groups read the C
+//!   the function had when it was compiled, and prove each slot with the shape
+//!   (`structs::is_field`) before any read.
 //! - `DefProp`'s receiver is an object: a class's fields are defined on `this` in `%init`, which
 //!   gets it from its caller (`define::def_prop`); so is `DefPriv`'s (`private::def_priv`: a
 //!   TypeError otherwise).

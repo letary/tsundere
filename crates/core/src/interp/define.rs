@@ -110,23 +110,30 @@ unsafe fn def_prop(vm: *mut Vm, base: *mut Value, o: Value, atom: u32, v: Value,
     }
 }
 
+/// In `DefField`'s last cache word: the cached shape is the receiver's own and the word's low bits
+/// the slot of the field it has already (a class's layout), not the shape an add arrives at.
+pub const FIELD_THERE: u32 = 1 << 31;
+/// With `FIELD_THERE`: the slot is a typed layout's number of kind `F64` / `I32` (`structs.rs`),
+/// which takes a number converted to its kind.
+pub const FIELD_F64: u32 = 1 << 30;
+pub const FIELD_I32: u32 = 1 << 29;
+/// The slot's bits of a `FIELD_THERE` word.
+pub const FIELD_SLOT: u32 = FIELD_I32 - 1;
+
 /// `DefField A B` + name + cache: a class's instance field `name` defined on R[A] with R[B], as
 /// `DefProp` defines a data property (enumerable, writable, configurable; never through a setter),
-/// cached for the case every `new` of the class meets: a plain extensible object of the shape the
+/// cached for the cases every `new` of the class meets: a plain extensible object of the shape the
 /// cached one adds to (its `parent`), which gets the field in a free inline slot (the cache's last
-/// word) and moves to the cached shape. A definition looks nothing up the chain, so the receiver's
-/// shape alone proves it: no epoch. The cache words are empty until the slow path fills them.
+/// word) and moves to the cached shape; or the shape itself, the field there from the instance's
+/// `new` (a class's layout), whose slot takes the value (a typed layout's number a number converted
+/// to its kind: `structs.rs`). A definition looks nothing up the chain, so the receiver's shape
+/// alone proves it: no epoch. The cache words are empty until the slow path fills them.
 #[inline(always)]
 pub(super) unsafe fn op_deffield(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, a(i));
         let v = *reg(s, b(i));
-        let child = cached_shape(s.pc.add(2));
-        if x.is_object() && !child.is_null() && (*x.ptr::<Obj>()).shape == (*child).parent as *const crate::rt::Shape {
-            incref_if_heap(v);
-            *inline_slots(x.ptr::<Object>()).add(*s.pc.add(EPOCH_SET) as usize) = v;
-            (*x.ptr::<Obj>()).shape = child;
-        } else {
+        if !def_field_cached(s.pc, x, v) {
             check!(s, def_field_slow(s.vm, s.base, s.pc as *mut u32, x, v));
         }
         s.pc = s.pc.add(SET_LEN);
@@ -134,26 +141,130 @@ pub(super) unsafe fn op_deffield(s: &mut St, i: u32) -> Ctl {
     }
 }
 
+/// `DefField`'s cached forms at `pc` (see `op_deffield`), on `x` with `v` (both borrowed): whether
+/// one of them did the definition.
+#[inline(always)]
+unsafe fn def_field_cached(pc: *const u32, x: Value, v: Value) -> bool {
+    unsafe {
+        let child = cached_shape(pc.add(2));
+        let word = *pc.add(EPOCH_SET);
+        let shape = if x.is_object() { (*x.ptr::<Obj>()).shape } else { core::ptr::null() };
+        if !child.is_null()
+            && word & FIELD_THERE != 0
+            && shape == child as *const crate::rt::Shape
+            && let Some(v) = there_value(word, v)
+        {
+            // The field is the instance's from its `new` (a class's layout): its value written.
+            let at = inline_slots(x.ptr::<Object>()).add((word & FIELD_SLOT) as usize);
+            incref_if_heap(v);
+            let old = *at;
+            *at = v;
+            decref_if_heap(old);
+            true
+        } else if !child.is_null() && word & FIELD_THERE == 0 && shape == (*child).parent as *const crate::rt::Shape {
+            incref_if_heap(v);
+            *inline_slots(x.ptr::<Object>()).add(word as usize) = v;
+            (*x.ptr::<Obj>()).shape = child;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// `DefField` at `pc` on `x` with `v` (both borrowed), as its handler does it: `UNDEFINED`, or
+/// `EXCEPTION`. What compiled code calls where it does not write the cached forms itself.
+///
+/// # Safety
+///
+/// `pc` is a `DefField` of the running function of the frame at `base`.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) unsafe fn def_field(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: Value, v: Value) -> Value {
+    unsafe { if def_field_cached(pc, x, v) { Value::UNDEFINED } else { def_field_slow(vm, base, pc, x, v) } }
+}
+
+/// What the slot of a `FIELD_THERE` cache takes for `v`: `v`, or a typed layout's number `v` as
+/// its kind holds it; `None` for a value that is no number there, which the slow path converts.
+#[inline(always)]
+fn there_value(word: u32, v: Value) -> Option<Value> {
+    match word & (FIELD_F64 | FIELD_I32) {
+        0 => Some(v),
+        FIELD_I32 => crate::structs::value_of_kind(crate::vm::Ty::I32, v),
+        _ => crate::structs::value_of_kind(crate::vm::Ty::F64, v),
+    }
+}
+
 /// `UNDEFINED`, or `EXCEPTION`: `DefProp`'s definition, and the cache filled when it was an add
-/// to a free inline slot of a plain object that the cached form can replay: an extensible tree
-/// shape that is no prototype's (whose change of shape moves the epoch: `property::reshape`) and
-/// no struct's, the name not `__proto__`.
+/// to a free inline slot of a plain object that the cached form can replay (an extensible tree
+/// shape that is no prototype's, whose change of shape moves the epoch: `property::reshape`; the
+/// name not `__proto__`), or a write of a field the object had (a class's layout). A typed
+/// layout's number (`structs.rs`) takes a number: any other value is converted first, as every
+/// store into it is (ToNumber, which can run the program's code), then defined.
 #[inline(never)]
 unsafe fn def_field_slow(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: Value, v: Value) -> Value {
     unsafe {
         let atom = *pc.add(1);
-        let cacheable = !cfg!(feature = "no-ic") && x.is_object() && (*x.ptr::<Header>()).kind == crate::object::KIND_OBJECT && {
+        let plain = x.is_object() && (*x.ptr::<Header>()).kind == crate::object::KIND_OBJECT;
+        let number = if plain
+            && v.to_f64().is_none()
+            && let Some(slot) = (*(*x.ptr::<Obj>()).shape).find(atom)
+            && crate::structs::kind((*x.ptr::<Obj>()).shape, slot).is_some()
+        {
+            match convert::to_number(Js::frame(vm, base), v) {
+                Ok(n) => Some(Value::number(n)),
+                Err(_) => return Value::EXCEPTION,
+            }
+        } else {
+            None
+        };
+        let v = number.unwrap_or(v);
+        let cacheable = !cfg!(feature = "no-ic") && plain && {
             let shape = (*x.ptr::<Obj>()).shape;
             (*shape).find(atom).is_none()
                 && (*shape).keys.len() < ((*shape).inline_cap as usize).min(256)
                 && (*shape).extensible
                 && !(*shape).is_proto
                 && !(*shape).dict
-                && (*shape).kinds.is_none()
                 && atom != rt::ATOM_PROTO
         };
         let before = if x.is_object() { (*x.ptr::<Obj>()).shape } else { core::ptr::null() };
+        // The field the object has already, a plain data property in an inline slot (the instance
+        // of a class's layout): cached as a write of that slot, proved by the shape itself, with
+        // the kind a typed layout gives it.
+        let there = if !cfg!(feature = "no-ic") && plain {
+            let shape = &*before;
+            match shape.find(atom) {
+                Some(slot)
+                    if !shape.dict
+                        && !shape.is_proto
+                        && shape.flag(slot) == 0
+                        && slot < shape.inline_cap as usize
+                        && (slot as u32) <= FIELD_SLOT
+                        && atom != rt::ATOM_PROTO =>
+                {
+                    Some(
+                        slot as u32
+                            | match crate::structs::kind(before, slot) {
+                                Some(crate::vm::Ty::I32) => FIELD_I32,
+                                Some(_) => FIELD_F64,
+                                None => 0,
+                            },
+                    )
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let r = def_prop(vm, base, x, atom, v, 0);
+        if r != Value::EXCEPTION
+            && let Some(word) = there
+            && (*x.ptr::<Obj>()).shape as *const crate::rt::Shape == before
+        {
+            write_shape(pc.add(2), before);
+            *pc.add(EPOCH_SET) = word | FIELD_THERE;
+            return r;
+        }
         if r != Value::EXCEPTION && cacheable {
             let after = (*x.ptr::<Obj>()).shape;
             if (*after).parent as *const crate::rt::Shape == before && !(*after).dict {

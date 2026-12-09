@@ -63,23 +63,6 @@ pub(crate) unsafe fn close(js: Js, x: Value, level: Integrity) -> Result<(), ()>
     }
 }
 
-/// `Object.freeze` of a plain object no program has seen yet (a struct class's prototype:
-/// `ClassClose`): its shape closed, nothing else to do or refuse.
-pub(crate) unsafe fn freeze_plain(o: *mut Obj) {
-    unsafe {
-        let shape = (*o).shape as *mut Shape;
-        if (*shape).dict {
-            (*shape).dict_restrict(Integrity::Frozen);
-            dict_changed(shape);
-        } else {
-            let s = Shape::restrict(shape, Integrity::Frozen);
-            if s != shape {
-                reshape(o, s);
-            }
-        }
-    }
-}
-
 /// TestIntegrityLevel(x, level), and (`NoAdds`) the negation of [[IsExtensible]]: a primitive
 /// is closed to every level; a typed array's elements count as sealed, never as frozen (V8's
 /// answers).

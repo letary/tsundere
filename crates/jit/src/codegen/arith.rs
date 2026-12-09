@@ -415,6 +415,35 @@ impl<'a> Gen<'a> {
         self.branch(taken, false);
     }
 
+    /// `MathF`: a function the call as written computes inline (`Plan::intrinsics`) is left to
+    /// it; any other is the VM's `math_f` on the arguments as values, whose number R[A] takes
+    /// (in the frame) before the jump, anything else the call as written.
+    pub(super) fn math_f(&mut self, i: &Ins, edges: &Edges) {
+        let (fall, target) = self.succs();
+        let (name, args) = tsundere_core::interp::MATH_FNS[i.c()];
+        if MathFn::has(name, args as usize) {
+            return self.goto(fall);
+        }
+        let a = i.a();
+        let x = self.bits(a + 4);
+        let y = if args > 1 { self.bits(a + 5) } else { self.k64(0) };
+        let slots = self.k64(self.slots as u64);
+        let f = self.b.ins().iconst(I32, i.c() as i64);
+        let r = self.call_fn(vmj::math_f as *const () as usize, &[I64, I32, I64, I64], Some(I64), &[slots, f, x, y]).unwrap();
+        let miss = self.b.ins().icmp_imm_u(IntCC::Equal, r, vmj::MATH_NONE as i64);
+        let (hitb, missb) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(miss, missb, &[], hitb, &[]);
+        let before = self.reps.clone();
+        self.b.switch_to_block(hitb);
+        // A number over what the register held, which is released.
+        self.set_frame(a, r);
+        self.reps[a] = Rep::Frame;
+        self.goto_as(target, edges.1.as_ref().unwrap());
+        self.reps = before;
+        self.b.switch_to_block(missb);
+        self.goto_as(fall, &edges.0);
+    }
+
     /// `StrCodeAt`: the VM's `str_code_at` on the receiver and the index as values; a unit is an
     /// int32 in R[A] and the jump, anything else the call as written.
     pub(super) fn str_code(&mut self, i: &Ins, edges: &Edges) {

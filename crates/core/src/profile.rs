@@ -86,8 +86,20 @@ pub(crate) fn tick() {
 // A `profile-pairs` build also counts which instruction follows which, and every tenth dump has
 // the `pair <before> <opcode> <count>` lines of those ten (the 400 most run, after `pairs <all>`).
 //
+// Compiled code (`dere`) keeps two words of its own. `JIT` is the function whose machine code is
+// the innermost compiled frame (or `J_HOST`: a host function it called itself), 0 when there is
+// none: the VM's entries into compiled code put back what the words held. `JIT_HELP` is the
+// instruction (its pc and opcode) whose helper of the VM that code called, 0 while its own
+// machine code runs. The interpreter that a helper runs a callee on (one with no compiled code,
+// or that left it) clears both for as long as it runs: its samples are a function's as in any
+// profile. A sample with `JIT` set is counted under the two, a helper's also under
+// what `CUR` says runs below it (a native, the collector): the `jit` line of a dump (the totals),
+// `jf` (machine code, by function), `jh` (helpers, by opcode and what ran below) and `js` (the
+// 100 call sites of helpers with the most samples). That is the split of compiled code's time
+// between its own instructions and the VM's; the time inside machine code is not split further.
+//
 // What it does not see: compiled code (`dere`) calls JS functions and host functions itself, with
-// none of these hooks, so a profile is taken with `TSUN_DERE=0`. The time is wall time: a function
+// none of the other hooks, so the per-function lines of a profile are taken with `TSUN_DERE=0`. The time is wall time: a function
 // the OS took the CPU from is still charged.
 //
 // Every 1 s, from the host's outermost entry (`sample_tick`), the engine's thread prints what it
@@ -130,6 +142,35 @@ static ROOT: Line<AtomicU64> = Line(AtomicU64::new(0));
 static ROOTS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 /// The outermost runs' wall time by root, timed (ns, runs): the check of the sampled split.
 static mut RTIME: Option<HashMap<u64, (u64, u64)>> = None;
+/// What compiled code does (see above): written by the code itself.
+static JIT: Line<AtomicU64> = Line(AtomicU64::new(0));
+/// The helper compiled code called: the instruction's opcode (the low byte; 255 outside an
+/// instruction) and its pc above it, with bit 40 set; 0 in machine code.
+static JIT_HELP: Line<AtomicU64> = Line(AtomicU64::new(0));
+/// `JIT`: a host function compiled code called itself.
+pub const J_HOST: u64 = 2 << 56;
+/// The samples that fell in compiled code since the engine's thread last took them, by `JIT` and
+/// `JIT_HELP` (a helper's with the kind of `CUR` in its top byte).
+static JIT_SAMPLES: Mutex<Option<HashMap<(u64, u64), u64>>> = Mutex::new(None);
+
+/// The words compiled code keeps (`JIT`, `JIT_HELP`).
+pub fn jit_words() -> [*mut u64; 2] {
+    [JIT.0.as_ptr(), JIT_HELP.0.as_ptr()]
+}
+
+/// The two words as they are, for the VM to put back after the compiled code it enters
+/// (`jit_put`).
+#[inline(always)]
+pub(crate) fn jit_get() -> (u64, u64) {
+    (JIT.0.load(R), JIT_HELP.0.load(R))
+}
+
+#[inline(always)]
+pub(crate) fn jit_put(v: (u64, u64)) {
+    JIT.0.store(v.0, R);
+    JIT_HELP.0.store(v.1, R);
+}
+
 /// The instruction that runs (`profile-ops`): its opcode, written by its handler.
 #[cfg(feature = "profile-ops")]
 static OP: Line<AtomicU64> = Line(AtomicU64::new(0));
@@ -286,6 +327,24 @@ pub(crate) unsafe fn run<T>(base: *mut Value, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// The interpreter on the frame at `base` for compiled code (a callee with no code of its own, or
+/// one that left it): no compiled code is the innermost frame while it runs, so its samples are
+/// the interpreter's (the running function's), not the helper's that started it.
+#[inline(always)]
+pub(crate) unsafe fn nested<T>(base: *mut Value, f: impl FnOnce() -> T) -> T {
+    unsafe {
+        let j = jit_get();
+        let (cur, b) = (CUR.0.load(R), BASE);
+        jit_put((0, 0));
+        on_resume(base);
+        let r = f();
+        CUR.0.store(cur, R);
+        BASE = b;
+        jit_put(j);
+        r
+    }
+}
+
 /// A native starts (its tag): what ran before, for `native_end`.
 #[inline(always)]
 pub(crate) unsafe fn native_begin(tag: u64) -> u64 {
@@ -433,6 +492,7 @@ fn sampler(period_ns: u64) {
     let mut flushed = Instant::now();
     let mut local: HashMap<u64, u64> = HashMap::new();
     let mut local_roots: HashMap<u64, u64> = HashMap::new();
+    let mut local_jit: HashMap<(u64, u64), u64> = HashMap::new();
     let mut in_vm = 0u64;
     #[cfg(feature = "profile-ops")]
     let mut local_ops = [0u64; 256];
@@ -456,6 +516,13 @@ fn sampler(period_ns: u64) {
         next += Duration::from_nanos(period_ns);
         let v = CUR.0.load(R);
         *local.entry(v).or_default() += 1;
+        // Compiled code: its own instructions, or a helper (with what runs below it).
+        let j = JIT.0.load(R);
+        if j != 0 {
+            let h = if j & TAG == 0 { JIT_HELP.0.load(R) } else { 0 };
+            let h = if h != 0 { h | v & TAG } else { 0 };
+            *local_jit.entry((j, h)).or_default() += 1;
+        }
         if v != 0 {
             *local_roots.entry(ROOT.0.load(R)).or_default() += 1;
         }
@@ -477,6 +544,13 @@ fn sampler(period_ns: u64) {
                 *m.entry(k).or_default() += n;
             }
             drop(g);
+            if !local_jit.is_empty() {
+                let mut g = JIT_SAMPLES.lock().unwrap();
+                let m = g.get_or_insert_with(HashMap::new);
+                for (k, n) in local_jit.drain() {
+                    *m.entry(k).or_default() += n;
+                }
+            }
             let mut g = ROOTS.lock().unwrap();
             let m = g.get_or_insert_with(HashMap::new);
             for (k, n) in local_roots.drain() {
@@ -575,6 +649,8 @@ unsafe fn dump(vm: &Vm, st: &mut State, dt: f64, t: f64) {
     unsafe {
         let samples = SAMPLES.lock().unwrap().take().unwrap_or_default();
         let root_samples = ROOTS.lock().unwrap().take().unwrap_or_default();
+        let jit = JIT_SAMPLES.lock().unwrap().take().unwrap_or_default();
+        let jit_fns: HashSet<u64> = jit.keys().map(|k| k.0).collect();
         let incl = core::mem::take(&mut st.incl);
         let roots = core::mem::take(&mut st.roots);
         let callers = core::mem::take(&mut st.callers);
@@ -598,7 +674,7 @@ unsafe fn dump(vm: &Vm, st: &mut State, dt: f64, t: f64) {
             if n > 0 {
                 calls.insert(k, n);
             }
-            if (n > 0 || samples.contains_key(&k) || incl.contains_key(&k) || root_samples.contains_key(&k)) && st.named.insert(k) {
+            if (n > 0 || samples.contains_key(&k) || incl.contains_key(&k) || root_samples.contains_key(&k) || jit_fns.contains(&k)) && st.named.insert(k) {
                 names.push((k, proto_name(p)));
             }
         });
@@ -682,6 +758,40 @@ unsafe fn dump(vm: &Vm, st: &mut State, dt: f64, t: f64) {
                 }
             }
             pairs.fill(0);
+        }
+        // Compiled code: the samples in machine code, in the VM's helpers and in host functions
+        // it called; then by function (`jf`) and by the helper's instruction and what ran below
+        // it (`jh`).
+        if !jit.is_empty() {
+            let (mut code, mut help, mut host) = (0u64, 0u64, 0u64);
+            let mut fns: HashMap<u64, u64> = HashMap::new();
+            let mut ops: HashMap<(usize, u64), u64> = HashMap::new();
+            let mut sites: Vec<(u64, u64, u64)> = Vec::new();
+            for (&(f, h), &n) in &jit {
+                if f & TAG != 0 {
+                    host += n;
+                } else if h == 0 {
+                    code += n;
+                    *fns.entry(f).or_default() += n;
+                } else {
+                    help += n;
+                    *ops.entry(((h & 255) as usize, h & TAG)).or_default() += n;
+                    sites.push((n, f, h));
+                }
+            }
+            let below = |t: u64| if t == 0 { "vm" } else { kind_name(t) };
+            let op_name = |op: usize| crate::interp::OP_NAMES.get(op).copied().unwrap_or("-");
+            let _ = writeln!(out, "tsun prof: jit code {code} help {help} host {host}");
+            for (k, n) in fns {
+                let _ = writeln!(out, "tsun prof: jf {k:x} {n}");
+            }
+            for ((op, t), n) in ops {
+                let _ = writeln!(out, "tsun prof: jh {} {} {n}", op_name(op), below(t));
+            }
+            sites.sort_unstable_by(|a, b| b.cmp(a));
+            for (n, f, h) in sites.into_iter().take(100) {
+                let _ = writeln!(out, "tsun prof: js {f:x} {} {} {} {n}", (h >> 8) & 0xffff_ffff, op_name((h & 255) as usize), below(h & TAG));
+            }
         }
         for ((leaf, caller), n) in callers {
             let _ = writeln!(out, "tsun prof: c {leaf:x} {caller:x} {n}");

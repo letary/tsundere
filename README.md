@@ -10,15 +10,15 @@ the types you declare instead of throwing them away, and with its JIT (`dere`, t
 warms to the code it likes) the typed parts become machine code.
 
 ```ts
-class Vec3 implements Struct {                      // one layout for life
-  x: f64; y: f64; z: f64
+class Vec3 {                                        // typed fields: doubles in their slots
+  x: f64 = 0; y: f64 = 0; z: f64 = 0
   constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z }
   dot(o: Vec3): f64 { return this.x * o.x + this.y * o.y + this.z * o.z }   // doubles, unboxed
 }
 let hits: i32 = 0                                   // an int32, always
 ```
 
-To TypeScript `f64` and `i32` are aliases of `number` and `Struct` an empty interface, so the
+To TypeScript `f64` and `i32` are aliases of `number`, so the
 same file type-checks with `tsc` and runs anywhere. Here they are promises the engine holds you
 to: a value it cannot prove is a compile error that names the fix.
 
@@ -128,7 +128,7 @@ file's format is a new minor version, and a patch version reads the files of its
 ## How it is built
 
 [The language](https://github.com/letary/tsundere/blob/main/docs/language.md) (declared types,
-struct classes, inference),
+typed fields, inference),
 [values](https://github.com/letary/tsundere/blob/main/docs/values.md),
 [objects](https://github.com/letary/tsundere/blob/main/docs/objects.md),
 [bytecode and the verifier](https://github.com/letary/tsundere/blob/main/docs/bytecode.md),

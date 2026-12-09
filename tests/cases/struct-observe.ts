@@ -1,9 +1,9 @@
-// What a program sees of a struct's instance is an ordinary instance's: its own enumerable fields
+// What a program sees of a typed instance's instance is an ordinary instance's: its own enumerable fields
 // in order (keys, entries, spread, JSON, for..in, Object.assign from it), iteration through the
 // class's Symbol.iterator, instanceof, its methods found on the prototype. node blesses it.
-class Vec2 implements Struct {
-  x: f64
-  y: f64
+class Vec2 {
+  x: f64 = 0
+  y: f64 = 0
   constructor(x = 0, y = 0) { this.x = x; this.y = y }
   *[Symbol.iterator](): Iterator<number> { yield this.x; yield this.y }
   get length(): number { return Math.hypot(this.x, this.y) }

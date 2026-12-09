@@ -1,0 +1,6 @@
+TypeError: Cannot define property f, object is not extensible
+TypeError: Cannot redefine property: f
+child's {"value":"child's","writable":true,"enumerable":true,"configurable":true}
+{"p":1,"extra":1,"q":2} {"p":1,"q":2} p,extra,q
+false 
+late

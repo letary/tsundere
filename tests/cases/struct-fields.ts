@@ -1,5 +1,5 @@
-// Struct classes (docs/language.md, "Struct classes"): the SDK's style of vector math, its fields
-// read and written through guards that hit on the struct's instances and miss on everything else a
+// Classes with typed fields (docs/language.md, "Typed fields"): the SDK's style of vector math, its fields
+// read and written through guards that hit on the class's instances and miss on everything else a
 // `Vec3Like` may be (a tuple, an array, a typed array, a plain object, another class's instance),
 // where the code as written runs. Every result is the untyped program's (node blesses it).
 type Vec3Like = Vec3 | readonly [number, number, number] | number[] | Float32Array
@@ -8,10 +8,10 @@ const cx = (v: { x?: number } | ArrayLike<number>): number => (v as { x?: number
 const cy = (v: { y?: number } | ArrayLike<number>): number => (v as { y?: number }).y ?? (v as ArrayLike<number>)[1]
 const cz = (v: { z?: number } | ArrayLike<number>): number => (v as { z?: number }).z ?? (v as ArrayLike<number>)[2]
 
-class Vec3 implements Struct {
-  x: f64
-  y: f64
-  z: f64
+class Vec3 {
+  x: f64 = 0
+  y: f64 = 0
+  z: f64 = 0
   constructor(x: number | Vec3Like = 0, y = 0, z = 0) {
     if (typeof x === "number") { this.x = x; this.y = y; this.z = z }
     else { this.x = cx(x); this.y = cy(x); this.z = cz(x) }
@@ -32,8 +32,8 @@ class Vec3 implements Struct {
   toArray(): number[] { return [this.x, this.y, this.z] }
 }
 
-// Another struct whose `x` is in the same slot, and a plain class with the same names.
-class Quat implements Struct {
+// Another class with typed fields whose `x` is in the same slot, and a plain class with the same names.
+class Quat {
   x: f64 = 0
   y: f64 = 0
   z: f64 = 0
@@ -46,9 +46,9 @@ class Plain {
   z = 9
 }
 // An int32 field.
-class Cell implements Struct {
-  i: i32
-  j: i32
+class Cell {
+  i: i32 = 0
+  j: i32 = 0
   constructor(i: number, j: number) { this.i = i; this.j = j }
   sum(o: Cell): number { return (this.i + o.i) | (this.j ^ o.j) }
 }

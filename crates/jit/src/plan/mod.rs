@@ -226,6 +226,12 @@ impl MathFn {
         })
     }
 
+    /// Whether a call of `Math`'s function `name` with `args` arguments is one compiled code
+    /// computes itself (`Plan::intrinsics`).
+    pub fn has(name: &str, args: usize) -> bool {
+        MathFn::of(name).is_some_and(|f| f.arity() == args)
+    }
+
     /// The arguments it takes as an intrinsic (`min` and `max` of two only).
     pub fn arity(self) -> usize {
         if matches!(self, MathFn::Min | MathFn::Max) { 2 } else { 1 }
@@ -346,8 +352,10 @@ pub enum Class {
     LenW,
     /// `GetFieldNF` / `GetFieldNW` (`int`): the guard inline, the slow path a step, a double after.
     GetFieldNum { int: bool },
-    /// `MathF`: compiled code never computes it there: it goes on to the call as written, whose
-    /// callee it knows by its function (`intrinsics`), so the jump is never taken.
+    /// `MathF`: a function compiled code computes itself (`intrinsics`) is not computed there: it
+    /// goes on to the call as written, whose callee it knows by its function, so the jump is
+    /// never taken. Any other is the VM's `math_f` on the arguments as values: a number in R[A]
+    /// and the jump, else the call as written.
     MathF,
     /// `StrCodeAt`: the receiver and the index given to the VM's `str_code_at` as values (it runs
     /// no code and reads no frame); the unit an int32 on the jump's edge, else the call as written.
@@ -665,34 +673,35 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     // without types runs about as fast compiled as interpreted (its instructions are calls into
     // the VM, or inline paths that do what the handlers do), and costs compile time and memory
     // (`TSUN_DERE_ALL=1` compiles every function: what the `jit-all` executors test).
-    // A struct class's constructor counts its stores (`this.x = ...`: the struct's converting
-    // writes, `SetPropNum`, inline in compiled code) as typed; and it is compiled whatever the
-    // count (below): `Mat4`'s, which copies its source, took 13 ns more compiled when its calls
-    // and returns went through the VM, and 7 ns less since they are made in compiled code.
-    let stores = if p.struct_fields.is_empty() { 0 } else { ins.iter().filter(|i| i.class == Class::SetProp).count() };
-    // A `NewStruct` counts too: compiled code makes the struct inline, where the interpreter
+    // A constructor of a class with typed fields (`typed_class`) counts its stores (`this.x =
+    // ...`: converting writes into a typed layout's slots, `SetPropNum`, inline in compiled code)
+    // and its fields' definitions (`DefField`, `InitFields`, inline too) as typed: a constructor
+    // that mostly stores its fields is compiled. (`Mat4`'s, which copies its source, took 13 ns
+    // more compiled when its calls and returns went through the VM, and 7 ns less since they are
+    // made in compiled code; a constructor that does much else stays interpreted.)
+    let stores = if typed_class(p) { ins.iter().filter(|i| i.class == Class::SetProp || matches!(i.op(), Op::DefField | Op::InitFields)).count() } else { 0 };
+    // A `NewStruct` counts too: compiled code makes the instance inline, where the interpreter
     // dispatches its handler (its miss's `new` as written is code no hit path runs).
     let news = ins.iter().filter(|i| i.class == Class::NewStruct).count();
     // A `GetNumsF` or a `GetElems` is the reads it stands for.
     let runs: usize = ins.iter().filter(|i| matches!(i.class, Class::GetNums | Class::GetElems)).map(|i| i.c() >> 4).sum();
     let typed = ins.iter().filter(|i| i.class.typed()).count() + stores + news + runs;
-    // A struct class's constructor is compiled whatever it does: its paths are short and every
-    // `new` of the class that is no `NewStruct` runs one (`new Mat4(buf)`'s copy, `new Vec3(v)`).
-    // So is a small typed function (`Proto::sig`): its callers are typed code, which calls it
+    // A small typed function (`Proto::sig`) is compiled whatever it does: its callers are typed code, which calls it
     // directly when both are compiled (codegen, "Direct calls"), where a call into an
     // interpreted callee is a nested run of the interpreter (`return 1.5` of an `f64` function:
     // 220 instructions a call from a compiled loop, against 30 or so). So is a small function that
-    // makes a struct (a `NewStruct`), whatever its parameters say: a vector's `sub(a: Vec3, b:
+    // makes an instance (a `NewStruct`), whatever its parameters say: a vector's `sub(a: Vec3, b:
     // Vec3)` is called from typed code too, which then enters it directly (bench/typed/nbody.ts:
     // its two calls per pair of bodies through the VM, 173 ms; compiled, 152).
     let small_typed = (p.sig.as_ref().is_some_and(|s| s.typed()) || news > 0) && ins.len() <= SMALL_TYPED;
     let forced = FORCED.get() == p as *const Proto;
-    if std::env::var_os("TSUN_DERE_ALL").is_none() && p.struct_fields.is_empty() && !small_typed && !forced {
+    if std::env::var_os("TSUN_DERE_ALL").is_none() && !small_typed && !forced {
         if typed == 0 {
             return Err("no typed opcode".to_string());
         }
-        if typed * 10 < ins.len() {
-            return Err(format!("typed opcodes under a tenth ({typed} of {})", ins.len()));
+        let share = typed_share();
+        if typed * 100 < share * ins.len() {
+            return Err(format!("typed opcodes under {share} % ({typed} of {})", ins.len()));
         }
         // A call of a function that stays interpreted is a nested run of the interpreter from
         // compiled code, about 60 instructions more than the interpreter's own call (x64:
@@ -1263,3 +1272,12 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
 
 
 
+
+/// The share of a function's instructions, in percent, that must be typed for it to be compiled
+/// (10; `TSUN_DERE_SHARE=n` sets it, for a measurement): an untyped instruction is hundreds of
+/// bytes of machine code (docs/jit.md, "Code size"), so a function that is mostly untyped costs
+/// more compiled than it gains. Read once.
+fn typed_share() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("TSUN_DERE_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(10))
+}

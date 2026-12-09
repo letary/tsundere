@@ -1,0 +1,16 @@
+{"id":1,"name":"b","_count":10} {"id":1,"name":"child","_count":10,"extra":"x","tags":[],"level":3} {"id":1,"name":"child","_count":10,"extra":"x","tags":[],"level":3,"leaf":true}
+10 10 10 id,name,_count,extra,tags,level,leaf false true
+{"id":1,"name":"b","_count":10} {"id":1,"name":"child","_count":10,"extra":"x","tags":[],"level":3} {"id":1,"name":"child","_count":10,"extra":"x","tags":[],"level":3,"leaf":true}
+10 10 10 id,name,_count,extra,tags,level,leaf false true
+{"id":1,"name":"b","_count":10} {"id":1,"name":"child","_count":10,"extra":"x","tags":[],"level":3} {"id":1,"name":"child","_count":10,"extra":"x","tags":[],"level":3,"leaf":true}
+10 10 10 id,name,_count,extra,tags,level,leaf false true
+undefined 9 seen,speed
+{"v":1} {"v":1}
+{"v":1} 1  true
+{"v":1} 
+{"id":"s","name":"child","_count":10,"tags":[],"level":3,"more":1} id,name,_count,tags,level,more
+true {"id":1,"name":"child","_count":10,"extra":"x","tags":[],"level":3}
+{"id":7,"name":"again","_count":10,"dyn1":2,"after":3} id,name,_count,dyn1,after
+35 4 0
+{"p":1} true
+{"other":true} {"other":true,"t":2}

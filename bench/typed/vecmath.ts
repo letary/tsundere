@@ -1,10 +1,10 @@
-// bench/vecmath.js with declared types: Vec3 and Agent are struct classes of f64 fields
-// (docs/language.md, "Struct classes"), the methods declare their parameters and results. Every
+// bench/vecmath.js with declared types: Vec3 is a class of f64 fields, Agent one of three Vec3
+// fields (docs/language.md, "Typed fields"), the methods declare their parameters and results. Every
 // operation still makes a new vector, as the untyped program does.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x: number, y: number, z: number) {
     this.x = x;
     this.y = y;
@@ -27,7 +27,7 @@ class Vec3 implements Struct {
   }
 }
 
-class Agent implements Struct {
+class Agent {
   pos: Vec3;
   vel: Vec3;
   target: Vec3;

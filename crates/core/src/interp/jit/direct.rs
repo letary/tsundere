@@ -232,6 +232,23 @@ pub fn profile_counters() -> Option<[*mut u64; 2]> {
     None
 }
 
+/// The two words of the `profile` feature compiled code keeps up to date with what it does
+/// (`profile.rs`, `JIT` and `JIT_HELP`): the first its own function's address while it is the
+/// innermost compiled frame (`PROF_HOST` around a host function it calls itself), the second
+/// `PROF_HELP`, the pc and the opcode around a call of the VM, 0 otherwise; `None` in any other
+/// build.
+pub fn profile_jit() -> Option<[*mut u64; 2]> {
+    #[cfg(feature = "profile")]
+    {
+        Some(crate::profile::jit_words())
+    }
+    #[cfg(not(feature = "profile"))]
+    None
+}
+/// `JIT_HELP`'s mark of a helper, over the pc (from bit 8) and the opcode; `profile::J_HOST`.
+pub const PROF_HELP: u64 = 1 << 40;
+pub const PROF_HOST: u64 = 2 << 56;
+
 /// The function `f` of `p`'s module is a typed function, which a module slot of type `Fn(f)`
 /// holds: the slot `slot` of `p`'s module, when it is one (`SlotTy::Fn`). The verifier proves that
 /// such a slot holds a closure of `f` or undefined, so a call through it calls `f`.

@@ -774,7 +774,7 @@ impl Compiler {
         typed
     }
 
-    /// `dst = e` for a struct's field a bundler wrote out as a local (`Inf::stored`) of type `ty`:
+    /// `dst = e` for a typed field a bundler wrote out as a local (`Inf::stored`) of type `ty`:
     /// a typed value as it is, any other converted as the field's write converted it.
     pub(super) fn stored_to(&mut self, e: &Expr, dst: usize, ty: Ty) -> R<()> {
         if self.flows_typed(e) {
@@ -786,6 +786,32 @@ impl Compiler {
         self.emit(enc_abc(if ty == Ty::F64 { Op::ToF64 } else { Op::ToI32 }, dst as u32, t as u32, 0));
         self.release(m);
         Ok(())
+    }
+
+    /// `dst = e` for a number's slot of kind `ty` of an object literal made in a typed layout
+    /// (docs/objects.md, "Literal layouts"): a value of the kind as it is, an int32 widened, a
+    /// literal as the slot holds it; any other value converted as every store into the slot
+    /// converts it (`ToF64` / `ToI32`: `+x`, `x | 0`), right after it is made, before the next
+    /// property's value. `name`: the property's, which an anonymous function is named after.
+    pub(super) fn slot_value_to(&mut self, e: &Expr, dst: usize, ty: Ty, name: &str) -> R<()> {
+        let et = self.ety(e);
+        match (et, ty) {
+            (ETy::Lit(n), Ty::I32) => self.load_val(dst, Value::int(to_int32(n))),
+            (ETy::Lit(n), _) => self.load_val(dst, Value::number(n)),
+            (ETy::F64, Ty::F64) | (ETy::I32, Ty::I32) => self.expr_to(e, dst),
+            _ => {
+                let m = self.mark();
+                let r = if et == ETy::Dyn { self.expr_any_named(e, name)? } else { self.expr_any(e)? };
+                let op = match (et, ty) {
+                    (ETy::I32, _) => Op::WToF,
+                    (_, Ty::I32) => Op::ToI32,
+                    _ => Op::ToF64,
+                };
+                self.emit(enc_abc(op, dst as u32, r as u32, 0));
+                self.release(m);
+                Ok(())
+            }
+        }
     }
 
     /// `x = e` / `x op= e` on a typed variable: the new value must have its type. An inferred
@@ -800,7 +826,7 @@ impl Compiler {
             Resolved::Reg(r) => r,
             _ => self.alloc(1, a.span)?,
         };
-        // A struct's field written out as a local takes any value, converted (`stored_to`): `x op=
+        // A typed field written out as a local takes any value, converted (`stored_to`): `x op=
         // e` of an operand that is not typed is the generic operation, then the conversion.
         let stored = self.find(name).is_some_and(|(l, _)| l.inf.stored);
         match op {

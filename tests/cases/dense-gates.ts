@@ -2,8 +2,8 @@
 // means `+a[i]` / `a[i] | 0` whatever `a` is: a number of an array without holes or of a typed
 // array read at once, anything else the generic read and the gate's conversion (a getter, a proxy,
 // a string, a hole, an index past the end). The bulk paths of `TypedArray.prototype.set`, `from`
-// and `of` (numbers written at once, anything else one by one, converted). A struct class's field
-// declared with a struct class or `f64[]` is a reference: any value, never converted.
+// and `of` (numbers written at once, anything else one by one, converted). A typed class's field
+// declared with a class with typed fields or `f64[]` is a reference: any value, never converted.
 function getF(a: any, i: number): f64 {
   return f64(a[i]);
 }
@@ -34,21 +34,21 @@ const dense: f64[] = [9, 8, 7];
 const u = new Uint8Array(3);
 u.set(dense);
 print(Array.from(u).join(), Array.from(Int32Array.from(dense)).join());
-// A struct's references.
-class Vec3 implements Struct {
-  x: f64;
-  y: f64;
-  z: f64;
+// A typed instance's references.
+class Vec3 {
+  x: f64 = 0;
+  y: f64 = 0;
+  z: f64 = 0;
   constructor(x = 0, y = 0, z = 0) {
     this.x = x;
     this.y = y;
     this.z = z;
   }
 }
-class Particle implements Struct {
+class Particle {
   pos: Vec3;
   m: f64[];
-  life: f64;
+  life: f64 = 0;
   constructor(p: Vec3) {
     this.pos = p;
     this.m = [1, 2];

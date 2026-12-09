@@ -1,6 +1,6 @@
 // @jit: callAll, deep, makeAll, guarded, norm
 // Calls from compiled code: to compiled and interpreted functions, natives, bound functions,
-// accessors, generators, constructors (a struct class, a class with fields, a derived class, a
+// accessors, generators, constructors (a class with typed fields, a class with fields, a derived class, a
 // native one); exceptions thrown in a callee and caught in the compiled caller, outside it, and in
 // a callee's own handler; a recursion through compiled code deep enough to leave the native stack
 // to the interpreter; the Math functions compiled code computes itself, with every edge case of
@@ -84,9 +84,9 @@ function deep(n: i32): number {
   return deep(i32(n - 1)) + 1;
 }
 print(deep(10), deep(5000));
-class P implements Struct {
-  x: f64;
-  y: f64;
+class P {
+  x: f64 = 0;
+  y: f64 = 0;
   constructor(x: number, y: number) {
     this.x = x;
     this.y = y;

@@ -285,7 +285,7 @@ unsafe fn define_found(o: *mut Obj, atom: u32, found: Option<usize>, v: Value, d
         };
         let p = slot_ptr(o, slot);
         let was_accessor = (*shape).is_accessor(slot);
-        // A struct's field holds a number of its kind (`structs.rs`). No program's definition
+        // A typed field holds a number of its kind (`structs.rs`). No program's definition
         // reaches one (a field is `FIXED`: `define_checked` refuses it); a builtin's would store
         // a number, and anything else as ToNumber of a primitive gives it, NaN for the rest, no
         // code run.
