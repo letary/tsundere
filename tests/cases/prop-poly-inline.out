@@ -1,0 +1,11 @@
+1,2,1,2,1,2 1,2,3,1,2,3,1,2,3 3,4,5,1,2,3,4,5,1,2,3,4,5,1,2
+getter,getter x,y,getter,x,y,getter 4
+proto,proto own1,own2,proto,own1,own2,proto
+2,3 7,8,1,2
+10,20,10,20,11,20,11,,11,21,11,21
+TypeError Cannot assign to read only property 'v' of object '#<Object>'
+TypeError Cannot assign to read only property 'v' of object '#<Object>'
+TypeError Cannot assign to read only property 'v' of object '#<Object>'
+3,3,0,3,undefined/set 3,3,3
+1,1 12,12
+80 7,8,9,10

@@ -194,14 +194,23 @@ runs to prove the rule above.
 
 ## Closure cells
 
-A local that an inner function uses lives in a heap cell (`object::Cell`, tagged `FFFA`) from its
-declaration on: the declaring function's register holds the cell, and each closure holds the
+A local that an inner function uses lives in a heap cell (`object::Cell`, tagged `FFFA`) once a
+closure captures it: the declaring function's register holds the cell, and each closure holds the
 cells it captured (they follow the `Closure` struct). Both reach the variable through the cell,
-so a return has nothing to close. The cell is made at the start of the variable's block
-(`NewCell`), so a loop body gets a fresh one per iteration: the per-iteration binding of `let`.
-Which locals are captured is decided before a function is compiled (`Captures`,
-`compile/scope.rs`); the rest are plain registers. An arrow that reads `this` makes the
-enclosing function box register 0 the same way.
+so a return has nothing to close. The variable starts at the start of its block (`NewCell`), so a
+loop body gets a fresh one per iteration: the per-iteration binding of `let`. Which locals are
+captured is decided before a function is compiled (`Captures`, `compile/scope.rs`); the rest are
+plain registers. An arrow that reads `this` makes the enclosing function box register 0 the same
+way.
+
+The interpreter makes the cell when the first closure that captures the variable is made, not at
+`NewCell`: until then nothing but the frame can reach the variable, so its register holds the
+value itself (`NewCell` writes the start value; `GetCell` / `SetCell` read and write the register
+or its cell, whichever it holds), and `Closure` moves the value into a new cell in the register
+(`vm::new_closure`), which every later closure and the frame then share. A function whose variable
+is captured by a closure made in a rare branch makes no cell in the calls that do not take it.
+Compiled code makes the cell at `NewCell`, as before: it runs only frames it entered at their
+start ([jit.md](jit.md)), so it never meets a variable the interpreter left in a register.
 
 A cell is never a value: only the cell instructions (`GetCell`, `SetCell`, `GetUp`, `SetUp`) and
 closure creation handle one, and the verifier proves no other instruction reads one. A typed

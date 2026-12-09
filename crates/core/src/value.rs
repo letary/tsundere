@@ -308,10 +308,11 @@ impl core::fmt::Debug for Value {
 }
 
 /// `f` truncated toward zero when it fits an i32; some value that differs from `f` when it does
-/// not (NaN, out of range), which is all `literal` needs. On x64 that is one `cvttsd2si` (it gives
-/// i32::MIN there): Rust's saturating `as` adds a clamp and a NaN test around it.
+/// not (NaN, out of range), which is all `literal` (and `elems::int_key`) needs. On x64 that is
+/// one `cvttsd2si` (it gives i32::MIN there): Rust's saturating `as` adds a clamp and a NaN test
+/// around it.
 #[inline(always)]
-fn trunc_i32(f: f64) -> i32 {
+pub(crate) fn trunc_i32(f: f64) -> i32 {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::{_mm_cvttsd_si32, _mm_set_sd};

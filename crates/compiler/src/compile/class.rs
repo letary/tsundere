@@ -391,6 +391,7 @@ impl Compiler {
         let home = if cm.is_static { "%shome" } else { "%home" };
         let this_pred = if cm.is_static { Pred::None } else { this_pred };
         let proto = self.method(&cm.function, &name, FnClass { home: Some(home.into()), this_pred, ..FnClass::default() })?.unwrap();
+        self.note_member_proto(cm.function.span.lo, proto);
         let t = self.alloc(1, cm.span)?;
         self.closure(t, proto)?;
         let named = if text.is_none() && cm.kind == MethodKind::Method { DEF_NAME } else { 0 };

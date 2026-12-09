@@ -168,7 +168,18 @@ pub(super) unsafe fn make_closure(k: *const Value, proto: usize, base: *mut Valu
 }
 
 // ---------------------------------------------------------------------------------------------
-// Captured variables: a register holds the cell, a closure holds the cells it captured
+// Captured variables: a register holds the variable, a closure holds the cells it captured
+//
+// A captured variable's register (the verifier's cell kind) holds its value until the first
+// closure that captures it is made, and from then on the cell that closure shares: `NewCell`
+// writes the variable's start value, `new_closure` moves the value into a new cell, in the
+// register, the first time a closure captures it (`boxed`), and `GetCell`, `SetCell` and
+// `DerivedRet` read or write whichever the register holds (a cell is never a program value, so
+// its tag tells the two apart). Until a closure exists nothing else can reach the variable, so
+// it needs no cell; most calls of a function whose variable a closure captures in a rare branch
+// make no closure, and then no cell. Compiled code makes its cells at once (`vmj::new_cell`:
+// `new_cell`) and reads them as cells: it runs only frames it entered at their start, whose cell
+// registers its own `NewCell`s wrote (docs/jit.md).
 
 /// `NewCell` B: the cell is a dynamic variable's, which starts as undefined.
 pub const CELL_DYN: u32 = 0;
@@ -181,44 +192,64 @@ pub const CELL_I32: u32 = 2;
 /// What a new cell holds, by `NewCell`'s B (`& 3`: the verifier admits 0..=2).
 const CELL_START: [Value; 4] = [Value::UNDEFINED, Value(0), Value::int(0), Value::UNDEFINED];
 
-/// `NewCell A B`: R[A] = a fresh cell for a variable of the type B says (`CELL_DYN`, `CELL_F64`,
-/// `CELL_I32`), holding undefined or a zero of that type.
+/// `NewCell A B`: R[A] = a fresh variable of the type B says (`CELL_DYN`, `CELL_F64`,
+/// `CELL_I32`), holding undefined or a zero of that type: the value itself, which a closure that
+/// captures the variable moves into a cell (`boxed`). The cell R[A] held before (a loop's
+/// variable of the last iteration) stays the closures' that captured it.
 #[inline(always)]
 pub(super) unsafe fn op_newcell(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        set(reg(s, a(i)), new_cell(b(i)));
+        set(reg(s, a(i)), CELL_START[b(i) & 3]);
         next(s)
     }
 }
 
-/// A fresh cell for a variable of the type `kind` says (`NewCell`'s B), owned.
+/// A fresh cell for a variable of the type `kind` says (`NewCell`'s B), owned: compiled code's
+/// `NewCell` (`vmj::new_cell`).
+#[cfg(feature = "jit")]
 #[inline(always)]
 pub(crate) unsafe fn new_cell(kind: usize) -> Value {
+    unsafe { boxed(CELL_START[kind & 3]) }
+}
+
+/// A new cell holding `v` (its count moves into the cell), owned.
+#[inline(always)]
+pub(crate) unsafe fn boxed(v: Value) -> Value {
     unsafe {
         let cell = rt::alloc(size_of::<Cell>()) as *mut Cell;
-        cell.write(Cell { hdr: Header { rc: 1, kind: KIND_CELL, a: 0, b: 0, c: 0 }, value: CELL_START[kind & 3] });
+        cell.write(Cell { hdr: Header { rc: 1, kind: KIND_CELL, a: 0, b: 0, c: 0 }, value: v });
         Value::cell(cell as *const Header)
     }
 }
 
-/// `GetCell A B`: R[A] = the value in the cell R[B].
+/// Where the variable a captured variable's register `r` holds is: the register itself, or the
+/// value of the cell it holds once a closure captured it.
+#[inline(always)]
+pub(crate) unsafe fn variable_at(r: *mut Value) -> *mut Value {
+    unsafe {
+        let c = *r;
+        if c.is_cell() { &raw mut (*c.ptr::<Cell>()).value } else { r }
+    }
+}
+
+/// `GetCell A B`: R[A] = the variable R[B] holds (its value, or the value of its cell).
 #[inline(always)]
 pub(super) unsafe fn op_getcell(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        let v = (*(*reg(s, b(i))).ptr::<Cell>()).value;
+        let v = *variable_at(reg(s, b(i)));
         incref_if_heap(v);
         set(reg(s, a(i)), v);
         next(s)
     }
 }
 
-/// `SetCell A B`: the cell R[A] takes the value R[B].
+/// `SetCell A B`: the variable R[A] holds (the register, or its cell) takes the value R[B].
 #[inline(always)]
 pub(super) unsafe fn op_setcell(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let v = *reg(s, b(i));
         incref_if_heap(v);
-        set(&raw mut (*(*reg(s, a(i))).ptr::<Cell>()).value, v);
+        set(variable_at(reg(s, a(i))), v);
         next(s)
     }
 }

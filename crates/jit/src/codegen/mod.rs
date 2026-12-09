@@ -213,7 +213,7 @@ impl<'a> Gen<'a> {
         let groups = plan
             .groups
             .iter()
-            .map(|fs| vmj::field_group(&fs.iter().map(|f| vmj::GroupField { slot: f.slot, atom: f.atom, int: f.int as u32 }).collect::<Vec<_>>()))
+            .map(|fs| vmj::field_group(&fs.iter().map(|f| vmj::GroupField { slot: f.slot, atom: f.atom, kind: f.kind }).collect::<Vec<_>>()))
             .collect();
         Gen {
             b,
@@ -1225,6 +1225,8 @@ impl<'a> Gen<'a> {
             Class::GetElems => self.get_elems(i),
             Class::GetFieldNum { int } => self.get_field_num(i, int),
             Class::GetPropNum => self.get_prop_num(i),
+            Class::GetFieldD => self.get_field_decl(i),
+            Class::SetFieldD => self.set_field_decl(i),
             Class::GetElem { imm } => self.get_elem(i, imm),
             Class::SetElem => self.set_elem(i),
             Class::SetNum { int } => self.set_num(i, int),
@@ -1252,6 +1254,7 @@ impl<'a> Gen<'a> {
             Class::Call | Class::New => self.call(i),
             Class::CallI { n, rep } => self.call_import(i, n as usize, rep),
             Class::NewStruct => self.new_struct(i, edges),
+            Class::GuardFn => self.guard_fn(i),
             Class::Step => self.step(i, edges),
             Class::Ret | Class::RetUndef if self.plan.own_ret => self.ret_done(i),
             Class::Ret => {

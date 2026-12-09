@@ -365,6 +365,18 @@ pub(super) fn instruction(c: &mut Code, t: &mut Tables, op: Op, w: &[u32], func:
             o.n(w[4] as u64);
             o.z(w[5] as i32 as i64);
         }
+        // An inlined body's guards: the function as `NewStruct`'s constructor is, the miss; a
+        // getter's name first, its cache left out.
+        Aux::FnGuard => {
+            o.z(func as i64 - 1 - w[1] as i64);
+            o.z(w[2] as i32 as i64);
+        }
+        Aux::GetterGuard => {
+            empty(&w[2..7])?;
+            o.n(t.atom(w[1]) as u64);
+            o.z(func as i64 - 1 - w[7] as i64);
+            o.z(w[8] as i32 as i64);
+        }
     }
     Ok(())
 }

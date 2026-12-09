@@ -28,6 +28,10 @@ use super::{Compiler, R};
 pub(super) enum Key {
     /// A name.
     Atom(u32),
+    /// A declared field (`structs::decl_field`): its name, the slot the compile guesses, and
+    /// whether a write of any value is `SetFieldD` (a field of no number kind: a typed one's write
+    /// converts, which `SetPropNum` does).
+    Decl { atom: u32, slot: usize, any: bool },
     /// A key in a register.
     Reg(usize),
     /// A private name (`private`).
@@ -50,6 +54,9 @@ impl Compiler {
         };
         let after_obj: Vec<&Expr> = key_expr.into_iter().chain(then.iter().copied()).collect();
         let obj = self.stable(&mem.obj, &after_obj)?;
+        if let Some((atom, slot, kind)) = self.decl_field(mem) {
+            return Ok((obj, Key::Decl { atom, slot, any: kind == Ty::Dyn }));
+        }
         let key = match &mem.prop {
             MemberProp::Ident(id) => Key::Atom(intern(id.sym.as_str())),
             MemberProp::Computed(c) => match unparen(&c.expr) {
@@ -72,6 +79,7 @@ impl Compiler {
     pub(super) fn place_get(&mut self, dst: usize, obj: usize, key: &Key) -> R<()> {
         match key {
             Key::Atom(atom) => self.get_prop(dst, obj, *atom),
+            Key::Decl { atom, slot, .. } => self.get_field_decl(dst, obj, *atom, *slot),
             Key::Reg(ix) => {
                 self.emit(enc_abc(Op::GetElem, dst as u32, obj as u32, *ix as u32));
             }
@@ -87,6 +95,8 @@ impl Compiler {
     pub(super) fn place_set(&mut self, obj: usize, key: &Key, val: usize) -> R<()> {
         match key {
             Key::Atom(atom) => self.set_prop(obj, *atom, val),
+            Key::Decl { atom, slot, any: true } => self.set_field_decl(obj, *atom, *slot, val),
+            Key::Decl { atom, .. } => self.set_prop(obj, *atom, val),
             Key::Reg(ix) => {
                 self.emit(enc_abc(Op::SetElem, obj as u32, *ix as u32, val as u32));
             }

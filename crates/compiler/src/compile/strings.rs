@@ -68,7 +68,7 @@ impl Compiler {
     }
 
     /// The index of a string constant.
-    fn kstr(&mut self, u: &[u16]) -> usize {
+    pub(super) fn kstr(&mut self, u: &[u16]) -> usize {
         let f = self.f();
         match f.kstr.get(u) {
             Some(&k) => k,

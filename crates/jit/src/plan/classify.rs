@@ -115,6 +115,8 @@ pub(super) fn classify(w: u32, p: &Proto) -> Class {
         Op::GetFieldNF => GetFieldNum { int: false },
         Op::GetFieldNW => GetFieldNum { int: true },
         Op::GetPropN => GetPropNum,
+        Op::GetFieldD => GetFieldD,
+        Op::SetFieldD => SetFieldD,
         Op::MathF => MathF,
         Op::StrCodeAt => StrCode,
         Op::GetNumF => GetNum { int: false, imm: false },
@@ -165,6 +167,9 @@ pub(super) fn classify(w: u32, p: &Proto) -> Class {
         Op::Call | Op::CallM | Op::CallT => Call,
         Op::New | Op::NewSelf => New,
         Op::NewStruct => NewStruct,
+        // An inlined method's guard: a load, a compare and a branch. (An inlined getter's,
+        // `GuardGetter`, is a step: its handler's lookup.)
+        Op::GuardFn => GuardFn,
         // An import whose signature is a typed call's, which the verifier holds the call to.
         Op::CallI => match p.import_of(opcode::bx(w)).and_then(|f| f.sig.as_ref()).and_then(|s| s.typed()) {
             Some((args, rep)) => CallI { n: args.len() as u8, rep: rep as u8 },
@@ -197,11 +202,13 @@ pub fn effects(w: u32) -> Effects {
         MathF => e(&range(a + 4, b), &[a]),
         StrCodeAt => e(&[a + 3, a + 4], &[a]),
         Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
-        | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW | GetPropN => e(&[b], &[a]),
-        JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | ArrPush | ArrSpread
+        | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW | GetPropN | GetFieldD => e(&[b], &[a]),
+        JLt | JLe | JNLt | JNLe | JEq | JNe | JLooseEq | JLooseNe | SetElemF | SetElemW | SetFieldF | SetFieldW | SetFieldD | ArrPush | ArrSpread
         | DefProp | DefField | CopyProps | SetCell => e(&[a, b], &[]),
         // The slots of R[A]'s object, no register.
         InitFields => e(&[a], &[]),
+        // The guards of inlined code read R[A] (a value they test) and write nothing.
+        GuardFn | GuardGetter => e(&[a], &[]),
         SetElem | SetTypedF | SetTypedW | SetNumF | SetNumW => e(&[a, b, c], &[]),
         JLtK | JLeK | JGtK | JGeK | JNLtK | JNLeK | JNGtK | JNGeK | JEqK | JNeK | JmpIf | JmpIfNot | JmpNil | JmpNotNil | ReqObj
         | ToDense | SetUp | SetMod | JTypeOf | JNTypeOf => e(&[a], &[]),
@@ -254,7 +261,7 @@ pub(super) fn jump_target(code: &[u32], pc: usize, op: Op) -> Result<Option<usiz
     }
     match opcode::form(op).aux {
         Aux::Jump => to(word(pc + 1)? as i32 as isize),
-        Aux::Field | Aux::Struct => to(word(next - 1)? as i32 as isize),
+        a if a.has_miss() => to(word(next - 1)? as i32 as isize),
         _ => Ok(None),
     }
 }

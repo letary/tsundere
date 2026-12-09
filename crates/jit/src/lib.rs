@@ -59,6 +59,7 @@
 //! takes its slow path (generated only when the variable is set).
 
 mod codegen;
+mod mem;
 mod plan;
 
 use cranelift_codegen::Context;
@@ -401,6 +402,12 @@ impl Jit {
         let mut jb = JITBuilder::with_flags(&flags, default_libcall_names()).map_err(|e| e.to_string())?;
         // The functions of the VM compiled code calls, by the names `symbol` gives their addresses.
         jb.symbol_lookup_fn(Box::new(|name| name.strip_prefix("vm_").and_then(|h| usize::from_str_radix(h, 16).ok()).map(|a| a as *const u8)));
+        // Each function right after the last one, not in a mapping of its own (mem.rs). x86 only:
+        // elsewhere new code needs the processor's instruction cache cleared, which the
+        // library's own provider does.
+        if cfg!(any(target_arch = "x86_64", target_arch = "x86")) && !env("TSUN_DERE_SPREAD") {
+            jb.memory_provider(Box::new(mem::Packed::new()));
+        }
         let module = JITModule::new(jb);
         let mut ctx = module.make_context();
         let clif = env("TSUN_DERE_CLIF");

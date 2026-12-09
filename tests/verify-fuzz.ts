@@ -3,6 +3,9 @@
 //   bun tests/verify-fuzz.ts [filter] [--seeds 1000] [--first 0] [--jobs 4] [--timeout 3000]
 //                            [--max-mb 512] [--sample 1] [--out <file>]
 //
+// A case's `// @env: NAME=value` lines (tests/run.ts) are its scan's and its runs' environment:
+// `TSUN_INLINE_OWN` gives the inline cases their guards to change.
+//
 // The engine is the fuzz build (`cargo build -j 4 --release -p tsun-dev --features mem-limit,fuzz
 // --target-dir target/fuzz`; with TSUN_CARGO_PROFILE=<name>, that cargo profile's build of it in
 // the same directory). For each case of tests/cases (not an @error one), `tsun-dev fuzz-scan`
@@ -52,12 +55,26 @@ if (!existsSync(exe)) {
 
 type Result = { status: number | null; signal: string | null; stdout: string; stderr: string; timedOut: boolean };
 
-function exec(argv: string[], limit: number): Promise<Result> {
+/** A case's `// @env:` variables (its leading comment lines, as tests/run.ts reads them). */
+function caseEnv(file: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+    const m = /^\/\/ @(\w+)(?:\([^)]*\))?: (.*)$/.exec(line);
+    if (!m) break;
+    if (m[1] === "env") {
+      const [k, ...v] = m[2].trim().split("=");
+      env[k] = v.join("=");
+    }
+  }
+  return env;
+}
+
+function exec(argv: string[], limit: number, env: Record<string, string> = {}): Promise<Result> {
   return new Promise((done) => {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
-    const p = spawn(exe, argv, { env: { ...process.env, TSUN_MAX_MB: maxMb, TSUN_VERIFY: "" }, windowsHide: true });
+    const p = spawn(exe, argv, { env: { ...process.env, ...env, TSUN_MAX_MB: maxMb, TSUN_VERIFY: "" }, windowsHide: true });
     const timer = setTimeout(() => {
       timedOut = true;
       p.kill();
@@ -116,7 +133,7 @@ const t0 = performance.now();
 
 await pool(cases, jobs, async (name) => {
   const file = join(casesDir, name);
-  const r = await exec(["fuzz-scan", file, String(first), String(seeds)], 600000);
+  const r = await exec(["fuzz-scan", file, String(first), String(seeds)], 600000, caseEnv(file));
   const summary = /scanned (\d+) rejected (\d+) accepted (\d+)/.exec(r.stdout);
   // A case the compiler refuses (a known failure that is a compile error) has nothing to change.
   if (!summary && r.status === 2) {
@@ -146,7 +163,7 @@ if (sample > 1) {
 
 let done = 0;
 await pool(runs, jobs, async ({ file, seed, what }) => {
-  const r = await exec(["fuzz-run", file, String(seed)], timeout);
+  const r = await exec(["fuzz-run", file, String(seed)], timeout, caseEnv(file));
   const kind = classify(r);
   outcomes.set(kind.startsWith("crash") ? "crash" : kind, (outcomes.get(kind.startsWith("crash") ? "crash" : kind) ?? 0) + 1);
   if (kind.startsWith("crash") || kind === "rejected at run") {

@@ -156,5 +156,11 @@ and a derived class's typed fields and the same declared `number`
 `dere` build: interpreted); `bench/micro/literals.ts` the same of functions given object literals
 made in a typed layout, an instance of a class with the same `f64` fields, a literal of `number`
 hints and an ordinary literal through the typed declaration, and the making of each.
-`bench/run.ts` is the quick table of the interpreter's own variants. On a phone (arm64 Android):
+`bench/micro/elems.js`, `props.js` and `calls.js` time single instructions in the forms real code
+gives them, in nanoseconds per operation and minus a loop that does the same without it: `x[k]`
+by the kind of the key (an int32, an integral double, a string, a symbol) and `x[k] = v`; `x.name`
+by the form its site takes (one shape, several, an inherited or an own getter, a `length`, a
+read off a primitive, a dictionary); a native's call, a JS call, closures, `new`, a variable a
+closure captures in one call of many, and `for..of` over an array, a string, a set, a map and a
+generator. `bench/run.ts` is the quick table of the interpreter's own variants. On a phone (arm64 Android):
 `bash bench/phone/push.sh`, then `adb shell sh /data/local/tmp/tsun-dev/run.sh`.

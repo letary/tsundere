@@ -21,6 +21,10 @@ cranelift-codegen = "0.138.0"
 cranelift-frontend = "0.138.0"
 cranelift-jit = "0.138.0"
 cranelift-module = "0.138.0"
+# The pages compiled code is written to (mem.rs): the crates `cranelift-jit` maps its own with
+# and reports a backend's error in.
+region = "3.0.2"
+anyhow = "1"
 # `Math.sin` / `Math.cos` computed as the builtins compute them: the same crate as tsundere-builtins'.
 libm = "0.2.16"
 # Cranelift's compile on a stack of its own when the caller's has too little left (lib.rs,

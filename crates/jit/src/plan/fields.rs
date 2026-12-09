@@ -1,8 +1,12 @@
 //! Field groups: the typed field accesses of one value that one proof serves.
 //!
 //! A typed field access (`GetFieldF` / `W`, `SetFieldF` / `W`, `GetFieldNF` / `NW`) is guarded by
-//! its receiver's shape, compared with the instruction's own cache. `a.x * b.x + a.y * b.y +
-//! a.z * b.z` so tested two values six times, each test two loads, a compare and a branch. Here the
+//! its receiver's shape, compared with the instruction's own cache. So is a declared field's read
+//! or write of any kind (`GetFieldD`, `SetFieldD`: an object's, a string's, a number's field of a
+//! class, read or written as a value), which is an access of the same kind here: its group proves
+//! the field an own data property in its slot (writable and of no number kind for a write).
+//! `a.x * b.x + a.y * b.y + a.z * b.z` so tested two values six times, each test two loads, a
+//! compare and a branch. Here the
 //! accesses of one value are a **group**: the first one compiled code reaches (the *lead*) proves
 //! that the value is an object whose shape holds every field the group reads or writes
 //! (`vmj::prove_fields`, cached in the group: one compare), and the others (*followers*) read or
@@ -49,26 +53,36 @@ impl Pooled {
     }
 }
 
-/// A field of a group: its slot, its name's atom, whether it is an `I32` slot.
+/// A field of a group: its slot, its name's atom, and what its accesses need of the slot
+/// (`vmj::FIELD_F64`, `FIELD_I32`, `FIELD_READ`, `FIELD_WRITE`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Field {
     pub slot: u32,
     pub atom: u32,
-    pub int: bool,
+    pub kind: u32,
 }
 
-/// The register a typed field access reads its receiver from, and the field, when `i` is one.
+/// The register a field access reads its receiver from, and the field, when `i` is one.
 fn site(i: &Ins, p: &Proto) -> Option<(usize, Field)> {
-    let (r, int) = match i.class {
-        Class::GetField(Kind::F) => (i.b(), false),
-        Class::GetField(Kind::W) => (i.b(), true),
-        Class::SetField(Kind::F) => (i.a(), false),
-        Class::SetField(Kind::W) => (i.a(), true),
-        Class::GetFieldNum { int } => (i.b(), int),
+    use tsundere_core::interp::jit::{FIELD_F64, FIELD_I32, FIELD_READ, FIELD_WRITE};
+    let (r, kind) = match i.class {
+        Class::GetField(Kind::F) => (i.b(), FIELD_F64),
+        Class::GetField(Kind::W) => (i.b(), FIELD_I32),
+        Class::SetField(Kind::F) => (i.a(), FIELD_F64),
+        Class::SetField(Kind::W) => (i.a(), FIELD_I32),
+        Class::GetFieldNum { int } => (i.b(), if int { FIELD_I32 } else { FIELD_F64 }),
+        Class::GetFieldD => (i.b(), FIELD_READ),
+        Class::SetFieldD => (i.a(), FIELD_WRITE),
         _ => return None,
     };
     let atom = *p.code.get(i.pc + 1)?;
-    Some((r, Field { slot: i.c() as u32, atom, int }))
+    Some((r, Field { slot: i.c() as u32, atom, kind }))
+}
+
+/// Whether an access is a lead of its group even when it is alone in it: one whose handler may run
+/// the program's code (a converting read, a declared field's), which a group's proof makes quiet.
+fn leads_alone(class: Class) -> bool {
+    matches!(class, Class::GetFieldNum { .. } | Class::GetFieldD | Class::SetFieldD)
 }
 
 /// Whether the access's C is a slot the interpreter proved (its cache holds a shape), not the
@@ -96,14 +110,29 @@ fn quiet(class: Class) -> bool {
             | Class::Truthy { .. }
             | Class::Nil { .. }
             | Class::TypeIs { .. }
+            // `===` and `typeof` convert nothing; a module slot, a captured variable or a cell is a
+            // load or a store (a store releases what it replaces, as a `Move` does).
+            | Class::Eq { .. }
+            | Class::TypeOf
+            | Class::GetMod
+            | Class::SetMod
+            | Class::GetUp
+            | Class::SetUp
+            | Class::GetCell
+            | Class::SetCell
             | Class::GetField(_)
             | Class::SetField(_)
             | Class::GetFieldNum { .. }
+            // Pooled whenever groups are made (`leads_alone`): a proof or an exit, no code run.
+            | Class::GetFieldD
+            | Class::SetFieldD
             | Class::GetDense(_)
             | Class::GetTyped(_)
             | Class::SetDense(_)
             | Class::SetTyped(_)
             | Class::LenW
+            // An inlined method's guard compares its callee and jumps.
+            | Class::GuardFn
     )
 }
 
@@ -208,32 +237,42 @@ pub(super) fn field_groups(plan: &Plan, p: &Proto) -> (HashMap<usize, Pooled>, V
     let mut groups = Vec::new();
     for l in order {
         let ms = members.remove(&l).unwrap_or_default();
-        // A lone guarded access keeps its own code; a lone converting read is a lead (see above).
-        if ms.len() == 1 && !matches!(plan.ins[l].class, Class::GetFieldNum { .. }) {
+        // A lone guarded access keeps its own code; a lone converting read or declared field's
+        // access is a lead (see above).
+        if ms.len() == 1 && !leads_alone(plan.ins[l].class) {
             continue;
         }
-        // Each field once, at the slot an access of it proved, else at the compiler's (see
-        // "Slots" above).
-        let mut fs: Vec<(Field, bool)> = Vec::new();
+        // Each name at one slot, the one an access of it proved, else the compiler's (see "Slots"
+        // above), whatever its accesses' kinds (a typed read and a value read of one field); then
+        // each field once, by its name and what its accesses need.
+        let mut slots: Vec<(u32, u32, bool)> = Vec::new();
         for &n in &ms {
             let i = &plan.ins[n];
             let Some((_, f)) = site(i, p) else { continue };
             let known = proved(i, p);
-            match fs.iter_mut().find(|(e, _)| e.atom == f.atom && e.int == f.int) {
-                Some((e, was)) if known && !*was => (*e, *was) = (f, true),
+            match slots.iter_mut().find(|(atom, _, _)| *atom == f.atom) {
+                Some((_, s, was)) if known && !*was => (*s, *was) = (f.slot, true),
                 Some(_) => {}
-                None => fs.push((f, known)),
+                None => slots.push((f.atom, f.slot, known)),
             }
         }
         let slot = |n: usize| -> u32 {
-            let (_, f) = site(&plan.ins[n], p).expect("a typed field access");
-            fs.iter().find(|(e, _)| e.atom == f.atom && e.int == f.int).map_or(f.slot, |(e, _)| e.slot)
+            let (_, f) = site(&plan.ins[n], p).expect("a field access");
+            slots.iter().find(|(atom, _, _)| *atom == f.atom).map_or(f.slot, |(_, s, _)| *s)
         };
+        let mut fs: Vec<Field> = Vec::new();
+        for &n in &ms {
+            let Some((_, f)) = site(&plan.ins[n], p) else { continue };
+            let f = Field { slot: slot(n), ..f };
+            if !fs.contains(&f) {
+                fs.push(f);
+            }
+        }
         for &n in &ms {
             let at = plan.ins[n].pc;
             pooled.insert(at, if n == l { Pooled::Lead(groups.len(), slot(n)) } else { Pooled::Follow(slot(n)) });
         }
-        groups.push(fs.into_iter().map(|(f, _)| f).collect());
+        groups.push(fs);
     }
     (pooled, groups)
 }

@@ -1,0 +1,8 @@
+1,1,0,-1
+orig,orig,mine,mine,orig,orig,undefined,undefined
+undefined,undefined,onString,onString,undefined,undefined,onObject,onObject,getter of s,getter of s
+0.3,0,undefined,1.3,1,undefined,2.3,2,undefined,fixed1,fixed0,undefined,fixed1,fixed0,undefined,fixed1,fixed0,undefined
+a,b,1,2.5,true,7,c,3
+b|d|own|f|
+true,undefined,true,undefined,true,swapped,true,swapped,true,undefined,true,undefined
+71

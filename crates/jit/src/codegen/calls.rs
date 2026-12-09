@@ -4,14 +4,41 @@
 use super::*;
 
 impl<'a> Gen<'a> {
+    /// `GuardFn A` + F + body (`interp/guards.rs`): R[A] an object, a closure, whose proto is the
+    /// module's function F (an address known here), jumps to the inlined body; anything else goes
+    /// on to the call as written. Both edges have the state as it was. Every third pass in the
+    /// fuel mode goes on to the call (`guard`).
+    pub(super) fn guard_fn(&mut self, i: &Ins) {
+        let q = vmj::module_proto(self.p, self.p.code[i.pc + 1] as usize);
+        let f = self.bits(i.a());
+        let (objb, closb, hitb, missb) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let obj = self.is_object(f);
+        self.b.ins().brif(obj, objb, &[], missb, &[]);
+        self.b.switch_to_block(objb);
+        let fp = self.ptr(f);
+        let kind = self.b.ins().uload8(I32, mem(), fp, layout::KIND);
+        let closure = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::CLOSURE as i64);
+        self.b.ins().brif(closure, closb, &[], missb, &[]);
+        self.b.switch_to_block(closb);
+        let p = self.b.ins().load(I64, mem(), fp, layout::CLOSURE_PROTO);
+        let same = self.b.ins().icmp_imm_u(IntCC::Equal, p, q as i64);
+        let same = self.guard(same);
+        self.b.ins().brif(same, hitb, &[], missb, &[]);
+        let (fall, taken) = self.succs();
+        self.b.switch_to_block(hitb);
+        self.goto(taken);
+        self.b.switch_to_block(missb);
+        self.goto(fall);
+    }
+
     /// `Ret A` / `RetUndef` made here (`JIT_DONE`): the result (R[A], whose count moves out of the
     /// frame when the frame holds it; undefined) is written over the callee in its slot, whose count
     /// is the caller's to give back (the VM's, or none: a direct call's), and the registers compiled
     /// code may have left a heap value in (`Plan::heap`: `this` and the parameters among them) are
     /// released, as `op_ret` releases them; the rest of the window is the caller's
     /// (`calls::release_window`). Each return jumps to the one block that does it
-    /// (`fill_ret_block`), with its result and its index: up to 8 such registers inline there,
-    /// more through the VM's loop over their list (`vmj::release_list`).
+    /// (`fill_ret_block`), with its result and its index: up to `ret_inline()` such registers
+    /// inline there, more through the VM's loop over them (`vmj::release_mask`; `release_list` past register 63).
     pub(super) fn ret_done(&mut self, i: &Ins) {
         let v = if i.class == Class::Ret {
             let a = i.a();
@@ -51,7 +78,7 @@ impl<'a> Gen<'a> {
         let (v, pc) = (self.b.block_params(block)[0], self.b.block_params(block)[1]);
         self.b.ins().store(mem(), v, self.base, -24);
         let regs: Vec<usize> = (0..self.reps.len()).filter(|&r| self.plan.heap.has(r)).collect();
-        if regs.len() <= 8 {
+        if regs.len() <= ret_inline() {
             for r in regs {
                 let x = self.load_slot(r);
                 let heap = self.is_heap(x);
@@ -64,6 +91,10 @@ impl<'a> Gen<'a> {
                 self.b.ins().jump(cont, &[]);
                 self.b.switch_to_block(cont);
             }
+        } else if regs.iter().all(|&r| r < 64) {
+            let mask = self.k64(regs.iter().fold(0u64, |m, &r| m | 1 << r));
+            let base = self.base;
+            self.call_fn(vmj::release_mask as *const () as usize, &[I64, I64], None, &[base, mask]);
         } else {
             // The list lives as long as the code (a compiled function is never freed).
             let list: &'static [u8] = Box::leak(regs.iter().map(|&r| r as u8).collect::<Vec<u8>>().into_boxed_slice());
@@ -1117,4 +1148,14 @@ impl<'a> Gen<'a> {
             }
         }
     }
+}
+
+/// How many registers a compiled return releases inline (`fill_ret_block`); more go through the
+/// VM's loop. `TSUN_DERE_RET_INLINE=n` sets it, for measuring: a register released inline is
+/// about 45 bytes of machine code, and a function has `this`, its parameters and its temporaries
+/// to release (a function that returns 1: 352 bytes, 62 with none inline), yet 500 functions of
+/// 24 instructions called in turn ran no faster for it (docs/jit.md, "Code size").
+fn ret_inline() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("TSUN_DERE_RET_INLINE").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
 }

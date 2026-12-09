@@ -566,6 +566,20 @@ impl Compiler {
             Expr::MetaProp(mp) => self.meta_prop(mp, dst)?,
             Expr::Yield(y) => self.yield_expr(y, dst)?,
             Expr::Await(a) => self.await_expr(a, dst)?,
+            // A getter a table names, its body put here behind its guard, the read as written the
+            // slow path (`inline`).
+            Expr::Member(mem)
+                if let MemberProp::Ident(id) = &mem.prop
+                    && let Some((t, f)) = self.getter_inline(id) =>
+            {
+                let m = self.mark();
+                let obj = self.expr_any(&mem.obj)?;
+                let atom = intern(id.sym.as_str());
+                if !self.inline_getter(dst, obj, atom, &t, f, mem.span)? {
+                    self.get_prop(dst, obj, atom);
+                }
+                self.release(m);
+            }
             Expr::Member(mem) => {
                 let m = self.mark();
                 // The key is evaluated after the object: an assignment in it must not change
@@ -575,7 +589,7 @@ impl Compiler {
                     _ => Vec::new(),
                 };
                 let obj = self.stable(&mem.obj, &key)?;
-                self.get_member(dst, obj, &mem.prop)?;
+                self.member_read(dst, obj, mem)?;
                 self.release(m);
             }
             Expr::TaggedTpl(t) => self.tagged(t, dst)?,
@@ -746,6 +760,36 @@ impl Compiler {
         self.f().last_elem = if dst != r { pos } else { usize::MAX };
     }
 
+    /// `dst = R[obj].f` of the member `mem`, whose receiver R[obj] holds: a declared field's read
+    /// (`structs::decl_field`, `get_field_decl`), else the read as written (`get_member`). The
+    /// caller owns the mark.
+    pub(super) fn member_read(&mut self, dst: usize, obj: usize, mem: &MemberExpr) -> R<()> {
+        match self.decl_field(mem) {
+            Some((atom, slot, _)) => {
+                self.get_field_decl(dst, obj, atom, slot);
+                Ok(())
+            }
+            None => self.get_member(dst, obj, &mem.prop),
+        }
+    }
+
+    /// A declared field's read (`GetFieldD`, `interp/fields.rs`): the instruction (C the slot the
+    /// compile guesses), the field's name, an empty cache.
+    pub(super) fn get_field_decl(&mut self, dst: usize, obj: usize, atom: u32, slot: usize) {
+        self.emit(enc_abc(Op::GetFieldD, dst as u32, obj as u32, slot as u32));
+        self.emit(atom);
+        self.emit(0);
+        self.emit(0);
+    }
+
+    /// A declared field's write (`SetFieldD`): R[obj].name = R[val], as `get_field_decl`.
+    pub(super) fn set_field_decl(&mut self, obj: usize, atom: u32, slot: usize, val: usize) {
+        self.emit(enc_abc(Op::SetFieldD, obj as u32, val as u32, slot as u32));
+        self.emit(atom);
+        self.emit(0);
+        self.emit(0);
+    }
+
     /// The instruction and its inline-cache words.
     pub(super) fn get_prop(&mut self, dst: usize, obj: usize, atom: u32) {
         self.emit(enc_abc(Op::GetProp, dst as u32, obj as u32, 0));
@@ -858,7 +902,7 @@ impl Compiler {
             }
             Expr::Member(mem) => {
                 self.expr_to(&mem.obj, w + 3)?;
-                self.get_member(w, w + 3, &mem.prop)?;
+                self.member_read(w, w + 3, mem)?;
                 true
             }
             // `super.m(...)`: `this` is the receiver.
@@ -920,7 +964,15 @@ impl Compiler {
                 self.emit(enc_abx(Op::CallT, w as u32, *slot as u32));
             }
             _ => {
-                self.emit(enc_abc(if method { Op::CallM } else { Op::Call }, w as u32, n as u32, 0));
+                // A method a table names, its body put here behind its guard, the call as written
+                // the slow path (`inline`).
+                let inlined = match if method { self.method_inline(callee, n) } else { None } {
+                    Some((t, f)) => self.inline_method(w, n, &t, f, c.span)?,
+                    None => false,
+                };
+                if !inlined {
+                    self.emit(enc_abc(if method { Op::CallM } else { Op::Call }, w as u32, n as u32, 0));
+                }
             }
         };
         if let Some(d) = dst {

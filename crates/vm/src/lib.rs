@@ -1043,7 +1043,7 @@ pub mod bundler {
     pub use swc_common;
     pub use swc_ecma_ast;
     #[doc(inline)]
-    pub use tsundere_compiler::{Hint, HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType, NumType, RealNames, Signature, TableReport, TypeTable, TypedArray};
+    pub use tsundere_compiler::{Hint, HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType, NumType, RealNames, Signature, TableReport, Target, TargetKind, TypeTable, TypedArray};
 
     /// How [`bytecode_tree`] writes a file.
     #[derive(Clone, Debug)]

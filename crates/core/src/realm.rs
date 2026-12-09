@@ -689,6 +689,12 @@ pub(crate) fn string_prototype() -> *mut Obj {
     intrinsic_obj(Intrinsic::StringPrototype)
 }
 
+/// `Number.prototype`, where a property read on a number looks; null outside a VM's life.
+#[inline(always)]
+pub(crate) fn number_prototype() -> *mut Obj {
+    intrinsic_obj(Intrinsic::NumberPrototype)
+}
+
 /// `Number.prototype`, `Boolean.prototype`, `Symbol.prototype` or `BigInt.prototype` for a number,
 /// a boolean, a symbol or a BigInt `x`: where a property read on it looks; null outside a VM's
 /// life, and for a symbol or a BigInt in a realm without `Symbol` or `BigInt`.

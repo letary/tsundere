@@ -12,6 +12,8 @@ pub(super) struct Found {
     /// Its instance fields with a plain name and a type annotation (for their hints).
     typed: Vec<(String, TsType)>,
     methods: HashMap<String, BytePos>,
+    /// Its instance getters, by name: where each one's function starts (its result's prediction).
+    getters: HashMap<String, BytePos>,
     /// Its instance methods' results declared `f64` / `i32`, by where each function starts.
     results: Vec<(BytePos, Ty)>,
     /// The class it extends, when that is a name.
@@ -90,6 +92,17 @@ impl Classes<'_> {
                 _ => None,
             })
             .collect();
+        let getters = c
+            .body
+            .iter()
+            .filter_map(|m| match m {
+                ClassMember::Method(m) if !m.is_static && m.kind == MethodKind::Getter => match &m.key {
+                    PropName::Ident(id) => Some((id.sym.to_string(), m.function.span.lo)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         let results = c
             .body
             .iter()
@@ -104,6 +117,7 @@ impl Classes<'_> {
             name,
             typed,
             methods,
+            getters,
             results,
             heritage,
             layout,
@@ -159,14 +173,7 @@ const OBJECT_NAMES: &[&str] = &[
 /// `Object.prototype`'s) is left out, as it is at run time. Where the chain
 /// leaves the module the guess is the classes the module has.
 fn chain_of(classes: &[Found], at: usize, by_name: &HashMap<&str, usize>) -> Vec<(String, Ty)> {
-    let mut chain = vec![at];
-    while chain.len() < 32 {
-        let Some(&up) = classes[*chain.last().unwrap()].heritage.as_deref().and_then(|h| by_name.get(h)) else { break };
-        if chain.contains(&up) {
-            break;
-        }
-        chain.push(up);
-    }
+    let chain = chain(classes, at, by_name);
     let mut layout: Vec<(String, Ty)> = Vec::new();
     for &k in chain.iter().rev() {
         let f = &classes[k];
@@ -180,6 +187,32 @@ fn chain_of(classes: &[Found], at: usize, by_name: &HashMap<&str, usize>) -> Vec
     let taken = |n: &str| OBJECT_NAMES.contains(&n) || chain.iter().any(|&k| classes[k].members.iter().any(|m| m == n));
     layout.retain(|(m, _)| !taken(m));
     layout
+}
+
+/// The class at `at` and the classes it extends that the module declares by name (`by_name`), the
+/// nearest first.
+fn chain(classes: &[Found], at: usize, by_name: &HashMap<&str, usize>) -> Vec<usize> {
+    let mut chain = vec![at];
+    while chain.len() < 32 {
+        let Some(&up) = classes[*chain.last().unwrap()].heritage.as_deref().and_then(|h| by_name.get(h)) else { break };
+        if chain.contains(&up) {
+            break;
+        }
+        chain.push(up);
+    }
+    chain
+}
+
+/// What the compile predicts of a class's instances (`prepare_structs`): its fields' hints, its
+/// typed fields and its whole layout with the slots the compile guesses, its methods and getters
+/// (theirs and those of the classes it extends that the module declares).
+struct ClassHints {
+    pos: BytePos,
+    hints: Vec<(String, Hint)>,
+    typed: Vec<(String, usize, Ty)>,
+    layout: Vec<(String, usize, Ty)>,
+    methods: HashMap<String, BytePos>,
+    getters: HashMap<String, BytePos>,
 }
 
 /// How many times the module declares each name (a binding, a function, a class, at any depth).
@@ -897,17 +930,41 @@ impl Compiler {
             .filter_map(|(k, c)| Some((c.name.as_deref()?, k)))
             .filter(|(n, _)| declared.0.get(*n) == Some(&1))
             .collect();
-        let mut class_hints: Vec<(BytePos, Vec<(String, Hint)>, Vec<(String, usize, Ty)>, HashMap<String, BytePos>)> = Vec::new();
+        // Each class's own field hints (the table's, else its annotations'), for the chains below.
+        let own_hints = |c: &Found, read: &Annotations| -> Vec<(String, Hint)> {
+            match table.field_hints.get(&c.pos) {
+                Some(f) => f.clone(),
+                None => c.typed.iter().filter_map(|(n, t)| Some((n.clone(), read.field_hint(t, 0)?))).collect(),
+            }
+        };
+        let mut class_hints: Vec<ClassHints> = Vec::new();
         for _ in 0..8 {
             class_hints.clear();
             for (k, c) in found.iter().enumerate() {
                 if c.pos.is_dummy() {
                     continue;
                 }
-                let mut hints: Vec<(String, Hint)> = match table.field_hints.get(&c.pos) {
-                    Some(f) => f.clone(),
-                    None => c.typed.iter().filter_map(|(n, t)| Some((n.clone(), read.field_hint(t, 0)?))).collect(),
-                };
+                // The hints, methods and getters of the classes it extends that the module declares
+                // are its instances' too, the nearest class's first (a field a subclass declares
+                // again has its own hint): `this.pos.x` in a subclass's method of a field its base
+                // class declares.
+                let chain = chain(&found, k, &by_name);
+                let mut hints: Vec<(String, Hint)> = Vec::new();
+                let mut methods: HashMap<String, BytePos> = HashMap::new();
+                let mut getters: HashMap<String, BytePos> = HashMap::new();
+                for &j in &chain {
+                    for (n, h) in own_hints(&found[j], &read) {
+                        if !hints.iter().any(|(m, _)| *m == n) {
+                            hints.push((n, h));
+                        }
+                    }
+                    for (n, at) in &found[j].methods {
+                        methods.entry(n.clone()).or_insert(*at);
+                    }
+                    for (n, at) in &found[j].getters {
+                        getters.entry(n.clone()).or_insert(*at);
+                    }
+                }
                 let layout = chain_of(&found, k, &by_name);
                 let typed: Vec<(String, usize, Ty)> = layout.iter().enumerate().filter(|(_, (_, t))| *t != Ty::Dyn).map(|(slot, (n, t))| (n.clone(), slot, *t)).collect();
                 // A typed field, its own or of a class it extends, is read as a number where it is
@@ -918,28 +975,37 @@ impl Compiler {
                     }
                 }
                 if !hints.is_empty() || !typed.is_empty() {
-                    class_hints.push((c.pos, hints, typed, c.methods.clone()));
+                    let layout = layout.iter().enumerate().map(|(slot, (n, t))| (n.clone(), slot, *t)).collect();
+                    class_hints.push(ClassHints { pos: c.pos, hints, typed, layout, methods, getters });
                 }
             }
-            let now: HashSet<BytePos> = class_hints.iter().map(|h| h.0).collect();
+            let now: HashSet<BytePos> = class_hints.iter().map(|h| h.pos).collect();
             if now == read.hinted_classes {
                 break;
             }
             read.hinted_classes = now;
         }
         // Their objects first (a field may name another such class), then the fields' predictions.
-        for (pos, _, typed, methods) in &class_hints {
-            s.typed_fields |= !typed.is_empty();
-            s.objs.push(ObjInfo { fields: Vec::new(), nums: HashSet::new(), methods: methods.clone(), typed: typed.clone(), kinds: Vec::new() });
-            s.class_obj.insert(*pos, s.objs.len() - 1);
+        for h in &class_hints {
+            s.typed_fields |= !h.typed.is_empty();
+            s.objs.push(ObjInfo {
+                fields: Vec::new(),
+                nums: HashSet::new(),
+                methods: h.methods.clone(),
+                getters: h.getters.clone(),
+                typed: h.typed.clone(),
+                kinds: Vec::new(),
+                layout: h.layout.clone(),
+            });
+            s.class_obj.insert(h.pos, s.objs.len() - 1);
         }
-        for (pos, hints, _, _) in &class_hints {
-            let fields = hints.iter().map(|(n, h)| (n.clone(), s.pred_of_hint(h))).filter(|(_, p)| !matches!(p, Pred::None | Pred::Num)).collect();
-            let i = s.class_obj[pos];
+        for h in &class_hints {
+            let fields = h.hints.iter().map(|(n, hint)| (n.clone(), s.pred_of_hint(hint))).filter(|(_, p)| !matches!(p, Pred::None | Pred::Num)).collect();
+            let i = s.class_obj[&h.pos];
             s.objs[i].fields = fields;
-            s.objs[i].nums = hints.iter().filter(|(_, h)| matches!(h, Hint::Number | Hint::Typed(_))).map(|(n, _)| n.clone()).collect();
-            if self.table.mode == Mode::Lenient && table.field_hints.contains_key(pos) {
-                s.hinted.insert(*pos);
+            s.objs[i].nums = h.hints.iter().filter(|(_, hint)| matches!(hint, Hint::Number | Hint::Typed(_))).map(|(n, _)| n.clone()).collect();
+            if self.table.mode == Mode::Lenient && table.field_hints.contains_key(&h.pos) {
+                s.hinted.insert(h.pos);
             }
         }
         // The table's predictions (deprecated: a class's instance, as `Hint::Class` predicts it),

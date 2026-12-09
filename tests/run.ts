@@ -51,6 +51,10 @@
 //   jit-all-fuel7    both
 //   jit-stats        target/jit-stats/release/tsun-dev.exe --stats (--features dere,stats)
 //   jit-stats-fuel7  the same with TSUN_DERE_FUEL=7
+//   inline           target/release/tsun-dev.exe with TSUN_INLINE_OWN=2 and TSUN_VERIFY=1: every
+//                    method and getter a class declares first under its name inlined where it may
+//                    be, behind its guard (docs/language.md, "Inlined calls")
+//   jit-inline       the JIT's with TSUN_INLINE_OWN=2, TSUN_DERE_ALL=1 and TSUN_DERE_FUEL=7
 //
 // The binaries can be rebuilt while this runs: a run that cannot start, or whose binary changed
 // under it, is retried.
@@ -108,6 +112,10 @@ const allExecutors: Executor[] = [
   { name: "jit-all-fuel7", exe: jitExe, pre: [], env: { TSUN_DERE_ALL: "1", TSUN_DERE_FUEL: "7" }, family: ["jit"] },
   { name: "jit-stats", exe: jitStatsExe, pre: ["--stats"], stats: true, family: ["jit", "stats"] },
   { name: "jit-stats-fuel7", exe: jitStatsExe, pre: ["--stats"], env: { TSUN_DERE_FUEL: "7" }, stats: true, family: ["jit", "stats"] },
+  // Inlined bodies behind their guards wherever the compiler's own guess names a target
+  // (`TSUN_INLINE_OWN=2`, test scaffolding): every case gives what its calls give.
+  { name: "inline", exe: tsunExe, pre: [], env: { TSUN_INLINE_OWN: "2", TSUN_VERIFY: "1" }, family: ["inline"] },
+  { name: "jit-inline", exe: jitExe, pre: [], env: { TSUN_INLINE_OWN: "2", TSUN_DERE_ALL: "1", TSUN_DERE_FUEL: "7" }, family: ["jit", "inline"] },
 ];
 
 type Case = {

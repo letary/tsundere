@@ -80,8 +80,9 @@ pub(super) fn jump_target(op: Op, code: &[u32], pc: usize) -> Option<i64> {
     if form.aux == Aux::Jump {
         return Some(pc as i64 + 2 + code[pc + 1] as i32 as i64);
     }
-    // A struct field's miss, `NewStruct`'s: the last word, from the next instruction.
-    if form.aux == Aux::Field || form.aux == Aux::Struct {
+    // A struct field's miss, `NewStruct`'s, an inlined body's guard's: the last word, from the
+    // next instruction.
+    if form.aux.has_miss() {
         let len = opcode::len(op);
         return Some((pc + len) as i64 + code[pc + len - 1] as i32 as i64);
     }
@@ -367,7 +368,21 @@ fn aux(m: &ModuleInfo, p: &Proto, op: Op, w: &[u32]) -> Result<(), String> {
             zero(&w[2..4], "the cache")
         }
         Aux::Struct => new_struct(m, w),
+        // An inlined method's guard (`interp/guards.rs`): a function of the module, the miss a
+        // jump (`jump_target`).
+        Aux::FnGuard => function(m, w[1]),
+        // An inlined getter's: the property's name, its cache empty, the getter's function.
+        Aux::GetterGuard => {
+            atom(w[1], "the name")?;
+            zero(&w[2..7], "the inline cache")?;
+            function(m, w[7])
+        }
     }
+}
+
+/// A function of the module named in an AUX word.
+fn function(m: &ModuleInfo, f: u32) -> Result<(), String> {
+    if (f as usize) < m.protos.len() { Ok(()) } else { Err(format!("the function is {f}, past the module's {}", m.protos.len())) }
 }
 
 /// `NewStruct`'s words (`calls::new_struct`): its constructor is a base class's of a layout of at

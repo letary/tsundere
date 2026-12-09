@@ -85,7 +85,7 @@ use tsundere_core::opcode::{Op, enc_abc};
 
 use super::expr::{const_num, unparen};
 use super::scope::{Binding, Kind};
-use super::table::{Hint, Mode, NumType, TypedArray};
+use super::table::{Hint, Mode, NumType, TargetKind, TypedArray};
 use super::typed::{ETy, Ty, ann_ty, bin_ty};
 use super::{Compiler, Patch, R};
 
@@ -133,8 +133,10 @@ pub(super) struct ObjInfo {
     /// The properties declared numbers (`Hint::Number`, `Hint::Typed`): read as numbers in a
     /// converting tree (`convert::num_prop`).
     pub(super) nums: HashSet<String>,
-    /// A class's instance methods (their results' predictions).
+    /// A class's instance methods and getters (their results' predictions), its own and those of
+    /// the classes it extends that the module declares.
     pub(super) methods: HashMap<String, BytePos>,
+    pub(super) getters: HashMap<String, BytePos>,
     /// A class's typed fields (docs/language.md, "Typed fields"): each one's name, the slot the
     /// compile guesses it is in (its instruction proves the slot at run time) and its kind. An
     /// object type's properties declared `f64` / `i32` (`Hint::Typed`) alike, by their order in the
@@ -144,6 +146,12 @@ pub(super) struct ObjInfo {
     /// order: the kinds an object literal made for a place of the type gives their slots
     /// (docs/objects.md, "Literal layouts"; `objects::object_lit_in`). None for a class.
     pub(super) kinds: Vec<(String, Ty)>,
+    /// A class's layout (docs/objects.md, "Class layouts"), as the compile guesses it: every
+    /// field its instances have from their `new`, of any kind, with the slot it is guessed in and
+    /// its kind; those of the classes it extends that the module declares first. A read or a
+    /// write of one of these names off a predicted instance is a declared field's (`decl_field`).
+    /// None for an object type, whose literals have their keys in their own orders.
+    pub(super) layout: Vec<(String, usize, Ty)>,
 }
 
 /// The place an object literal is the value of, when the place is declared with an object type
@@ -284,7 +292,7 @@ impl Structs {
                     .collect();
                 let typed = props.iter().enumerate().filter_map(|(slot, (n, h))| if let Hint::Typed(k) = h { Some((n.clone(), slot, k.ty())) } else { None }).collect();
                 self.typed_fields |= !kinds.is_empty();
-                self.objs.push(ObjInfo { fields, nums, methods: HashMap::new(), typed, kinds });
+                self.objs.push(ObjInfo { fields, nums, methods: HashMap::new(), getters: HashMap::new(), typed, kinds, layout: Vec::new() });
                 Pred::Obj(self.objs.len() - 1)
             }
             Hint::DenseArray(k) => Pred::Dense(k.ty(), false),
@@ -296,6 +304,13 @@ impl Structs {
             Hint::Number | Hint::Typed(_) => Pred::Num,
         }
     }
+}
+
+/// `TSUN_GUARDED=0`: a declared field's read and write stay the generic property instructions
+/// (`decl_field`; a comparison). Read once.
+fn guarded_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSUN_GUARDED").as_deref() != Ok("0"))
 }
 
 /// A guarded field read (`guard_of`).
@@ -431,17 +446,26 @@ impl Compiler {
             Expr::Lit(Lit::Str(_)) | Expr::Tpl(_) => Pred::Str,
             Expr::Array(_) => Pred::Array,
             Expr::Member(m) => match (self.pred_of(&m.obj), &m.prop) {
-                (Pred::Obj(i), MemberProp::Ident(f)) => self.obj_field(i, f.sym.as_str()),
+                // A field's hint, else a getter's result: the class's getter of the name, or the
+                // one a bundler names (`TypeTable::targets`).
+                (Pred::Obj(i), MemberProp::Ident(f)) => match self.obj_field(i, f.sym.as_str()) {
+                    Pred::None => match self.structs.objs[i].getters.get(f.sym.as_str()) {
+                        Some(at) => self.result_pred(*at),
+                        None => self.target_pred(f, TargetKind::Getter),
+                    },
+                    p => p,
+                },
                 (Pred::ObjElems(i), MemberProp::Computed(_)) => Pred::Obj(i),
+                (_, MemberProp::Ident(f)) => self.target_pred(f, TargetKind::Getter),
                 _ => Pred::None,
             },
             Expr::Call(c) => match &c.callee {
                 Callee::Expr(f) => match unparen(f) {
                     Expr::Member(m) => {
-                        let Pred::Obj(i) = self.pred_of(&m.obj) else { return Pred::None };
-                        match &m.prop {
-                            MemberProp::Ident(name) => self.structs.objs[i].methods.get(name.sym.as_str()).and_then(|at| self.structs.results.get(at)).copied().unwrap_or_default(),
-                            _ => Pred::None,
+                        let MemberProp::Ident(name) = &m.prop else { return Pred::None };
+                        match self.pred_of(&m.obj) {
+                            Pred::Obj(i) if let Some(at) = self.structs.objs[i].methods.get(name.sym.as_str()) => self.result_pred(*at),
+                            _ => self.target_pred(name, TargetKind::Method),
                         }
                     }
                     // A field helper's call on an object whose field is predicted.
@@ -472,6 +496,24 @@ impl Compiler {
                 let p = self.pred_of(&c.cons);
                 if p == self.pred_of(&c.alt) { p } else { Pred::None }
             }
+            _ => Pred::None,
+        }
+    }
+
+    /// The prediction of the result of the function whose node starts at `at` (a method, a getter).
+    fn result_pred(&self, at: BytePos) -> Pred {
+        self.structs.results.get(&at).copied().map(|p| if let Pred::Dense(k, _) = p { Pred::Dense(k, false) } else { p }).unwrap_or_default()
+    }
+
+    /// The prediction of the result of the function a bundler names as the target of the member
+    /// whose name is `name` (`TypeTable::targets`: a getter a read runs, a method a call calls),
+    /// when it is of `kind`. A hint, as every prediction is.
+    fn target_pred(&self, name: &IdentName, kind: TargetKind) -> Pred {
+        if name.span.lo.is_dummy() {
+            return Pred::None;
+        }
+        match self.table.types().targets.get(&name.span.lo) {
+            Some(t) if t.kind == kind => self.result_pred(t.func),
             _ => Pred::None,
         }
     }
@@ -591,6 +633,22 @@ impl Compiler {
             Pred::Obj(i) => self.structs.objs[i].typed.iter().find(|(n, _, _)| n == field).map(|(_, slot, k)| (*slot, *k)),
             _ => None,
         }
+    }
+
+    /// The declared field the member `mem` reads or writes (docs/language.md, "Declared fields"):
+    /// a name of the layout of the class whose instance its receiver is predicted to be, of any
+    /// kind; its name's atom, the slot the compile guesses (the instruction proves it at run time),
+    /// and its kind. The receiver is any expression: it is evaluated once, as the read as written
+    /// evaluates it, and the instruction's slow path is the read as written. `TSUN_GUARDED=0`
+    /// turns it off (a comparison).
+    pub(in crate::compile) fn decl_field(&self, mem: &MemberExpr) -> Option<(u32, usize, Ty)> {
+        let MemberProp::Ident(f) = &mem.prop else { return None };
+        if !guarded_on() || self.structs.objs.is_empty() {
+            return None;
+        }
+        let Pred::Obj(i) = self.pred_of(&mem.obj) else { return None };
+        let (_, slot, kind) = self.structs.objs[i].layout.iter().find(|(n, _, _)| n == f.sym.as_str())?;
+        Some((intern(f.sym.as_str()), (*slot).min(255), *kind))
     }
 
     /// Whether the compile predicts a typed field anywhere (a class's, an object type's).

@@ -50,7 +50,7 @@ pub(super) fn erased(d: &Decl) -> bool {
 /// Whether running the function's code can reach its end: its last instruction goes on to the
 /// next, or a jump or a handler goes there. Code that cannot needs no implicit return (and a
 /// typed function, which returns on every path, has none to be checked).
-fn end_reachable(code: &[u32], handlers: &[Handler]) -> bool {
+pub(super) fn end_reachable(code: &[u32], handlers: &[Handler]) -> bool {
     let n = code.len();
     let mut last = None;
     let mut pc = 0;
@@ -61,6 +61,9 @@ fn end_reachable(code: &[u32], handlers: &[Handler]) -> bool {
             Some(pc as i64 + 1 + opcode::sj(code[pc]) as i64)
         } else if form.aux == Aux::Jump {
             Some(pc as i64 + 2 + code[pc + 1] as i32 as i64)
+        } else if form.aux.has_miss() {
+            // A guard's miss (a typed field's, `NewStruct`'s, an inlined body's).
+            Some((pc + opcode::len(op)) as i64 + code[pc + opcode::len(op) - 1] as i32 as i64)
         } else {
             None
         };
@@ -125,6 +128,14 @@ impl Compiler {
             self.arguments_length = Some(length);
             return self.function(name, kind, &params, Body::Block(&stmts), span, None);
         }
+        self.open_function(name, kind, params, body, span, sig)?;
+        self.finish_fn(span)
+    }
+
+    /// `function` up to its proto: the function's context pushed and its body compiled into it
+    /// (a function that reads `arguments` is `function`'s to rewrite first). What `finish_fn` makes
+    /// a proto of, or `inline` a body to put in its callers.
+    pub(super) fn open_function(&mut self, name: &str, kind: FnKind, params: &[Pat], body: Body, span: Span, sig: Option<&Sig>) -> R<()> {
         let mut f = FnCtx::new(name, kind, span);
         // A generator function is no constructor, nor is an async one; the frame of either is a
         // generator's (`GenStart`, `AsyncStart`).
@@ -188,7 +199,7 @@ impl Compiler {
                 }
             }
         }
-        self.finish_fn(span)
+        Ok(())
     }
 
     /// `return e` outside every `try` (no `finally` to run, no loop's iterator to close), where
@@ -307,6 +318,7 @@ impl Compiler {
         (p.flags, p.inst_slots) = (f.flags, f.inst_slots);
         let index = self.protos.len() - 1;
         self.struct_fixups.extend(f.struct_fixups.into_iter().map(|(pc, class)| (index, pc, class)));
+        self.inline.fixups.extend(f.inline_fixups.into_iter().map(|(pc, callee)| (index, pc, callee)));
         Ok(index)
     }
 

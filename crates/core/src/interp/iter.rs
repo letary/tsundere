@@ -416,11 +416,37 @@ pub(super) unsafe fn op_iterinit(s: &mut St, i: u32) -> Ctl {
 }
 
 /// `IterNext A B` + AUX: R[A] = the next value of the iterator at R[B], and the jump, when there
-/// is one: a loop tests at the bottom.
+/// is one: a loop tests at the bottom. Two of `step`'s cases inline: the walk of an array without
+/// holes (the element at the position, the position moved on) and a map's or a set's iterator
+/// the VM steps (`collections::step`); anything else is `step`.
 #[inline(always)]
 pub(super) unsafe fn op_iternext(s: &mut St, i: u32) -> Ctl {
     unsafe {
-        match step(Js::frame(s.vm, s.base), reg(s, b(i))) {
+        let it = reg(s, b(i));
+        let (x, state) = (*it, *it.add(1));
+        if x.is_object() {
+            // An int32 position with an object: an array (`init` gives nothing else a position).
+            if state.is_int() && is_holeless_array(x.ptr::<Header>()) {
+                let arr = x.ptr::<Array>();
+                let pos = state.as_int() as u32;
+                if pos < (*arr).len {
+                    let v = *(*arr).elems.add(pos as usize);
+                    incref_if_heap(v);
+                    *it.add(1) = Value::int((pos + 1) as i32);
+                    set(reg(s, a(i)), v);
+                    return branch(s, true);
+                }
+            } else if state == WALK {
+                return match collections::step(it) {
+                    Some(v) => {
+                        set(reg(s, a(i)), v);
+                        branch(s, true)
+                    }
+                    None => branch(s, false),
+                };
+            }
+        }
+        match step(Js::frame(s.vm, s.base), it) {
             Ok(Some(v)) => {
                 set(reg(s, a(i)), v);
                 branch(s, true)

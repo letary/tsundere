@@ -57,9 +57,27 @@ struct Walker<'a> {
     sites: Vec<(usize, Site)>,
 }
 
+/// Whether a register of this kind may hold a heap value (an object, a string, a cell, a
+/// BigInt): every kind that holds a value but a number's, and every kind of the VM's own pairs
+/// (an iterator's `next`, a `for..in`'s keys). Not `Uninit`, which this frame did not write: what
+/// an earlier frame left there is that frame's.
+fn may_hold_heap(k: Kind) -> bool {
+    !matches!(k, Kind::Uninit | Kind::F64 | Kind::I32 | Kind::ForInPos)
+}
+
+/// Marks in `heap` the registers that may hold a heap value in `st`.
+fn note_heap(heap: &mut [bool], st: &State) {
+    for (h, k) in heap.iter_mut().zip(&st.regs) {
+        *h |= may_hold_heap(*k);
+    }
+}
+
 /// Runs the dataflow of function `p`, whose captured variables' cells hold `ups`: the closures
-/// its reachable code makes.
-pub(super) fn run(m: &ModuleInfo, p: &Proto, d: &Decoded, ups: &[Content]) -> Result<Vec<Site>, Fail> {
+/// its reachable code makes, and the registers that may ever hold a heap value this frame wrote
+/// (`may_hold_heap` in the entry state or in a state any reachable instruction leaves: a write is
+/// seen in the state its instruction leaves, before a join can make it `Uninit`; and what a call
+/// instruction itself leaves in its window, which its state calls clobbered: `new`'s R[A+3]).
+pub(super) fn run(m: &ModuleInfo, p: &Proto, d: &Decoded, ups: &[Content]) -> Result<(Vec<Site>, Vec<bool>), Fail> {
     let n = p.code.len();
     let nregs = p.nregs as usize;
     let typed = p.sig.as_ref().is_some_and(|s| s.typed());
@@ -101,6 +119,8 @@ pub(super) fn run(m: &ModuleInfo, p: &Proto, d: &Decoded, ups: &[Content]) -> Re
             _ => Kind::Val,
         };
     }
+    let mut heap = vec![false; nregs];
+    note_heap(&mut heap, &entry);
     let mut states: Vec<Option<State>> = vec![None; leaders.len()];
     states[0] = Some(entry);
     let mut queued = vec![false; leaders.len()];
@@ -134,16 +154,31 @@ pub(super) fn run(m: &ModuleInfo, p: &Proto, d: &Decoded, ups: &[Content]) -> Re
             for (spc, site) in w.sites.drain(..) {
                 sites.insert(spc, site);
             }
+            note_heap(&mut heap, &st);
+            // What the instruction itself may leave in a register its states call clobbered: a
+            // `new`'s new target, R[A+3] (which `NewSelf` copies there from R[A]), stays where it
+            // is when the constructor is a bound function's (`func::construct_bound`) or none is
+            // run (a raise before it).
+            if matches!(op, Op::New | Op::NewSelf | Op::NewSpread) {
+                let r = opcode::a(p.code[pc]) + 3;
+                if r < nregs {
+                    heap[r] = true;
+                }
+            }
             if handler != 0
                 && let Some(mut r) = out.raise
             {
                 let h = &p.handlers[handler as usize - 1];
                 r.regs[h.reg as usize] = Kind::Val;
+                note_heap(&mut heap, &r);
                 join(&mut states, &mut work, &mut queued, block_at[h.target as usize] as usize, &r);
             }
             match out.jump {
                 Jump::None => {}
                 Jump::Same | Jump::Own(_) => {
+                    if let Jump::Own(s) = &out.jump {
+                        note_heap(&mut heap, s);
+                    }
                     let t = jump_target(op, &p.code, pc).unwrap() as usize;
                     let s = if let Jump::Own(s) = &out.jump { s } else { &st };
                     join(&mut states, &mut work, &mut queued, block_at[t] as usize, s);
@@ -163,7 +198,7 @@ pub(super) fn run(m: &ModuleInfo, p: &Proto, d: &Decoded, ups: &[Content]) -> Re
             pc = next;
         }
     }
-    Ok(sites.into_values().collect())
+    Ok((sites.into_values().collect(), heap))
 }
 
 /// The instructions after which a block ends even without a jump.

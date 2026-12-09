@@ -75,7 +75,8 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::GetDense(_) | Class::GetTyped(_) => fall_only(&[b, c], &[a]),
         Class::SetDense(_) | Class::SetTyped(_) | Class::SetElem | Class::SetNum { .. } => both(&[a, b, c], &[]),
         Class::GetNum { imm, .. } | Class::GetElem { imm } => both(&if imm { vec![b] } else { vec![b, c] }, &[a]),
-        Class::GetFieldNum { .. } | Class::GetPropNum => both(&[b], &[a]),
+        Class::GetFieldNum { .. } | Class::GetPropNum | Class::GetFieldD => both(&[b], &[a]),
+        Class::SetFieldD => both(&[a, b], &[]),
         Class::GetNums | Class::GetElems => both(&[b], &(a..a + (c >> 4) + 1).collect::<Vec<_>>()),
         Class::Arith(_, rhs) => both(&if rhs == Rhs::Reg { vec![b, c] } else { vec![b] }, &[a]),
         Class::Neg => both(&[b], &[a]),
@@ -100,6 +101,7 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
             fall_only(&uses, &[c])
         }
         Class::Ret => both(&[a], &[]),
+        Class::GuardFn => both(&[a], &[]),
         Class::Jmp | Class::RetUndef => both(&[], &[]),
         Class::StrCode => UseDef { uses: set(&[a + 3, a + 4]), def_fall: Regs::default(), def_jump: set(&[a]) },
         Class::MathF => UseDef { uses: set(&(a + 4..a + 4 + b).collect::<Vec<_>>()), def_fall: Regs::default(), def_jump: set(&[a]) },
@@ -121,7 +123,7 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
 /// The opcode of `w` has a jump edge.
 pub(super) fn jump_target_of(w: u32) -> bool {
     let op = opcode::op_of(w);
-    op == Op::Jmp || matches!(opcode::form(op).aux, Aux::Jump | Aux::Field | Aux::Struct)
+    op == Op::Jmp || opcode::form(op).aux == Aux::Jump || opcode::form(op).aux.has_miss()
 }
 
 /// The registers live before each instruction of the function (every instruction, not only the

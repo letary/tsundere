@@ -1,0 +1,91 @@
+instance holder 4 false ["holder","body",2] {"n":"body","m":2} no body:1 2 6
+instance w4 5 true 4 6 ["t4"]
+instance 11
+instance w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+instance body
+again holder 4 false ["holder","body",2] {"n":"body","m":2} no body:1 2 6
+again w4 5 true 4 6 ["t4"]
+again 11
+again w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+again body
+subclass holder 4 false ["holder","body",2] {"n":"body","m":2} no body:1 2 6
+subclass w4 5 true 4 6 ["t4"]
+subclass 11
+subclass w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+subclass body
+sibling sibling 9 true ["sibling","body",2] {"n":"body","m":2} no body:1 2 6
+sibling w4 10 false 4 6 ["t4"]
+sibling 11
+sibling w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+sibling body
+plain 42 13 true [42,7,2] {"n":7,"m":3} no 7:10 fm 300
+plain w4 12 0 4 6 ["t4"]
+plain 28
+plain w4 {"pos":{"x":6,"y":20,"z":30},"name":7,"mass":4,"tags":["t4"]} i0
+plain 7
+null TypeError: Cannot read properties of null (reading 'label')
+null TypeError: Cannot set properties of null (setting 'label')
+null TypeError: Cannot read properties of null (reading 'body')
+null TypeError: Cannot read properties of null (reading 'label')
+null TypeError: Cannot read properties of null (reading 'body')
+undefined TypeError: Cannot read properties of undefined (reading 'label')
+undefined TypeError: Cannot set properties of undefined (setting 'label')
+undefined TypeError: Cannot read properties of undefined (reading 'body')
+undefined TypeError: Cannot read properties of undefined (reading 'label')
+undefined TypeError: Cannot read properties of undefined (reading 'body')
+number TypeError: Cannot read properties of undefined (reading 'mass')
+number TypeError: Cannot create property 'label' on number '12'
+number TypeError: Cannot read properties of undefined (reading 'pos')
+number TypeError: Cannot read properties of undefined (reading '0')
+number undefined
+string TypeError: Cannot read properties of undefined (reading 'mass')
+string TypeError: Cannot create property 'label' on string 'str'
+string TypeError: Cannot read properties of undefined (reading 'pos')
+string TypeError: Cannot read properties of undefined (reading '0')
+string undefined
+proxy trapped 4 false ["trapped","body",2] {"n":"body","m":2} no body:1 2 6
+proxy trapped 5 true 4 6 ["t4"]
+proxy 11
+proxy trapped {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+proxy body
+accessor getter1 4 false ["getter2","body",2] {"n":"body","m":2} no body:1 2 6
+accessor getter103 5 true 4 6 ["t4"]
+accessor 11
+accessor getter104 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+accessor body
+accessor seen 104
+deleted undefined 4 false [null,"body",2] {"n":"body","m":2} no body:1 2 6
+deleted w4 5 true 4 6 ["t4"]
+deleted 11
+deleted w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+deleted body
+readonly fixed 4 false ["fixed","body",2] {"n":"body","m":2} no body:1 2 6
+readonly TypeError: Cannot assign to read only property 'label' of object '#<Holder>'
+readonly 6
+readonly fixed {"pos":{"x":1,"y":2,"z":3},"name":"body","mass":2,"tags":["a"]} body
+readonly body
+added holder 4 false ["holder","body",2] {"n":"body","m":2} no body:1 2 6
+added w4 5 true 4 6 ["t4"]
+added 11
+added w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+added body
+reproto holder 4 false ["holder","body",2] {"n":"body","m":2} no body:1 proto 6
+reproto w4 5 true 4 6 ["t4"]
+reproto 11
+reproto w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+reproto body
+frozen holder 4 false ["holder","body",2] {"n":"body","m":2} no body:1 2 6
+frozen TypeError: Cannot assign to read only property 'label' of object '#<Holder>'
+frozen 6
+frozen holder {"pos":{"x":1,"y":2,"z":3},"name":"body","mass":2,"tags":["a"]} body
+frozen body
+shadow holder 4 false ["holder","body",2] {"n":"body","m":2} no body:1 2 6
+shadow w4 5 true 4 6 ["t4"]
+shadow 11
+shadow w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+shadow body
+last holder 4 false ["holder","body",2] {"n":"body","m":2} no body:1 2 6
+last w4 5 true 4 6 ["t4"]
+last 11
+last w4 {"pos":{"x":6,"y":2,"z":3},"name":"body","mass":4,"tags":["t4"]} body
+last body

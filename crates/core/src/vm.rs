@@ -62,6 +62,12 @@ pub struct Proto {
     /// keeps reaching its own module's slots and functions; `GetGlobal` its own context's global
     /// object. Made when the module is loaded (`link`).
     pub(crate) frame_k: Vec<Value>,
+    /// The registers its returns release, from R0: `nregs`, or once its module is loaded the
+    /// first ones past which no register holds a heap value the frame owns, as the verifier's
+    /// dataflow proves it (`verify::release_ends`; a call that passes more arguments than the
+    /// function has parameters raises it to cover them, `interp::calls::extra_args`). Its returns'
+    /// B says the same (`set_release_end`): what `Ret` releases, read where it always was.
+    pub(crate) release_end: u8,
     /// What kind of function it is (`func::CTOR`, ...): whether `new` accepts it, what `new` does
     /// before it enters it. Set by the compiler; 0 is a function that is not a constructor.
     pub flags: u8,
@@ -245,6 +251,7 @@ impl Proto {
             jit_callee_tried: false,
             jit_callee: None,
             frame_k: Vec::new(),
+            release_end: nregs,
             flags: 0,
             inst_slots: 0,
             inst_shape: core::ptr::null_mut(),
@@ -336,6 +343,32 @@ impl Proto {
         k.push(Value(context as u64));
         k.extend_from_slice(&self.k);
         self.frame_k = k;
+    }
+
+    /// Makes the function's returns release its registers from R0 to `end` (at most `nregs`): its
+    /// `release_end`, and the B of each of its `Ret` / `RetUndef` (the bytecode's B is `nregs`,
+    /// which the verifier proves; this is the loaded code's, as an inline cache is). Through raw
+    /// pointers: the interpreter may be running the function (`interp::calls::extra_args`).
+    ///
+    /// # Safety
+    ///
+    /// `p` is a live function of a loaded module whose code starts at `code`; no frame of it holds
+    /// a heap value it owns in a register from `end` on (`verify::release_ends`), and `end` is no
+    /// lower than its `release_end` once a call passed it arguments up to there.
+    pub(crate) unsafe fn set_release_end(p: *mut Proto, code: *mut u32, end: u8) {
+        unsafe {
+            (*p).release_end = end;
+            let n = (*p).code.len();
+            let mut pc = 0;
+            while pc < n {
+                let w = *code.add(pc);
+                let op = crate::opcode::op_of(w);
+                if op == Op::Ret || op == Op::RetUndef {
+                    *code.add(pc) = (w & !(0xff << 16)) | (end as u32) << 16;
+                }
+                pc += crate::opcode::len(op);
+            }
+        }
     }
 
     /// Gives each object literal's shape (`NewObj`'s operand, made by the compiler before any VM
@@ -873,6 +906,9 @@ impl Vm {
                 }
             }
         }
+        // The registers each function's returns release, from the verifier's dataflow (not from
+        // the module's maker): computed before the module moves.
+        let release = crate::verify::release_ends(&module);
         self.modules.push(Loaded { module, slots, context: self.current });
         let loaded = self.modules.last_mut().unwrap();
         // The interpreter rewrites instructions in place (inline caches), so it gets the code
@@ -891,6 +927,10 @@ impl Vm {
             p.imports = imports;
             p.link(slots, protos, context);
             p.literals_in_realm();
+            if release[i] < p.nregs {
+                let code = p.code.as_mut_ptr();
+                unsafe { Proto::set_release_end(p, code, release[i]) };
+            }
         }
         Ok(unsafe { protos.add(loaded.module.main) })
     }
@@ -934,7 +974,10 @@ impl Vm {
                     }
                     // A typed field's guard (`interp/fields.rs`): its cache emptied (C, the slot
                     // the guard was proved for, is read only with it).
-                    if matches!(op, Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW | Op::GetFieldV | Op::GetFieldNF | Op::GetFieldNW | Op::GetPropN) {
+                    if matches!(
+                        op,
+                        Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW | Op::GetFieldV | Op::GetFieldNF | Op::GetFieldNW | Op::GetPropN | Op::GetFieldD | Op::SetFieldD
+                    ) {
                         p.code[pc + 2] = 0;
                         p.code[pc + 3] = 0;
                     }
@@ -942,6 +985,11 @@ impl Vm {
                     // the slot, the kind and the shape an add arrives at by the shape it holds).
                     if op == Op::DefField {
                         p.code[pc + 2..pc + len(op)].fill(0);
+                    }
+                    // An inlined getter's guard (`interp/guards.rs`): its cache (shape, slot
+                    // address, epoch) emptied; its name, function and miss kept.
+                    if op == Op::GuardGetter {
+                        p.code[pc + 2..pc + 7].fill(0);
                     }
                     crate::interp::forget_private(op, &mut p.code, pc);
                     pc += len(op);
@@ -1306,7 +1354,9 @@ unsafe fn closure_entry(p: *mut Proto) -> Option<JitEntry> {
 }
 
 /// A closure of `p` created by the frame at `base`: it captures cells from that frame's
-/// registers and from that frame's own closure.
+/// registers and from that frame's own closure. A register that still holds its variable's value
+/// gets the variable's cell now, the value moved into it (`interp::base`, "Captured variables"):
+/// every closure that captures it after this one shares that cell, and so does the frame.
 pub(crate) unsafe fn new_closure(p: *mut Proto, base: *mut Value) -> Value {
     unsafe {
         let n = (*p).upvals.len();
@@ -1333,7 +1383,11 @@ pub(crate) unsafe fn new_closure(p: *mut Proto, base: *mut Value) -> Value {
         let up = upvalues(v.ptr::<Closure>());
         for (j, (from_reg, index)) in (*p).upvals.iter().enumerate() {
             let cell = if *from_reg {
-                *base.add(*index as usize)
+                let r = base.add(*index as usize);
+                if !(*r).is_cell() {
+                    *r = interp::boxed(*r);
+                }
+                *r
             } else {
                 *upvalues((*base.sub(3)).ptr::<Closure>()).add(*index as usize)
             };

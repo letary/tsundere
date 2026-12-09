@@ -164,6 +164,14 @@ pub enum Aux {
     /// for (two bits a field: 0 none, 1 `F64`, 2 `I32`), then the offset of the miss (signed,
     /// from the next instruction).
     Struct,
+    /// `GuardFn` (an inlined method's guard): the function of the module the callee must be a
+    /// closure of, then the offset of the inlined body, where it jumps when that holds (signed,
+    /// from the next instruction).
+    FnGuard,
+    /// `GuardGetter` (an inlined getter's guard): a named property's (the atom, then the inline
+    /// cache: shape: 2, slot address: 2, epoch), then the getter's function and the offset of the
+    /// inlined body (signed, from the next instruction).
+    GetterGuard,
 }
 
 impl Aux {
@@ -172,12 +180,19 @@ impl Aux {
         match self {
             Aux::None => 0,
             Aux::Jump | Aux::Atom | Aux::Key | Aux::Mode | Aux::ClassInfo => 1,
-            Aux::Shape => 2,
+            Aux::Shape | Aux::FnGuard => 2,
             Aux::FieldNum => 3,
             Aux::PrivCache | Aux::PrivCheck | Aux::Field => 4,
             Aux::Struct => 5,
             Aux::PropCache => 6,
+            Aux::GetterGuard => 8,
         }
+    }
+
+    /// Whether the last word is the offset of a jump from the next instruction: a typed field's
+    /// guard's miss, `NewStruct`'s, an inlined body's guard's body.
+    pub const fn has_miss(self) -> bool {
+        matches!(self, Aux::Field | Aux::Struct | Aux::FnGuard | Aux::GetterGuard)
     }
 }
 
@@ -269,6 +284,8 @@ pub fn quiet(op: Op) -> bool {
             | SetTypedW
             | GetFieldV
             | NewStruct
+            | GuardFn
+            | GuardGetter
     )
 }
 

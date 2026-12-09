@@ -607,7 +607,8 @@ class Body3 extends Body {
 }
 const b = new Body3(3, 4)
 for (let i = 0; i < 3; i++) b.step(0.25)
-const odd: any = new Body(1, 2)
+// (Read out of an array: no prediction of `odd` in the tree either, where `any` is gone.)
+const odd: any = [new Body(1, 2)][0]
 odd.x = '5'
 throw [b.len3(), b.x, b.n, odd.x, typeof odd.x, odd.len2()].join(' ');
 ";

@@ -23,16 +23,25 @@ pub unsafe extern "C" fn get_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
                 Some(*(*(o as *mut Object)).extra.add(c(*pc)))
             } else if hit && op == Op::GetPropProto as u8 && *pc.add(crate::interp::props::EPOCH_GET) == (*rt::rt()).proto_epoch {
                 Some(*crate::interp::props::cached_slot(pc))
-            } else if hit && op == Op::GetPropGetter as u8 && *pc.add(crate::interp::props::EPOCH_GET) == (*rt::rt()).proto_epoch {
-                let get = (*(*crate::interp::props::cached_slot(pc)).ptr::<crate::object::Accessor>()).get;
+            } else if hit
+                && op == Op::GetPropGetter as u8
+                && let Some(pair) = crate::interp::accessors::accessor_pair(pc, x)
+            {
+                let get = (*(*pair).ptr::<crate::object::Accessor>()).get;
                 if crate::interp::accessors::enterable(get, 0) {
-                    return accessor(vm, base, get, x, None);
+                    // A getter that only reads a property of `this` its read's cache answers:
+                    // that slot, as the interpreter reads it (`accessors::plain_getter`).
+                    match crate::interp::accessors::plain_getter(get, x) {
+                        Some(v) => Some(v),
+                        None => return accessor(vm, base, get, x, None),
+                    }
+                } else {
+                    None
                 }
-                None
             } else if op == Op::GetArrLen as u8 && (*o).hdr.kind == KIND_ARRAY {
                 return Value::int((*(o as *mut Array)).len as i32).0;
             } else if op == Op::GetPropPoly as u8 {
-                match crate::interp::poly::get_slot(x, *pc.add(1)) {
+                match crate::interp::poly::get_slot(pc, x) {
                     Some(Ok(v)) => return v.0,
                     Some(Err(get)) => return accessor(vm, base, get, x, None),
                     None => None,
@@ -44,6 +53,11 @@ pub unsafe extern "C" fn get_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
                 incref_if_heap(v);
                 return v.0;
             }
+        } else if (*pc & 0xff) as u8 == Op::GetPropProto as u8
+            && let Some(v) = crate::interp::props::primitive_hit(pc, x)
+        {
+            // A string's or a number's method (`props::primitive_site`).
+            return v.0;
         }
         // The generic path runs an inherited getter nested, where the interpreter enters it as a
         // frame: when the native stack is low, the interpreter does it.
@@ -51,6 +65,30 @@ pub unsafe extern "C" fn get_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
             return LEAVE;
         }
         crate::interp::props::get_prop_slow(vm, base, pc, x).0
+    }
+}
+
+/// `GetFieldD` at `pc` on `x` (borrowed) where its cached shape did not serve: the value (owned),
+/// `EXCEPTION`, or `LEAVE` (the native stack is low: the generic path may run a getter nested), as
+/// the handler's slow path computes it (`fields::decl_read`, which caches the shape it proves).
+/// What compiled code calls for such a read outside a field group (`TSUN_DERE_GROUPS=0`).
+pub unsafe extern "C" fn decl_get(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64) -> u64 {
+    unsafe {
+        if native_stack_low() {
+            return LEAVE;
+        }
+        crate::interp::fields::decl_read(vm, base, pc, Value(x)).0
+    }
+}
+
+/// `SetFieldD` at `pc`: `x.name = v` (both borrowed) where its cached shape did not serve:
+/// `UNDEFINED`, `EXCEPTION`, or `LEAVE`, as the handler's slow path does it (`fields::decl_write`).
+pub unsafe extern "C" fn decl_set(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64, v: u64) -> u64 {
+    unsafe {
+        if native_stack_low() {
+            return LEAVE;
+        }
+        crate::interp::fields::decl_write(vm, base, pc, Value(x), Value(v)).0
     }
 }
 
@@ -72,8 +110,8 @@ pub const LEAVE: u64 = Value::EXCEPTION.bits() + 2;
 
 /// `SetProp*` at `pc`: `x.name = v` (both borrowed): `UNDEFINED`, `EXCEPTION`, or `LEAVE`. The site's own
 /// cached forms, the shared cache, else the generic path (a setter runs nested). A setter the site
-/// or the shared cache holds (`SetPropSetter`, `poly::SET_SETTER`) is entered as a call is
-/// (`accessor`), with no lookup.
+/// or the shared cache holds (`SetPropSetter`, inherited or own, `poly::SET_SETTER`) is entered as a
+/// call is (`accessor`), with no lookup.
 pub unsafe extern "C" fn set_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64, v: u64) -> u64 {
     unsafe {
         let (x, v) = (Value(x), Value(v));
@@ -108,14 +146,23 @@ pub unsafe extern "C" fn set_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
                 (*o).obj.shape = cached;
                 return Value::UNDEFINED.0;
             }
-            if shape == cached && op == Op::SetPropSetter as u8 && *pc.add(crate::interp::props::EPOCH_SET) == (*rt::rt()).proto_epoch {
-                let setter = (*(*crate::interp::props::cached_slot(pc)).ptr::<crate::object::Accessor>()).set;
+            if shape == cached
+                && op == Op::SetPropSetter as u8
+                && let Some(pair) = crate::interp::accessors::accessor_pair(pc, x)
+            {
+                let setter = (*(*pair).ptr::<crate::object::Accessor>()).set;
                 if crate::interp::accessors::enterable(setter, 1) {
+                    // A setter that only stores its argument into a property of `this` its store's
+                    // cache answers: that store, as the interpreter makes it
+                    // (`accessors::plain_setter`).
+                    if crate::interp::accessors::plain_setter(setter, x, v) {
+                        return Value::UNDEFINED.0;
+                    }
                     return setter_result(accessor(vm, base, setter, x, Some(v)));
                 }
             }
             if op == Op::SetPropPoly as u8 {
-                match crate::interp::poly::set_slot(x, *pc.add(1), v) {
+                match crate::interp::poly::set_slot(pc, x, v) {
                     Some(Ok(())) => return Value::UNDEFINED.0,
                     Some(Err(setter)) => return setter_result(accessor(vm, base, setter, x, Some(v))),
                     None => {}
@@ -204,14 +251,26 @@ pub(super) unsafe fn setter_result(r: u64) -> u64 {
 // ---------------------------------------------------------------------------------------------
 // Field groups: one proof for every typed field access of one value
 
-/// A field of a group: its slot, its name, its kind (`Ty::F64` 1, `Ty::I32` 2).
+/// A field of a group: its slot, its name, and what the group's accesses of it need of the slot
+/// (`kind`: one of the `FIELD_*`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GroupField {
     pub slot: u32,
     pub atom: u32,
-    pub int: u32,
+    pub kind: u32,
 }
+
+/// A typed field of kind `F64` (`GetFieldF`, `SetFieldF`, `GetFieldNF`).
+pub const FIELD_F64: u32 = 0;
+/// A typed field of kind `I32`.
+pub const FIELD_I32: u32 = 1;
+/// A declared field read as a value (`GetFieldD`): an own data property in an inline slot, of any
+/// kind (`structs::data_slot`).
+pub const FIELD_READ: u32 = 2;
+/// A declared field written with any value (`SetFieldD`): that, writable and of no number kind
+/// (`structs::store_slot`).
+pub const FIELD_WRITE: u32 = 3;
 
 /// The typed field accesses compiled code makes of one value with no code run between them (the
 /// plan's `fields`): the shape proved last to hold every one of them (`shape`, which compiled code
@@ -245,9 +304,10 @@ pub(crate) fn forget_groups() {
     }
 }
 
-/// Whether `x` is an object whose shape holds every field of `g`, each in its slot under its name
-/// and of its kind (`structs::is_field`); the shape is then the group's. Runs no code of the
-/// program.
+/// Whether `x` is a plain object whose shape holds every field of `g`, each in its slot under its
+/// name as the group's accesses need it (a typed field of its kind, `structs::is_field`; a declared
+/// field's own data property, writable and of no number kind for a write, `structs::is_value_field`);
+/// the shape is then the group's. Runs no code of the program.
 ///
 /// # Safety
 ///
@@ -265,8 +325,12 @@ pub unsafe extern "C" fn prove_fields(g: *mut FieldGroup, x: u64) -> u32 {
         }
         for k in 0..(*g).n {
             let f = *(*g).fields.add(k);
-            let kind = if f.int != 0 { Ty::I32 } else { Ty::F64 };
-            if !crate::structs::is_field(shape, f.slot as usize, f.atom, kind) {
+            let ok = match f.kind {
+                FIELD_F64 => crate::structs::is_field(shape, f.slot as usize, f.atom, Ty::F64),
+                FIELD_I32 => crate::structs::is_field(shape, f.slot as usize, f.atom, Ty::I32),
+                _ => crate::structs::is_value_field(shape, f.slot as usize, f.atom, f.kind == FIELD_WRITE),
+            };
+            if !ok {
                 return 0;
             }
         }

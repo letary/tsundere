@@ -1,6 +1,6 @@
-// An error's `stack`: the frames its throw unwound, innermost first, a line each. node's text
-// differs (a first line with the message, its own frames below ours), so the lines are
-// compared as `name line` (V8 also names a method by its class, `K.run`).
+// @skip(inline): an inlined body is no frame: its error's stack lists its caller at the call (docs/language.md, "Inlined calls")
+// An error's `stack`: the frames its throw unwound, innermost first, a line each. node's text differs (a first line with the message, its own
+// frames below ours), so the lines are compared as `name line` (V8 also names a method by its class, `K.run`).
 function inner(x) {
   if (x > 1) {
     throw new RangeError("too big");

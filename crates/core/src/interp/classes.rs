@@ -98,15 +98,14 @@ pub(super) unsafe fn op_checkthis(s: &mut St, i: u32) -> Ctl {
 }
 
 /// `DerivedRet A B C`: the value a derived constructor returns, in R[A] before its `Ret`: an object
-/// as it is, undefined as `this` (R[B], or the cell R[B] holds when C = 1), which must be bound;
-/// anything else is a TypeError.
+/// as it is, undefined as `this` (R[B], or the captured variable R[B] holds when C = 1: its value
+/// or its cell's, `base::variable_at`), which must be bound; anything else is a TypeError.
 #[inline(always)]
 pub(super) unsafe fn op_derivedret(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let v = *reg(s, a(i));
         if !v.is_object() {
-            let t = *reg(s, b(i));
-            let this = if c(i) != 0 { (*t.ptr::<crate::object::Cell>()).value } else { t };
+            let this = if c(i) != 0 { *super::base::variable_at(reg(s, b(i))) } else { *reg(s, b(i)) };
             if v != Value::UNDEFINED {
                 (*s.vm).throw_type_error("Derived constructors may only return object or undefined");
                 return super::throw::throw(s);

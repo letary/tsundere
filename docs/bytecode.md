@@ -34,9 +34,11 @@ Conventions of the names, which the table keeps:
 | `ToF64`, `ToI32` | the gates `f64(x)`, `i32(x)` |
 | `GetFieldNF`, `GetFieldNW`, `GetPropN` | a read and `+x` of it in one instruction: a typed field (a class's, an object type's), a property declared `number` ([language.md](language.md), "Number hints") |
 | `GetProp*`, `SetProp*` | a property access with its 7-word cache; the generic form rewrites itself |
+| `GetFieldD`, `SetFieldD` | a declared field's read or write, of any kind, off a receiver predicted its class's instance: the cached read or write of one shape, the generic one its slow path ([language.md](language.md), "Declared fields") |
 | `MathF` | `Math.f(x)` computed in place, with the offset of the code after the call as written ("Math calls", below) |
 | `StrCodeAt` | `s.charCodeAt(i)` taken in place, with the offset of the code after the call as written ("String calls", below) |
 | `IterNextPair` | a `for..of` step and the `[a, b]` of its value in one instruction ("Pair loops", below) |
+| `GuardFn`, `GuardGetter` | the guard of an inlined method's or getter's body, with the function it proves and the offset of the call or the read as written ("Inlined calls", below) |
 | `Get...F` / `Set...F` (`GetFieldF`, `GetElemF`, ...) | a guarded typed access with a miss jump ([language.md](language.md)) |
 
 A function is a `Proto` (`crates/core/src/vm.rs`): its code, constants, register and parameter
@@ -146,6 +148,33 @@ binding fails; its position is the loop's step, where the pattern's code put it 
 x64, interpreted, ns per entry over 1000: `for (const [k, v] of map)` 23.0 and 9.4 (`values()`:
 7.0), over an array of pairs 15.3 and 7.2. Compiled code runs the instruction as a step.
 
+### Inlined calls
+
+A small method's or getter's body the compiler inlined ([language.md](language.md), "Inlined
+calls") sits between its guard and the call or the read as written:
+
+```text
+<the receiver into w+3>                      <the receiver into rX>
+GetProp   w, w+3, .m                         GuardGetter rX, .p, fn#F  -> body
+<the arguments into w+4..>                   GetProp   rD, rX, .p
+GuardFn   w, fn#F  -> body                   Jmp       end
+CallM     w, n                               body: (Move b, rX)
+Jmp       end                                <the body on b.., its result into rD>
+body: <the body on w+3.., its result into w> end:
+end:
+```
+
+The guard's function is the module's function whose closures the body is the code of (the word
+before its jump, as `NewStruct`'s constructor is named); `GuardGetter` has a property
+instruction's name and cache words before it. Each jumps to the body when the call or the read
+would run that function, else goes on to the call or the read as written, having done nothing
+([interpreter.md](interpreter.md), "Inlined calls"). The body is the method's own code with its
+registers moved to the frame's place, its constants and templates the caller's, a return its value
+written into the result (by the instruction that computes it where nothing jumps between the two,
+else by a move) and a jump to `end` (none at the body's last instruction): the verifier proves it
+as any other code of the caller, and compiled code runs `GuardFn` inline (a load, a compare, a
+branch) and `GuardGetter` as a step ([jit.md](jit.md)).
+
 ## The opcode table
 
 Every opcode is declared once, in `for_each_op!` (`crates/core/src/interp/mod.rs`): its name, the
@@ -217,7 +246,8 @@ A file belongs to the engine that wrote it. Its header carries:
   releases (11: `StrCodeAt`; 12: `IterNextPair`, a function's layout fields with their kinds
   and its layout values, an object literal's shape with its slots' kinds, `NewStruct` of six
   words, of any class with its layout's values, a field given no argument by its two bits of
-  the dense word, and `InitFields`; no struct class's fields any more, nor `ClassClose`);
+  the dense word, and `InitFields`, and the guards of inlined bodies, `GuardFn` and `GuardGetter`;
+  no struct class's fields any more, nor `ClassClose`);
 - **the opcode table's fingerprint** (`bytecode::opcodes`): an FNV-1a hash of every opcode's name,
   length and form, in order. Adding, removing, reordering or reshaping an opcode changes it with
   nobody having to remember a number.
@@ -250,7 +280,8 @@ What it proves, in short:
   literal could be (a NaN only the canonical one), a header the call rules can use; a class's
   layout values constants of their fields' kinds, no heap value, which `NewStruct` names only for
   a base class of at most 16 fields that has them and `InitFields` appears only in such a
-  class's constructor.
+  class's constructor; an inlined body's guard names a function of the module and its miss an
+  instruction.
 - **Registers** (`verify/flow.rs`, a forward dataflow over every edge: fall-through, jumps, the
   exception edge into the first handler that covers an instruction, a generator's resumption).
   Each register has a kind (`verify/kind.rs`): a program value, an `f64`, an `i32`, a cell of one
@@ -261,7 +292,9 @@ What it proves, in short:
   number's slot of a typed literal's shape a double or an int32, as the slot's kind says.
 - **Frames:** a call clobbers everything above its window ("everything above a call window is
   dead", [interpreter.md](interpreter.md), "Frames", as a property of the caller); `Yield` and
-  `Resume` run only in a frame a generator resumed; a return releases exactly the frame.
+  `Resume` run only in a frame a generator resumed; a return releases exactly the frame. What
+  the dataflow finds of the registers that may hold a heap value is also what a loaded function's
+  returns release (`verify::release_ends`: [interpreter.md](interpreter.md), "Frames").
 - **The module:** `main` captures nothing; a closure's captured cells are learned from the
   instructions that make it, so functions are verified from `main` outwards.
 
@@ -281,7 +314,9 @@ it finds there when it is compiled, guarded by the same one test.
 `NewStruct`'s callee is the closure it names and each number field's argument a number (and the
 instance shape the layout of exactly the class's fields, `Proto::inst_whole`, which `InitFields`
 tests too),
-`DefProp`'s receiver is an object, a private name is a private symbol, a typed field
+`DefProp`'s receiver is an object, a private name is a private symbol, an inlined body's guard's
+callee (`GuardFn`) or receiver's accessor (`GuardGetter`) a closure of the function it names (its
+`Proto` compared; any other value misses), a typed field
 instruction's slot (its C, any byte in a file: a cache, which only the proof of the receiver's
 shape writes, with the shape).
 

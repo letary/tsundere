@@ -1,0 +1,6 @@
+1:number|1:number 1:number|1:number 1:number|1:number 1:number|1:number
+2.75:number|2:number 2.75:number|2:number 2.75:number|2.75:number 2.75:number|2.75:number
+3.5:number|3:number 3.5:number|3:number 3.5:string|3.5:string 3.5:string|3.5:string
+-1.5:number|-1:number -1.5:number|-1:number -1.5:number|-1.5:number -1.5:number|-1.5:number
+1:number|1:number 1:number|1:number true:boolean|true:boolean true:boolean|true:boolean
+7.25:number|7:number 7.25:number|7:number [object Object]:object|[object Object]:object [object Object]:object|[object Object]:object

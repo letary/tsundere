@@ -50,7 +50,15 @@ base[1..] parameters, then locals and temporaries
   initialises a new frame.
 - Everything above a call window is dead in the caller: a call clobbers it (the callee's frame,
   a native's nested runs). The verifier proves the caller reads nothing there before writing it.
-- A return releases what is left in the callee's window (`op_ret`).
+- A return releases what is left in the callee's window (`op_ret`): its registers from R0 up to
+  the function's bound (`Proto::release_end`, its returns' B). The bound is `nregs`, or, in a
+  module with typed code, one past the last register the verifier's dataflow finds may hold a
+  heap value the frame wrote (`verify::release_ends`, computed when the module is loaded): the
+  registers past it hold numbers, or what an earlier frame left there, which is that frame's to
+  release (its own register, below its own bound). A call with more arguments than parameters
+  raises the bound over them (`calls::extra_args`). Typed locals cost a return nothing then (a
+  frame of 32 registers whose `this` is the only reference: 11.3 ns a call and return before,
+  6.8 now, x64); the return of any other function is the loop it was.
 
 A dead temporary keeps its reference until its register is overwritten or the frame returns.
 
@@ -102,9 +110,43 @@ and tables the VM instantiates per context.
 property instruction (`GetPropGetter`, `SetPropSetter`), runs as a frame, not a nested run: the
 frame is built above the caller's registers with the property instruction's address below it,
 and returns to one of two instructions that belong to no function (`GetterEnd`, `SetterEnd`),
-which finish the property instruction in the caller. A recursion through such accessors is
-bounded by the register stack like any call. An own accessor, and one that is not a JS function,
-runs nested through the generic path.
+which finish the property instruction in the caller. So does an own getter or setter at a site
+that has seen one shape (`GetPropGetter` / `SetPropSetter` with the receiver's slot). A recursion
+through such accessors is bounded by the register stack like any call. An own accessor at a site
+of several shapes, and an accessor that is not a JS function, run nested through the generic path.
+A getter whose code is `return this.name`, where that read's own cache answers for the receiver,
+is not entered at all: the property instruction reads the slot the getter would read
+(`accessors::plain_getter`); nor is a setter whose code is `this.name = v` (its one parameter),
+where that store's own cache answers for the receiver with a writable data slot (an own slot, a
+typed field given a number, the shared cache's own slot): the property instruction stores where
+the setter would store (`accessors::plain_setter`; `set x(v) { this._x = v }`, x64: 12.1 ns a write
+before, 7.7 now; an own setter of `Object.defineProperty`, 23.4 before, 8.4 now).
+
+**Inlined calls** (`guards.rs`; what is inlined: [language.md](language.md), "Inlined calls"). A
+small method's or getter's body the compiler put in its caller runs in the caller's frame, behind
+a guard, with the call or the read as written after it as the slow path:
+
+```text
+GuardFn A      + F, body     to the body when R[A], the method the call read, is a closure of
+                             the module's function F; else on (the call as written)
+GuardGetter A  + atom, cache (shape: 2, slot address: 2, epoch), F, body
+                             to the body when R[A] is an ordinary object whose property is an
+                             accessor (its own, or up its chain) whose getter is a closure of F
+```
+
+F is a function of the module, named as `Closure` names one, so a guard is one pointer compare of
+the closure's `Proto`. Neither raises, runs code of the program or writes a register. The call or
+the read as written follows the guard and jumps over the body, which ends where the site does: the
+path a guard proves takes no jump but the guard's. A method's body runs on the window its call
+built (`this` and the arguments where the call put them, its locals above), a getter's at its
+receiver's register or above the caller's; a return is its value written into the call's result
+register (by the instruction that computes it, or a move) and, but at the body's end, a jump past
+the site. `GuardGetter` finds the accessor as the read would (an ordinary
+object, `KIND_OBJECT`, has no property its kind answers without its shape), through its own cache
+of one shape whose accessor is up the chain (proved as `GetPropGetter`'s, by the receiver's shape
+and the prototype epoch; the pair read at the cached address each time, so a getter replaced in
+place is seen), then the shared cache (`poly.rs`, whose read answers it fills with what it proves,
+as a read of the property would), then the lookup; an own accessor is looked up each time.
 
 ## Exceptions
 
@@ -129,7 +171,8 @@ runs nested through the generic path.
   native calls, and when the exception is taken the lines become the error's own hidden `stack`:
   frames only, innermost first (`    at f (app.js:2:3)`). An error never thrown reads
   `Error.prototype`'s accessor (`name: message`). `TSUN_TRACE_THROW=1` prints each frame an
-  exception passes.
+  exception passes. An inlined body is no frame: an error it raises lists its caller's frame at
+  the statement of the call, and no frame of the inlined function.
 - **Compiled code never unwinds.** An instruction it runs that raises makes it leave with that
   instruction's index and `JIT_THROW`, and the search starts there, so every frame the unwinder
   sees is an interpreter frame.

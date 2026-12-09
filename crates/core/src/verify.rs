@@ -22,11 +22,14 @@
 //!   Proved.
 //! - Every property instruction is in its generic form with an empty cache: the cached forms
 //!   (`GetPropOwn` ... `SetPropPoly`) trust the shape, the slot address and the epoch in their
-//!   words, and `GetPriv` / `SetPriv` / `CheckPriv` the shape in theirs (`private::cached`).
-//!   Proved: at load the opcode is `GetProp` / `SetProp` with C = 0 and the cache words 0, and
-//!   the private caches 0. The interpreter fills a cache only from what it proved.
-//! - Every jump (`Jmp`'s 24 bits, a conditional jump's AUX word) lands on an instruction of the
-//!   function. `branch`, `op_jmp`. Proved.
+//!   words, and `GetPriv` / `SetPriv` / `CheckPriv` the shape in theirs (`private::cached`), and
+//!   `GuardGetter` (an inlined getter's guard) its shape, slot address and epoch
+//!   (`guards::guard_getter`). Proved: at load the opcode is `GetProp` / `SetProp` with C = 0 and
+//!   the cache words 0, and the private caches and the guard's 0. The interpreter fills a cache
+//!   only from what it proved.
+//! - Every jump (`Jmp`'s 24 bits, a conditional jump's AUX word, a guard's last word: a typed
+//!   field's miss, `NewStruct`'s, an inlined body's) lands on an instruction of the function. `branch`,
+//!   `op_jmp`, `guards::go`. Proved.
 //! - Every handler covers a run of whole instructions (`start < end <= len`, both on
 //!   instruction boundaries), continues at an instruction, and puts the exception in a register
 //!   of the frame. `throw::unwind`. Proved. Their order is the unwinder's: the first entry that
@@ -46,11 +49,15 @@
 //!   clobbered by it), `enter`'s stack check (which covers `nregs` only). Proved (single
 //!   registers in `structure.rs`, ranges in `flow.rs`).
 //! - `Ret`'s and `RetUndef`'s B, the registers it releases, is `nregs`: fewer would leave values
-//!   the next frame does not expect, more would release past the frame. Proved.
+//!   the next frame does not expect, more would release past the frame. Proved. A loaded
+//!   function's returns may release fewer: past the last register the dataflow below finds may
+//!   hold a heap value the frame owns (`release_ends`, `Proto::set_release_end`), which the
+//!   loader writes into the B of its loaded code.
 //! - Every constant index is below the constants' count, every module slot below the slots',
-//!   every function index below the functions', every captured-variable index below the
-//!   closure's captured variables, every array template's below the function's templates.
-//!   `s.k.add`, `module_slots`, `make_closure`, `upcell`, `op_newarrk`. Proved.
+//!   every function index below the functions' (a `Closure`'s, `NewStruct`'s constructor, an
+//!   inlined body's guard's function), every captured-variable index below the closure's captured
+//!   variables, every array template's below the function's templates. `s.k.add`,
+//!   `module_slots`, `make_closure`, `upcell`, `op_newarrk`, `guards::module_fn`. Proved.
 //! - A constant is a number, one of the four primitives `LoadPrim` makes, or a string: no
 //!   object, cell, symbol, raw pointer or VM pattern (`EXCEPTION`, a hole). Proved; a string's
 //!   pointer is trusted (below). The typed opcodes' constants are a double (`..KF`) or an int32
@@ -89,7 +96,11 @@
 //!   a program that held the array could put a number in it), a call window's link (a raw
 //!   pointer: an address a program would see) or a typed function. Proved.
 //! - A register read as a cell holds one on every path: `GetCell`, `SetCell`, `DerivedRet` with
-//!   C = 1, a closure's capture (`new_closure` increfs it unconditionally). What a cell holds has
+//!   C = 1, a closure's capture. (The interpreter keeps a cell register's variable in the register
+//!   itself until a closure captures it, `new_closure` then moving it into a cell there, and the
+//!   cell opcodes test which of the two the register holds: `interp::base`, "Captured
+//!   variables". What this proves is that the register is the variable's: `NewCell` made it, or
+//!   it is a copy of one that was.) What a cell holds has
 //!   a kind too, for good: `NewCell`'s B declares it (any value, an `f64`, an `i32`: the cell is
 //!   made holding undefined or a zero of its type) and every write keeps it. A closure's
 //!   captured cells hold, in the closure's function, what they held where the closure was made:
@@ -183,6 +194,12 @@
 //!   and freed shapes empty them (`Vm::forget_shapes`). Compiled code's field groups read the C
 //!   the function had when it was compiled, and prove each slot with the shape
 //!   (`structs::is_field`) before any read.
+//! - An inlined body's guard (`interp/guards.rs`): `GuardFn`'s R[A] (any value) is a closure of
+//!   the function it names (its `Proto` compared with the module's), `GuardGetter`'s R[A] an
+//!   ordinary object whose property is an accessor whose getter is one, where it jumps to the
+//!   body; anything else goes on to the call or the read as written, with nothing done. What the body after it reads is the caller's code like any other
+//!   (its registers proved here), so a guard that passes for a closure of another function makes
+//!   a wrong program, never an unsafe one.
 //! - `DefProp`'s receiver is an object: a class's fields are defined on `this` in `%init`, which
 //!   gets it from its caller (`define::def_prop`); so is `DefPriv`'s (`private::def_priv`: a
 //!   TypeError otherwise).
@@ -265,6 +282,69 @@ pub(crate) fn enabled() -> bool {
 /// Proves that the interpreter can run `module` without reading or writing memory it should
 /// not (the module comment lists what that takes), or says what it cannot prove.
 pub fn verify(module: &Module) -> Result<(), VerifyError> {
+    walk(module).map(|_| ())
+}
+
+/// The registers a return of each function of `module` releases, from R0 (`Proto::release_end`):
+/// one past the last register that may hold a heap value the frame owns, as the dataflow proves it
+/// (`flow::run`: a register no reachable instruction leaves with a kind that may be a heap value
+/// never holds one this frame wrote; `this` and an untyped parameter do, from the entry). What a
+/// register past it holds is a number, or what an earlier frame left there, which is that frame's
+/// to release: its own register, below its own bound. `nregs`, every register, for a function the
+/// dataflow did not reach, a module it rejects, and a generator's or an async function's frame (a
+/// suspension moves its first registers into the generator whatever they hold, and a resumption
+/// moves them back: what an earlier frame left there becomes the frame's). A call that passes more
+/// arguments than the function has parameters raises the bound over them
+/// (`interp::calls::extra_args`).
+///
+/// Run when a module is loaded (`Vm::load`), and only for a module with typed code (`typed_code`):
+/// in untyped code nearly every register may hold any value. The bound costs the return nothing:
+/// it is the count its loop already reads (`Ret`'s B).
+pub(crate) fn release_ends(module: &Module) -> Vec<u8> {
+    let protos = module.protos();
+    let full = || protos.iter().map(|p| p.nregs).collect::<Vec<u8>>();
+    if !protos.iter().any(typed_code) {
+        return full();
+    }
+    let Ok(heap) = walk(module) else { return full() };
+    protos
+        .iter()
+        .zip(heap)
+        .map(|(p, h)| match h {
+            Some(h) if p.flags & (GENERATOR | ASYNC) == 0 => h.iter().rposition(|x| *x).map_or(1, |j| j + 1) as u8,
+            _ => p.nregs,
+        })
+        .collect()
+}
+
+/// Whether `p` has a typed signature or typed instructions: what can give a register a kind that
+/// holds no heap value for good (an untyped function's numbers become any value at the first
+/// generic operation).
+fn typed_code(p: &Proto) -> bool {
+    use crate::opcode::{Op::*, decode, len};
+    if p.sig.as_ref().is_some_and(|s| s.typed()) {
+        return true;
+    }
+    let mut pc = 0;
+    while pc < p.code.len() {
+        let Some(op) = decode(p.code[pc]) else { return false };
+        if matches!(
+            op,
+            AddF | AddKF | SubF | SubKF | MulF | MulKF | DivF | DivKF | ModF | ModKF | DivW | AddIW | SubIW | BitAndW | BitOrW | BitXorW | ShlW | ShrW
+                | UShrW | WToF | ToF64 | ToI32 | AddWrap | SubWrap | MulWrap | GetFieldF | GetFieldW | GetFieldNF | GetFieldNW | GetPropN | GetElemF
+                | GetElemW | GetTypedF | GetTypedW | GetNumF | GetNumFI | GetNumW | GetNumWI | GetLenW | GetNumsF
+        ) {
+            return true;
+        }
+        pc += len(op);
+    }
+    false
+}
+
+/// The module's walk: every function's structure, then the dataflow from `main` to the functions
+/// it makes closures of; for each function, the registers that may hold a heap value
+/// (`flow::run`), or `None` for one the dataflow did not reach.
+fn walk(module: &Module) -> Result<Vec<Option<Vec<bool>>>, VerifyError> {
     // The atom table and the literal shapes are the runtime's.
     let _rt = crate::rt::lock();
     let protos = module.protos();
@@ -317,11 +397,13 @@ pub fn verify(module: &Module) -> Result<(), VerifyError> {
     // variables are known from its makers. A function no reachable instruction makes a closure
     // of never runs, and gets no dataflow.
     let mut ups: Vec<Option<Vec<Content>>> = vec![None; protos.len()];
+    let mut heap: Vec<Option<Vec<bool>>> = vec![None; protos.len()];
     ups[main] = Some(Vec::new());
     let mut work = vec![main];
     while let Some(f) = work.pop() {
         let mine = ups[f].clone().unwrap();
-        let sites = flow::run(&info, &protos[f], &decoded[f], &mine).map_err(|e| fn_err(f, e))?;
+        let (sites, regs) = flow::run(&info, &protos[f], &decoded[f], &mine).map_err(|e| fn_err(f, e))?;
+        heap[f] = Some(regs);
         for site in sites {
             match &ups[site.proto] {
                 None => {
@@ -336,5 +418,5 @@ pub fn verify(module: &Module) -> Result<(), VerifyError> {
             }
         }
     }
-    Ok(())
+    Ok(heap)
 }

@@ -7,7 +7,7 @@
 mod compile;
 
 pub use compile::{
-    Hint, HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType, NumType, RealNames, Signature, TableReport, TypeTable, TypedArray, check, compile, compile_host, compile_tree,
+    Hint, HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType, NumType, RealNames, Signature, TableReport, Target, TargetKind, TypeTable, TypedArray, check, compile, compile_host, compile_tree,
     parse,
 };
 

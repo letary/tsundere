@@ -1,0 +1,2 @@
+at caller (inline-stack.js:17:3) | at inline-stack.js:21:3
+at boom (inline-stack.js:7:12) | at call (inline-stack.js:25:24) | at inline-stack.js:27:3

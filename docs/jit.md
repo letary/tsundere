@@ -165,8 +165,23 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   against its own cache: `a.x * b.x + a.y * b.y + a.z * b.z` twelve loads, six compares and six
   branches for two values; `len2()` of a vector 1568 bytes of machine code, now 336; twelve field
   reads of two instances in a loop 4.8 ns, now 1.2 (the arithmetic alone on locals: 0.5). A group
-  ends at any instruction that may run code (a call, a generic read, a conversion): only code can
-  move an object off its shape (`Object.freeze`, an internal key, a property added).
+  ends at any instruction that may run code (a call, a generic read, a conversion, `GetPropN`'s
+  read of a number hint): only code can move an object off its shape (`Object.freeze`, an internal
+  key, a property added). `===`, `typeof`, a module slot's, a cell's or a captured variable's read
+  or write run none.
+- **Declared fields of any kind** (`GetFieldD`, `SetFieldD`: [language.md](language.md),
+  "Declared fields") are accesses of a group as typed fields are: the group proves such a field
+  an own data property in its slot (a write's also writable and of no number kind:
+  `structs::data_slot`, `store_slot`), and each access is a load or a store at a constant offset,
+  the value counted and written through to the frame as any heap value is. A lone one is a group
+  of one, so it is a lead: one compare with the group's shape word (an address known when the
+  function is compiled) and a load at a constant offset, where the read through the instruction's
+  cache loads the cached shape and C from the code at run time. Their handlers' slow paths (a
+  getter, a proxy, a primitive, the TypeError of undefined) are never compiled: a value that fails
+  the proof leaves compiled code at the lead, and the interpreter's handler reads or writes as
+  written. They count as typed for the compile policy. Outside a group (`TSUN_DERE_GROUPS=0`)
+  each tests the instruction's cache inline and calls the handler's slow path (`vmj::decl_get`,
+  `decl_set`).
 - **Slots.** A typed field instruction proves its slot at run time with the shape and keeps it
   in its C ([objects.md](objects.md), "Class layouts"). A group fixes each field's slot when it
   is compiled (the C of an access of it the interpreter proved, else the compiler's guess), so
@@ -210,6 +225,12 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   of it (`vmj::math_f`, what the interpreter's instruction does) called with the arguments as
   values, with no window stored: `Math.hypot(i, 3)` in a loop 41 ns an iteration as the call as
   written, 6 now (14 interpreted).
+- **Inlined calls** ([language.md](language.md), "Inlined calls"): an inlined method's guard
+  (`GuardFn`) is a load of the callee's `Proto`, a compare with the function's address (known
+  when the caller is compiled) and a branch; an inlined getter's (`GuardGetter`) runs through its
+  handler as a step (its lookup and caches are the interpreter's). The body is the caller's code
+  like any other: its typed instructions are typed in the caller's compiled code. `GuardFn` goes
+  on to the call as written every third pass in the fuel mode.
 - **Allocation** (`codegen`, "Allocation"): array and object literals, `new` of a class whose
   constructor caches its instance shape, `NewStruct` (under the cache's epoch and
   `Proto::inst_whole`), and `new T(n)` of a typed array take a cell
@@ -367,6 +388,37 @@ is mostly made of. What is done about it so far: a property read is compiled as 
 form its site has when the function is compiled, tested where it is used (a site that became
 another form takes the VM's read), not as every form one after another.
 
+**Where the code is** was half of that loss. `cranelift-jit`'s own memory provider closes its
+mapping each time the module's definitions are finalised, which is after every function here (a
+function runs as soon as it is compiled): each function had a mapping of its own, at the system's
+allocation boundary (64 KB on Windows). Functions that all start at the same offset of such a
+boundary share the sets of every cache level, and each takes a TLB entry. Now a function starts at
+the next 64-byte boundary after the last one, in chunks of 2 MB (`crates/jit/src/mem.rs`; x86
+only: elsewhere the library's provider, which clears the instruction cache;
+`TSUN_DERE_SPREAD=1` is the mappings as they were). Functions of 24 instructions with declared
+receivers (`bench/micro/many.ts`, 4.7 KB of machine code each), ns a call, x64 (Zen 5: 32 KB of
+first-level cache, 1 MB of second-level):
+
+| functions | interpreted | a mapping each | packed |
+|---|---|---|---|
+| 10 | 40 | 48 | 36 |
+| 50 | 41 | 52 | 46 |
+| 100 | 39 | 73 | 47 |
+| 200 | 39 | 167 | 58 |
+| 500 | 38 | 216 | 92 |
+| 1000 | 38 | 222 | 235 |
+| 2000 | 41 | 225 | 266 |
+
+What is left is the volume: compiled code is faster than the interpreter while it fits the
+first-level cache, close to it while it fits the second-level one (200 functions of 4.7 KB: 0.9
+MB), and several times slower past that, where the interpreter's bytecode (0.3 KB a function) and
+handlers still fit. Shorter code for the same work did not help by itself near that edge: a return
+that releases its registers through the VM (`TSUN_DERE_RET_INLINE=0`: a function that returns 1 is
+62 bytes, 352 with them inline) and a shorter test for an object left 500 functions slower, not
+faster, for reasons not found; the default keeps both as they were. A function of this kind needs
+several times less code (its counts and its frame stores for every value read are most of it)
+before a large program gains from being compiled.
+
 ## Cranelift's own stack
 
 Cranelift's rewriting recurses, and a build of it without LTO needs up to about 2 MB for one
@@ -404,6 +456,8 @@ instruction cache coherent).
 | `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
 | `TSUN_DERE_POLY=0` | a property read at a site that sees several shapes goes through the VM, not the compiled probe of the shared cache (a comparison) |
+| `TSUN_DERE_SPREAD=1` | each compiled function in a memory mapping of its own, as `cranelift-jit` gives them (a comparison: "Code size") |
+| `TSUN_DERE_RET_INLINE=n` | a compiled return releases up to n registers inline (8 without it), more through the VM (a measurement's switch) |
 | `TSUN_DERE_GROUPS=0` | every typed field access tests its receiver itself, no field groups (a comparison) |
 | `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |

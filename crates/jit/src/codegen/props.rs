@@ -595,6 +595,84 @@ impl<'a> Gen<'a> {
         self.guarded_step(i, Some(kind), edges);
     }
 
+    /// `GetFieldD`: a declared field read as a value. Pooled (every such read is, when groups are
+    /// made: `plan/fields.rs`), the load of its slot with no test past its group's lead, whose
+    /// proof leaves compiled code where it fails (the handler's slow path is the interpreter's,
+    /// never compiled), and the value written through with its count. Outside a group
+    /// (`TSUN_DERE_GROUPS=0`), the cached shape inline (C as the site has it now), else the VM's
+    /// slow path (`vmj::decl_get`).
+    pub(super) fn get_field_decl(&mut self, i: &Ins) {
+        if let Some((xp, at)) = self.pooled(i, i.b()) {
+            let v = self.b.ins().load(I64, mem(), xp, at);
+            self.write_through(i.a(), v, false);
+            return;
+        }
+        let x = self.bits(i.b());
+        let pcp = self.code_at(i.pc);
+        let (objb, hitb, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let v = self.b.append_block_param(join, I64);
+        let obj = self.is_object(x);
+        let obj = self.guard(obj);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let same = self.same_shape(xp, pcp, 2);
+        self.b.ins().brif(same, hitb, &[], slow, &[]);
+        self.b.switch_to_block(hitb);
+        let (w, _) = self.word_at(pcp);
+        let at = self.slot_c(xp, w, layout::INLINE);
+        let got = self.b.ins().load(I64, mem(), at, 0);
+        self.incref_if_heap(got);
+        self.b.ins().jump(join, &[got.into()]);
+        self.b.switch_to_block(slow);
+        let (vm, base) = (self.vm, self.base);
+        self.count("declared field read through the VM", i.pc);
+        let r = self.call_fn(vmj::decl_get as *const () as usize, &[I64, I64, I64, I64], Some(I64), &[vm, base, pcp, x]).unwrap();
+        self.throw_if_exception(r, i.pc);
+        self.leave_if(r, i.pc);
+        self.b.ins().jump(join, &[r.into()]);
+        self.b.switch_to_block(join);
+        self.write_through(i.a(), v, true);
+    }
+
+    /// `SetFieldD`: a declared field written with any value. Pooled, the store into its slot (the
+    /// value counted, the old one released) with no test past its group's lead, as `get_field_decl`
+    /// reads; outside a group, the cached shape inline, else the VM's slow path (`vmj::decl_set`).
+    pub(super) fn set_field_decl(&mut self, i: &Ins) {
+        let v = self.bits(i.b());
+        if let Some((xp, at)) = self.pooled(i, i.a()) {
+            self.incref_if_heap(v);
+            self.set_at(xp, at, v);
+            return;
+        }
+        let x = self.bits(i.a());
+        let pcp = self.code_at(i.pc);
+        let (objb, hitb, slow, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let obj = self.is_object(x);
+        let obj = self.guard(obj);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let same = self.same_shape(xp, pcp, 2);
+        self.b.ins().brif(same, hitb, &[], slow, &[]);
+        self.b.switch_to_block(hitb);
+        self.incref_if_heap(v);
+        let (w, _) = self.word_at(pcp);
+        let at = self.slot_c(xp, w, layout::INLINE);
+        self.set_at(at, 0, v);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(slow);
+        let (vm, base) = (self.vm, self.base);
+        self.count("declared field write through the VM", i.pc);
+        let r = self.call_fn(vmj::decl_set as *const () as usize, &[I64, I64, I64, I64, I64], Some(I64), &[vm, base, pcp, x, v]).unwrap();
+        self.throw_if_exception(r, i.pc);
+        self.leave_if(r, i.pc);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
     /// `GetFieldNF` / `GetFieldNW`: the cached shape inline (the slot a double, or an int32 widened),
     /// else the handler (which proves a new shape, or reads and converts the property), whose
     /// double R[A] then holds.

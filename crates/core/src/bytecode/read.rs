@@ -384,6 +384,17 @@ pub(super) fn slot(s: u32, moved: Option<&dyn Fn(u32) -> Option<u32>>, max: u32)
     }
 }
 
+/// A function of the module named in an AUX word (`NewStruct`'s constructor, an inlined body's
+/// guard's function): from the function being read, as a closure's is. Whether it is one of the
+/// module's is the verifier's.
+pub(super) fn function_word(nums: &mut Reader, read: usize) -> R<u32> {
+    let f = read as i64 - 1 - nums.z(i32::MIN as i64, i32::MAX as i64)?;
+    if !(0..=u32::MAX as i64).contains(&f) {
+        return bad("a function index past its word");
+    }
+    Ok(f as u32)
+}
+
 /// One field of A, B or C (a byte), or 0 when the form does not use it.
 pub(super) fn byte_field(r: &mut Reader, f: Field, moved: Option<&dyn Fn(u32) -> Option<u32>>) -> R<u32> {
     match f {
@@ -393,9 +404,9 @@ pub(super) fn byte_field(r: &mut Reader, f: Field, moved: Option<&dyn Fn(u32) ->
     }
 }
 
-/// The most words an instruction occupies (a named property's): each takes one byte of the
-/// opcodes' stream, which bounds the words a function's count may ask for.
-pub(super) const MOST_WORDS: usize = 7;
+/// The most words an instruction occupies (an inlined getter's guard: `GuardGetter`): each takes
+/// one byte of the opcodes' stream, which bounds the words a function's count may ask for.
+pub(super) const MOST_WORDS: usize = 9;
 
 const _: () = {
     let mut op = 0;
@@ -764,12 +775,18 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
                     let t = nums.index(names.texts.len(), "a text index past the texts")?;
                     words[0] = names.atom(t)?;
                 }
+                Aux::FnGuard => {
+                    words[0] = function_word(&mut nums, protos.len())?;
+                    words[1] = nums.z(i32::MIN as i64, i32::MAX as i64)? as i32 as u32;
+                }
+                Aux::GetterGuard => {
+                    let t = nums.index(names.texts.len(), "a text index past the texts")?;
+                    words[0] = names.atom(t)?;
+                    words[6] = function_word(&mut nums, protos.len())?;
+                    words[7] = nums.z(i32::MIN as i64, i32::MAX as i64)? as i32 as u32;
+                }
                 Aux::Struct => {
-                    let f = protos.len() as i64 - 1 - nums.z(i32::MIN as i64, i32::MAX as i64)?;
-                    if !(0..=u32::MAX as i64).contains(&f) {
-                        return bad("a function index past its word");
-                    }
-                    words[0] = f as u32;
+                    words[0] = function_word(&mut nums, protos.len())?;
                     let map = nums.n()?;
                     (words[1], words[2]) = (map as u32, (map >> 32) as u32);
                     words[3] = nums.n32()?;

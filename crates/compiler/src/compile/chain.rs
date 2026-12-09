@@ -90,7 +90,7 @@ impl Compiler {
                 if e.optional {
                     nils.push(self.jmp_nil(obj));
                 }
-                self.get_member(dst, obj, &mem.prop)?;
+                self.member_read(dst, obj, mem)?;
                 self.release(m);
             }
             OptChainBase::Call(c) => {
@@ -136,7 +136,7 @@ impl Compiler {
         if optional {
             nils.push(self.jmp_nil(w + 3));
         }
-        self.get_member(w, w + 3, &mem.prop)?;
+        self.member_read(w, w + 3, mem)?;
         Ok(true)
     }
 

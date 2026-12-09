@@ -1,0 +1,6 @@
+2 TypeError: Cannot read properties of null (reading 'plusOne') TypeError: Cannot read properties of undefined (reading 'plusOne') TypeError TypeError
+prim:number:5 prim:string:s TypeError prim:number:2.5
+object/undefined TypeError: Cannot read properties of null (reading 'kind') TypeError: Cannot read properties of undefined (reading 'kind') undefined
+string/3 object/2 function/2 object/4 object/9
+11 a1,a2
+in an argument

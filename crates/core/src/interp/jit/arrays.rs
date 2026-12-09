@@ -115,6 +115,28 @@ pub unsafe extern "C" fn release_list(base: *mut Value, regs: *const u8, n: usiz
     }
 }
 
+/// `release_list` of the registers `mask` has a bit for (bit r: register r, of the first 64): a
+/// compiled return's release with the registers in the call itself. A list is a piece of memory
+/// of each function's own, and a program of many functions called in turn found each one cold.
+///
+/// # Safety
+///
+/// `base` is a frame of at least as many registers as `mask`'s highest bit.
+pub unsafe extern "C" fn release_mask(base: *mut Value, mask: u64) {
+    unsafe {
+        let mut m = mask;
+        while m != 0 {
+            let p = base.add(m.trailing_zeros() as usize);
+            m &= m - 1;
+            let x = *p;
+            if x.is_heap() {
+                *p = Value::UNDEFINED;
+                crate::object::decref(x);
+            }
+        }
+    }
+}
+
 /// Gives back a count of a heap value: what `set` does with the value a store replaces.
 ///
 /// `NewCell`'s cell for a variable of the type `kind` says, owned: compiled code makes it with

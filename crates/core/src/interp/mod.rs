@@ -17,13 +17,15 @@
 //! define   defining properties (classes, literals), object spread, `in`, `delete`
 //! natives  calling a native function, and the entry points of `Cx` into the property paths
 //! typed    the opcodes of the declared types f64 / i32; fields: the guarded reads and writes of
-//!          typed fields; elements: the guarded element reads and writes of dense
+//!          typed fields and of declared fields of any kind; elements: the guarded element reads
+//!          and writes of dense
 //!          arrays and typed arrays
 //! ops      `**`, `==`, the nullish tests and `typeof` tests; iter: for..of / for..in, destructuring;
 //!          spread: spread calls and arrays, rest parameters; collections: maps and sets read
 //!          where a call (`get`, `has`) or an iterator's `next` would be
 //! generator  generators and the frames of async functions; delegate: `yield*`;
 //!          iter_async: `for await` and async iterators
+//! guards   the guards of inlined code: a method's callee, a getter's accessor
 //! throw    raising and the unwinder
 //! ```
 //!
@@ -213,6 +215,7 @@ pub(crate) mod strcode;
 mod natives;
 mod numbers;
 mod generator;
+mod guards;
 mod ops;
 mod named;
 mod poly;
@@ -223,7 +226,7 @@ mod spread;
 mod throw;
 mod typed;
 
-pub(crate) use base::truthy;
+pub(crate) use base::{boxed, truthy};
 pub use base::{CELL_DYN, CELL_F64, CELL_I32};
 pub use calls::{CALL_POLY, CALLH_M, NEW_STRUCT_FIELDS, NEW_STRUCT_NONE};
 pub(crate) use elems::{get_elem_slow, set_elem_slow};
@@ -490,6 +493,10 @@ macro_rules! for_each_op {
             MathF(2, abc(Reg, Count, Mode).aux(Aux::Jump)) => math::op_mathf,
             StrCodeAt(2, abc(Reg, No, No).aux(Aux::Jump)) => strcode::op_strcodeat,
             IterNextPair(2, abc(Reg, Reg, Reg).aux(Aux::Jump)) => iter::op_iternextpair,
+            GuardFn(3, abc(Reg, No, No).aux(Aux::FnGuard)) => guards::op_guardfn,
+            GuardGetter(9, abc(Reg, No, No).aux(Aux::GetterGuard)) => guards::op_guardgetter,
+            GetFieldD(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_getfieldd,
+            SetFieldD(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_setfieldd,
         }
     };
 }

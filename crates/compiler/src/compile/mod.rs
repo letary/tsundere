@@ -32,6 +32,8 @@
 //! - `typed`: the declared types `f64` / `i32`: the type of an expression, the checked flows
 //!   into typed places, the gates, the code for typed operands. `table`: the declared types a
 //!   bundler gives with its tree, and what an error of theirs does (`compile_tree`, `check`).
+//! - `inline`: a small method's or getter's body put where a call or a read reaches it, behind a
+//!   guard (`TypeTable::targets`, `TSUN_INLINE_OWN`).
 //! - `counter`: the range proof that lets an `i32` loop counter step without a wrap.
 //! - `infer`: the types of the locals that declare none, decided before a function is compiled.
 //!   `convert`: the converting reads of the values that flow into them.
@@ -62,6 +64,7 @@ mod generators;
 mod hoist;
 mod host;
 mod infer;
+mod inline;
 mod labels;
 mod loops;
 mod objects;
@@ -95,7 +98,7 @@ use tries::TryCtx;
 use typed::{Sig, Ty};
 
 pub use host::{HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType};
-pub use table::{Hint, NumType, Signature, TableReport, TypeTable, TypedArray};
+pub use table::{Hint, NumType, Signature, TableReport, Target, TargetKind, TypeTable, TypedArray};
 
 type R<T> = Result<T, String>;
 
@@ -108,6 +111,8 @@ enum Patch {
     Field(usize),
     /// `NewStruct` (`fresh`): the miss offset is its last word.
     Struct(usize),
+    /// An inlined body's guard (`inline`): the miss offset is its last word.
+    Guard(usize),
 }
 
 /// Where a `break` or a `continue` goes: the jumps to it, patched when it is known, and the
@@ -225,6 +230,11 @@ struct FnCtx {
     /// The code's length when a place in it was last asked for (`here`: a jump's target, a
     /// statement's position, a stub's way back): an instruction there may be jumped to.
     label: usize,
+    /// Its inlined bodies' guards (`inline`): where each is, and the function it names.
+    inline_fixups: Vec<(usize, BytePos)>,
+    /// The words its inlined bodies added, and the functions inlined into it (at any depth).
+    inlined_words: usize,
+    inlined: Vec<BytePos>,
     /// Where the last element read that may grow into a `GetNumsF` is, when it is the last
     /// instruction (`convert::get_num_imm`).
     last_num: usize,
@@ -305,6 +315,9 @@ pub struct Compiler {
     /// What the module imports from its host (`host`), and the slot of each import.
     imports: tsundere_core::imports::Imports,
     host_slots: HashMap<usize, host::HostSlot>,
+    /// The methods and getters this compile may inline, the sites it may inline them at, and its
+    /// guards to fix (`inline`).
+    inline: inline::Inline,
 }
 
 /// The real names of a tree's functions (`compile_tree`): what a stack shows for the function
@@ -497,7 +510,7 @@ impl Locator {
 #[allow(clippy::too_many_arguments)]
 fn compile_with(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], names: Option<&RealNames>, script: bool, table: Table, imports: Option<&HashMap<String, Signature>>, infer: bool, host: &HostImports) -> (R<Option<Module>>, Table) {
     let locator = Locator { cm: cm.clone(), script, sources: Vec::new(), known: HashMap::new(), last: None };
-    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, math_fixed: !expr::binds_math(module), walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new(), imports: Default::default(), host_slots: HashMap::new() };
+    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, math_fixed: !expr::binds_math(module), walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new(), imports: Default::default(), host_slots: HashMap::new(), inline: Default::default() };
     let r = c.module(module, globals, names, imports, host);
     (r, c.table)
 }
@@ -540,6 +553,7 @@ impl Compiler {
 
         let stmts = wrapper::unwrapped(stmts);
         c.prepare_structs(&stmts);
+        c.prepare_inline(&stmts);
 
         let mut main = FnCtx::new("<main>", FnKind::Main, module.span);
         main.scopes.push(Vec::new());
@@ -592,6 +606,7 @@ impl Compiler {
         }
         let main = c.finish_fn(module.span)?;
         c.fix_new_structs()?;
+        c.fix_inline_guards();
         let slot_types = (0..c.slots.len()).map(|s| c.slot_types.get(&s).copied().unwrap_or(tsundere_core::SlotTy::Dyn)).collect();
         // The debug information, now that the sources are all known.
         let sources: std::sync::Arc<[Source]> = core::mem::take(&mut c.locator.sources).into();
@@ -686,6 +701,9 @@ impl FnCtx {
             label: 0,
             last_num: usize::MAX,
             last_elem: usize::MAX,
+            inline_fixups: Vec::new(),
+            inlined_words: 0,
+            inlined: Vec::new(),
         }
     }
 
@@ -930,6 +948,11 @@ impl Compiler {
             }
             Patch::Struct(pos) => {
                 let len = tsundere_core::opcode::len(Op::NewStruct);
+                let off = self.aux(target as isize - (pos + len) as isize)?;
+                self.f().code[pos + len - 1] = off;
+            }
+            Patch::Guard(pos) => {
+                let len = tsundere_core::opcode::len(tsundere_core::opcode::op_of(self.f().code[pos]));
                 let off = self.aux(target as isize - (pos + len) as isize)?;
                 self.f().code[pos + len - 1] = off;
             }

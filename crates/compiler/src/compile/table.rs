@@ -193,6 +193,30 @@ pub struct TypeTable {
     /// refused: the conversion the bundler took out with the object is put back. (Many locals may
     /// share a place: a bundler names them by their class.)
     pub field_locals: HashMap<BytePos, NumType>,
+    /// The function a call `x.m(...)` or a read `x.p` reaches, as far as the bundler knows, by where
+    /// the member's name starts (`m`, `p`): a hint, never trusted (docs/language.md, "Inlined
+    /// calls"). The compiler may put a small method's or getter's body at the site, behind a guard
+    /// that proves at run time that the call or the read runs exactly that function, with the call
+    /// or the read as written as the slow path (`inline.rs`). A wrong or stale entry costs the guard
+    /// only.
+    pub targets: HashMap<BytePos, Target>,
+}
+
+/// The function a member call or read reaches (`TypeTable::targets`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// Where the callee's `Function` node starts: the key `results` uses for it.
+    pub func: BytePos,
+    pub kind: TargetKind,
+}
+
+/// What the site does with its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    /// `x.m(...)` calls the method.
+    Method,
+    /// `x.p` runs the getter.
+    Getter,
 }
 
 impl TypeTable {
@@ -209,6 +233,7 @@ impl TypeTable {
             && self.field_hints.is_empty()
             && self.field_types.is_empty()
             && self.field_locals.is_empty()
+            && self.targets.is_empty()
     }
 }
 

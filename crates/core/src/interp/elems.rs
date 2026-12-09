@@ -236,11 +236,44 @@ unsafe fn past_end_undefined(x: Value) -> bool {
     unsafe { (*x.ptr::<crate::object::Obj>()).shape == (*rt::rt()).array_shape && !rt::hooked(rt::HOOK_INDEXED_PROTO) }
 }
 
-/// `get_elem_slow` from the opcode of the frame at `base`, which first tries a string's unit at
-/// an int32 index (`s[i]` in a loop over a string: a static string, nothing allocated).
+/// A key that is a double holding an int32 (`a[n / 2]`, an index read from a Float32Array, a
+/// counter that once was a double: the element paths' fast tests take an int32 only) as that
+/// int32; any other key as it is. The property key is the same: ToPropertyKey of 3.0 and of 3 is
+/// "3", and of -0 it is "0", as of 0.
+#[inline(always)]
+pub(super) fn int_key(ix: Value) -> Value {
+    if ix.is_double() {
+        let f = ix.as_double();
+        let n = crate::value::trunc_i32(f);
+        if n as f64 == f {
+            return Value::int(n);
+        }
+    }
+    ix
+}
+
+/// `get_elem_slow` from the opcode of the frame at `base`, which first tries what the opcode's
+/// fast path takes once a double key is its int32 (`int_key`), then a string's unit at an int32
+/// index (`s[i]` in a loop over a string: a static string, nothing allocated).
 #[inline(never)]
 pub(super) unsafe fn get_elem_op(vm: *mut Vm, base: *mut Value, x: Value, ix: Value) -> Value {
     unsafe {
+        let ix = int_key(ix);
+        if ix.is_int() && x.is_object() {
+            let n = ix.as_int() as u32;
+            if crate::object::is_holeless_array(x.ptr::<Header>()) {
+                let arr = x.ptr::<Array>();
+                if n < (*arr).len {
+                    let v = *(*arr).elems.add(n as usize);
+                    incref_if_heap(v);
+                    return v;
+                }
+            } else if let Some(t) = typedarray::as_typed(x)
+                && n < (*t).len
+            {
+                return typedarray::load_value(t, n as usize);
+            }
+        }
         if x.is_string() && ix.is_int() && (ix.as_int() as u32 as usize) < string::len(x.ptr()) {
             return string::unit_string(x.ptr(), ix.as_int() as usize);
         }
@@ -457,10 +490,31 @@ unsafe fn dense_number(x: Value, v: Value) -> Option<Value> {
     }
 }
 
-/// `set_elem_slow` from the opcode of the frame at `base`.
+/// `set_elem_slow` from the opcode of the frame at `base`, which first tries what the opcode's
+/// fast paths take of an ordinary array and a typed array once a double key is its int32
+/// (`int_key`).
 #[inline(never)]
 pub(super) unsafe fn set_elem_op(vm: *mut Vm, base: *mut Value, x: Value, ix: Value, v: Value) -> Value {
-    unsafe { set_elem_slow(Js::frame(vm, base), x, ix, v) }
+    unsafe {
+        let ix = int_key(ix);
+        if ix.is_int() && x.is_object() {
+            let n = ix.as_int() as u32;
+            if crate::object::is_packed_array(x.ptr::<Header>()) {
+                if n < (*x.ptr::<Array>()).len {
+                    incref_if_heap(v);
+                    set((*x.ptr::<Array>()).elems.add(n as usize), v);
+                    return Value::UNDEFINED;
+                }
+            } else if let Some(t) = typedarray::as_typed(x)
+                && n < (*t).len
+                && let Some(f) = v.to_f64()
+                && typedarray::store_f64(t, n as usize, f)
+            {
+                return Value::UNDEFINED;
+            }
+        }
+        set_elem_slow(Js::frame(vm, base), x, ix, v)
+    }
 }
 
 /// `UNDEFINED`, or `EXCEPTION`.

@@ -165,6 +165,15 @@ pub unsafe fn mutate(m: &mut Module, seed: u64) -> Mutation {
             let kinds: Vec<String> = fields.iter().map(|f| format!("{:?}", f.1)).collect();
             (format!("fn#{f} {pick} NewObj: the shape's kinds = [{}]", kinds.join(", ")), Undo::Words { f, words: old })
         }
+        // An inlined body's guard (`GuardFn`, `GuardGetter`): another function of the module, so
+        // that the guard passes for closures the body was not compiled from.
+        52..=61 if matches!(op, Op::GuardFn | Op::GuardGetter) && len == opcode::len(op) && r.chance(40) => {
+            let at = pick + len - 2;
+            let old = words(p, &[at]);
+            let v = r.below(nprotos) as u32;
+            p.code[at] = v;
+            (format!("fn#{f} {pick} {op:?}: function = fn#{v}"), Undo::Words { f, words: old })
+        }
         // An AUX word (a jump offset, an atom, a key, a cache word, a shape).
         52..=61 => {
             if len < 2 {
@@ -182,11 +191,12 @@ pub unsafe fn mutate(m: &mut Module, seed: u64) -> Mutation {
             p.code[w] = v;
             (format!("fn#{f} {pick} {op:?}: word {} = {v:#x}", w - pick), Undo::Words { f, words: old })
         }
-        // A jump: its offset moved a little.
+        // A jump: its offset moved a little (a conditional jump's, a guard's miss: a typed
+        // field's, `NewStruct`'s, an inlined body's).
         62..=67 => {
             let jumps: Vec<usize> = st.iter().copied().filter(|&s| {
                 let o = opcode::decode(p.code[s]).unwrap_or(Op::Move);
-                opcode::form(o).layout == Layout::J || opcode::form(o).aux == Aux::Jump
+                opcode::form(o).layout == Layout::J || opcode::form(o).aux == Aux::Jump || opcode::form(o).aux.has_miss()
             }).collect();
             if jumps.is_empty() {
                 return unsafe { mutate(m, seed.wrapping_add(0x1_0000_0000)) };
@@ -199,6 +209,10 @@ pub unsafe fn mutate(m: &mut Module, seed: u64) -> Mutation {
                 old = words(p, &[j]);
                 let off = opcode::sj(p.code[j]) as i64 + d;
                 p.code[j] = opcode::enc_j(o, off as i32);
+            } else if opcode::form(o).aux.has_miss() {
+                let last = j + opcode::len(o) - 1;
+                old = words(p, &[last]);
+                p.code[last] = (p.code[last] as i32 as i64 + d) as i32 as u32;
             } else {
                 old = words(p, &[j + 1]);
                 p.code[j + 1] = (p.code[j + 1] as i32 as i64 + d) as i32 as u32;

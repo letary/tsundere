@@ -141,8 +141,9 @@ function f(v: number, c: C) { return v * c.g }";
     // A relational comparison of declared numbers compares doubles; an equality converts nothing.
     let src = "class U { x: number = 0; r: number = 1; near(o: U) { return o.x - this.x < this.r } }";
     typed(src, "near", &["GetPropN", "SubF"], &["GetProp", "JLt", "JNLt"]);
+    // (Each read a declared field's, `GetFieldD`: a value, as written.)
     let src = "class U { hp: number = 0; same(o: U) { return this.hp === o.hp } }";
-    typed(src, "same", &["GetProp"], &["GetPropN"]);
+    typed(src, "same", &["GetFieldD"], &["GetPropN"]);
 }
 
 #[test]

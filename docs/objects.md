@@ -97,18 +97,25 @@ guard. The forms:
 |---|---|---|
 | `GetPropOwn` / `SetPropOwn` | shape | an own inline slot |
 | `GetPropExtra` / `SetPropExtra` | shape | an own slot of the overflow array |
-| `GetPropProto` | shape + epoch | a data slot up the chain, read through its address; also a property absent everywhere (the address of a static that holds `undefined`) |
+| `GetPropProto` | shape + epoch | a data slot up the chain, read through its address; also a property absent everywhere (the address of a static that holds `undefined`); also a string's or a number's property of its prototype (`s.indexOf`, `n.toFixed`), the prototype's address with its low bit set in the shape words |
 | `SetPropAdd` | shape (the child's parent) + epoch | a new property into a free inline slot, no setter or read-only property of that name up the chain |
 | `GetPropGetter` / `SetPropSetter` | shape + epoch | an inherited accessor, entered as a frame ([interpreter.md](interpreter.md)) |
-| `GetArrLen` | the receiver's kind | an array's `length`; anything else takes the generic read |
+| `GetPropGetter` / `SetPropSetter` (epoch word 0) | shape | an own getter or setter, its pair read from the receiver's slot C, entered as a frame |
+| `GetArrLen` | the receiver's kind | the `length` of an array, a typed array or a string; anything else takes the generic read |
 | `SetPropNum` | shape | a typed field's converting store (a typed layout's) |
-| `GetPropPoly` / `SetPropPoly` | the shared table | a site that met a second shape |
+| `GetFieldD` / `SetFieldD` (a declared field: [language.md](language.md), "Declared fields"; 4 words, no epoch) | shape | an own inline slot (a write's writable, of no number kind), the first shape the site meets; another shape is asked of the shared cache, which the slow path fills |
+| `GetPropPoly` / `SetPropPoly` | two inline entries (shape), then the shared table | a site that met a second shape |
+| `GuardGetter` (an inlined getter's guard) | shape + epoch, a plain object | an inherited accessor whose getter is a closure of the inlined function, its pair read at the cached address; a site of several shapes asks the shared table, and fills it ([interpreter.md](interpreter.md), "Inlined calls") |
 
 A site's own cache holds one shape. A cached form that misses on another becomes the `Poly` form
 for good and asks a table the runtime shares (`interp/poly.rs`): 2048 entries, direct-mapped by
-(shape, key), each one of the answers above with the same proof. What no shape proves (an own
-accessor, a name some receivers answer without their shape: `length`, `name`, `prototype`,
-`__proto__`, a typed array's `byteLength`) is looked up every time. Adding a property past the
+(shape, key), each one of the answers above but an own accessor's, with the same proof. Before
+the table it compares two inline entries in its own words, the first two shapes it met whose
+answer is an own inline data slot (proved by the shape alone; a site of more than four such
+shapes empties them for good): a site of two shapes reads as one of one shape does. What no
+shape proves (an own accessor at a site of several shapes, a getter of a primitive's
+prototype, a name some receivers answer without their shape: `name`, `prototype`, `__proto__`,
+a typed array's `byteLength`, a `length` past a site's `GetArrLen`) is looked up every time. Adding a property past the
 inline capacity, to a prototype or to a dictionary is not cached. The `no-ic` feature of
 `tsundere-core` keeps every site generic, for measuring what the caches give.
 

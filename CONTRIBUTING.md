@@ -56,7 +56,7 @@ tests/check.sh release --t262-base <file>             # before commits are hande
 | Level | When | What | From nothing | After a one-line edit of crates/core |
 |---|---|---|---|---|
 | `quick` | while working | the default and `dere` builds; the net on the 11 executors they give | 1.5 min | 25–40 s |
-| `accept` | before a branch is merged | the six builds and test262's at once; then, at once: the net on all 15 executors, `cargo test` (and tsundere-vm's with `dere`), `tests/capi.ts`, test262; `--fuzz`: a sample of the fuzzer, every 8th change the verifier accepts | 5.5 min | 1.5–2.5 min, 3 min with `--fuzz` |
+| `accept` | before a branch is merged | the six builds and test262's at once; then, at once: the net on all 17 executors, `cargo test` (and tsundere-vm's with `dere`), `tests/capi.ts`, test262; `--fuzz`: a sample of the fuzzer, every 8th change the verifier accepts | 5.5 min | 1.5–2.5 min, 3 min with `--fuzz` |
 | `release` | before a push; after a change of the verifier or of the file's format | all of accept in the release profile, the whole fuzzer, then the benchmarks alone | 57 min | 57 min |
 
 The times are of a 24-thread machine (Ryzen 9 9900X, Windows). The same checks one after another

@@ -384,6 +384,55 @@ alike. A hint never fails a compile.
   (13 compiled, 26 interpreted); what it adds is the proof: its fields are doubles with no test,
   in every instruction that reads them, while the instance keeps its layout.
 
+## Declared fields
+
+A field a class declares, of any kind (an object, a string, a boolean, a number hinted or typed:
+`body: Body`, `name: string`, `hp: number`, `x: f64`), read or written off a receiver predicted an
+instance of the class ("How typed code is compiled", "Predictions") is a declared field's read or
+write: `GetFieldD` / `SetFieldD` (`interp/fields.rs`, `compile/structs`, `decl_field`) where it
+was `GetProp` / `SetProp`. A declared field is a name of the class's layout as the compile sees it
+([objects.md](objects.md), "Class layouts": its fields and the properties its constructor
+assigns, those of the classes it extends that the module declares first), with the slot it
+guesses; an object type's property (an interface's) is not one, since its literals have their
+keys in their own orders.
+
+- **Everywhere a member is read or written**: alone (a variable's or a property's value, an
+  argument, a return, a test, a literal's element, a template's part), a call's receiver
+  (`this.body.update(dt)`), a further member's (`this.body.pos.x`: three reads), generic
+  arithmetic and comparison, an optional chain's member, a compound assignment, `++`, a logical
+  assignment. What the typed forms take stays theirs (a region's guarded read, a converting
+  read of a number hint, `GetPropN`). A typed field's write of an untyped value stays the
+  property's write (`SetPropNum` converts it in place).
+- **Any receiver expression**: the instruction has no miss, so the receiver is evaluated once, as
+  the read as written evaluates it (`f().x`, `new C().x`, `a[i].x`, `o.m().x`).
+- **The chain's predictions**: a field declared with a class (or its array: `items: Body[]`),
+  its own or one a class it extends declares (a subclass's instances have their base's field
+  hints, methods and getters); a getter's result declared with a class, the class's own or the
+  one a bundler names as the read's target (`TypeTable::targets`); an inlined body's `this`.
+- **What it does**: to the interpreter, the cached read or write of one shape (`GetPropOwn` /
+  `SetPropOwn` on a hit, an own data property in an inline slot, a write's also writable and of no
+  number kind), the generic one as its slow path, which caches the first shape the site meets;
+  a site of several shapes finds the others in the shared cache (`poly.rs`). To compiled code, an
+  access of a field group ([jit.md](jit.md), "Typed code and guards"): a load or a store at a
+  slot its group proved, the miss never compiled.
+- **What differs from JS**: nothing. A receiver that is not what the declaration says (a plain
+  object, another class, a subclass whose layout differs, null, a primitive, a proxy, an instance
+  that left its layout, a field made an accessor) is read and written as the text reads and
+  writes it (`tests/cases/decl-fields.ts`, `decl-fields-jit.ts`). `TSUN_GUARDED=0` compiles the
+  generic instructions (a comparison).
+- **What it costs and gives** (x64, ns an iteration, `bench/micro/fields.ts`, before and after,
+  compiled; the interpreter's within its noise unless said): `s = s + p.x * p.y + p.z` of fields
+  of no declared type 8.8 and 4.7 (of `f64` fields 0.9 either way); two fields passed to a call
+  12.1 and 8.9; `this.items[i].v` 8.0 and 6.2; `this.body.update(dt)` 8.0 and 7.6; an SDK-like
+  function of three objects' fields and two calls 40 and 37 (interpreted 85 and 59). A site that
+  sees three subclasses in turn: 11.4 and 16.0 compiled (a field group proves one shape: each
+  change of class is a call of the VM's proof), 11.4 and 12.0 interpreted (the shared cache's
+  probe where `GetPropPoly` has two entries of its own). The code-size test (docs/jit.md, "Code
+  size": functions of 24 instructions, declared receivers, each called once a round): compiled
+  52, 302, 792 ns a call at 10, 500, 5000 functions before, 47, 213, 373 after, its code 7.6 KB a
+  function before and 4.7 KB after; interpreted 38, 36, 41 either way. Compiled code that size
+  still loses to the interpreter past a few functions.
+
 ## The counter proof
 
 A loop counter `i` of type `i32` (declared or inferred), tested `i < E`, `i <= E`, `i > E` or
@@ -482,6 +531,13 @@ type's layout where the tree's literal holds the rules ("Typed fields", "Object 
 an ordinary one where it does not, with no error and nothing dropped. The check reports a literal
 that lacks such a property at its place.
 
+**The function a member call or read reaches.** A bundler that knows which method `x.m(...)`
+calls or which getter `x.p` runs names it (`TypeTable::targets`, by where the member's name
+starts: the function by where its `Function` node starts, the key `results` uses, and whether it
+is a method or a getter). It is a hint, never trusted: the compiler may put that function's body
+there, behind a guard ("Inlined calls", below), and a wrong or stale entry costs the guard only.
+Nothing is dropped or reported for it.
+
 **A field written out as a local.** A bundler that removes an object which does not escape writes
 its fields out as locals: `new Vec3(a, b, c)` becomes `const v_x = a, v_y = b, v_z = c`. With
 the object went the conversion its `f64` field's write made, and what the compiler knew of the
@@ -491,3 +547,64 @@ written to it is converted as the field's write converted it (`ToF64`; a typed v
 integer literal a double). Nothing is proved of its flows and no entry is dropped. Without it an
 integer literal (`new Vec3(0, 0, 1)`) made a local an integer and every operation after it
 generic: a ray tracer's main function had 108 generic operations, 3 with it.
+
+## Inlined calls
+
+A small method's or getter's body can be put where it is called (`compile/inline.rs`), behind a
+guard that proves at run time that the call or the read as written would run exactly that
+function; the call or the read as written stays, the slow path a guard that fails goes on to. The
+compiler does not guess what a call reaches: a bundler names it (`TypeTable::targets`, "Types from
+a bundler" above). As test scaffolding and a measuring aid, off by default, `TSUN_INLINE_OWN=1`
+makes the compiler name it itself where exactly one class of the module declares a member of the
+name (a method, or a getter beside which only a setter of the name is declared), and
+`TSUN_INLINE_OWN=2` names the first class's method or getter of each name whatever the other
+classes declare (a stress of the guards: the sites that meet the others miss).
+
+- **What is inlined:** a method or a getter, static or not, of a class the module declares at its
+  top level (`class A {}`, `var A = class {}`); not a generator or an async function; its
+  parameters plain names (no default, pattern or rest); its body with no function, arrow, class,
+  object literal getter or setter, `super`, `new.target`, private name, `arguments`, `eval`,
+  `try`, nor the class's own name (bound inside the class, where the module's binding of it may
+  be assigned); compiled to at most 40 instructions (`TSUN_INLINE_MAX=n`) in a frame of at most
+  48 registers, with no captured variable and no handler. So every name it reads that it does not
+  declare is a binding of the module or a global, which the caller reaches the same way. The site:
+  a call `x.m(...)` with at most as many arguments as parameters (the missing ones undefined), no
+  spread, not optional; a read `x.p` that is a value (not an assignment's target or a `?.`).
+  Bodies nest two deep (a body inlined into one inlined); a method is never inlined into itself,
+  so a recursion stays a call; a function grows by at most 1024 words of inlined code.
+- **The same code as the call.** The body is compiled as its method is (its declared types and
+  gates, the class's prediction of `this`, its number hints, the module's statement its class is
+  made at), into a template that is no function, and moved into the caller: its registers are the
+  frame the call would have built (a method's at the call's own window, where `this` and the
+  arguments already are; a getter's at its receiver's register when that is a temporary, else
+  above the caller's ones, its `this` the receiver's own register where the body only reads
+  `this`, a copy of it otherwise), a return its value into the call's result and a jump past the site. The
+  guard jumps to the body; the call or the read as written comes first and jumps over it. A
+  method's `f64` /
+  `i32` parameters are gates at the body's entry and its result is held to its type, as in the
+  call; the receiver, the method's read and the arguments are evaluated once, in the call's
+  order, before the guard.
+- **The guards** ([interpreter.md](interpreter.md), "Inlined calls"): a method's proves that the
+  method the call read is a closure of the inlined function; a getter's, that the receiver is an
+  ordinary object whose property is an accessor (its own, or up its chain, found as the read
+  finds it) whose getter is a closure of that function. Any closure of the function will do: the
+  body reads no captured variable. A subclass's override, a method or a getter replaced (on the
+  prototype, on the instance, by `defineProperty`), a receiver of another class, a prototype
+  swapped, a proxy as a getter's receiver, a bound function, a primitive receiver of a getter: the
+  guard misses and the call or the read runs as written. `null` and `undefined` raise the read's
+  TypeError before the guard. A primitive whose prototype has the inlined method
+  (`Number.prototype.m = A.prototype.m`) passes, and the body gets it as `this` as it is, as strict
+  code does.
+- **What differs from the call:** there is no frame. A recursion through inlined bodies reaches
+  the stack-overflow RangeError at another depth. An error raised in an inlined body has no frame
+  of its own in its `stack`: the caller's frame names the statement of the call (the line table
+  carries no name for inlined code). The body's registers keep what they last held until the
+  caller overwrites them or returns, where the call's return released them: a value only they
+  hold lives that much longer (a `WeakRef`'s target, which `gc()` would clear).
+- **What it costs and gives:** x64, the interpreter (`TSUN_DERE=0`), ns an operation in a loop
+  over eight receivers (`bench/micro/inline.js`), the call as written and inlined: a method `return
+  this.x + o.x` 15.1 and 12.5; a getter `return this._x` 10.7 and 10.4 (a property read that
+  reads the slot the getter would, `accessors::plain_getter`, where no target is named); a getter
+  `Math.sqrt(this.x * this.x + this.y * this.y)` 32.8 and 27.4; a method that calls another small
+  one 23.8 and 17.9; a site of two classes whose target names one 19.5 and 17.6; a site whose guard
+  always fails 15.2 and 16.3 (the guard before the call as written: 1 ns). The loop alone: 9.1.

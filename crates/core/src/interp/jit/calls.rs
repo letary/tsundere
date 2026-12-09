@@ -141,8 +141,8 @@ pub(super) unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs:
             crate::interp::calls::stack_overflow(vm);
             return CALL_THREW;
         }
-        if nargs < nparams {
-            crate::interp::calls::fill_missing(cl, nb.add(1), nargs, nparams);
+        if nargs != nparams {
+            crate::interp::calls::args_differ(cl, nb, nargs, nparams);
         }
         set(fp.add(1), Value::raw_ptr(&raw const crate::interp::base::JIT_RET[0]));
         set(fp.add(2), Value::raw_ptr(base));

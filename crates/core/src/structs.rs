@@ -134,6 +134,54 @@ pub(crate) unsafe fn is_layout_of(shape: *const Shape, fields: &[(u32, Ty)]) -> 
     }
 }
 
+/// The inline slot in which objects of `shape` (a plain object's) have an own data property named
+/// `atom`, of any kind (a typed layout's number too, whose slot holds the value a read gives):
+/// what a declared field's read (`GetFieldD`) caches with the shape, and what a field group's read
+/// of it is proved by (`is_value_field`). Not a dictionary's shape, which changes in place.
+///
+/// # Safety
+///
+/// `shape` is a live shape.
+#[inline]
+pub(crate) unsafe fn data_slot(shape: *const Shape, atom: u32) -> Option<usize> {
+    unsafe {
+        let s = &*shape;
+        if s.dict {
+            return None;
+        }
+        let slot = s.find(atom)?;
+        (slot < (s.inline_cap as usize).min(256) && !s.is_accessor(slot)).then_some(slot)
+    }
+}
+
+/// `data_slot`, of a property a write may store any value into: writable, and of no number kind (a
+/// typed slot's write converts: `SetPropNum`, the generic write). What a declared field's write
+/// (`SetFieldD`) caches with the shape.
+///
+/// # Safety
+///
+/// `shape` is a live shape.
+#[inline]
+pub(crate) unsafe fn store_slot(shape: *const Shape, atom: u32) -> Option<usize> {
+    unsafe {
+        let slot = data_slot(shape, atom)?;
+        ((*shape).flag(slot) & crate::rt::READONLY == 0 && kind(shape, slot).is_none()).then_some(slot)
+    }
+}
+
+/// Whether slot `slot` of objects of `shape` is the one `data_slot` (`write`: `store_slot`) finds
+/// for `atom`: what a field group's read or write of a declared field of any kind is proved by
+/// (`interp::jit::prove_fields`).
+///
+/// # Safety
+///
+/// `shape` is a live shape.
+#[inline]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) unsafe fn is_value_field(shape: *const Shape, slot: usize, atom: u32, write: bool) -> bool {
+    unsafe { (&(*shape).keys).get(slot) == Some(&atom) && (if write { store_slot(shape, atom) } else { data_slot(shape, atom) }) == Some(slot) }
+}
+
 /// The slot of the typed field named `atom` of `kind` in objects of `shape`, if it has one: what a
 /// typed field instruction's guard is proved by before it caches the shape and the slot. A slot
 /// with a kind is one of the layout's, an inline one (`shape::layout`).

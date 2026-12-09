@@ -1,7 +1,7 @@
 // @engine: the text of a stack is this engine's (`at name (file:line:column)`, the column in bytes, no message line), not V8's.
-// An error's stack in full, every frame's line and column, the file named without its folder: the
-// same from the text and from the tree a bundler hands over (the `tree` executor), and from a
-// file. Statements on one line, a method, an arrow, a getter, a constructor, a callback of a
+// @skip(inline): an inlined body is no frame: its error's stack lists its caller at the call (docs/language.md, "Inlined calls")
+// An error's stack in full, every frame's line and column, the file named without its folder: the same from the text and from the tree a
+// bundler hands over (the `tree` executor), and from a file. Statements on one line, a method, an arrow, a getter, a constructor, a callback of a
 // builtin, an anonymous function, a statement that starts the script.
 const frames = (e) =>
   String(e.stack)

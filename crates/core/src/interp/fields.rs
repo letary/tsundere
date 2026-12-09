@@ -34,10 +34,28 @@
 //! hints"). The cached shape says which inline slot the property is in (C, written with the shape)
 //! and nothing of what it holds, so the hit tests the value: a number is the answer, anything else
 //! is the slow path, which reads and converts as above.
+//!
+//!   GetFieldD / SetFieldD   [op A B C] [atom] [shape: 2 words]
+//!
+//! A read (R[A] = R[B].name) or a write (R[A].name = R[B]) of a field a class declares, of any
+//! kind (an object's, a string's, a number hinted or typed), on a receiver the compiler predicted
+//! an instance of the class (docs/language.md, "Declared fields"). To the interpreter it is the
+//! cached property read or write of one shape: when the receiver has the cached shape, slot C is
+//! an own data property of that name in an inline slot (a write's also writable, and of no number
+//! kind: a typed slot's write converts, which the slow path does), read or written as
+//! `GetPropOwn` / `SetPropOwn` do, a typed slot's number being the value it holds. On any other
+//! receiver the slow path is the property's generic read or write, exactly `GetProp`'s /
+//! `SetProp`'s (a getter or a setter runs nested, a proxy's trap, a primitive's prototype, the
+//! TypeError of undefined and null), and when the receiver is a plain object whose shape has the
+//! field in such a slot it caches that shape with the slot in C (`structs::data_slot`), when its
+//! cache is empty; the shared cache of `poly.rs` answers it for each other shape, so a site that
+//! alternates between shapes keeps its first one and rewrites nothing. No miss: what the
+//! declaration claims is compiled code's to rely on (crates/jit: a field group's proof, and
+//! compiled code leaves to this handler where it fails); here it only names the cache.
 
 use super::props::{cached_shape, write_shape};
 use super::{Ctl, St, reg, set};
-use crate::object::{KIND_OBJECT, Obj, Object, inline_slots};
+use crate::object::{KIND_OBJECT, Obj, Object, incref_if_heap, inline_slots};
 use crate::opcode::{Op as O, a, b, c, len};
 use crate::value::Value;
 use crate::vm::Ty;
@@ -309,5 +327,148 @@ pub(super) unsafe fn op_setfieldw(s: &mut St, i: u32) -> Ctl {
             *inline_slots(x.ptr::<Object>()).add(slot) = *reg(s, b(i));
         }
         go(s, slot.is_some())
+    }
+}
+
+/// The words of a declared field's read or write.
+const DECL_LEN: usize = len(O::GetFieldD);
+const _: () = assert!(len(O::SetFieldD) == DECL_LEN);
+
+/// `GetFieldD A B C` + field: R[A] = R[B].name, the data property in inline slot C when R[B] has
+/// the cached shape (as `GetPropOwn` reads it), else the generic read (`decl_read`).
+#[inline(always)]
+pub(super) unsafe fn op_getfieldd(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let v = if x.is_object() && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
+            let v = *inline_slots(x.ptr::<Object>()).add(c(i));
+            incref_if_heap(v);
+            v
+        } else if let Some(slot) = shared_slot(s.pc, x, false) {
+            let v = *inline_slots(x.ptr::<Object>()).add(slot);
+            incref_if_heap(v);
+            v
+        } else {
+            check!(s, decl_read(s.vm, s.base, s.pc as *mut u32, x))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(DECL_LEN);
+        Ctl::Next
+    }
+}
+
+/// `SetFieldD A B C` + field: R[A].name = R[B], into inline slot C when R[A] has the cached shape
+/// (as `SetPropOwn` writes it), else the generic write (`decl_write`).
+#[inline(always)]
+pub(super) unsafe fn op_setfieldd(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let x = *reg(s, a(i));
+        let v = *reg(s, b(i));
+        if x.is_object() && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
+            incref_if_heap(v);
+            set(inline_slots(x.ptr::<Object>()).add(c(i)), v);
+        } else if let Some(slot) = shared_slot(s.pc, x, true) {
+            incref_if_heap(v);
+            set(inline_slots(x.ptr::<Object>()).add(slot), v);
+        } else {
+            check!(s, decl_write(s.vm, s.base, s.pc as *mut u32, x, v));
+        }
+        s.pc = s.pc.add(DECL_LEN);
+        Ctl::Next
+    }
+}
+
+/// The inline slot of the field the declared field instruction at `pc` names in `x`, a plain object
+/// of another shape than the one the site caches, when the shared cache knows it (`poly.rs`, asked
+/// as `GetPropPoly` asks it: a site that alternates between a few shapes, a base class's field
+/// read off its subclasses, finds the others there without a call). A site whose cache is empty
+/// goes to the slow path, which caches its first shape (`decl_slot`).
+#[inline(always)]
+unsafe fn shared_slot(pc: *const u32, x: Value, write: bool) -> Option<usize> {
+    unsafe {
+        if !x.is_object() || (*x.ptr::<Obj>()).hdr.kind != KIND_OBJECT || cached_shape(pc.add(2)).is_null() {
+            return None;
+        }
+        let shape = (*x.ptr::<Obj>()).shape;
+        super::poly::own_slot(shape, *pc.add(1), write).filter(|s| *s < (*shape).inline_cap as usize)
+    }
+}
+
+/// The inline slot of the field the declared field instruction at `pc` names in a plain object of
+/// `shape` (`structs::data_slot`; for a write `structs::store_slot`), asked of the shared cache
+/// first (`poly.rs`: a site that alternates between a few shapes, a base class's field read off
+/// its subclasses, finds each there), else found and put there; the instruction caches it with the
+/// slot in C when its own cache is empty. `None`: no such slot, which the generic path serves.
+#[inline(always)]
+unsafe fn decl_slot(pc: *mut u32, shape: *const crate::rt::Shape, write: bool) -> Option<usize> {
+    unsafe {
+        let atom = *pc.add(1);
+        // `no-ic` keeps every site uncached, the shared cache too: every receiver takes the slow
+        // path, which looks the field up.
+        if cfg!(feature = "no-ic") {
+            return if write { crate::structs::store_slot(shape, atom) } else { crate::structs::data_slot(shape, atom) };
+        }
+        // An entry the table keeps for a write is one of a plain writable data slot; a typed slot's
+        // is never filled (`structs.rs`), so it is one of no number kind.
+        let slot = match super::poly::own_slot(shape, atom, write).filter(|s| *s < ((*shape).inline_cap as usize).min(256)) {
+            Some(slot) => slot,
+            None => {
+                let slot = if write { crate::structs::store_slot(shape, atom) } else { crate::structs::data_slot(shape, atom) }?;
+                let kind = if write { super::poly::SET_INLINE } else { super::poly::GET_INLINE };
+                super::poly::fill(shape, atom, kind, slot, 0);
+                slot
+            }
+        };
+        // A site caches the first shape it meets (its cache empty: a site of another function, or
+        // this one before, may have put the entry in the table) and keeps it: a site that
+        // alternates between shapes rewrites nothing, and finds the others in the table.
+        if cached_shape(pc.add(2)).is_null() {
+            *pc = (*pc & 0x00ff_ffff) | (slot as u32) << 24;
+            write_shape(pc.add(2), shape);
+        }
+        Some(slot)
+    }
+}
+
+/// `GetFieldD`'s slow path: `x.name` of the frame at `base` as `GetProp` reads it (owned, or
+/// `EXCEPTION`), with the site cached when `x` is a plain object whose own data property it is, in
+/// an inline slot (`decl_slot`).
+#[inline(never)]
+pub(crate) unsafe fn decl_read(vm: *mut crate::vm::Vm, base: *mut Value, pc: *mut u32, x: Value) -> Value {
+    unsafe {
+        let atom = *pc.add(1);
+        if !x.is_object() {
+            return super::named::get_primitive(crate::js::Js::frame(vm, base), x, atom);
+        }
+        let o = x.ptr::<Obj>();
+        if (*o).hdr.kind == KIND_OBJECT
+            && let Some(slot) = decl_slot(pc, (*o).shape, false)
+        {
+            let v = *inline_slots(o as *mut Object).add(slot);
+            incref_if_heap(v);
+            return v;
+        }
+        super::named::get_named(crate::js::Js::frame(vm, base), o, atom, x)
+    }
+}
+
+/// `SetFieldD`'s slow path: `x.name = v` (both borrowed) as `SetProp` writes it (`UNDEFINED`, or
+/// `EXCEPTION`: a typed slot's value converted, a setter called, a read-only property's or a
+/// primitive's TypeError, an add), with the site cached when `x` is a plain object whose own
+/// writable data property of no number kind it is, in an inline slot (`decl_slot`).
+#[inline(never)]
+pub(crate) unsafe fn decl_write(vm: *mut crate::vm::Vm, base: *mut Value, pc: *mut u32, x: Value, v: Value) -> Value {
+    unsafe {
+        let atom = *pc.add(1);
+        if !x.is_object() || (*x.ptr::<Obj>()).hdr.kind != KIND_OBJECT {
+            return super::named::set_other(crate::js::Js::frame(vm, base), x, atom, v);
+        }
+        let o = x.ptr::<Obj>();
+        if let Some(slot) = decl_slot(pc, (*o).shape, true) {
+            incref_if_heap(v);
+            set(inline_slots(o as *mut Object).add(slot), v);
+            return Value::UNDEFINED;
+        }
+        super::named::set_named(crate::js::Js::frame(vm, base), o, atom, v)
     }
 }

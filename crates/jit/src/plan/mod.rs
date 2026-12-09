@@ -363,6 +363,12 @@ pub enum Class {
     /// `GetPropN`: the cached shape and a number in the slot inline, the slow path a step, a
     /// double after.
     GetPropNum,
+    /// `GetFieldD` / `SetFieldD`: a declared field of any kind, read or written as a value. In a
+    /// field group (`fields.rs`: alone, a group of one), the group's proof inline and compiled code
+    /// leaving where it fails, the handler's slow path never compiled; outside one, the cached
+    /// shape inline and the handler as a step.
+    GetFieldD,
+    SetFieldD,
     /// `GetNumF` / `W` (`int`), with a small index in C (`imm`).
     GetNum { int: bool, imm: bool },
     /// `GetNumsF`: a dense `f64[]` array's or a typed array's elements inline, one test for all,
@@ -407,6 +413,9 @@ pub enum Class {
     /// `NewStruct`: the instance made and its fields stored inline (the VM when its cache is
     /// empty); the miss a jump.
     NewStruct,
+    /// `GuardFn`: an inlined method's guard, inline (R[A] a closure of the function it names);
+    /// the miss a jump, both edges with the state as it was.
+    GuardFn,
     /// `CallI`: a host function the module imports, called with its `n` arguments in their
     /// representations, its result in `rep`'s (`imports::Rep`'s number): the function's fast entry
     /// from compiled code (codegen, `call_import`).
@@ -443,6 +452,10 @@ impl Class {
                 | Class::SetNum { .. }
                 | Class::CallI { .. }
                 | Class::StrCode
+                // A declared field's access: a load at a slot its group proved, where an untyped
+                // read is a site's cache read from the code at run time (docs/jit.md, "Code size").
+                | Class::GetFieldD
+                | Class::SetFieldD
         )
     }
 }
@@ -1102,6 +1115,16 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             load(st, i.b())?;
             write(st, i.a(), Rep::Float)?;
         }
+        // The value is written through, with its count (a heap value is never only in a
+        // variable); a lead whose proof fails leaves before it, with the state as it was.
+        Class::GetFieldD => {
+            load(st, i.b())?;
+            write(st, i.a(), Rep::Loaded)?;
+        }
+        Class::SetFieldD => {
+            load(st, i.a())?;
+            load(st, i.b())?;
+        }
         Class::GetNum { int, imm } => {
             load(st, i.b())?;
             if !imm {
@@ -1237,6 +1260,8 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             }
         }
         Class::Jmp | Class::RetUndef | Class::Exit => {}
+        // The callee the call read is tested: both edges have the state as it was.
+        Class::GuardFn => drop(load(st, i.a())?),
         // The jump's edge, which compiled code does not take: R[A] the frame's.
         // The jump's edge has the unit in R[A]; the other the call as written.
         Class::StrCode => {

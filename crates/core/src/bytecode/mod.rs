@@ -94,8 +94,10 @@
 //! << 1, or a register << 1 | 1), a mode or a class's word `n`, a literal's shape its index, a
 //! typed field's name its text index and its miss offset `z`, `NewStruct`'s constructor as a
 //! function (a `z`, as a closure's), its fields' arguments (an `n` of its two words, the second's
-//! bits the high ones), its dense fields `n` and its miss offset `z`; the words of an inline cache, empty
-//! in every file, are left out. A field the form does not use is
+//! bits the high ones), its dense fields `n` and its miss offset `z`; an inlined method's guard
+//! (`GuardFn`) its function (a `z`, as `NewStruct`'s) and its miss offset `z`, an inlined getter's
+//! (`GuardGetter`) its name's text index, its function and its miss offset; the words of an inline
+//! cache, empty in every file, are left out. A field the form does not use is
 //! no byte and reads as 0: the writer refuses a module where it is not 0, so a module read back
 //! writes the same bytes. Nor is a return's B (`Ret`, `RetUndef`), which the verifier requires to
 //! be the frame's register count: the reader takes the function's.

@@ -591,6 +591,19 @@ impl Walker<'_> {
                 st.regs[a] = Kind::Val;
                 out.jump = Jump::Own(miss);
             }
+            // A declared field of any kind (`interp/fields.rs`): a property's read or write, whose
+            // slow path is the generic one (a getter, a setter, a proxy's trap, a conversion of a
+            // typed slot's value, the TypeError of undefined).
+            GetFieldD => {
+                self.val(st, b)?;
+                out.raise = Self::raise(st, handler);
+                st.regs[a] = Kind::Val;
+            }
+            SetFieldD => {
+                self.val(st, a)?;
+                self.val(st, b)?;
+                out.raise = Self::raise(st, handler);
+            }
 
             // ---------------------------------------------------------------------------------
             // Dense arrays and typed arrays (`interp/elements.rs`): the register written on the
@@ -620,6 +633,12 @@ impl Walker<'_> {
                 } else {
                     self.i32(st, c)?;
                 }
+                out.jump = Jump::Same;
+            }
+            // The guards of inlined code (`interp/guards.rs`): R[A] is read as a value (any: the
+            // guard tests it); both edges have the state as it was. Nothing is written or raised.
+            GuardFn | GuardGetter => {
+                self.val(st, a)?;
                 out.jump = Jump::Same;
             }
             // A typed value written to any receiver: the generic write can raise.

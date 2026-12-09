@@ -366,8 +366,9 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
             stack_overflow(s.vm);
             return throw(s);
         }
-        if nargs < nparams {
-            fill_missing(cl, nb.add(1), nargs, nparams);
+        // One test for the usual call, which passes as many arguments as there are parameters.
+        if nargs != nparams {
+            args_differ(cl, nb, nargs, nparams);
         }
         set(fp.add(1), Value::raw_ptr(ret));
         set(fp.add(2), Value::raw_ptr(s.base));
@@ -463,11 +464,42 @@ pub(crate) unsafe fn call_other(vm: *mut Vm, fp: *mut Value, nargs: usize) -> Va
     }
 }
 
-/// The missing parameters become undefined; a rest parameter's function (`REST` as its count)
-/// gets its arguments gathered instead.
+/// A call of `cl` (its frame at `nb`) with fewer arguments than its parameters (`fill_missing`) or
+/// more (`extra_args`). Out of line, with the arguments `fill_missing` took: the usual call's
+/// handler keeps the one test and the one call it had.
 #[cold]
 #[inline(never)]
-pub(super) unsafe fn fill_missing(cl: *const Closure, nb: *mut Value, nargs: usize, nparams: usize) {
+pub(crate) unsafe fn args_differ(cl: *const Closure, nb: *mut Value, nargs: usize, nparams: usize) {
+    unsafe {
+        if nargs < nparams {
+            fill_missing(cl, nb.add(1), nargs, nparams);
+        } else {
+            extra_args(cl, nargs, (*cl).obj.hdr.b as usize);
+        }
+    }
+}
+
+/// A call of `cl` with more arguments than its parameters, `nargs` of them in a frame of `nregs`
+/// registers: the registers they are in join those its returns release
+/// (`Proto::release_end`), which they may not be in (`verify::release_ends`): a return releases
+/// the arguments a call gave it, which nothing of the function reads (`arguments` is a rest
+/// parameter, and a call passes a rest function no more arguments than its count). For good: the
+/// bound only grows, so a return releases what it would have.
+#[inline(always)]
+unsafe fn extra_args(cl: *const Closure, nargs: usize, nregs: usize) {
+    unsafe {
+        let end = (1 + nargs).min(nregs);
+        let p = (*cl).proto as *mut crate::vm::Proto;
+        if end > (*p).release_end as usize {
+            crate::vm::Proto::set_release_end(p, (*cl).code as *mut u32, end as u8);
+        }
+    }
+}
+
+/// The missing parameters become undefined; a rest parameter's function (`REST` as its count)
+/// gets its arguments gathered instead. In `args_differ`, out of line.
+#[inline(always)]
+unsafe fn fill_missing(cl: *const Closure, nb: *mut Value, nargs: usize, nparams: usize) {
     unsafe {
         if nparams == REST as usize {
             return pack_rest(cl, nb, nargs);
@@ -496,7 +528,8 @@ pub(super) unsafe fn stack_overflow(vm: *mut Vm) {
     unsafe { (*vm).throw_range_error(STACK_OVERFLOW) };
 }
 
-/// `Ret A B`: return R[A]; B is the frame's register count.
+/// `Ret A B`: return R[A]; B is the frame's register count, or once its module is loaded the
+/// registers its returns release (`Proto::release_end`).
 #[inline(always)]
 pub(super) unsafe fn op_ret(s: &mut St, i: u32) -> Ctl {
     unsafe {
@@ -506,14 +539,16 @@ pub(super) unsafe fn op_ret(s: &mut St, i: u32) -> Ctl {
     }
 }
 
-/// `RetUndef B`: return undefined (a function that ends without a `return`, `return;`); B is
-/// the frame's register count.
+/// `RetUndef B`: return undefined (a function that ends without a `return`, `return;`); B as
+/// `Ret`'s.
 #[inline(always)]
 pub(super) unsafe fn op_retundef(s: &mut St, i: u32) -> Ctl {
     unsafe { ret(s, Value::UNDEFINED, b(i)) }
 }
 
-/// Leaves the frame with `v` (owned) as the call's result, releasing its `nregs` registers.
+/// Leaves the frame with `v` (owned) as the call's result, releasing its first `nregs` registers
+/// (all of them, or those past which none holds a heap value the frame owns: `Proto::release_end`;
+/// what an earlier frame left above them is that frame's).
 #[inline(always)]
 unsafe fn ret(s: &mut St, v: Value, nregs: usize) -> Ctl {
     unsafe {
