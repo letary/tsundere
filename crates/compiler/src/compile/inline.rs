@@ -139,6 +139,8 @@ pub(super) struct Template {
     /// Its code only reads r0 (`this`), one register at a time (`only_reads_this`): a caller's
     /// register can be its `this`.
     reads_this: bool,
+    /// Its instructions' declared kinds (`FnCtx::hints`).
+    hints: Vec<(usize, u8)>,
 }
 
 /// A template's code moved to a frame of the caller (`relocate`): its words, where its returns'
@@ -148,6 +150,7 @@ struct Moved {
     exits: Vec<usize>,
     struct_fixups: Vec<(usize, BytePos)>,
     inline_fixups: Vec<(usize, BytePos)>,
+    hints: Vec<(usize, u8)>,
 }
 
 /// What a compile knows of inlining (`Compiler::inline`).
@@ -642,6 +645,7 @@ impl Compiler {
             inline_fixups: c.inline_fixups,
             inlined: c.inlined,
             reads_this: false,
+            hints: c.hints,
         };
         let t = Template { reads_this: t.only_reads_this(), ..t };
         let fits = c.upvals.is_empty() && c.handlers.is_empty() && !c.rest && c.flags & flags == 0 && t.nparams == params.len() && t.check();
@@ -739,6 +743,7 @@ impl Compiler {
         f.inlined.extend(t.inlined.iter().copied());
         f.code.extend(moved.words);
         f.struct_fixups.extend(moved.struct_fixups.into_iter().map(|(pc, c)| (start + pc, c)));
+        f.hints.extend(moved.hints.into_iter().map(|(pc, k)| (start + pc, k)));
         f.inline_fixups.extend(moved.inline_fixups.into_iter().map(|(pc, c)| (start + pc, c)));
         moved.exits.into_iter().map(|e| Patch::Jmp(start + e)).collect()
     }
@@ -893,7 +898,8 @@ impl Compiler {
         }
         debug_assert_eq!(words.len(), to, "tsun: internal error: a template moved to another length");
         let place = |fixups: &[(usize, BytePos)]| fixups.iter().map(|&(pc, c)| (at[pc], c)).collect::<Vec<_>>();
-        Ok(Some(Moved { words, exits, struct_fixups: place(&t.struct_fixups), inline_fixups: place(&t.inline_fixups) }))
+        let hints = t.hints.iter().filter(|h| h.0 < n && at[h.0] != usize::MAX).map(|&(pc, k)| (at[pc], k)).collect();
+        Ok(Some(Moved { words, exits, struct_fixups: place(&t.struct_fixups), inline_fixups: place(&t.inline_fixups), hints }))
     }
 
     /// The caller's index of a template's constant (`None` for a BigInt past the engine's size,

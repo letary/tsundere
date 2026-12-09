@@ -310,6 +310,14 @@ impl Compiler {
         let start = if matches!(f.kind, FnKind::Main) || f.synthetic { BytePos::DUMMY } else { f.span.lo };
         self.debug.push((start, positions));
         proto.arrays = f.arrays;
+        // The declared kinds, by instruction; one each (a later one of the same place wins).
+        let mut hints: Vec<(u32, u8)> = f.hints.iter().map(|&(pc, k)| (pc as u32, k)).collect();
+        hints.sort_by_key(|h| h.0);
+        hints.reverse();
+        hints.dedup_by_key(|h| h.0);
+        hints.reverse();
+        hints.retain(|h| (h.0 as usize) < proto.code.len());
+        proto.hints = hints.into_boxed_slice();
         if let Some(sig) = &f.sig {
             proto = proto.with_sig(sig.to_vm());
         }

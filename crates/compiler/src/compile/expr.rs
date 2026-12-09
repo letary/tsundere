@@ -47,6 +47,7 @@ use super::params::NO_ARGUMENTS;
 use super::scope::Resolved;
 use super::spread::has_spread;
 use super::strings::literal_key;
+use super::structs::Pred;
 use super::typed::{ETy, Ty};
 use super::{Compiler, Patch, R};
 
@@ -275,6 +276,49 @@ impl Compiler {
     /// The register that holds the value: the local itself for a local (and `this`), a fresh
     /// temporary otherwise (the caller releases it with its mark).
     pub(super) fn expr_any(&mut self, e: &Expr) -> R<usize> {
+        let r = self.expr_any_in(e)?;
+        // What the value was declared, for the instructions that read it (`emit`).
+        let hint = self.declared_kind(e);
+        self.f().reg_hint[r] = hint;
+        Ok(r)
+    }
+
+    /// What `e` was declared to hold (`Proto::hints`' codes): a typed array by its element type
+    /// (1 to 9, `TypedArray`'s order), a dense array of doubles (10) or int32s (11), an array of
+    /// any other elements (12), a string (13); 0 for anything else. A string literal, a template
+    /// and a sum with a string operand are strings whatever is declared.
+    pub(super) fn declared_kind(&self, e: &Expr) -> u8 {
+        match unparen(e) {
+            Expr::Lit(Lit::Str(_)) | Expr::Tpl(_) => return 13,
+            s @ Expr::Bin(b) if b.op == BinaryOp::Add => return if self.string_sum(s, &mut 32) { 13 } else { 0 },
+            Expr::Ident(_) | Expr::Member(_) | Expr::This(_) => {}
+            _ => return 0,
+        }
+        match self.pred_of(e) {
+            Pred::Typed(t) => 1 + t as u8,
+            Pred::Dense(Ty::F64, _) => 10,
+            Pred::Dense(Ty::I32, _) => 11,
+            Pred::ObjElems(_) | Pred::Array => 12,
+            Pred::Str => 13,
+            _ => 0,
+        }
+    }
+
+    /// Whether the sum `e` has an operand that is a string (`declared_kind`), looked for in its
+    /// first `budget` nodes, the right operand first: each sum of a chain asks for its own, so a
+    /// long chain would ask quadratically often.
+    fn string_sum(&self, e: &Expr, budget: &mut u32) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match unparen(e) {
+            Expr::Bin(b) if b.op == BinaryOp::Add => self.string_sum(&b.right, budget) || self.string_sum(&b.left, budget),
+            e => self.declared_kind(e) == 13,
+        }
+    }
+
+    fn expr_any_in(&mut self, e: &Expr) -> R<usize> {
         let e = unparen(e);
         if let Expr::Ident(id) = e {
             self.check_use(id.sym.as_str(), id.span)?;
@@ -317,6 +361,8 @@ impl Compiler {
             self.check_use(id.sym.as_str(), id.span)?;
             let t = self.alloc(1, e.span())?;
             self.mov(t, r);
+            let hint = self.declared_kind(e);
+            self.f().reg_hint[t] = hint;
             return Ok(t);
         }
         self.expr_any(e)
@@ -765,8 +811,16 @@ impl Compiler {
     /// caller owns the mark.
     pub(super) fn member_read(&mut self, dst: usize, obj: usize, mem: &MemberExpr) -> R<()> {
         match self.decl_field(mem) {
-            Some((atom, slot, _)) => {
+            Some((atom, slot, kind)) => {
+                // A field declared `f64` / `i32`: its kind with the read (`Proto::hints`: 20, 21),
+                // for compiled code to take the number as one.
+                let pos = self.f().code.len();
                 self.get_field_decl(dst, obj, atom, slot);
+                match kind {
+                    Ty::F64 => self.f().hints.push((pos, 20)),
+                    Ty::I32 => self.f().hints.push((pos, 21)),
+                    Ty::Dyn => {}
+                }
                 Ok(())
             }
             None => self.get_member(dst, obj, &mem.prop),
@@ -792,10 +846,16 @@ impl Compiler {
 
     /// The instruction and its inline-cache words.
     pub(super) fn get_prop(&mut self, dst: usize, obj: usize, atom: u32) {
-        self.emit(enc_abc(Op::GetProp, dst as u32, obj as u32, 0));
+        let pos = self.emit(enc_abc(Op::GetProp, dst as u32, obj as u32, 0));
         self.emit(atom);
         for _ in 0..5 {
             self.emit(0);
+        }
+        // A `length` takes the declared kind of its receiver's register with it, as `GetLenW` does
+        // (`emit`).
+        let f = self.f();
+        if atom == tsundere_core::rt::ATOM_LENGTH && f.reg_hint[obj] != 0 {
+            f.hints.push((pos, f.reg_hint[obj]));
         }
     }
 

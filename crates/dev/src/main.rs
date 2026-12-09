@@ -115,6 +115,8 @@ fn run(path: &str, stats: bool) -> ! {
         let (allocs, frees) = tsundere_core::rt::cell_counts();
         eprintln!("cells: {allocs} allocated, {frees} freed, {} live", allocs - frees);
     }
+    #[cfg(feature = "dere")]
+    tsundere_jit::print_reports();
     std::process::exit(if uncaught.is_some() { 1 } else { 0 });
 }
 

@@ -190,8 +190,14 @@ pub(super) unsafe fn run_nested(s: St) -> u32 {
 pub(super) unsafe fn entered(vm: *mut Vm, fp: *mut Value, r: u32) -> u32 {
     unsafe {
         // Nothing done: the interpreter runs the frame from its first instruction.
-        let r = if r == crate::object::JIT_LEAVE { 0 } else { r };
         let cl = (*fp).ptr::<Closure>();
+        if r != crate::object::JIT_LEAVE
+            && r & JIT_THROW == 0
+            && let Some(left) = crate::vm::JIT_LEFT
+        {
+            left((*cl).proto as *mut Proto, r);
+        }
+        let r = if r == crate::object::JIT_LEAVE { 0 } else { r };
         let mut s = St { pc: (*cl).code.add((r & !JIT_THROW) as usize), base: fp.add(3), k: (*cl).k, vm };
         if r & JIT_THROW != 0 {
             s = crate::interp::throw::unwind(s);

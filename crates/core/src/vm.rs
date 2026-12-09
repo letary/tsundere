@@ -134,6 +134,11 @@ pub struct Proto {
     /// zero of its kind. Empty for any other function, and for a class compiled from JavaScript
     /// text.
     pub layout_fields: Box<[(u32, Ty)]>,
+    /// What the source declared of the value an instruction works on, where the instruction does
+    /// not say it itself: the instruction's index and a code (`hint`), sorted by index. A guess
+    /// for whoever compiles the function further (docs/jit.md, "Declared kinds"): nothing in the
+    /// interpreter reads it, and what reads it tests the value, so a wrong one costs speed alone.
+    pub hints: Box<[(u32, u8)]>,
     /// A base class's constructor whose `new` may be made without its call (`NewStruct`,
     /// docs/language.md, "How typed code is compiled"): what each of its `layout_fields` holds
     /// once the class's field initialisers ran, every one of them a constant (a number, `true`,
@@ -272,6 +277,7 @@ impl Proto {
             imports: &[],
             sig: None,
             layout_fields: Box::new([]),
+            hints: Box::new([]),
             layout_values: Box::new([]),
             #[cfg(feature = "profile")]
             prof_calls: core::sync::atomic::AtomicU64::new(0),
@@ -283,6 +289,12 @@ impl Proto {
     pub fn with_sig(mut self, sig: Sig) -> Proto {
         self.sig = Some(sig);
         self
+    }
+
+    /// The declared kind of the value the instruction at `pc` works on (`hints`), when the source
+    /// gave one.
+    pub fn hint(&self, pc: usize) -> Option<u8> {
+        self.hints.binary_search_by_key(&(pc as u32), |h| h.0).ok().map(|k| self.hints[k].1)
     }
 
     /// Gives a class constructor its layout (`Proto::layout_fields`), which the verifier checks:
@@ -478,6 +490,12 @@ pub static mut JIT_WAIT: Option<unsafe fn(*const Proto) -> u32> = None;
 /// compiled callers enter it directly, where a call of an interpreted function is a nested run of
 /// the interpreter.
 pub static mut JIT_COMPILE_CALLEE: Option<unsafe fn(*mut Proto) -> Option<JitEntry>> = None;
+
+/// The JIT told that compiled code of `p` left to the interpreter before the instruction at the
+/// index (not at a return, not with an exception, not having done nothing): where a guess it was
+/// compiled with failed, the JIT counts, and compiles the function again without the guess once
+/// it failed too often (its `left`). The interpreter goes on with the call whatever it does.
+pub static mut JIT_LEFT: Option<unsafe fn(*mut Proto, u32)> = None;
 
 /// The calls from compiled code after which `JIT_COMPILE_CALLEE` is asked.
 pub const JIT_CALLEE_CALLS: u32 = 2;

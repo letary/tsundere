@@ -158,6 +158,21 @@ impl Compiler {
         }
     }
 
+    /// A `+=`'s left operand, the place's value read into `r`: the place's declared kind
+    /// (`declared_kind`), for its sum's (`emit`). Any other operator's reads none.
+    fn target_kind(&mut self, left: &AssignTarget, op: BinaryOp, r: usize) {
+        if op != BinaryOp::Add {
+            return;
+        }
+        let kind = match left {
+            AssignTarget::Simple(SimpleAssignTarget::Ident(id)) => self.declared_kind(&Expr::Ident(id.id.clone())),
+            AssignTarget::Simple(SimpleAssignTarget::Paren(p)) => self.declared_kind(&p.expr),
+            AssignTarget::Simple(SimpleAssignTarget::Member(m)) => self.declared_kind(&Expr::Member(m.clone())),
+            _ => 0,
+        };
+        self.f().reg_hint[r] = kind;
+    }
+
     /// The throw of a variable target in its dead zone; `dst`, never reached, still gets a value.
     fn tdz_target(&mut self, name: &str, span: Span, dst: Option<usize>) -> R<()> {
         self.throw_tdz(name, span)?;
@@ -206,6 +221,7 @@ impl Compiler {
                 }
                 Some(op) => {
                     let (t, key) = self.place_read(obj, key, a.span)?;
+                    self.target_kind(&a.left, op, t);
                     self.binary(op, t, &a.right, t, a.span)?;
                     self.place_set(obj, &key, t)?;
                     if let Some(d) = dst {
@@ -273,6 +289,7 @@ impl Compiler {
                         } else {
                             r
                         };
+                        self.target_kind(&a.left, op, l);
                         self.binary(op, l, &a.right, r, a.span)?;
                     }
                 }
@@ -288,6 +305,7 @@ impl Compiler {
                     None => self.expr_to(&a.right, t)?,
                     Some(op) => {
                         self.load_var(t, loc)?;
+                        self.target_kind(&a.left, op, t);
                         self.binary(op, t, &a.right, t, a.span)?;
                     }
                 }

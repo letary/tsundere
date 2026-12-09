@@ -120,6 +120,15 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
     }
 }
 
+/// The register the instruction at `pc` reads its property key from, when its key word names one
+/// (`DefProp` with a computed key; the other opcodes with such a word read any register to the
+/// plan): `effects` and `use_def`, which see the instruction's word alone, do not list it.
+pub fn key_reg(code: &[u32], pc: usize) -> Option<usize> {
+    let op = opcode::op_of(opcode::generic(code[pc]));
+    let key = *code.get(pc + 1)?;
+    (opcode::form(op).aux == Aux::Key && key & tsundere_core::interp::SUPER_KEY_REG != 0).then_some((key & 0xff) as usize)
+}
+
 /// The opcode of `w` has a jump edge.
 pub(super) fn jump_target_of(w: u32) -> bool {
     let op = opcode::op_of(w);
@@ -145,7 +154,11 @@ pub fn liveness(p: &Proto) -> Result<HashMap<usize, Regs>, String> {
         .map(|&pc| {
             let w = opcode::generic(code[pc]);
             let op = opcode::op_of(w);
-            let ud = use_def(w, p, nregs);
+            let mut ud = use_def(w, p, nregs);
+            // A computed key's register, which the instruction's word does not name.
+            if let Some(r) = key_reg(code, pc) {
+                ud.uses.add(r);
+            }
             let class = classify(w, p);
             let ends = matches!(class, Class::Jmp | Class::Ret | Class::RetUndef) || matches!(op, Op::Throw | Op::Halt);
             let fall = (!ends).then(|| pc + opcode::len(op));

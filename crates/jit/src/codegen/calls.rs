@@ -31,6 +31,81 @@ impl<'a> Gen<'a> {
         self.goto(fall);
     }
 
+    /// `GuardGetter A` + atom, cache, F, body (`interp/guards.rs`; a step with a jump to the plan:
+    /// it reads R[A] and writes no register): the site's own cache inline, as `guard_getter` reads
+    /// it (R[A] a plain object of the cached shape, under the prototype epoch the cache was proved
+    /// under; the accessor pair read from the cached address, its getter a closure of the module's
+    /// function F: the inlined body), anything else the handler's as a step (the shared cache, the
+    /// lookup, which fill the caches).
+    pub(super) fn guard_getter(&mut self, i: &Ins, edges: &Edges) {
+        let e = plan::effects(i.w);
+        self.spill_for(&e);
+        let len = opcode::len(Op::GuardGetter);
+        let q = vmj::module_proto(self.p, self.p.code[i.pc + len - 2] as usize);
+        let x = self.peek_bits(i.a());
+        let pcp = self.code_at(i.pc);
+        let (objb, shapeb, epochb, pairb, closb, protob, slow, fb, tb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.set_cold_block(slow);
+        let obj = self.is_object(x);
+        let obj = self.guard(obj);
+        self.b.ins().brif(obj, objb, &[], slow, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
+        let plain = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::OBJECT as i64);
+        self.b.ins().brif(plain, shapeb, &[], slow, &[]);
+        self.b.switch_to_block(shapeb);
+        let same = self.same_shape(xp, pcp, 2);
+        self.b.ins().brif(same, epochb, &[], slow, &[]);
+        self.b.switch_to_block(epochb);
+        let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::GetProp) as i32 - 1));
+        let now = self.k64(vmj::proto_epoch() as u64);
+        let now = self.b.ins().load(I32, mem(), now, 0);
+        let fresh = self.b.ins().icmp(IntCC::Equal, epoch, now);
+        self.b.ins().brif(fresh, pairb, &[], slow, &[]);
+        // The pair at the cached address, as it is now (a getter replaced in place is seen).
+        self.b.switch_to_block(pairb);
+        let at = self.b.ins().load(I64, raw(), pcp, 16);
+        let pair = self.b.ins().load(I64, mem(), at, 0);
+        let pp = self.ptr(pair);
+        let get = self.b.ins().load(I64, mem(), pp, layout::ACCESSOR_GET);
+        let is_obj = self.is_object(get);
+        self.b.ins().brif(is_obj, closb, &[], fb, &[]);
+        self.b.switch_to_block(closb);
+        let gp = self.ptr(get);
+        let kind = self.b.ins().uload8(I32, mem(), gp, layout::KIND);
+        let closure = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::CLOSURE as i64);
+        self.b.ins().brif(closure, protob, &[], fb, &[]);
+        self.b.switch_to_block(protob);
+        let p = self.b.ins().load(I64, mem(), gp, layout::CLOSURE_PROTO);
+        let same = self.b.ins().icmp_imm_u(IntCC::Equal, p, q as i64);
+        self.b.ins().brif(same, tb, &[], fb, &[]);
+
+        self.b.switch_to_block(slow);
+        let r = self.step_call(i);
+        let at_next = self.b.ins().icmp_imm_u(IntCC::Equal, r, i.next() as i64);
+        self.b.ins().brif(at_next, fb, &[], tb, &[]);
+
+        self.vm_wrote(&e);
+        self.init = edges.0.init.clone();
+        self.some = edges.0.some.clone();
+        let (fall, taken) = self.succs();
+        self.b.switch_to_block(fb);
+        self.goto(fall);
+        self.b.switch_to_block(tb);
+        self.goto(taken);
+    }
+
     /// `Ret A` / `RetUndef` made here (`JIT_DONE`): the result (R[A], whose count moves out of the
     /// frame when the frame holds it; undefined) is written over the callee in its slot, whose count
     /// is the caller's to give back (the VM's, or none: a direct call's), and the registers compiled
@@ -46,6 +121,9 @@ impl<'a> Gen<'a> {
             if self.reps[a].in_frame() {
                 let undef = self.k64(Value::UNDEFINED.bits());
                 self.b.ins().store(mem(), undef, self.base, (8 * a) as i32);
+            } else if self.reps[a] == Rep::Borrowed {
+                // The result's own count, which the caller takes.
+                self.incref_if_heap(v);
             }
             v
         } else {
@@ -76,6 +154,9 @@ impl<'a> Gen<'a> {
         let Some(block) = self.ret_block else { return };
         self.b.switch_to_block(block);
         let (v, pc) = (self.b.block_params(block)[0], self.b.block_params(block)[1]);
+        // No register is uncounted here (a return's result got its count where it was made:
+        // `ret_done`), whatever the last instruction generated left in `reps`.
+        self.quiet = true;
         self.b.ins().store(mem(), v, self.base, -24);
         let regs: Vec<usize> = (0..self.reps.len()).filter(|&r| self.plan.heap.has(r)).collect();
         if regs.len() <= ret_inline() {

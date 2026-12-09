@@ -95,6 +95,85 @@ pub unsafe extern "C" fn store_regs(base: *mut Value, pairs: *const u64, n: usiz
     }
 }
 
+/// Keeps `n` values compiled code holds with no count of their own (`Rep::Borrowed`: read from a
+/// field, a module's slot, another register, and alive only while nothing is released): each gets
+/// its count and is stored in its register of the frame at `base`, as `set` does, unless the slot
+/// holds that very value already (it was kept before: the count is there). Every value is
+/// counted before any store: the value a store releases may be what kept another one alive.
+/// Compiled code calls it before anything that may release a value or run code.
+///
+/// # Safety
+///
+/// `pairs` points to `2 * n` words, each pair a register of the frame at `base` and a live value.
+pub unsafe extern "C" fn keep_regs(base: *mut Value, pairs: *const u64, n: usize) {
+    unsafe {
+        // A register whose slot already holds the value has its count there.
+        let kept = |j: usize| (*base.add(*pairs.add(2 * j) as usize)).0 == *pairs.add(2 * j + 1);
+        for j in 0..n {
+            if !kept(j) {
+                incref_if_heap(Value(*pairs.add(2 * j + 1)));
+            }
+        }
+        // A pair still to store is one whose slot does not hold the value yet: no store here
+        // changes another pair's slot.
+        for j in 0..n {
+            if !kept(j) {
+                set(base.add(*pairs.add(2 * j) as usize), Value(*pairs.add(2 * j + 1)));
+            }
+        }
+    }
+}
+
+/// What compiled code does where it leaves: the registers it holds outside the frame stored there,
+/// by one call whose code at the exit is a store a register. `vals` has each register's value
+/// at its own index; `list` names the registers: its first byte how many are uncounted values
+/// (`keep_regs`' rule: counted first, each unless its slot holds it already), its second how many
+/// are numbers or primitives (stored as `set` stores), then the registers, the uncounted first.
+///
+/// # Safety
+///
+/// `list` is such a list of registers of the frame at `base`; `vals` has a value at each.
+pub unsafe extern "C" fn leave_regs(base: *mut Value, vals: *const u64, list: *const u8) {
+    unsafe {
+        let (kept, plain) = (*list as usize, *list.add(1) as usize);
+        let reg = |j: usize| *list.add(2 + j) as usize;
+        let differs = |r: usize| (*base.add(r)).0 != *vals.add(r);
+        for j in 0..kept {
+            if differs(reg(j)) {
+                incref_if_heap(Value(*vals.add(reg(j))));
+            }
+        }
+        for j in 0..kept + plain {
+            let r = reg(j);
+            if j >= kept || differs(r) {
+                set(base.add(r), Value(*vals.add(r)));
+            }
+        }
+    }
+}
+
+/// `TSUN_DERE_BORROW=check`: the value compiled code is about to read from a register that holds
+/// it with no count is a live one (its cell not freed, its count not 0), else the process ends
+/// with the place (`at`: the function's instruction, `pc << 8 | register`). A cell freed and handed
+/// out again passes: a tripwire, not a proof.
+///
+/// # Safety
+///
+/// `v` is a value, or the bits of one whose cell was freed (a small cell's page stays mapped; a
+/// large cell's memory may be gone, and the read then faults, which tells as much).
+pub unsafe extern "C" fn check_kept(v: u64, at: u64) {
+    unsafe {
+        let v = Value(v);
+        if v.is_heap() {
+            let h = v.ptr::<Header>();
+            if (*h).rc == 0 || (*h).kind == crate::object::KIND_FREE {
+                eprintln!("tsundere-jit: an uncounted value was read after it was freed (pc {}, r{})", at >> 8, at & 0xff);
+                std::process::abort();
+            }
+        }
+    }
+}
+
 /// Releases the heap values in the `n` registers of the frame at `base` that `regs` lists (each
 /// slot left undefined): a compiled return's release (`JIT_DONE`) of more registers than it does
 /// inline.

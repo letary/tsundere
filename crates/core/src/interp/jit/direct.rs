@@ -300,6 +300,17 @@ pub fn compiled(p: &Proto) -> (bool, Option<crate::object::JitEntry>) {
     (p.jit_tried, p.jit_entry)
 }
 
+/// The code new closures of `p` get from now on: what the JIT compiled it to again (`JIT_LEFT`).
+/// The closures and the call sites that hold the code it had enter that code still, which goes on
+/// to the new one itself (its first instructions: codegen, `run`).
+///
+/// # Safety
+///
+/// `p` is a live proto the JIT compiled before.
+pub unsafe fn replace_compiled(p: *mut Proto, entry: crate::object::JitEntry) {
+    unsafe { (*p).jit_entry = Some(entry) }
+}
+
 /// Records that `p` is compiled (or cannot be): what the JIT records of `p` when it compiled `p`
 /// before its first call (a typed function its compiled callers call directly). Closures of `p`
 /// made while the JIT waited take the code at their next call (`lazy_entry`).

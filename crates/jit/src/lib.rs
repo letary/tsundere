@@ -83,6 +83,73 @@ pub unsafe fn compile(p: *mut Proto) -> Option<JitEntry> {
     unsafe { compile_in(p, true) }.entry
 }
 
+// ---------------------------------------------------------------------------------------------
+// Guesses that fail (docs/jit.md, "Guesses and exits")
+
+/// The times compiled code may leave at one guess before the function is compiled again without
+/// it, and the times a function is compiled again for one guess at a time (after that, once more
+/// with no guess at all).
+const LEFT_LIMIT: u8 = 2;
+const RECOMPILES: u32 = 8;
+
+/// What the JIT keeps of a function it compiled: where its code leaves when a guess fails (the
+/// instructions' indices, sorted) and how often each did; the guesses given up for good (the
+/// instructions compiled with their whole slow path from now on: `plan::generic`); the word each
+/// version of its code reads at its entry (the newest version's entry, 0 in the newest itself).
+#[derive(Default)]
+struct Watch {
+    spec: Vec<u32>,
+    with: Vec<Vec<u32>>,
+    hits: Vec<u8>,
+    generic: std::collections::HashSet<usize>,
+    cells: Vec<*mut usize>,
+    recompiles: u32,
+}
+
+thread_local! {
+    static WATCH: RefCell<std::collections::HashMap<usize, Watch>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// Installed as `JIT_LEFT`: compiled code of `p` left before the instruction `pc`. Where that is
+/// a guess (a proof of a value's declared fields, a cached form, an operand's kind), it is
+/// counted; at `LEFT_LIMIT` the instruction is compiled generic from now on and the function
+/// compiled again: the code it had goes on to the new code at its entry (the closures and call
+/// sites that hold it need nothing), and new closures get the new code.
+///
+/// # Safety
+///
+/// `p` is a live proto of a loaded module.
+pub unsafe fn left(p: *mut Proto, pc: u32) {
+    let again = WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some(rec) = w.get_mut(&(p as usize)) else { return false };
+        let Ok(k) = rec.spec.binary_search(&pc) else { return false };
+        rec.hits[k] = rec.hits[k].saturating_add(1);
+        if rec.hits[k] < LEFT_LIMIT {
+            return false;
+        }
+        rec.generic.insert(pc as usize);
+        for &q in &rec.with[k] {
+            rec.generic.insert(q as usize);
+        }
+        rec.recompiles += 1;
+        if rec.recompiles > RECOMPILES {
+            // Too many of its guesses fail: compiled once more with none (`plan::generic`), which
+            // leaves nowhere on a guess.
+            rec.generic.insert(usize::MAX);
+        }
+        true
+    });
+    if again {
+        if env("TSUN_DERE_LOG") {
+            eprintln!("tsundere-jit: {} left too often before pc {pc}: compiled again", unsafe { &(*p).name });
+        }
+        if let Some(entry) = unsafe { compile_in(p, true) }.entry {
+            unsafe { interp::jit::replace_compiled(p, entry) };
+        }
+    }
+}
+
 /// Installed as `JIT_COMPILE_CALLEE`: the compiled entry of `p`, a function `compile` left
 /// interpreted that compiled code calls, when it is small (`plan::SMALL_CALLEE`): compiled whatever
 /// its instructions are, for its callers to enter directly.
@@ -242,6 +309,25 @@ fn count_site(func: &str, pc: usize, what: &'static str, op: &'static str) -> *m
             fn atexit(f: extern "C" fn()) -> i32;
         }
         unsafe { atexit(print_counts) };
+        // `TSUN_DERE_COUNT=<file>`: the report written there every few seconds too, for a host
+        // that ends without running its `atexit` functions (one a test's time limit stops); and
+        // every site's count so far in `<file>.<n>`, a snapshot each time (tab-separated: the
+        // count, the function, the pc, the opcode, what), so that two of them give a span of the
+        // run alone (a game's frames without its loading).
+        if let Ok(path) = std::env::var("TSUN_DERE_COUNT")
+            && path.len() > 1
+        {
+            std::thread::spawn(move || {
+                for n in 1.. {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let _ = std::fs::write(&path, counts_report());
+                    let Ok(sites) = SITES.lock() else { continue };
+                    let all: String = sites.iter().filter(|s| *s.count > 0).map(|s| format!("{}\t{}\t{}\t{}\t{}\n", s.count, s.func, s.pc, s.op, s.what)).collect();
+                    drop(sites);
+                    let _ = std::fs::write(format!("{path}.{n}"), all);
+                }
+            });
+        }
     }
     let mut count = Box::new(0u64);
     let at = &mut *count as *mut u64;
@@ -297,6 +383,17 @@ pub(crate) fn size_of_function(ir: usize, bytes: usize) {
     })
 }
 
+/// What `TSUN_DERE_COUNT` and `TSUN_DERE_SIZES` print when the process ends, printed now: for a
+/// host that ends with `std::process::exit`, which on Windows runs no `atexit` function.
+pub fn print_reports() {
+    if counting() && !SITES.lock().unwrap().is_empty() {
+        print_counts();
+    }
+    if sizes_on() {
+        print_sizes();
+    }
+}
+
 extern "C" fn print_sizes() {
     let Ok(g) = SIZES.lock() else { return };
     let Some(s) = g.as_ref() else { return };
@@ -321,14 +418,32 @@ extern "C" fn print_sizes() {
 }
 
 extern "C" fn print_counts() {
-    let Ok(sites) = SITES.lock() else { return };
+    eprint!("{}", counts_report());
+}
+
+/// The busiest sites, and the functions they are in by their totals.
+fn counts_report() -> String {
+    use std::fmt::Write;
+    let Ok(sites) = SITES.lock() else { return String::new() };
     let mut v: Vec<&Site> = sites.iter().filter(|s| *s.count > 0).collect();
     v.sort_by_key(|s| std::cmp::Reverse(*s.count));
     let total: u64 = v.iter().map(|s| *s.count).sum();
-    eprintln!("tsundere-jit: {total} passes through the VM or out of compiled code, by site:");
-    for s in v.iter().take(40) {
-        eprintln!("{:>12}  {} pc {} {} ({})", s.count, s.func, s.pc, s.op, s.what);
+    let mut out = String::new();
+    let _ = writeln!(out, "tsundere-jit: {total} passes through the VM or out of compiled code, by site:");
+    for s in v.iter().take(60) {
+        let _ = writeln!(out, "{:>12}  {} pc {} {} ({})", s.count, s.func, s.pc, s.op, s.what);
     }
+    let mut funcs: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for s in &v {
+        *funcs.entry(s.func.as_str()).or_default() += *s.count;
+    }
+    let mut f: Vec<(&str, u64)> = funcs.into_iter().collect();
+    f.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let _ = writeln!(out, "by function:");
+    for (name, n) in f.iter().take(40) {
+        let _ = writeln!(out, "{n:>12}  {name}");
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -448,7 +563,15 @@ impl Jit {
             r.refused = Some("TSUN_DERE_SKIP".to_string());
             return r;
         }
-        let plan = match plan::analyze(p) {
+        // The guesses given up for this function (`left`).
+        let generic = WATCH.with(|w| w.borrow().get(&(p as *const Proto as usize)).map(|r| r.generic.clone()).unwrap_or_default());
+        let analyzed = plan::GENERIC.with(|g| {
+            let before = g.replace(generic);
+            let plan = plan::analyze(p);
+            g.replace(before);
+            plan
+        });
+        let plan = match analyzed {
             Ok(plan) => plan,
             Err(why) => {
                 if self.log {
@@ -498,10 +621,12 @@ impl Jit {
         let config = self.module.target_config();
         // The function's own code, which a typed function's call of itself enters directly.
         let self_ref = self.module.declare_func_in_func(id, &mut self.ctx.func);
-        {
+        // The word the code reads at its entry: 0, or the entry of the code that replaced it.
+        let cell: *mut usize = Box::leak(Box::new(0usize));
+        let spec = {
             let b = cranelift_frontend::FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
-            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv, Some(self_ref), &mut self.module).run(config);
-        }
+            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv, Some(self_ref), &mut self.module, cell).run(config)
+        };
         let t2 = Instant::now();
         let (module, ctx) = (&mut self.module, &mut self.ctx);
         if let Err(e) = stacker::maybe_grow(COMPILE_RED_ZONE, COMPILE_STACK, || module.define_function(id, ctx)) {
@@ -523,6 +648,21 @@ impl Jit {
         }
         let code = self.module.get_finalized_function(id);
         r.entry = Some(unsafe { core::mem::transmute::<*const u8, JitEntry>(code) });
+        if record {
+            WATCH.with(|w| {
+                let mut w = w.borrow_mut();
+                let rec = w.entry(p as *const Proto as usize).or_default();
+                // Every version before this one goes on to it.
+                for &old in &rec.cells {
+                    // SAFETY: a word a version of the code reads, which lives as long as the code.
+                    unsafe { *old = code as usize };
+                }
+                rec.cells.push(cell);
+                rec.hits = vec![0; spec.len()];
+                rec.spec = spec.iter().map(|s| s.0).collect();
+                rec.with = spec.into_iter().map(|s| s.1).collect();
+            });
+        }
         if perf_map() {
             write_perf_map(code as usize, size as usize, &p.name);
         }

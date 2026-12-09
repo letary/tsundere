@@ -174,6 +174,31 @@ impl<'a> Gen<'a> {
         let same = self.b.ins().icmp_imm_u(IntCC::Equal, nf, m.native as i64);
         self.b.ins().brif(same, argsb, &[], generic, &[]);
         self.b.switch_to_block(argsb);
+        if m.f == MathFn::Imul {
+            // Each operand's ToInt32 (an int32 as it is, a double converted; anything else is
+            // the call's), their product's low 32 bits: an int32 in the callee's slot.
+            let mut ns = Vec::new();
+            for j in 0..2 {
+                let r = a + 4 + j;
+                let n = match self.reps[r] {
+                    Rep::Int => self.b.use_var(self.vi[r]),
+                    Rep::Float => {
+                        let x = self.b.use_var(self.vf[r]);
+                        self.to_int32(x)
+                    }
+                    _ => {
+                        let v = self.bits(r);
+                        self.int32_or(v, generic)
+                    }
+                };
+                ns.push(n);
+            }
+            let r = self.b.ins().imul(ns[0], ns[1]);
+            let v = self.box_int(r);
+            self.set_frame(a, v);
+            self.b.ins().jump(done, &[]);
+            return;
+        }
         let mut xs = Vec::new();
         for j in 0..m.f.arity() {
             let r = a + 4 + j;
@@ -227,6 +252,7 @@ impl<'a> Gen<'a> {
             MathFn::Max => self.b.ins().fmax(x, xs[1]),
             MathFn::Sin => self.call_fn(self.fns.sin, &[F64], Some(F64), &[x]).unwrap(),
             MathFn::Cos => self.call_fn(self.fns.cos, &[F64], Some(F64), &[x]).unwrap(),
+            MathFn::Imul => unreachable!("made above"),
         };
         let r = self.canonical(r);
         let v = self.b.ins().bitcast(I64, MemFlagsData::new(), r);
@@ -267,7 +293,36 @@ impl<'a> Gen<'a> {
     /// `Add` / `Sub` / `Mul` (and with a constant or an immediate) on any values: two int32s with
     /// no overflow (and, for a product, no -0) as an int32, two numbers as a double
     /// (`numbers.rs`), anything else through the handler (a string, ToPrimitive).
+    /// A register compiled code holds as a number, as a double.
+    fn typed_f64(&mut self, r: usize) -> ir::Value {
+        match self.reps[r] {
+            Rep::Int => {
+                let n = self.b.use_var(self.vi[r]);
+                self.b.ins().fcvt_from_sint(F64, n)
+            }
+            _ => self.b.use_var(self.vf[r]),
+        }
+    }
+
     pub(super) fn arith(&mut self, i: &Ins, op: AOp, rhs: Rhs) {
+        // Two numbers held as numbers, the result a double (`plan::arith_float`): one operation.
+        let yrep = if rhs == Rhs::Reg { self.reps[i.c()] } else { plan::const_rep(i, rhs, self.p) };
+        if plan::arith_float(self.reps[i.b()], yrep, op) {
+            let fx = self.typed_f64(i.b());
+            let fy = match rhs {
+                Rhs::Reg => self.typed_f64(i.c()),
+                Rhs::K => self.b.ins().f64const(self.p.k[i.c()].to_f64().unwrap_or(f64::NAN)),
+                Rhs::Imm => self.b.ins().f64const(opcode::sc(i.w) as f64),
+            };
+            let r = match op {
+                AOp::Add => self.b.ins().fadd(fx, fy),
+                AOp::Sub => self.b.ins().fsub(fx, fy),
+                AOp::Mul => self.b.ins().fmul(fx, fy),
+                AOp::Div => self.b.ins().fdiv(fx, fy),
+            };
+            self.set(i.a(), Rep::Float, r);
+            return;
+        }
         let x = self.bits(i.b());
         let y = self.rhs_bits(i, rhs, i.c());
         let (intb, dbl, slow, fast, join) =
@@ -321,9 +376,21 @@ impl<'a> Gen<'a> {
         let loaded = self.expect(i).0.rep[i.a()] == Rep::Loaded;
         let before = self.reps.clone();
         self.b.switch_to_block(slow);
-        self.step_vm(i);
-        let r = self.load_slot(i.a());
-        self.b.ins().jump(join, &[r.into()]);
+        if i.guess {
+            // Not two numbers: a sum that joins strings is such in every sum of the function,
+            // mostly, so they are given up together; not one the source gave a string operand,
+            // which is no guess (`plan::declared_str`).
+            let with = if op == AOp::Add {
+                self.plan.ins.iter().filter(|j| matches!(j.class, Class::Arith(AOp::Add, _)) && !plan::declared_str(self.p, j.pc)).map(|j| j.pc as u32).collect()
+            } else {
+                Vec::new()
+            };
+            self.guess_failed(i.pc, with);
+        } else {
+            self.step_vm(i);
+            let r = self.load_slot(i.a());
+            self.b.ins().jump(join, &[r.into()]);
+        }
         self.reps = before;
 
         self.b.switch_to_block(fast);
@@ -367,9 +434,13 @@ impl<'a> Gen<'a> {
         self.b.ins().jump(fast, &[v.into()]);
         let before = self.reps.clone();
         self.b.switch_to_block(slow);
-        self.step_vm(i);
-        let r = self.load_slot(i.a());
-        self.b.ins().jump(join, &[r.into()]);
+        if i.guess {
+            self.guess_failed(i.pc, Vec::new());
+        } else {
+            self.step_vm(i);
+            let r = self.load_slot(i.a());
+            self.b.ins().jump(join, &[r.into()]);
+        }
         self.reps = before;
         self.b.switch_to_block(fast);
         if loaded {
@@ -383,6 +454,39 @@ impl<'a> Gen<'a> {
     /// `JLt` ... `JNGeK` on any values: two int32s or two numbers inline (`lt`, `le`), anything
     /// else through the handler, which jumps itself.
     pub(super) fn cmp(&mut self, i: &Ins, j: Jcc) {
+        // Two numbers held as numbers: their compare, with no test of what they are.
+        let typed = |r: Rep| matches!(r, Rep::Int | Rep::Float);
+        let konst = j.k.then(|| self.p.k[i.b()]);
+        let yrep = match konst {
+            Some(k) if k.is_int() => Some(Rep::Int),
+            Some(k) if k.to_f64().is_some() => Some(Rep::Float),
+            Some(_) => None,
+            None => Some(self.reps[i.b()]),
+        };
+        if let Some(yrep) = yrep.filter(|y| typed(*y) && typed(self.reps[i.a()])) {
+            let t = if self.reps[i.a()] == Rep::Int && yrep == Rep::Int {
+                let x = self.b.use_var(self.vi[i.a()]);
+                let y = match konst {
+                    Some(k) => self.b.ins().iconst(I32, k.as_int() as i64),
+                    None => self.b.use_var(self.vi[i.b()]),
+                };
+                let (x, y) = if j.swap { (y, x) } else { (x, y) };
+                let cc = if j.cc == Cc::Lt { IntCC::SignedLessThan } else { IntCC::SignedLessThanOrEqual };
+                self.b.ins().icmp(cc, x, y)
+            } else {
+                let x = self.typed_f64(i.a());
+                let y = match konst {
+                    Some(k) => self.b.ins().f64const(k.to_f64().unwrap_or(f64::NAN)),
+                    None => self.typed_f64(i.b()),
+                };
+                let (x, y) = if j.swap { (y, x) } else { (x, y) };
+                let cc = if j.cc == Cc::Lt { FloatCC::LessThan } else { FloatCC::LessThanOrEqual };
+                self.b.ins().fcmp(cc, x, y)
+            };
+            let t = if j.neg { self.b.ins().bxor_imm_s(t, 1) } else { t };
+            self.branch(t, false);
+            return;
+        }
         let x = self.bits(i.a());
         let y = if j.k { self.k64(self.p.k[i.b()].bits()) } else { self.bits(i.b()) };
         let (x, y) = if j.swap { (y, x) } else { (x, y) };
@@ -407,9 +511,13 @@ impl<'a> Gen<'a> {
         self.b.ins().jump(join, &[t.into()]);
         let before = self.reps.clone();
         self.b.switch_to_block(slow);
-        let r = self.step_vm(i);
-        let t = self.b.ins().icmp_imm_u(IntCC::Equal, r, i.target.unwrap() as i64);
-        self.b.ins().jump(join, &[t.into()]);
+        if i.guess {
+            self.guess_failed(i.pc, Vec::new());
+        } else {
+            let r = self.step_vm(i);
+            let t = self.b.ins().icmp_imm_u(IntCC::Equal, r, i.target.unwrap() as i64);
+            self.b.ins().jump(join, &[t.into()]);
+        }
         self.reps = before;
         self.b.switch_to_block(join);
         self.branch(taken, false);

@@ -154,6 +154,11 @@ fn proto(out: &mut String, index: usize, p: &Proto, m: &Module) {
     for h in &p.handlers {
         let _ = writeln!(out, "  catch {}..{} -> {} (r{})", h.start, h.end, h.target, h.reg);
     }
+    // The declared kinds (`Proto::hints`): each instruction's index and the kind's code.
+    if !p.hints.is_empty() {
+        let shown: Vec<String> = p.hints.iter().map(|(pc, k)| format!("{pc}:{k}")).collect();
+        let _ = writeln!(out, "  declared: {}", shown.join(" "));
+    }
     // The first values of each template (`Debug`, which reads no cell: an unverified template
     // may hold anything).
     for (t, values) in p.arrays.iter().enumerate() {

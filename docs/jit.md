@@ -132,12 +132,41 @@ instruction (`plan`, "Representations"): `Frame` (the frame holds it), `Loaded` 
 a variable), or a compiled `Int`, `Float` or `Boxed` (the bits of a number or a primitive) whose
 frame slot is stale.
 
-**A heap value is never only in a variable.** Every value that may be a heap value is written to
-the frame at once with its count, as the interpreter's `set` would. So a call into the VM may run
-anything (JS, the cycle collector) while compiled code waits, an exit's stores take no counts,
-and an instruction the VM runs needs only its registers stored. Paths that disagree meet in the
-frame or boxed; a register no instruction reads before writing it is dead and not stored
-(`plan::liveness`, over the whole function, handlers included).
+**A heap value a variable holds alone is counted before anything can free it.** A value that
+compiled code makes or gets with a count (a call's result, an allocation, the VM's slow path) is
+written to the frame at once, as the interpreter's `set` would. A value it reads from a place
+that already holds it (a declared field, a property found by its cache, a module's slot, a
+captured variable, a constant, another register) is **uncounted** (`Borrowed`): the bits in a
+variable, no count, the frame untouched. It is alive while nothing is released and no code of the
+program runs, so compiled code *keeps* every uncounted register (its count, its store) before
+each call of the VM that may release a value or run code, before each release of its own, and
+where it leaves; a register that dies before that is never counted. One place does it for every
+instruction: the function that emits a call of the VM (`codegen`, `call_fn`), which knows the few
+functions that release nothing; so what is not listed there costs speed, never soundness. At a
+join an uncounted register stays one (every other representation is one for free), so a loop's
+back edge counts nothing; keeping a register whose frame slot already holds its value is a
+compare. So a call into the VM may still run anything while compiled code waits, and an exit's
+stores are the interpreter's frame. Paths that disagree meet uncounted, in the frame or boxed; a
+register no instruction reads before writing it is dead and not stored (`plan::liveness`, over
+the whole function, handlers included).
+
+What it gives, on the developer's machine (x64, ns an iteration, each loop's own cost included):
+
+| | counted | uncounted |
+|---|---|---|
+| three fields that hold objects, compared | 7.7 | 4.6 |
+| `p.o.w.w.v` | 4.3 | 2.3 |
+| two objects read, a number field of each | 3.7 | 2.2 |
+| a getter and the method it calls, both inlined: fields, a module's object, a typed array's element | 17.9 | 11.0 |
+
+**A property read whose site has not run** (a function with a loop is compiled at its first call)
+is compiled for what it may become: `length` an array's or a typed array's, read from the cell;
+anything else every form one shape's cache proves (an own inline slot, an own slot past them, a
+slot up the prototype chain), each behind a test of the site's opcode as it is then. An own
+inline slot alone was the guess before, and a method's read in such a function was the VM's every
+time (the same function: 26.8 ns before, 17.9 with the guess and the other inline
+paths its code asked for: an object's truth, `===` of two numbers, a double that is an integer as
+an index, an inlined getter's guard).
 
 ## Typed code and guards
 
@@ -245,6 +274,59 @@ frame or boxed; a register no instruction reads before writing it is dead and no
   (the struct class it was: 56; x64, a `check-fast` build).
 - **Typed arrays' builtins** (`plan::natives`): `T.from(x)`, `t.set(x)`, `Array.from(t)` call the
   VM's lean forms, guarded the same way as the intrinsics.
+
+## Guesses and exits
+
+Where compiled code is made for what is expected (a value is the instance its declaration says:
+a field group's proof), a value that is not that makes it leave before the instruction, and the
+interpreter runs the rest of the call: the code holds no slow path for it. A guess that fails
+again and again would make the function slower than interpreted, so the JIT counts
+(`tsundere_core::vm::JIT_LEFT`, called where the interpreter takes over a call compiled code left;
+the JIT's `left`): the second time code leaves at one guess, the instruction (and what shares its
+guess: the accesses of its field group) is compiled generic from then on, with its own cache and
+slow path, and the function is compiled again, eight times at most. Nothing that holds the old
+code is touched: a closure's entry, a call site's, an address in a caller's code all enter the old
+code, whose first instructions read a word (0, or the newest code's entry) and go on to the new
+code on the same frame. `TSUN_DERE_RECOMPILE=0`: nothing is counted or compiled again.
+
+What is a guess: a field group's proof; arithmetic, `-x` and the relational compares on any
+values, compiled for numbers (two int32s, two doubles), anything else an exit where the handler's
+call was (a sum that joins strings gives up every sum of its function with it); so their result
+is a number, held in a register with no store to the frame. A sum or a compare the source gave a
+string operand is none (below): it is compiled with every case, and leaves for none. A function
+compiled again more than eight times is compiled once more with no guess at all.
+`TSUN_DERE_GUESS=0`: the slow paths in the code, as before.
+
+**Declared kinds.** What the source declared of a value that the instruction working on it does
+not say reaches compiled code in a table of the function (`Proto::hints`: an instruction's index
+and a code; in a bytecode file with the function; `declared:` in a disassembly). The compiler
+fills it for an element's read and write: the kind of array its receiver was declared (a typed
+array by its element type, a dense array of doubles or int32s, any other array), from the
+register the receiver was read into. Nothing in the interpreter reads it, and compiled code
+tests the value, so a wrong entry costs speed alone. With it, an element of a declared typed
+array is one compare (the kind and the element type, next to each other in the cell's header),
+the index against the length, and one load or store as the type converts; any other receiver, an
+index past the end, a stored value that is no number are the guess's exit. Without it an
+element's read holds every case (an array without holes, each element type of a typed array,
+the handler): 1,176 bytes of machine code. A loop that copies one `Uint16Array` into another
+with an offset: 4.9 ns an element before, 2.7 now.
+
+The receiver of a `length` (`GetLenW`, a `GetProp` of `length`) takes its kind too, a string's
+among them (13): compiled code tests that one kind (an object of the array kind, of the typed
+array kind, a string's tag) and loads its length, an int32; anything else leaves. Without it the
+read holds the three: `GetLenW` 157 bytes of machine code, 106 with it; a `GetProp` 320, 102. A
+loop that sums the lengths of a declared string, array and `Float32Array`: 2.2 ns an iteration
+with no guess, 1.3 with them; one that stores them into an array 9.3 and 3.5. A sum's or a
+relational compare's operand declared a string (a variable, a field, a literal, a template, a sum
+with a string operand) marks the instruction (13): it joins or compares strings as a matter of
+course, so it is no guess, and an exit of another sum does not give it up. A loop of two sums of
+numbers and, every 64th time, a declared string joined: 2.65 ns an iteration; 2.95 with the
+string undeclared (its sum a guess, whose exits gave up the other sums), 3.95 with no guess.
+
+A function that reads three declared fields in a loop of four, called with the declared instance
+and, every second time, with an object that has the fields elsewhere: 52.6 ns a call when it
+left each time, 38.2 compiled again (62 interpreted; 22 for the declared instance alone, and 38
+for it after: the accesses test their own caches now).
 
 ## Calls
 
@@ -450,7 +532,7 @@ instruction cache coherent).
 | `TSUN_DERE_ALL=1` | compile every function, typed or not, at its first call |
 | `TSUN_DERE_LOG=1` | list what was compiled (where it can leave, what it steps through) or refused, with the compile time |
 | `TSUN_DERE_CLIF=1` | also print the optimised IR and the machine code |
-| `TSUN_DERE_COUNT=1` | count, at each site, the steps, calls, slow paths and exits, and print the busiest at exit |
+| `TSUN_DERE_COUNT=1` | count, at each site, the steps, calls, slow paths and exits, and print the busiest sites and functions at exit; `TSUN_DERE_COUNT=<file>` also writes the report there every 5 s (a host a time limit stops prints nothing) |
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
 | `TSUN_DERE_COLD=0` | compile the misses of the guards on declared typed fields too (a comparison) |
 | `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
@@ -458,6 +540,9 @@ instruction cache coherent).
 | `TSUN_DERE_POLY=0` | a property read at a site that sees several shapes goes through the VM, not the compiled probe of the shared cache (a comparison) |
 | `TSUN_DERE_SPREAD=1` | each compiled function in a memory mapping of its own, as `cranelift-jit` gives them (a comparison: "Code size") |
 | `TSUN_DERE_RET_INLINE=n` | a compiled return releases up to n registers inline (8 without it), more through the VM (a measurement's switch) |
+| `TSUN_DERE_RECOMPILE=0` | a guess that keeps failing is not given up: no count of the exits, no second compile (a comparison: "Guesses and exits") |
+| `TSUN_DERE_BORROW=0` | no uncounted values: every value that may be a heap value is counted and stored where it is read (a comparison: "Representations") |
+| `TSUN_DERE_BORROW=check` | every read of an uncounted register tests that its value is alive, and the process ends where one is not (the `jit-kept` executors) |
 | `TSUN_DERE_GROUPS=0` | every typed field access tests its receiver itself, no field groups (a comparison) |
 | `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |

@@ -40,15 +40,15 @@ use super::*;
 pub enum Pooled {
     /// It proves the group (`Plan::groups`' index) and leaves when the proof fails.
     Lead(usize, u32),
-    /// Every path to it passed its group's lead: no test.
-    Follow(u32),
+    /// Every path to it passed its group's lead (the group's index): no test.
+    Follow(usize, u32),
 }
 
 impl Pooled {
     /// The slot the access reads or writes.
     pub fn slot(self) -> u32 {
         match self {
-            Pooled::Lead(_, s) | Pooled::Follow(s) => s,
+            Pooled::Lead(_, s) | Pooled::Follow(_, s) => s,
         }
     }
 }
@@ -65,24 +65,49 @@ pub struct Field {
 /// The register a field access reads its receiver from, and the field, when `i` is one.
 fn site(i: &Ins, p: &Proto) -> Option<(usize, Field)> {
     use tsundere_core::interp::jit::{FIELD_F64, FIELD_I32, FIELD_READ, FIELD_WRITE};
+    // A guess given up (`generic`): the access is its own, with its own cache and slow path.
+    if generic(i.pc) || i.either {
+        return None;
+    }
     let (r, kind) = match i.class {
         Class::GetField(Kind::F) => (i.b(), FIELD_F64),
         Class::GetField(Kind::W) => (i.b(), FIELD_I32),
         Class::SetField(Kind::F) => (i.a(), FIELD_F64),
         Class::SetField(Kind::W) => (i.a(), FIELD_I32),
         Class::GetFieldNum { int } => (i.b(), if int { FIELD_I32 } else { FIELD_F64 }),
-        Class::GetFieldD => (i.b(), FIELD_READ),
+        // A field declared `f64` / `i32` (`declared_field`): proved a number's slot of its kind,
+        // and read as the number.
+        Class::GetFieldD => (
+            i.b(),
+            match declared_field(p, i.pc) {
+                Some(true) => FIELD_I32,
+                Some(false) => FIELD_F64,
+                None => FIELD_READ,
+            },
+        ),
         Class::SetFieldD => (i.a(), FIELD_WRITE),
+        // A property with no declaration that its site's cache found an own inline slot of (the
+        // interpreter ran it: `GetPropOwn`, `SetPropOwn`): the same access, proved the same way.
+        // The slot is the cache's; a value of another shape with the property there passes too.
+        Class::GetProp if own_site(i, p, Op::GetPropOwn) => (i.b(), FIELD_READ),
+        Class::SetProp if own_site(i, p, Op::SetPropOwn) => (i.a(), FIELD_WRITE),
         _ => return None,
     };
     let atom = *p.code.get(i.pc + 1)?;
     Some((r, Field { slot: i.c() as u32, atom, kind }))
 }
 
+/// Whether the property instruction `i` is in the cached form `form` now (its site ran, and found
+/// an own inline slot), while compiled code is made of guesses (`guessing`).
+fn own_site(i: &Ins, p: &Proto, form: Op) -> bool {
+    guessing() && p.code.get(i.pc).is_some_and(|w| opcode::decode(*w & 0xff) == Some(form))
+}
+
 /// Whether an access is a lead of its group even when it is alone in it: one whose handler may run
-/// the program's code (a converting read, a declared field's), which a group's proof makes quiet.
+/// the program's code (a converting read, a declared field's, a property's), which a group's proof
+/// makes quiet.
 fn leads_alone(class: Class) -> bool {
-    matches!(class, Class::GetFieldNum { .. } | Class::GetFieldD | Class::SetFieldD)
+    matches!(class, Class::GetFieldNum { .. } | Class::GetFieldD | Class::SetFieldD | Class::GetProp | Class::SetProp)
 }
 
 /// Whether the access's C is a slot the interpreter proved (its cache holds a shape), not the
@@ -148,7 +173,8 @@ fn join(a: &Last, b: &Last) -> Last {
 /// the access `n` found for its receiver before it (`found`).
 fn transfer(st: &mut Last, n: usize, i: &Ins, p: &Proto, found: &mut Option<Option<usize>>) -> Last {
     let nregs = st.len();
-    if !quiet(i.class) {
+    // A property's access in a group (`site`) is a proof or an exit: quiet as a declared field's.
+    if !quiet(i.class) && site(i, p).is_none() {
         st.fill(None);
         return st.clone();
     }
@@ -270,7 +296,7 @@ pub(super) fn field_groups(plan: &Plan, p: &Proto) -> (HashMap<usize, Pooled>, V
         }
         for &n in &ms {
             let at = plan.ins[n].pc;
-            pooled.insert(at, if n == l { Pooled::Lead(groups.len(), slot(n)) } else { Pooled::Follow(slot(n)) });
+            pooled.insert(at, if n == l { Pooled::Lead(groups.len(), slot(n)) } else { Pooled::Follow(groups.len(), slot(n)) });
         }
         groups.push(fs);
     }

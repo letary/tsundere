@@ -405,6 +405,8 @@ impl Compiler {
     pub(super) fn side_code(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<Vec<u32>> {
         let fc = self.f();
         let saved = core::mem::take(&mut fc.code);
+        // The buffer's instructions are placed later: no declared kind is kept for them.
+        let hints = fc.hints.len();
         let positions = fc.positions.len();
         let last = fc.positions.last().copied();
         let m = self.mark();
@@ -417,6 +419,7 @@ impl Compiler {
         self.release(m);
         let fc = self.f();
         let code = core::mem::replace(&mut fc.code, saved);
+        fc.hints.truncate(hints);
         fc.positions.truncate(positions);
         if let (Some(l), Some(p)) = (last, fc.positions.last_mut()) {
             *p = l;

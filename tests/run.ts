@@ -49,6 +49,9 @@
 //                    and every third guard takes its slow path
 //   jit-all          the same with TSUN_DERE_ALL=1: every function compiled, typed or not
 //   jit-all-fuel7    both
+//   jit-kept         TSUN_DERE_ALL=1 with TSUN_DERE_BORROW=check: each read of an uncounted
+//                    register tested to be of a live value; jit-kept-fuel3 with TSUN_DERE_FUEL=3 too
+//   jit-counted      TSUN_DERE_ALL=1 with TSUN_DERE_BORROW=0: no uncounted register
 //   jit-stats        target/jit-stats/release/tsun-dev.exe --stats (--features dere,stats)
 //   jit-stats-fuel7  the same with TSUN_DERE_FUEL=7
 //   inline           target/release/tsun-dev.exe with TSUN_INLINE_OWN=2 and TSUN_VERIFY=1: every
@@ -110,6 +113,12 @@ const allExecutors: Executor[] = [
   // Every function compiled, typed or not (`TSUN_DERE_ALL=1`): every instruction the JIT runs.
   { name: "jit-all", exe: jitExe, pre: [], env: { TSUN_DERE_ALL: "1" }, family: ["jit"] },
   { name: "jit-all-fuel7", exe: jitExe, pre: [], env: { TSUN_DERE_ALL: "1", TSUN_DERE_FUEL: "7" }, family: ["jit"] },
+  // Uncounted values (docs/jit.md, "Uncounted values"): every read of one tested to be of a live
+  // value (`TSUN_DERE_BORROW=check`), with every function compiled, and with exits and slow paths
+  // forced; and none made (`TSUN_DERE_BORROW=0`), the code a comparison measures against.
+  { name: "jit-kept", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "check", TSUN_DERE_ALL: "1" }, family: ["jit"] },
+  { name: "jit-kept-fuel3", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "check", TSUN_DERE_ALL: "1", TSUN_DERE_FUEL: "3" }, family: ["jit"] },
+  { name: "jit-counted", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "0", TSUN_DERE_ALL: "1" }, family: ["jit"] },
   { name: "jit-stats", exe: jitStatsExe, pre: ["--stats"], stats: true, family: ["jit", "stats"] },
   { name: "jit-stats-fuel7", exe: jitStatsExe, pre: ["--stats"], env: { TSUN_DERE_FUEL: "7" }, stats: true, family: ["jit", "stats"] },
   // Inlined bodies behind their guards wherever the compiler's own guess names a target

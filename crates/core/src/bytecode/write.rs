@@ -393,7 +393,7 @@ pub(super) fn functions<'m>(module: &'m Module, t: &mut Tables) -> Result<(Out, 
         for b in [p.nparams, p.nregs, p.length, p.rest as u8, p.flags, p.inst_slots] {
             f.u8(b);
         }
-        f.u8(p.sig.is_some() as u8 | (!p.layout_fields.is_empty() as u8) << 1 | (!p.layout_values.is_empty() as u8) << 2);
+        f.u8(p.sig.is_some() as u8 | (!p.layout_fields.is_empty() as u8) << 1 | (!p.layout_values.is_empty() as u8) << 2 | (!p.hints.is_empty() as u8) << 3);
         if let Some(sig) = &p.sig {
             f.u8(ty_byte(sig.ret));
             f.len(sig.params.len());
@@ -413,6 +413,16 @@ pub(super) fn functions<'m>(module: &'m Module, t: &mut Tables) -> Result<(Out, 
         if !p.layout_values.is_empty() {
             for v in &p.layout_values {
                 element(&mut f, *v);
+            }
+        }
+        // The declared kinds: each instruction's index as its difference from the one before.
+        if !p.hints.is_empty() {
+            f.len(p.hints.len());
+            let mut last = 0;
+            for (pc, code) in &p.hints {
+                f.n((*pc - last) as u64);
+                f.u8(*code);
+                last = *pc;
             }
         }
         f.len(p.upvals.len());

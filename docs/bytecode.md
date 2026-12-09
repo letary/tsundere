@@ -241,7 +241,7 @@ debug          the rest of the file, optional: sources, positions, real names
 
 A file belongs to the engine that wrote it. Its header carries:
 
-- **`VERSION`** (`bytecode`, 12 at this commit): changed by hand when the layout changes, or
+- **`VERSION`** (`bytecode`, 13 at this commit): changed by hand when the layout changes, or
   when an opcode keeps its name and form but not its meaning, and with each format the engine
   releases (11: `StrCodeAt`; 12: `IterNextPair`, a function's layout fields with their kinds
   and its layout values, an object literal's shape with its slots' kinds, `NewStruct` of six

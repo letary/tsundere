@@ -45,7 +45,21 @@ impl<'a> Gen<'a> {
     /// Each test is its own branch (the shape, then the form): a compare joined to another by
     /// `band` is a flag made into a byte first, three instructions more on every read.
     pub(super) fn get_prop(&mut self, i: &Ins) {
+        // In a field group (`plan/fields.rs`: its site's cache found an own inline slot): the
+        // slot's load, with no test past the group's lead.
+        if let Some((xp, at)) = self.pooled(i, i.b()) {
+            let v = self.b.ins().load(I64, mem(), xp, at);
+            self.held(i, v);
+            return;
+        }
         let x = self.bits(i.b());
+        // A `length` whose receiver the source declared an array, a typed array or a string (a
+        // guess): that one's length alone, an int32 (`plan::step`); anything else leaves.
+        if i.guess && let Some(of) = plan::declared_len(self.p, i.pc) {
+            let len = self.len_exact(i, x, of);
+            self.set(i.a(), Rep::Int, len);
+            return;
+        }
         let pcp = self.code_at(i.pc);
         let (objb, sameb, formb, slow, hit, join) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -59,51 +73,91 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(objb);
         let xp = self.ptr(x);
         let (w, op) = self.word_at(pcp);
-        // The site as it is now, when the function is compiled.
-        let form = opcode::op_of(self.p.code[i.pc]);
-        if form == Op::GetPropPoly && !poly_off() {
+        // The site as it is now, when the function is compiled; one that has not run yet (a
+        // function with a loop is compiled at its first call) as what it is likely to become.
+        let form = self.read_form(i);
+        if form == Op::GetArrLen {
+            // `length` of an array or a typed array, as `op_getarrlen` reads it (the cell's own
+            // count, whatever the shape); a string's and anything else's is the VM's.
+            let is_len = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetArrLen as i64);
+            self.b.ins().brif(is_len, formb, &[], slow, &[]);
+            self.b.switch_to_block(formb);
+            let (arr, other, typed) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+            let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
+            let is_arr = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::ARRAY as i64);
+            self.b.ins().brif(is_arr, arr, &[], other, &[]);
+            self.b.switch_to_block(other);
+            let is_typed = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::TYPED as i64);
+            self.b.ins().brif(is_typed, typed, &[], slow, &[]);
+            self.b.switch_to_block(arr);
+            let len = self.b.ins().load(I32, mem(), xp, layout::ARRAY_LEN);
+            let v = self.box_int(len);
+            self.b.ins().jump(hit, &[v.into()]);
+            self.b.switch_to_block(typed);
+            let len = self.b.ins().load(I32, mem(), xp, layout::TYPED_LEN);
+            let v = self.box_int(len);
+            self.b.ins().jump(hit, &[v.into()]);
+        } else if form == Op::GetPropPoly && !poly_off() {
             let is_poly = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropPoly as i64);
             self.b.ins().brif(is_poly, formb, &[], slow, &[]);
             self.b.switch_to_block(formb);
             self.poly_probe(xp, self.p.code[i.pc + 1], hit, slow);
         } else {
-            let form = if matches!(form, Op::GetPropProto | Op::GetPropExtra) { form } else { Op::GetPropOwn };
+            // The forms a shape's cache proves: the site's own, or all three for a site that has
+            // not run (each a test of the site's opcode as it is then).
+            let forms: &[Op] = match form {
+                Op::GetPropProto => &[Op::GetPropProto],
+                Op::GetPropExtra => &[Op::GetPropExtra],
+                Op::GetProp => &[Op::GetPropOwn, Op::GetPropProto, Op::GetPropExtra],
+                _ => &[Op::GetPropOwn],
+            };
             let same = self.same_shape(xp, pcp, 2);
             self.b.ins().brif(same, sameb, &[], slow, &[]);
             self.b.switch_to_block(sameb);
-            let is_form = self.b.ins().icmp_imm_u(IntCC::Equal, op, form as i64);
-            self.b.ins().brif(is_form, formb, &[], slow, &[]);
-            self.b.switch_to_block(formb);
-            let r = match form {
-                Op::GetPropProto => {
-                    let fresh = self.b.create_block();
-                    let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::GetProp) as i32 - 1));
-                    let now = self.k64(vmj::proto_epoch() as u64);
-                    let now = self.b.ins().load(I32, mem(), now, 0);
-                    let ok = self.b.ins().icmp(IntCC::Equal, epoch, now);
-                    self.b.ins().brif(ok, fresh, &[], slow, &[]);
-                    self.b.switch_to_block(fresh);
-                    let at = self.b.ins().load(I64, raw(), pcp, 16);
-                    self.b.ins().load(I64, mem(), at, 0)
+            for (k, &form) in forms.iter().enumerate() {
+                let then = if k == 0 { formb } else { self.b.create_block() };
+                let next = if k + 1 == forms.len() { slow } else { self.b.create_block() };
+                let is_form = self.b.ins().icmp_imm_u(IntCC::Equal, op, form as i64);
+                self.b.ins().brif(is_form, then, &[], next, &[]);
+                self.b.switch_to_block(then);
+                let r = match form {
+                    Op::GetPropProto => {
+                        let fresh = self.b.create_block();
+                        let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::GetProp) as i32 - 1));
+                        let now = self.k64(vmj::proto_epoch() as u64);
+                        let now = self.b.ins().load(I32, mem(), now, 0);
+                        let ok = self.b.ins().icmp(IntCC::Equal, epoch, now);
+                        self.b.ins().brif(ok, fresh, &[], slow, &[]);
+                        self.b.switch_to_block(fresh);
+                        let at = self.b.ins().load(I64, raw(), pcp, 16);
+                        self.b.ins().load(I64, mem(), at, 0)
+                    }
+                    // An own property past the inline slots (a function's, a class's static
+                    // method: `Mat4.compose`; a namespace's: `Math.floor`).
+                    Op::GetPropExtra => {
+                        let extra = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
+                        let at = self.slot_c(extra, w, 0);
+                        self.b.ins().load(I64, mem(), at, 0)
+                    }
+                    _ => {
+                        let at = self.slot_c(xp, w, layout::INLINE);
+                        self.b.ins().load(I64, mem(), at, 0)
+                    }
+                };
+                self.b.ins().jump(hit, &[r.into()]);
+                if next != slow {
+                    self.b.switch_to_block(next);
                 }
-                // An own property past the inline slots (a function's, a class's static method:
-                // `Mat4.compose`).
-                Op::GetPropExtra => {
-                    let extra = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
-                    let at = self.slot_c(extra, w, 0);
-                    self.b.ins().load(I64, mem(), at, 0)
-                }
-                _ => {
-                    let at = self.slot_c(xp, w, layout::INLINE);
-                    self.b.ins().load(I64, mem(), at, 0)
-                }
-            };
-            self.b.ins().jump(hit, &[r.into()]);
+            }
         }
 
-        // A value read inline gets its count here; the VM's comes with one.
+        // A value read inline gets its count here; the VM's comes with one. Where the result is
+        // held uncounted (`Ins::keeps`), the inline one is left as it is (the object or its chain
+        // holds it) and the VM's is stored with its count: kept.
         self.b.switch_to_block(hit);
-        self.incref_if_heap(got);
+        if !i.keeps {
+            self.incref_if_heap(got);
+        }
         self.b.ins().jump(join, &[got.into()]);
 
         self.b.switch_to_block(slow);
@@ -112,10 +166,32 @@ impl<'a> Gen<'a> {
         let r = self.call_fn(vmj::get_prop as *const () as usize, &[I64, I64, I64, I64], Some(I64), &[vm, base, pcp, x]).unwrap();
         self.throw_if_exception(r, i.pc);
         self.leave_if(r, i.pc);
+        if i.keeps {
+            let before = self.reps.clone();
+            self.set_frame(i.a(), r);
+            self.reps = before;
+        }
         self.b.ins().jump(join, &[r.into()]);
 
         self.b.switch_to_block(join);
-        self.write_through(i.a(), v, true);
+        if i.keeps {
+            self.set(i.a(), Rep::Borrowed, v);
+        } else {
+            self.write_through(i.a(), v, true);
+        }
+    }
+
+    /// The form a `GetProp` site is compiled for: the one it has; for a site that has not run (a
+    /// function with a loop is compiled at its first call), `GetArrLen` when it reads `length` (an
+    /// array's or a typed array's, mostly), else `GetProp`: every form one shape's cache proves
+    /// (`get_prop`). The VM's read makes the site what it is, and the inline path tests the
+    /// site's form and cache where it runs.
+    fn read_form(&self, i: &Ins) -> Op {
+        let form = opcode::op_of(self.p.code[i.pc]);
+        if form == Op::GetProp && vmj::atom_name(self.p.code[i.pc + 1]) == "length" {
+            return Op::GetArrLen;
+        }
+        form
     }
 
     /// The probe of the cache the sites that see several shapes share (`poly.rs`), as
@@ -174,6 +250,13 @@ impl<'a> Gen<'a> {
     /// `SetProp*`: an own inline slot inline (`SetPropOwn`), a typed field (`SetPropNum`), a
     /// property added to a free inline slot (`SetPropAdd`), anything else through `vmj::set_prop`.
     pub(super) fn set_prop(&mut self, i: &Ins) {
+        if self.plan.pooled.contains_key(&i.pc) {
+            let v = self.bits(i.b());
+            let (xp, at) = self.pooled(i, i.a()).expect("a pooled write");
+            self.incref_if_heap(v);
+            self.set_at(xp, at, v);
+            return;
+        }
         let x = self.bits(i.a());
         let v = self.bits(i.b());
         let pcp = self.code_at(i.pc);
@@ -508,7 +591,7 @@ impl<'a> Gen<'a> {
         let pooled = *self.plan.pooled.get(&i.pc)?;
         let at = layout::INLINE + 8 * pooled.slot() as i32;
         let g = match pooled {
-            Pooled::Follow(_) => {
+            Pooled::Follow(..) => {
                 let x = self.bits(r);
                 return Some((self.ptr(x), at));
             }
@@ -534,8 +617,14 @@ impl<'a> Gen<'a> {
         let ok = self.call_fn(vmj::prove_fields as *const () as usize, &[I64, I64], Some(I32), &[gp, x]).unwrap();
         self.b.ins().brif(ok, hitb, &[], out, &[]);
         self.b.switch_to_block(out);
+        // A value that is not such an object: the group's guess, given up as one.
+        let group = match pooled {
+            Pooled::Lead(g, _) => g,
+            Pooled::Follow(g, _) => g,
+        };
+        let with: Vec<u32> = self.plan.pooled.iter().filter(|(_, q)| matches!(q, Pooled::Lead(g, _) | Pooled::Follow(g, _) if *g == group)).map(|(pc, _)| *pc as u32).collect();
         let saved = self.reps.clone();
-        self.exit(i.pc, false);
+        self.guess_failed(i.pc, with);
         self.reps = saved;
         self.b.switch_to_block(hitb);
         Some((xp, at))
@@ -603,8 +692,22 @@ impl<'a> Gen<'a> {
     /// slow path (`vmj::decl_get`).
     pub(super) fn get_field_decl(&mut self, i: &Ins) {
         if let Some((xp, at)) = self.pooled(i, i.b()) {
-            let v = self.b.ins().load(I64, mem(), xp, at);
-            self.write_through(i.a(), v, false);
+            // A field declared a number, its slot proved of that kind: the number itself.
+            // (As `plan::step` has it: only where the instruction keeps uncounted values.)
+            match plan::declared_field(self.p, i.pc).filter(|_| i.keeps) {
+                Some(true) => {
+                    let n = self.b.ins().load(I32, mem(), xp, at);
+                    self.set(i.a(), Rep::Int, n);
+                }
+                Some(false) => {
+                    let f = self.b.ins().load(F64, mem(), xp, at);
+                    self.set(i.a(), Rep::Float, f);
+                }
+                None => {
+                    let v = self.b.ins().load(I64, mem(), xp, at);
+                    self.held(i, v);
+                }
+            }
             return;
         }
         let x = self.bits(i.b());

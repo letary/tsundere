@@ -110,6 +110,8 @@ pub mod layout {
     /// What `new` inline reads (`func::new_this`'s fast path): a closure's proto, the proto's
     /// flags and the instance it last made (`Proto::inst_*`), a shape's prototype and its mark.
     pub const CLOSURE_PROTO: i32 = offset_of!(Closure, proto) as i32;
+    /// An accessor pair's getter (`GuardGetter`'s test).
+    pub const ACCESSOR_GET: i32 = offset_of!(crate::object::Accessor, get) as i32;
     pub const CLOSURE_CODE: i32 = offset_of!(Closure, code) as i32;
     pub const CLOSURE_DIRECT: i32 = offset_of!(Closure, direct) as i32;
     /// `Header::b` (a closure's register count) and `Header::a` (its parameter count).

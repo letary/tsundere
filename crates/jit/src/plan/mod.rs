@@ -27,6 +27,34 @@
 //! code holds is held by the frame too, and a call into the VM may run anything (JS, the cycle
 //! collector) while compiled code waits: what the frame does not hold is numbers and primitives.
 //!
+//! # Uncounted values
+//!
+//! `Borrowed` is the one exception: the `Value` bits of a value that may be a heap value, held in
+//! the boxed variable with **no count** and not in the frame (whose slot is stale, as a compiled
+//! register's). It is what a read gives that takes the value from a place that already holds it
+//! with a count: a declared field of an object (`GetFieldD` in a group), a module's slot, a
+//! captured variable, a constant, another register (`Move`). The value stays alive while its
+//! holder does and is not overwritten, so while **nothing is released and no code of the program
+//! runs**. The rule that keeps it sound, in three parts:
+//!
+//! - Only the instructions listed in `keeps` run with `Borrowed` registers as they are; before
+//!   any other, every such register is *kept* (counted and stored: `Loaded`).
+//! - Inside those instructions, compiled code keeps every `Borrowed` register (counted and
+//!   stored, its representation unchanged: the frame's stale slot now holds the value itself,
+//!   which is as good) before each call of a function of the VM that is not listed as releasing
+//!   nothing (codegen, `call_fn`), and before it leaves (`exit`). Every release compiled code makes
+//!   is such a call.
+//! - A `Borrowed` register that is dead (`liveness`) is forgotten before each instruction
+//!   (`drop_dead`): its variable may dangle after a release, and is never read.
+//!
+//! At a join `Borrowed` wins over every other representation (`join`): each of them is a value
+//! the boxed variable can hold (a `Loaded` one as it is, its frame slot the count's keeper; a
+//! `Frame` one loaded; a number boxed), and none needs a count to become one. So no edge keeps
+//! anything, a loop's back edge least of all; keeping a register again whose frame slot already
+//! holds its value costs a compare (`settle`, `vmj::keep_regs`). So a value read from a field and used before anything releases is never counted: the read
+//! is a load (`TSUN_DERE_BORROW=0` counts every value where it is read, as before;
+//! `TSUN_DERE_BORROW=check` tests each read of such a register: `vmj::check_kept`).
+//!
 //! At a join, equal representations stay; `Frame` and `Loaded` meet at `Loaded` (the `Frame` edge
 //! loads); a frame representation and a compiled one meet at `Loaded` (the compiled edge stores);
 //! two compiled ones at `Boxed` (the edges box); a register an edge did not write takes the other
@@ -76,6 +104,8 @@ pub enum Rep {
     Int,
     Float,
     Boxed,
+    /// The bits of a value that may be a heap value, with no count (see "Uncounted values").
+    Borrowed,
 }
 
 impl Rep {
@@ -88,6 +118,8 @@ impl Rep {
 fn join(a: Rep, b: Rep) -> Rep {
     match (a, b) {
         _ if a == b => a,
+        // An uncounted value is what every other one can be taken for (see "Uncounted values").
+        _ if a == Rep::Borrowed || b == Rep::Borrowed => Rep::Borrowed,
         _ if a.in_frame() || b.in_frame() => Rep::Loaded,
         _ => Rep::Boxed,
     }
@@ -120,6 +152,18 @@ pub struct State {
 }
 
 impl State {
+    /// Forgets the `Borrowed` registers that are not in `live`: nothing reads them, and their
+    /// values may be freed at the next release. As a dead register at a block's entry.
+    pub fn drop_dead(&mut self, live: &Regs) {
+        for r in 0..self.rep.len() {
+            if self.rep[r] == Rep::Borrowed && !live.has(r) {
+                self.rep[r] = Rep::Frame;
+                self.init[r] = false;
+                self.some[r] = false;
+            }
+        }
+    }
+
     fn join(&self, o: &State) -> State {
         State {
             rep: (0..self.rep.len()).map(|r| join_reg(self.rep[r], self.some[r], o.rep[r], o.some[r])).collect(),
@@ -206,6 +250,8 @@ pub enum MathFn {
     /// The builtin's own function (`libm`'s), called.
     Sin,
     Cos,
+    /// `Math.imul`: the int32 product of its operands' ToInt32, wrapped.
+    Imul,
 }
 
 impl MathFn {
@@ -222,6 +268,7 @@ impl MathFn {
             "max" => MathFn::Max,
             "sin" => MathFn::Sin,
             "cos" => MathFn::Cos,
+            "imul" => MathFn::Imul,
             _ => return None,
         })
     }
@@ -234,7 +281,7 @@ impl MathFn {
 
     /// The arguments it takes as an intrinsic (`min` and `max` of two only).
     pub fn arity(self) -> usize {
-        if matches!(self, MathFn::Min | MathFn::Max) { 2 } else { 1 }
+        if matches!(self, MathFn::Min | MathFn::Max | MathFn::Imul) { 2 } else { 1 }
     }
 }
 
@@ -473,6 +520,16 @@ pub struct Ins {
     /// A call of a typed function (`Plan::direct`): the type of its result, which R[A] holds after
     /// it in that representation (a double, an int32) instead of the frame's.
     pub call_ret: Option<Ty>,
+    /// It runs with `Borrowed` registers as they are, and what it reads from a place that holds
+    /// the value is one (`keeps`); before any other instruction every such register is kept.
+    pub keeps: bool,
+    /// It is compiled as a guess (`guesses`): its slow path is an exit the JIT counts.
+    pub guess: bool,
+    /// A declared field's read whose value the next instruction tests for undefined or null
+    /// (`x.m ?? x`: the source of a parameter that is an instance or what an instance holds, a
+    /// `Mat4 | number[]`). The receiver is no instance as a matter of course, so the read is no
+    /// guess: its own cache and the VM's read, in no field group.
+    pub either: bool,
 }
 
 
@@ -611,10 +668,133 @@ impl Plan {
 
 
 thread_local! {
+    /// The instructions of the function being planned whose guess was given up (the JIT's `left`):
+    /// each is compiled with its whole slow path, where it would leave compiled code on a miss.
+    pub static GENERIC: std::cell::RefCell<std::collections::HashSet<usize>> = std::cell::RefCell::new(std::collections::HashSet::new());
     /// The function `compile_callee` compiles now: `analyze` takes it whatever its typed share.
     pub static FORCED: std::cell::Cell<*const Proto> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
+
+/// Whether the guess of the instruction at `pc` was given up (`GENERIC`), or every guess of the
+/// function (`usize::MAX` in the set).
+pub fn generic(pc: usize) -> bool {
+    GENERIC.with(|g| {
+        let g = g.borrow();
+        g.contains(&pc) || g.contains(&usize::MAX)
+    })
+}
+
+/// Whether compiled code is made for what is expected and leaves where it is not
+/// (docs/jit.md, "Guesses and exits"): only while the JIT counts the exits (`TSUN_DERE_RECOMPILE=0`
+/// turns both off: a guess that fails would fail at every call). `TSUN_DERE_GUESS=0`: the slow
+/// paths in the code, as before. Read once.
+pub fn guessing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = |n: &str| std::env::var(n).as_deref() == Ok("0");
+        !off("TSUN_DERE_GUESS") && !off("TSUN_DERE_RECOMPILE") && !off("TSUN_DERE")
+    })
+}
+
+/// Whether an instruction of `class` is compiled as a guess when its own was not given up: the
+/// expected operands inline, and an exit for anything else, where its slow path was.
+///
+/// - Arithmetic, `-x` and the relational compares on any values: numbers (`Arith`, `Neg`,
+///   `Cmp`). Anything else (a string to join, an object's `valueOf`, a BigInt) leaves. Not a sum
+///   or a compare the source gave a string operand (`declared_str`): it joins or compares strings
+///   as a matter of course, so it is compiled as before, numbers inline and the handler for the
+///   rest.
+/// - An element's read or write whose receiver the source declared a typed array of one element
+///   type (`declared_elem`): that array and an index inside it, one load or store; any other
+///   receiver, an index past the end, a value that is no number leave.
+/// - A `length` whose receiver the source declared an array, a typed array or a string
+///   (`declared_len`): that one's length, one test and one load; anything else leaves.
+fn guesses(class: Class, p: &Proto, pc: usize) -> bool {
+    match class {
+        Class::Arith(..) | Class::Cmp(_) => !declared_str(p, pc),
+        Class::Neg => true,
+        Class::GetElem { .. } | Class::GetNum { .. } => declared_elem(p, pc).is_some() || declared_array(p, pc).is_some(),
+        // A clamped byte's store clamps: the general path's.
+        Class::SetElem | Class::SetNum { .. } => declared_elem(p, pc).is_some_and(|e| e != Elem::Uint8Clamped),
+        Class::LenW | Class::GetProp => declared_len(p, pc).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether the source declared an operand of the sum or the relational compare at `pc` a string
+/// (`Proto::hints`: 13).
+pub fn declared_str(p: &Proto, pc: usize) -> bool {
+    p.hint(pc) == Some(13)
+}
+
+/// What the source declared the receiver of a `length` (`GetLenW`, a `GetProp` whose name is
+/// `length`) to be (`Proto::hints`): an array of any elements (10 to 12), a typed array of any
+/// element type (1 to 9), a string (13). Compiled code reads that one's length alone: one test of
+/// its kind (any array's length is the cell's count, whatever its elements; any typed array's
+/// too) and one load. Anything else leaves.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LenOf {
+    Array,
+    Typed,
+    Str,
+}
+
+pub fn declared_len(p: &Proto, pc: usize) -> Option<LenOf> {
+    let of = match p.hint(pc)? {
+        1..=9 => LenOf::Typed,
+        10..=12 => LenOf::Array,
+        13 => LenOf::Str,
+        _ => return None,
+    };
+    // A property read's name is its second word: a kind given any other name is not read so.
+    // One whose site found an own slot (an object with a `length` of its own came) is its field
+    // group's (`fields::site`), not a guess.
+    let w = *p.code.get(pc)?;
+    let op = opcode::decode(w)?;
+    let len = op == Op::GetLenW || (op != Op::GetPropOwn && classify(w, p) == Class::GetProp && p.code.get(pc + 1) == Some(&tsundere_core::rt::ATOM_LENGTH));
+    len.then_some(of)
+}
+
+/// An array the source declared the receiver of an element's read to be (`Proto::hints`: 10 to
+/// 12), which compiled code reads as that array alone: a dense array of doubles or of int32s
+/// (their kind and an index inside, one load), an array of any other elements (one without
+/// holes, the element as it is). Anything else leaves.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Declared {
+    DenseF,
+    DenseW,
+    Plain,
+}
+
+pub fn declared_array(p: &Proto, pc: usize) -> Option<Declared> {
+    match p.hint(pc)? {
+        10 => Some(Declared::DenseF),
+        11 => Some(Declared::DenseW),
+        12 => Some(Declared::Plain),
+        _ => None,
+    }
+}
+
+/// Whether the declared field the `GetFieldD` at `pc` reads was declared a number (`Proto::hints`:
+/// 20 an `f64`, 21 an `i32`): `Some(true)` for an int32.
+pub fn declared_field(p: &Proto, pc: usize) -> Option<bool> {
+    match p.hint(pc)? {
+        20 => Some(false),
+        21 => Some(true),
+        _ => None,
+    }
+}
+
+/// The element type of the typed array the source declared the receiver of the element
+/// instruction at `pc` to be (`Proto::hints`: 1 to 9, the element types in their order), when
+/// there is one.
+pub fn declared_elem(p: &Proto, pc: usize) -> Option<Elem> {
+    match p.hint(pc)? {
+        k @ 1..=9 => Some(Elem::ALL[k as usize - 1]),
+        _ => None,
+    }
+}
 
 /// The most instructions a typed function compiled whatever its typed share has (`analyze`).
 const SMALL_TYPED: usize = 24;
@@ -659,7 +839,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         if !matches!(class, Class::Exit | Class::Ret | Class::RetUndef) {
             target = jump_target(code, pc, op)?;
         }
-        let ins = Ins { pc, w, class, target, call_ret: None };
+        let ins = Ins { pc, w, class, target, call_ret: None, keeps: false, guess: guessing() && guesses(class, p, pc) && !generic(pc), either: false };
         if let Some(t) = target {
             leaders.push(t);
             if cold(class) { misses.push(t) } else { work.push(t) }
@@ -678,10 +858,16 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     for pc in misses {
         let Some(&w) = code.get(pc) else { return Err(format!("control reaches pc {pc}, past the end")) };
         let w = opcode::generic(w);
-        found.entry(pc).or_insert(Ins { pc, w, class: Class::Exit, target: None, call_ret: None });
+        found.entry(pc).or_insert(Ins { pc, w, class: Class::Exit, target: None, call_ret: None, keeps: false, guess: false, either: false });
     }
     let mut ins: Vec<Ins> = found.into_values().collect();
     ins.sort_by_key(|i| i.pc);
+    for n in 0..ins.len().saturating_sub(1) {
+        let (i, next) = (&ins[n], &ins[n + 1]);
+        if i.class == Class::GetFieldD && matches!(next.class, Class::Nil { .. }) && next.pc == i.next() && next.a() == i.a() {
+            ins[n].either = true;
+        }
+    }
     // What is worth compiling: typed code, a tenth of what compiled code would run at least. Code
     // without types runs about as fast compiled as interpreted (its instructions are calls into
     // the VM, or inline paths that do what the handlers do), and costs compile time and memory
@@ -790,6 +976,11 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     }
     plan.invariant = invariant_receivers(&plan, p);
     (plan.pooled, plan.groups) = fields::field_groups(&plan, p);
+    if borrow() != Borrow::Off {
+        for i in plan.ins.iter_mut() {
+            i.keeps = keeps(i.class, plan.pooled.contains_key(&i.pc)) || (i.class == Class::Call && plan.intrinsics.contains_key(&i.pc));
+        }
+    }
 
     // Forward dataflow to a fixpoint, without checks: reads are verified on the final states.
     let nb = plan.starts.len();
@@ -803,6 +994,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         let mut st = block_in[bi].clone().unwrap();
         let mut jump_st = None;
         for n in plan.range(bi) {
+            st.drop_dead(&plan.live[&plan.ins[n].pc]);
             jump_st = step(&mut st, &plan.ins[n], p, false)?;
         }
         let (fall, jump) = plan.succs(bi);
@@ -840,6 +1032,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         let range = plan.range(bi);
         for n in range.clone() {
             let i = &plan.ins[n];
+            st.drop_dead(&plan.live[&i.pc]);
             step(&mut st, i, p, true).map_err(|e| format!("pc {}: {e}", i.pc))?;
             // The elements a literal takes right after they were read (`[s[0], ..., s[15]]`): every
             // path of the `NewArr` moves them out, so none is left in those registers.
@@ -863,7 +1056,8 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
 
 /// Adds to `heap` the registers the instruction `i` may leave a heap value in, with `after` the
 /// state on its fall-through edge (`Plan::heap`): a register it writes that is the frame's after it
-/// (`Loaded`, `Frame`: anything compiled code or the VM wrote through, with its count); a call's
+/// (`Loaded`, `Frame`: anything compiled code or the VM wrote through, with its count) or that
+/// holds an uncounted value (`Borrowed`: kept, it is stored there with a count); a call's
 /// result (the callee released the rest of its window), `new`'s object, `NewStruct`'s; what a
 /// step writes (everything, for one whose registers are not listed). A literal's values moved
 /// out are undefined; a number compiled code stores is none.
@@ -890,12 +1084,27 @@ fn heap_regs(heap: &mut Regs, i: &Ins, after: &State, p: &Proto) {
         _ => {
             let ud = use_def(i.w, p, nregs);
             for r in 0..nregs {
-                if (ud.def_fall.has(r) || ud.def_jump.has(r)) && after.rep[r].in_frame() {
+                if (ud.def_fall.has(r) || ud.def_jump.has(r)) && (after.rep[r].in_frame() || after.rep[r] == Rep::Borrowed) {
                     heap.add(r);
                 }
             }
         }
     }
+}
+
+/// The representation of the constant operand of an arithmetic instruction on any values (`K`: a
+/// number by `classify`; `Imm`: an int32).
+pub fn const_rep(i: &Ins, rhs: Rhs, p: &Proto) -> Rep {
+    if rhs == Rhs::K && !p.k.get(i.c()).is_some_and(|v| v.is_int()) { Rep::Float } else { Rep::Int }
+}
+
+/// Whether `Add` / `Sub` / `Mul` / `Div` on any values, with operands in these representations,
+/// is the double's operation with no test: both numbers compiled code holds as numbers, and the
+/// result a double whatever they are (one of them a double, or a quotient). Two int32s keep the
+/// general code: their result is an int32 or, past it, a double.
+pub fn arith_float(x: Rep, y: Rep, op: AOp) -> bool {
+    let typed = |r: Rep| matches!(r, Rep::Int | Rep::Float);
+    typed(x) && typed(y) && (x == Rep::Float || y == Rep::Float || op == AOp::Div)
 }
 
 /// What an operand read accepts.
@@ -982,6 +1191,17 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
         }
         Ok(())
     };
+    // Every uncounted value is kept before an instruction that does not run with them.
+    if !i.keeps {
+        for r in st.rep.iter_mut() {
+            if *r == Rep::Borrowed {
+                *r = Rep::Loaded;
+            }
+        }
+    }
+    // What a read gives that takes its value from a place that holds it: uncounted where the
+    // instruction keeps such values, else written through.
+    let held = if i.keeps { Rep::Borrowed } else { Rep::Loaded };
     match i.class {
         Class::F(_, rhs) => {
             read(st, i.b(), Want::F)?;
@@ -1023,8 +1243,9 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
         Class::Move => {
             let rep = match load(st, i.b())? {
                 r @ (Rep::Int | Rep::Float | Rep::Boxed) => r,
-                // A value that may be a heap value is written through.
-                _ => Rep::Loaded,
+                // A value that may be a heap value is written through, or held uncounted: the
+                // source register (or what it borrows from) holds it.
+                _ => held,
             };
             write(st, i.a(), rep)?;
         }
@@ -1034,10 +1255,11 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             write(st, i.a(), if v.is_int() { Rep::Int } else { Rep::Float })?;
         }
         Class::LoadPrim => write(st, i.a(), Rep::Boxed)?,
-        Class::LoadKRef | Class::GetMod | Class::GetUp | Class::GetGlobal => write(st, i.a(), Rep::Loaded)?,
+        Class::LoadKRef | Class::GetMod | Class::GetUp => write(st, i.a(), held)?,
+        Class::GetGlobal => write(st, i.a(), Rep::Loaded)?,
         Class::GetCell => {
             load(st, i.b())?;
-            write(st, i.a(), Rep::Loaded)?;
+            write(st, i.a(), held)?;
         }
         Class::SetMod | Class::SetUp => drop(load(st, i.a())?),
         Class::SetCell => {
@@ -1058,16 +1280,26 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             write(st, i.a(), Rep::Frame)?;
             write(st, i.c(), Rep::Frame)?;
         }
+        // Read from the object or its chain, which holds it; the VM's slow path gives it
+        // counted, and it is stored (kept) there. A declared receiver's `length` (a guess) is an
+        // int32: anything else left before it.
         Class::GetProp => {
             load(st, i.b())?;
-            write(st, i.a(), Rep::Loaded)?;
+            write(st, i.a(), if i.guess { Rep::Int } else { held })?;
         }
         Class::GetElem { imm } => {
             load(st, i.b())?;
             if !imm {
                 load(st, i.c())?;
             }
-            write(st, i.a(), Rep::Loaded)?;
+            // A declared typed array's or dense array's element is a number: nothing for the
+            // frame. A declared array's of any elements is held by the array.
+            let rep = match (i.guess, declared_array(p, i.pc)) {
+                (true, Some(Declared::Plain)) => held,
+                (true, _) => Rep::Boxed,
+                _ => Rep::Loaded,
+            };
+            write(st, i.a(), rep)?;
         }
         Class::SetProp => {
             load(st, i.a())?;
@@ -1115,11 +1347,22 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             load(st, i.b())?;
             write(st, i.a(), Rep::Float)?;
         }
-        // The value is written through, with its count (a heap value is never only in a
-        // variable); a lead whose proof fails leaves before it, with the state as it was.
+        // The value is held uncounted in a group (the object holds it), else written through
+        // with its count; a lead whose proof fails leaves before it, with the state as it was.
         Class::GetFieldD => {
             load(st, i.b())?;
-            write(st, i.a(), Rep::Loaded)?;
+            // In a group, a field declared a number is read as one (its slot proved of the kind).
+            let rep = match declared_field(p, i.pc) {
+                Some(int) if i.keeps => {
+                    if int {
+                        Rep::Int
+                    } else {
+                        Rep::Float
+                    }
+                }
+                _ => held,
+            };
+            write(st, i.a(), rep)?;
         }
         Class::SetFieldD => {
             load(st, i.a())?;
@@ -1144,18 +1387,26 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
                 write(st, r, Rep::Loaded)?;
             }
         }
-        Class::Arith(_, rhs) => {
+        Class::Arith(op, rhs) => {
             let x = load(st, i.b())?;
-            let y = if rhs == Rhs::Reg { load(st, i.c())? } else { Rep::Int };
+            let y = if rhs == Rhs::Reg { load(st, i.c())? } else { const_rep(i, rhs, p) };
+            // Two numbers compiled code holds as such, one of them a double (or a quotient):
+            // the double's operation, a double.
+            if arith_float(x, y, op) {
+                write(st, i.a(), Rep::Float)?;
+                return Ok(None);
+            }
             // Of numbers and primitives, a number; anything else may give a string (a sum) or a
             // BigInt, which are the frame's. A constant operand is a number (`classify`).
+            // As a guess the result is a number whatever the operands' registers hold: anything
+            // else left before it.
             let num = |r: Rep| matches!(r, Rep::Int | Rep::Float | Rep::Boxed);
-            write(st, i.a(), if num(x) && num(y) { Rep::Boxed } else { Rep::Loaded })?;
+            write(st, i.a(), if (num(x) && num(y)) || i.guess { Rep::Boxed } else { Rep::Loaded })?;
         }
         Class::Neg => {
             // `-x` of a BigInt is one.
             let x = load(st, i.b())?;
-            write(st, i.a(), if matches!(x, Rep::Int | Rep::Float | Rep::Boxed) { Rep::Boxed } else { Rep::Loaded })?;
+            write(st, i.a(), if matches!(x, Rep::Int | Rep::Float | Rep::Boxed) || i.guess { Rep::Boxed } else { Rep::Loaded })?;
         }
         Class::NewArr | Class::NewObj => {
             // The values move into the array: R[B..] are undefined after it.
@@ -1305,4 +1556,77 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
 fn typed_share() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("TSUN_DERE_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(10))
+}
+
+/// How uncounted values are compiled (`TSUN_DERE_BORROW`; see "Uncounted values"). Read once.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Borrow {
+    /// `0`: none; every value that may be a heap value is counted where it is read.
+    Off,
+    On,
+    /// `check`: on, and every read of an uncounted register tests that its value is alive.
+    Check,
+}
+
+pub fn borrow() -> Borrow {
+    static MODE: std::sync::OnceLock<Borrow> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("TSUN_DERE_BORROW").as_deref() {
+        Ok("0") => Borrow::Off,
+        Ok("check") => Borrow::Check,
+        _ => Borrow::On,
+    })
+}
+
+/// Whether an instruction of `class` (`pooled`: a field access in a group) runs with uncounted
+/// registers as they are. So does a call of a `Math` function compiled code computes itself
+/// (`analyze`): it reads the callee and the arguments as values, and the call as written, which
+/// it makes when the callee is another function, is a call of the VM like any other. Each one listed makes its releases, its calls of the VM that may run
+/// code and its exits through the code generator's `call_fn` and `exit`, which keep those
+/// registers first, and reads its operands as values (`bits`), never from the frame.
+fn keeps(class: Class, pooled: bool) -> bool {
+    match class {
+        Class::F(..)
+        | Class::W(..)
+        | Class::WToF
+        | Class::ToF64
+        | Class::ToI32
+        | Class::JF(_)
+        | Class::JW(_)
+        | Class::Jmp
+        | Class::Move
+        | Class::LoadI
+        | Class::LoadK
+        | Class::LoadKRef
+        | Class::LoadPrim
+        | Class::GetMod
+        | Class::GetUp
+        | Class::GetCell
+        | Class::Truthy { .. }
+        | Class::Nil { .. }
+        | Class::TypeIs { .. }
+        | Class::Eq { .. }
+        | Class::Arith(..)
+        | Class::Neg
+        | Class::Cmp(_)
+        | Class::GuardFn
+        | Class::Ret
+        | Class::RetUndef
+        | Class::Exit => true,
+        // Their slow paths are the VM's (a step, `vmj::get_prop`, `vmj::set_prop`), their stores
+        // release through `release_if_heap`.
+        Class::GetField(_) | Class::SetField(_) | Class::GetFieldNum { .. } | Class::GetPropNum | Class::GetProp | Class::SetProp => true,
+        // Elements: the guards inline, the slow path a step; a store's release as above.
+        Class::GetElem { .. }
+        | Class::SetElem
+        | Class::GetNum { .. }
+        | Class::SetNum { .. }
+        | Class::GetDense(_)
+        | Class::SetDense(_)
+        | Class::GetTyped(_)
+        | Class::SetTyped(_)
+        | Class::LenW => true,
+        // Outside a group a declared field's read comes counted from the VM's slow path.
+        Class::GetFieldD | Class::SetFieldD => pooled,
+        _ => false,
+    }
 }

@@ -60,6 +60,8 @@
 //!            n its name's text index, u8 type (its kind: any value, `F64`, `I32`); then the layout values
 //!            (`Proto::layout_values`), one for each layout field, each as a template's value in
 //!            form 0
+//!            the declared kinds (`Proto::hints`, when the flag's bit 3 says so): n, then each: n
+//!            its instruction's index less the one before's, u8 the kind
 //!            captured: n, then (u8 from a register, u8 index)
 //!            handlers: n, then (n start, n end - start, n target, u8 register)
 //!            constants: n, then n indices into the file's constants, each as z its difference
@@ -180,7 +182,7 @@ pub const MAGIC: [u8; 4] = *b"\0tsu";
 
 /// The layout's version: changed with the layout above, or when an opcode keeps its name and
 /// form but not its meaning. A change of the opcode table itself shows in its fingerprint.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// The most keys and inline slots an object literal's shape has (the compiler's bound).
 const LITERAL_SLOTS: u32 = 60;

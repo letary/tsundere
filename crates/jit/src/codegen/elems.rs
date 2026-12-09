@@ -39,17 +39,10 @@ impl<'a> Gen<'a> {
     /// The index in R[r] when it is an int32 value (the untyped element paths' fast test), else
     /// `u32::MAX`.
     pub(super) fn int_index(&mut self, r: usize) -> ir::Value {
-        match self.reps[r] {
-            Rep::Int => self.b.use_var(self.vi[r]),
-            Rep::Float => self.k32(-1),
-            _ => {
-                let v = self.bits(r);
-                let is_int = self.is_int(v);
-                let n = self.b.ins().ireduce(I32, v);
-                let none = self.k32(-1);
-                self.b.ins().select(is_int, n, none)
-            }
-        }
+        // A double that is an int32 exactly is that index (`a[2.0]` is `a[2]`): an index computed
+        // with the program's numbers (`base + i * stride`, `perm[x] + y`) is one, in a `Float`
+        // register or boxed.
+        self.index(r)
     }
 
     /// Whether `x` is an object whose kind and `hdr.a`, under `mask`, are `want`, and `ix` is below
@@ -374,10 +367,60 @@ impl<'a> Gen<'a> {
         self.goto(target);
     }
 
+    /// The guard of a guess (`Ins::guess`) that `x` is what the source declared the receiver of a
+    /// `length` to be (`plan::LenOf`): its length, an `i32`, in a new block; anything else leaves
+    /// before the instruction (`guess_failed`), with the representations as they are now; so
+    /// does an array's count past `i32::MAX`.
+    pub(super) fn len_exact(&mut self, i: &Ins, x: ir::Value, of: plan::LenOf) -> ir::Value {
+        let (hit, miss) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(miss);
+        let at = match of {
+            plan::LenOf::Str => {
+                let tag = self.b.ins().ushr_imm_u(x, 48);
+                let is_str = self.b.ins().icmp_imm_u(IntCC::Equal, tag, layout::STRING_TAG as i64);
+                self.b.ins().brif(is_str, hit, &[], miss, &[]);
+                layout::STR_LEN
+            }
+            plan::LenOf::Array | plan::LenOf::Typed => {
+                let (kind, at) = if of == plan::LenOf::Array { (kinds::ARRAY, layout::ARRAY_LEN) } else { (kinds::TYPED, layout::TYPED_LEN) };
+                let objb = self.b.create_block();
+                let obj = self.is_object(x);
+                self.b.ins().brif(obj, objb, &[], miss, &[]);
+                self.b.switch_to_block(objb);
+                let xp = self.ptr(x);
+                let k = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
+                let ok = self.b.ins().icmp_imm_u(IntCC::Equal, k, kind as i64);
+                self.b.ins().brif(ok, hit, &[], miss, &[]);
+                at
+            }
+        };
+        self.b.switch_to_block(miss);
+        let before = self.reps.clone();
+        self.guess_failed(i.pc, Vec::new());
+        self.reps = before;
+        self.b.switch_to_block(hit);
+        let xp = self.ptr(x);
+        let len = self.b.ins().load(I32, mem(), xp, at);
+        if of == plan::LenOf::Array {
+            // An array's count is a `u32`: one past `i32::MAX` is no int32, as in `len_w`.
+            let fitb = self.b.create_block();
+            let fits = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, len, 0);
+            self.b.ins().brif(fits, fitb, &[], miss, &[]);
+            self.b.switch_to_block(fitb);
+        }
+        len
+    }
+
     /// `GetLenW`: an array's length up to `i32::MAX`, a typed array's, a string's; anything else
-    /// the jump.
+    /// the jump. A receiver the source declared one of them (a guess): that one's alone, anything
+    /// else leaves.
     pub(super) fn len_w(&mut self, i: &Ins, edges: &Edges) {
         let x = self.bits(i.b());
+        if i.guess && let Some(of) = plan::declared_len(self.p, i.pc) {
+            let len = self.len_exact(i, x, of);
+            self.hit(i, Kind::W, len, edges);
+            return;
+        }
         let (objb, arr, other, typed, missb) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let (prim, strb) = (self.b.create_block(), self.b.create_block());
@@ -426,11 +469,33 @@ impl<'a> Gen<'a> {
     /// goes to `other`.
     pub(super) fn typed_cases(&mut self, elem: ir::Value, data: ir::Value, ix: ir::Value, other: Block, on: &mut dyn FnMut(&mut Self, Elt)) {
         let (u8b, i32b, f64b, f32b) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (u16b, i16b, i8b) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.switch_elem(
             elem,
-            &[(&[Elem::Uint8, Elem::Uint8Clamped], u8b), (&[Elem::Int32], i32b), (&[Elem::Float64], f64b), (&[Elem::Float32], f32b)],
+            &[
+                (&[Elem::Uint8, Elem::Uint8Clamped], u8b),
+                (&[Elem::Int32], i32b),
+                (&[Elem::Float64], f64b),
+                (&[Elem::Float32], f32b),
+                (&[Elem::Uint16], u16b),
+                (&[Elem::Int16], i16b),
+                (&[Elem::Int8], i8b),
+            ],
             other,
         );
+        // The 16-bit elements (a mesh's indices) and a signed byte, widened as their type reads.
+        self.b.switch_to_block(u16b);
+        let at = self.typed_addr(data, ix, 2);
+        let n = self.b.ins().uload16(I32, raw(), at, 0);
+        on(self, Elt::I(n));
+        self.b.switch_to_block(i16b);
+        let at = self.typed_addr(data, ix, 2);
+        let n = self.b.ins().sload16(I32, raw(), at, 0);
+        on(self, Elt::I(n));
+        self.b.switch_to_block(i8b);
+        let at = self.typed_addr(data, ix, 1);
+        let n = self.b.ins().sload8(I32, raw(), at, 0);
+        on(self, Elt::I(n));
         self.b.switch_to_block(u8b);
         let at = self.typed_addr(data, ix, 1);
         let n = self.b.ins().uload8(I32, raw(), at, 0);
@@ -455,6 +520,40 @@ impl<'a> Gen<'a> {
     pub(super) fn get_num(&mut self, i: &Ins, int: bool, imm: bool) {
         let x = self.bits(i.b());
         let ix = if imm { self.k32(opcode::sc(i.w) as i64) } else { self.int_index(i.c()) };
+        if i.guess && let Some(elem) = plan::declared_elem(self.p, i.pc) {
+            let data = self.typed_exact(i, x, ix, elem);
+            let r = match (self.typed_read(elem, data, ix), int) {
+                (Elt::I(n), true) => n,
+                (Elt::I(n), false) => self.b.ins().fcvt_from_sint(F64, n),
+                (Elt::F(f), true) => self.to_int32(f),
+                (Elt::F(f), false) => self.canonical(f),
+            };
+            self.set(i.a(), if int { Rep::Int } else { Rep::Float }, r);
+            self.num_cache = None;
+            return;
+        }
+        if i.guess && let Some(d) = plan::declared_array(self.p, i.pc) {
+            let at = self.array_exact(i, x, ix, d);
+            let e = match d {
+                plan::Declared::DenseF => Elt::F(self.b.ins().load(F64, mem(), at, 0)),
+                plan::Declared::DenseW => Elt::I(self.b.ins().load(I32, mem(), at, 0)),
+                // Any value: a number converted, anything else (a hole's undefined is none: the
+                // array has no holes) leaves.
+                plan::Declared::Plain => {
+                    let v = self.b.ins().load(I64, mem(), at, 0);
+                    self.number_exact(i, v, !int)
+                }
+            };
+            let r = match (e, int) {
+                (Elt::I(n), true) => n,
+                (Elt::I(n), false) => self.b.ins().fcvt_from_sint(F64, n),
+                (Elt::F(f), true) => self.to_int32(f),
+                (Elt::F(f), false) => f,
+            };
+            self.set(i.a(), if int { Rep::Int } else { Rep::Float }, r);
+            self.num_cache = None;
+            return;
+        }
         let (then, typed, tthen, slow, join) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let res = self.b.append_block_param(join, if int { I32 } else { F64 });
@@ -694,9 +793,175 @@ impl<'a> Gen<'a> {
 
     /// `GetElem` / `GetElemI`: an element of an array without holes or of a typed array at an
     /// int32 index inline; anything else through the handler.
+    /// The guard of a guess (`Ins::guess`) that `x` is a typed array of the element type `elem`
+    /// with `ix` inside it: its data, in a new block; anything else leaves before the instruction
+    /// (`guess_failed`), with the representations as they are now.
+    fn typed_exact(&mut self, i: &Ins, x: ir::Value, ix: ir::Value, elem: Elem) -> ir::Value {
+        let (objb, kindb, inb, miss) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(miss);
+        let obj = self.is_object(x);
+        self.b.ins().brif(obj, objb, &[], miss, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        // The kind and the element type, one after the other in the header: one compare.
+        let kind = self.b.ins().uload16(I32, mem(), xp, layout::KIND);
+        let ok = self.b.ins().icmp_imm_u(IntCC::Equal, kind, Self::kind_word(kinds::TYPED, elem as u8) as i64);
+        self.b.ins().brif(ok, kindb, &[], miss, &[]);
+        self.b.switch_to_block(kindb);
+        let len = self.b.ins().load(I32, mem(), xp, layout::TYPED_LEN);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, len);
+        self.b.ins().brif(inside, inb, &[], miss, &[]);
+        self.b.switch_to_block(miss);
+        let before = self.reps.clone();
+        self.guess_failed(i.pc, Vec::new());
+        self.reps = before;
+        self.b.switch_to_block(inb);
+        self.b.ins().load(I64, mem(), xp, layout::TYPED_DATA)
+    }
+
+    /// The guard of a guess that `x` is the array the source declared (`plan::Declared`: its kind
+    /// word under the mask) with `ix` inside it: the element's address, in a new block; anything
+    /// else leaves before the instruction.
+    fn array_exact(&mut self, i: &Ins, x: ir::Value, ix: ir::Value, d: plan::Declared) -> ir::Value {
+        let (mask, want) = match d {
+            plan::Declared::DenseF => (0xffff, Self::kind_word(kinds::ARRAY, kinds::DENSE_F64)),
+            plan::Declared::DenseW => (0xffff, Self::kind_word(kinds::ARRAY, kinds::DENSE_I32)),
+            plan::Declared::Plain => (Self::kind_word(0xff, kinds::HOLEY), Self::kind_word(kinds::ARRAY, 0)),
+        };
+        let (objb, kindb, inb, miss) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(miss);
+        let obj = self.is_object(x);
+        self.b.ins().brif(obj, objb, &[], miss, &[]);
+        self.b.switch_to_block(objb);
+        let xp = self.ptr(x);
+        let kind = self.b.ins().uload16(I32, mem(), xp, layout::KIND);
+        let kind = self.b.ins().band_imm_u(kind, mask as i64);
+        let ok = self.b.ins().icmp_imm_u(IntCC::Equal, kind, want as i64);
+        self.b.ins().brif(ok, kindb, &[], miss, &[]);
+        self.b.switch_to_block(kindb);
+        let len = self.b.ins().load(I32, mem(), xp, layout::ARRAY_LEN);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, ix, len);
+        self.b.ins().brif(inside, inb, &[], miss, &[]);
+        self.b.switch_to_block(miss);
+        let before = self.reps.clone();
+        self.guess_failed(i.pc, Vec::new());
+        self.reps = before;
+        self.b.switch_to_block(inb);
+        self.elem_addr(xp, ix)
+    }
+
+    /// The element `ix` of a typed array of the element type `elem` at `data`, as its type reads
+    /// it: an int32, or a double (a float, and a `Uint32Array`'s, which may be past int32).
+    fn typed_read(&mut self, elem: Elem, data: ir::Value, ix: ir::Value) -> Elt {
+        let at = self.typed_addr(data, ix, elem.size() as i64);
+        match elem {
+            Elem::Int8 => Elt::I(self.b.ins().sload8(I32, raw(), at, 0)),
+            Elem::Uint8 | Elem::Uint8Clamped => Elt::I(self.b.ins().uload8(I32, raw(), at, 0)),
+            Elem::Int16 => Elt::I(self.b.ins().sload16(I32, raw(), at, 0)),
+            Elem::Uint16 => Elt::I(self.b.ins().uload16(I32, raw(), at, 0)),
+            Elem::Int32 => Elt::I(self.b.ins().load(I32, raw(), at, 0)),
+            Elem::Uint32 => {
+                let n = self.b.ins().load(I32, raw(), at, 0);
+                Elt::F(self.b.ins().fcvt_from_uint(F64, n))
+            }
+            Elem::Float32 => {
+                let f = self.b.ins().load(F32, raw(), at, 0);
+                Elt::F(self.b.ins().fpromote(F64, f))
+            }
+            _ => Elt::F(self.b.ins().load(F64, raw(), at, 0)),
+        }
+    }
+
+    /// Stores a number into element `ix` of a typed array of the element type `elem` at `data`,
+    /// as its type converts it: `n` an int32 (`int`), else `f` a double. Not a clamped byte's.
+    fn typed_write(&mut self, elem: Elem, data: ir::Value, ix: ir::Value, v: Elt) {
+        let at = self.typed_addr(data, ix, elem.size() as i64);
+        match elem {
+            Elem::Float32 | Elem::Float64 => {
+                let f = match v {
+                    Elt::I(n) => self.b.ins().fcvt_from_sint(F64, n),
+                    Elt::F(f) => f,
+                };
+                if elem == Elem::Float32 {
+                    let g = self.b.ins().fdemote(F32, f);
+                    self.b.ins().store(raw(), g, at, 0);
+                } else {
+                    self.b.ins().store(raw(), f, at, 0);
+                }
+            }
+            _ => {
+                // ToInt32's low bits are what an integer element keeps.
+                let n = match v {
+                    Elt::I(n) => n,
+                    Elt::F(f) => self.to_int32(f),
+                };
+                match elem.size() {
+                    1 => self.b.ins().istore8(raw(), n, at, 0),
+                    2 => self.b.ins().istore16(raw(), n, at, 0),
+                    _ => self.b.ins().store(raw(), n, at, 0),
+                };
+            }
+        }
+    }
+
+    /// A boxed value `v` as a number for a typed array's store: an int32 as it is, a double as
+    /// one; anything else leaves (a guess's).
+    fn number_exact(&mut self, i: &Ins, v: ir::Value, to_double: bool) -> Elt {
+        let (miss, join) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(miss);
+        let r = if to_double {
+            let f = self.number_or(v, miss);
+            Elt::F(f)
+        } else {
+            let n = self.int32_or(v, miss);
+            Elt::I(n)
+        };
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(miss);
+        let before = self.reps.clone();
+        self.guess_failed(i.pc, Vec::new());
+        self.reps = before;
+        self.b.switch_to_block(join);
+        r
+    }
+
     pub(super) fn get_elem(&mut self, i: &Ins, imm: bool) {
         let x = self.bits(i.b());
         let ix = if imm { self.k32(opcode::sc(i.w) as i64) } else { self.int_index(i.c()) };
+        // The receiver was declared a typed array of one element type: that one alone.
+        if i.guess && let Some(elem) = plan::declared_elem(self.p, i.pc) {
+            let data = self.typed_exact(i, x, ix, elem);
+            let v = match self.typed_read(elem, data, ix) {
+                Elt::I(n) => self.box_int(n),
+                Elt::F(f) => {
+                    let f = self.canonical(f);
+                    self.b.ins().bitcast(I64, MemFlagsData::new(), f)
+                }
+            };
+            self.set(i.a(), Rep::Boxed, v);
+            return;
+        }
+        // The receiver was declared an array: a dense one's number, any other's element as the
+        // array holds it (uncounted: `held`).
+        if i.guess && let Some(d) = plan::declared_array(self.p, i.pc) {
+            let at = self.array_exact(i, x, ix, d);
+            match d {
+                plan::Declared::DenseF => {
+                    let v = self.b.ins().load(I64, mem(), at, 0);
+                    self.set(i.a(), Rep::Boxed, v);
+                }
+                plan::Declared::DenseW => {
+                    let n = self.b.ins().load(I32, mem(), at, 0);
+                    let v = self.box_int(n);
+                    self.set(i.a(), Rep::Boxed, v);
+                }
+                plan::Declared::Plain => {
+                    let v = self.b.ins().load(I64, mem(), at, 0);
+                    self.held(i, v);
+                }
+            }
+            return;
+        }
         let (then, typed, tthen, slow, join) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let res = self.b.append_block_param(join, I64);
@@ -748,6 +1013,14 @@ impl<'a> Gen<'a> {
         let x = self.bits(i.a());
         let ix = self.int_index(i.b());
         let v = self.bits(i.c());
+        // The receiver was declared a typed array of one element type: a number stored as that
+        // type converts it.
+        if i.guess && let Some(elem) = plan::declared_elem(self.p, i.pc) {
+            let data = self.typed_exact(i, x, ix, elem);
+            let n = self.number_exact(i, v, matches!(elem, Elem::Float32 | Elem::Float64));
+            self.typed_write(elem, data, ix, n);
+            return;
+        }
         let (then, typed, tthen, slow, done) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let denseb = self.b.create_block();
@@ -813,7 +1086,9 @@ impl<'a> Gen<'a> {
             let d = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
             let (u8b, clampb, i32b, f64b, f32b) =
                 (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+            let u16b = self.b.create_block();
             let cases: Vec<(&[Elem], Block)> = vec![
+                (&[Elem::Uint16, Elem::Int16], u16b),
                 (&[Elem::Uint8Clamped], clampb),
                 (&[Elem::Float64], f64b),
                 (&[Elem::Float32], f32b),
@@ -821,6 +1096,12 @@ impl<'a> Gen<'a> {
                 (&[Elem::Int32, Elem::Uint32], i32b),
             ];
             self.switch_elem(elem, &cases, slow);
+            // A 16-bit element keeps the low 16 bits of ToInt32.
+            self.b.switch_to_block(u16b);
+            let n16 = if int { n } else { self.to_int32(d) };
+            let at = self.typed_addr(data, ix, 2);
+            self.b.ins().istore16(raw(), n16, at, 0);
+            self.b.ins().jump(done, &[]);
             let f = if int {
                 self.b.switch_to_block(u8b);
                 let at = self.typed_addr(data, ix, 1);
@@ -894,6 +1175,11 @@ impl<'a> Gen<'a> {
         let x = self.bits(i.a());
         let ix = self.index(i.b());
         let val = if int { self.w(i.c()) } else { self.f(i.c()) };
+        if i.guess && let Some(elem) = plan::declared_elem(self.p, i.pc) {
+            let data = self.typed_exact(i, x, ix, elem);
+            self.typed_write(elem, data, ix, if int { Elt::I(val) } else { Elt::F(val) });
+            return;
+        }
         let (objb, typedb, tin, arrb, slow, done) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
         let elem = self.b.append_block_param(tin, I32);

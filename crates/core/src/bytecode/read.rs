@@ -614,7 +614,7 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
             return bad("an unknown rest flag");
         }
         let parts = r.u8()?;
-        if parts & !7 != 0 {
+        if parts & !15 != 0 {
             return bad("an unknown signature flag");
         }
         let sig = if parts & 1 != 0 {
@@ -647,6 +647,20 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
             }
             for _ in 0..layout_fields.len() {
                 layout_values.push(read_element(&mut r)?);
+            }
+        }
+        // The declared kinds, by instruction: ascending (a guess: checked for no more than that).
+        let mut hints: Vec<(u32, u8)> = Vec::new();
+        if parts & 8 != 0 {
+            let n = r.count(2)?;
+            let mut at = 0u64;
+            for k in 0..n {
+                let step = r.n()?;
+                if (k > 0 && step == 0) || step > u32::MAX as u64 - at {
+                    return bad("declared kinds out of order");
+                }
+                at += step;
+                hints.push((at as u32, r.u8()?));
             }
         }
         let n = r.count(2)?;
@@ -804,6 +818,7 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
         p.inst_slots = inst_slots;
         p.sig = sig;
         p.layout_fields = layout_fields.into_boxed_slice();
+        p.hints = hints.into_boxed_slice();
         p.layout_values = layout_values.into_boxed_slice();
         p.arrays = templates;
         protos.push(p);

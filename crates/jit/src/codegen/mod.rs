@@ -17,6 +17,26 @@
 //! no heap value, so storing it (`spill`) takes no count. So the stores before an exit, a step or
 //! a call need no ordering: none of them takes a count another one could depend on.
 //!
+//! # Uncounted values
+//!
+//! A `Borrowed` register (plan, "Uncounted values") holds a value with no count, alive only while
+//! nothing is released. Three places keep the rule, and no instruction's code has to:
+//!
+//! - `ins` keeps every such register (`settle`: counted, stored, `Loaded`) before an instruction
+//!   that does not run with them (`Ins::keeps`);
+//! - `call_fn` keeps them (`keep_all`: counted and stored, still `Borrowed`) before every call of
+//!   a function of the VM not listed in `releases_nothing`: every release compiled code makes
+//!   (`release_if_heap`), every slow path, every step is such a call, so a function that is not
+//!   listed costs speed, never soundness;
+//! - `exit` keeps them before it stores the registers.
+//!
+//! An edge keeps nothing: at a join an uncounted register stays one, and every other
+//! representation becomes one for free (`coerce`). The values are counted before any store
+//! (`vmj::keep_regs`): what a store releases may be what held another of them; a register whose
+//! slot already holds its value is left as it is (its count is there). The run's loop forgets the
+//! dead ones before each instruction (`drop_dead`): after a release their variables may dangle.
+//! The return block runs with none (`fill_ret_block`): a result got its count where it was made.
+//!
 //! # Exits
 //!
 //! An exit before instruction `pc` stores every compiled register and returns `pc`. A return is
@@ -170,6 +190,26 @@ pub struct Gen<'a> {
     /// The bits of the double constant a `Float` register holds, written in the plan block being
     /// generated (`bits`).
     konst: Vec<Option<u64>>,
+    /// Set while the uncounted registers are being kept, or are known kept: `call_fn` then keeps
+    /// nothing (see "Uncounted values").
+    quiet: bool,
+    /// The stack slot `keep_all` gathers its registers in: its own, since it runs inside
+    /// `call_fn`, between a caller's stores into `scratch` and the call that reads them.
+    kept: Option<ir::StackSlot>,
+    /// `TSUN_DERE_BORROW=check`: every read of an uncounted register tests its value.
+    check: bool,
+    /// The word this code reads at its entry: 0, or the entry of the code the function was
+    /// compiled to again, which it then calls (`run`).
+    cell: *mut usize,
+    /// Where this code leaves because a guess failed (`guess_failed`): the instruction, and the
+    /// instructions whose guess is given up with it.
+    spec: Vec<(u32, Vec<u32>)>,
+    /// The lists of registers the exits hand to `vmj::leave_regs`, each once (they live as long
+    /// as the code): by their bytes.
+    lists: HashMap<Vec<u8>, usize>,
+    /// The block of the exit of a failed guess before an instruction, with the representations
+    /// it was made for: every guard of the instruction that finds them the same jumps to it.
+    guess_exits: HashMap<usize, (Block, Vec<Rep>)>,
 }
 
 /// Frame slots and heap cells: aligned, and never a trap.
@@ -184,7 +224,7 @@ fn raw() -> MemFlagsData {
 
 impl<'a> Gen<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mut b: FunctionBuilder<'a>, p: &'a Proto, plan: &'a Plan, fns: Fns, fuel: Option<Fuel>, call_conv: CallConv, self_ref: Option<ir::FuncRef>, module: &'a mut cranelift_jit::JITModule) -> Gen<'a> {
+    pub fn new(mut b: FunctionBuilder<'a>, p: &'a Proto, plan: &'a Plan, fns: Fns, fuel: Option<Fuel>, call_conv: CallConv, self_ref: Option<ir::FuncRef>, module: &'a mut cranelift_jit::JITModule, cell: *mut usize) -> Gen<'a> {
         let n = plan.entry.rep.len();
         let vi = (0..n).map(|_| b.declare_var(I32)).collect();
         let vf = (0..n).map(|_| b.declare_var(F64)).collect();
@@ -247,11 +287,39 @@ impl<'a> Gen<'a> {
             prof: vmj::profile_jit().map(|w| [w[0] as usize, w[1] as usize]),
             cur_op: 255,
             konst: vec![None; n],
+            quiet: false,
+            kept: None,
+            check: plan::borrow() == plan::Borrow::Check,
+            cell,
+            spec: Vec::new(),
+            lists: HashMap::new(),
+            guess_exits: HashMap::new(),
         }
     }
 
-    pub fn run(mut self, config: TargetFrontendConfig) {
+    /// Generates the function; what it returns is where its code leaves on a failed guess
+    /// (`spec`), by instruction.
+    pub fn run(mut self, config: TargetFrontendConfig) -> Vec<(u32, Vec<u32>)> {
         self.b.switch_to_block(self.entry);
+        // The function was compiled again since (the JIT's `left`): this code is the old one,
+        // which closures and call sites still hold; it goes on to the new one, on the same frame.
+        {
+            let at = self.k64(self.cell as u64);
+            let newer = self.b.ins().load(I64, mem(), at, 0);
+            let (fwd, cont) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(fwd);
+            self.b.ins().brif(newer, fwd, &[], cont, &[]);
+            self.b.switch_to_block(fwd);
+            let mut sig = Signature::new(self.call_conv);
+            sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = self.b.import_signature(sig);
+            let (base, vm) = (self.base, self.vm);
+            let call = self.b.ins().call_indirect(sig, newer, &[base, vm]);
+            let r = self.b.inst_results(call)[0];
+            self.b.ins().return_(&[r]);
+            self.b.switch_to_block(cont);
+        }
         self.prof_code();
         self.prof_put(1, 0);
         // With fuel, block 0 starts with a check that the entry skips: the counter counts the
@@ -315,6 +383,7 @@ impl<'a> Gen<'a> {
             let range = self.plan.range(bi);
             for n in range.clone() {
                 let i = &self.plan.ins[n];
+                self.drop_dead(i.pc);
                 if self.fuel.is_some() {
                     self.burn(i.pc, (bi == 0 && n == range.start).then_some(start));
                 }
@@ -344,6 +413,23 @@ impl<'a> Gen<'a> {
         self.fill_ret_block();
         self.b.seal_all_blocks();
         self.b.finalize(config);
+        let mut spec = core::mem::take(&mut self.spec);
+        spec.sort();
+        spec.dedup_by_key(|s| s.0);
+        spec
+    }
+
+    /// `State::drop_dead` before the instruction at `pc`: the uncounted registers nothing reads
+    /// from here are forgotten.
+    fn drop_dead(&mut self, pc: usize) {
+        let live = self.plan.live[&pc];
+        for r in 0..self.reps.len() {
+            if self.reps[r] == Rep::Borrowed && !live.has(r) {
+                self.reps[r] = Rep::Frame;
+                self.init[r] = false;
+                self.some[r] = false;
+            }
+        }
     }
 
     /// The states after `i` the plan computed: on its fall-through edge, and on its jump edge.
@@ -376,6 +462,10 @@ impl<'a> Gen<'a> {
     /// calls leave of the registers that survive them (a cold call's address once pushed the
     /// frame's base out of `fill`'s loop, 10 % of `intloop` compiled).
     fn call_fn(&mut self, addr: usize, params: &[ir::Type], ret: Option<ir::Type>, args: &[ir::Value]) -> Option<ir::Value> {
+        // Whatever it may release or run, the uncounted registers are kept first.
+        if !self.quiet && !self.releases_nothing(addr) {
+            self.keep_all();
+        }
         let key = (addr, params.to_vec(), ret);
         let fref = match self.imports.get(&key) {
             Some(f) => *f,
@@ -394,6 +484,96 @@ impl<'a> Gen<'a> {
         self.prof_put(1, 0);
         self.prof_code();
         self.b.inst_results(inst).first().copied()
+    }
+
+    /// Whether the function of the VM at `addr` releases no value, writes no reference in the heap
+    /// and runs no code of the program: the only calls made with uncounted registers as they are.
+    fn releases_nothing(&self, addr: usize) -> bool {
+        let f = &self.fns;
+        [
+            vmj::truthy as *const () as usize,
+            vmj::strict_eq as *const () as usize,
+            vmj::loose_eq_primitive as *const () as usize,
+            vmj::prove_fields as *const () as usize,
+            vmj::check_kept as *const () as usize,
+            f.fmod,
+            f.to_int32,
+            f.mul_wrap,
+            f.sin,
+            f.cos,
+        ]
+        .contains(&addr)
+    }
+
+    /// Keeps every uncounted register: each counted and stored in its frame slot by one call
+    /// (`vmj::keep_regs`), its representation as it was (the variable still holds the value; the
+    /// frame's slot, stale before, now holds it too, with the count).
+    fn keep_all(&mut self) {
+        let regs: Vec<usize> = (0..self.reps.len()).filter(|&r| self.reps[r] == Rep::Borrowed).collect();
+        if regs.is_empty() {
+            return;
+        }
+        let size = (16 * self.reps.len().max(1)) as u32;
+        let slot = *self.kept.get_or_insert_with(|| self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3)));
+        for (j, &r) in regs.iter().enumerate() {
+            let v = self.bits(r);
+            let k = self.k64(r as u64);
+            self.b.ins().stack_store(I64, k, slot, (16 * j) as i32);
+            self.b.ins().stack_store(I64, v, slot, (16 * j + 8) as i32);
+        }
+        let at = self.b.ins().stack_addr(I64, slot, 0);
+        let n = self.k64(regs.len() as u64);
+        let base = self.base;
+        let quiet = core::mem::replace(&mut self.quiet, true);
+        self.call_fn(vmj::keep_regs as *const () as usize, &[I64, I64, I64], None, &[base, at, n]);
+        self.quiet = quiet;
+    }
+
+    /// Keeps the uncounted registers `regs` for good: counted, stored, `Loaded`. One or two
+    /// inline; more by `keep_all`'s one call, which keeps the others too.
+    fn settle(&mut self, regs: &[usize]) {
+        if regs.is_empty() {
+            return;
+        }
+        if regs.len() > 2 {
+            self.keep_all();
+            for &r in regs {
+                self.reps[r] = Rep::Loaded;
+            }
+            return;
+        }
+        // A register whose slot already holds its value (kept before, or `Loaded` on a path
+        // into a join) has its count there: nothing to do. Else its count, then (every count
+        // taken) its store, which releases what the slot held.
+        let vals: Vec<ir::Value> = regs.iter().map(|&r| self.bits(r)).collect();
+        let olds: Vec<ir::Value> = regs.iter().map(|&r| self.load_slot(r)).collect();
+        let diff: Vec<ir::Value> = vals.iter().zip(&olds).map(|(&v, &old)| self.b.ins().icmp(IntCC::NotEqual, v, old)).collect();
+        for (&v, &d) in vals.iter().zip(&diff) {
+            let (inc, cont) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(d, inc, &[], cont, &[]);
+            self.b.switch_to_block(inc);
+            self.incref_if_heap(v);
+            self.b.ins().jump(cont, &[]);
+            self.b.switch_to_block(cont);
+        }
+        for &r in regs {
+            self.reps[r] = Rep::Loaded;
+        }
+        for (k, &r) in regs.iter().enumerate() {
+            let (put, cont) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(diff[k], put, &[], cont, &[]);
+            self.b.switch_to_block(put);
+            self.b.ins().store(mem(), vals[k], self.base, (8 * r) as i32);
+            self.release_if_heap(olds[k]);
+            self.b.ins().jump(cont, &[]);
+            self.b.switch_to_block(cont);
+        }
+    }
+
+    /// `settle` of every uncounted register: before an instruction that does not run with them.
+    fn settle_all(&mut self) {
+        let regs: Vec<usize> = (0..self.reps.len()).filter(|&r| self.reps[r] == Rep::Borrowed).collect();
+        self.settle(&regs);
     }
 
     /// A measuring build: the word `which` of what compiled code does (`vmj::profile_jit`) is `v`
@@ -452,6 +632,14 @@ impl<'a> Gen<'a> {
                 self.b.ins().bitcast(I64, MemFlagsData::new(), x)
             }
             Rep::Loaded | Rep::Boxed => self.b.use_var(self.vb[r]),
+            Rep::Borrowed => {
+                let v = self.b.use_var(self.vb[r]);
+                if self.check {
+                    let at = self.k64((self.plan.ins[self.at].pc as u64) << 8 | r as u64);
+                    self.call_fn(vmj::check_kept as *const () as usize, &[I64, I64], None, &[v, at]);
+                }
+                v
+            }
         }
     }
 
@@ -489,7 +677,7 @@ impl<'a> Gen<'a> {
         let var = match rep {
             Rep::Int => self.vi[r],
             Rep::Float => self.vf[r],
-            Rep::Boxed | Rep::Loaded => self.vb[r],
+            Rep::Boxed | Rep::Loaded | Rep::Borrowed => self.vb[r],
             Rep::Frame => unreachable!("r{r} written as Frame"),
         };
         self.b.def_var(var, v);
@@ -597,8 +785,13 @@ impl<'a> Gen<'a> {
         self.release_if_heap(old);
     }
 
-    /// `set(base + r, v)`: the frame slot takes `v`, which has its count.
+    /// `set(base + r, v)`: the frame slot takes `v`, which has its count. An uncounted value the
+    /// register held is replaced here: forgotten first, so that the release of what the slot held
+    /// does not keep it (`call_fn`), which would store it back over `v`.
     fn set_frame(&mut self, r: usize, v: ir::Value) {
+        if self.reps[r] == Rep::Borrowed {
+            self.reps[r] = Rep::Frame;
+        }
         self.set_at(self.base, (8 * r) as i32, v);
     }
 
@@ -612,7 +805,19 @@ impl<'a> Gen<'a> {
         self.set(r, Rep::Loaded, v);
     }
 
-    /// Stores a compiled register to the frame (its representation stays: it is still exact).
+    /// R[A] = `v`, a value read from a place that holds it with a count (a field, a slot, another
+    /// register): uncounted in an instruction that keeps such values (`Ins::keeps`), else written
+    /// through.
+    fn held(&mut self, i: &Ins, v: ir::Value) {
+        if i.keeps {
+            self.set(i.a(), Rep::Borrowed, v);
+        } else {
+            self.write_through(i.a(), v, false);
+        }
+    }
+
+    /// Stores a compiled register to the frame (its representation stays: it is still exact). An
+    /// uncounted one is not this function's to store: `call_fn` and `exit` keep those.
     fn spill(&mut self, r: usize) {
         if matches!(self.reps[r], Rep::Int | Rep::Float | Rep::Boxed) {
             let v = self.bits(r);
@@ -717,6 +922,10 @@ impl<'a> Gen<'a> {
                         let z = self.k64(0);
                         self.b.def_var(self.vb[r], z);
                     }
+                    Rep::Borrowed => {
+                        let z = self.k64(0);
+                        self.b.def_var(self.vb[r], z);
+                    }
                 },
                 (Rep::Frame, Rep::Loaded) => {
                     let v = self.load_slot(r);
@@ -729,6 +938,17 @@ impl<'a> Gen<'a> {
                 (Rep::Int | Rep::Float | Rep::Boxed, Rep::Loaded) => {
                     let v = self.bits(r);
                     self.set_frame(r, v);
+                    self.b.def_var(self.vb[r], v);
+                }
+                // Any value as an uncounted one: its bits in the boxed variable (a `Loaded`
+                // register's and a `Boxed` one's are there; the frame's slot keeps what it holds).
+                (Rep::Loaded | Rep::Boxed, Rep::Borrowed) => {}
+                (Rep::Frame, Rep::Borrowed) => {
+                    let v = self.load_slot(r);
+                    self.b.def_var(self.vb[r], v);
+                }
+                (Rep::Int | Rep::Float, Rep::Borrowed) => {
+                    let v = self.bits(r);
                     self.b.def_var(self.vb[r], v);
                 }
                 _ => unreachable!(
@@ -795,12 +1015,52 @@ impl<'a> Gen<'a> {
         self.count(if throw { "exit (exception)" } else { "exit" }, pc);
         if !throw || self.handled(pc) {
             // What the interpreter can read from `pc` on (a handler's registers included).
+            // What the interpreter can read from `pc` on and the frame does not hold: the
+            // uncounted registers (each gets its count before any store, whose release may be of
+            // what held another) and the compiled ones. One store a register and one call
+            // (`vmj::leave_regs`): an exit is code no hit path runs, and there is one at every guess.
             let live = self.plan.live.get(&pc).copied();
-            let regs: Vec<usize> = (0..self.reps.len()).filter(|&r| live.is_none_or(|l| l.has(r))).collect();
-            self.spill_many(&regs);
+            let is_live = |r: usize| live.is_none_or(|l| l.has(r));
+            let kept: Vec<usize> = (0..self.reps.len()).filter(|&r| self.reps[r] == Rep::Borrowed).collect();
+            let plain: Vec<usize> = (0..self.reps.len()).filter(|&r| is_live(r) && matches!(self.reps[r], Rep::Int | Rep::Float | Rep::Boxed)).collect();
+            if !kept.is_empty() || !plain.is_empty() {
+                let slot = self.scratch();
+                for &r in kept.iter().chain(&plain) {
+                    let v = self.bits(r);
+                    self.b.ins().stack_store(I64, v, slot, (8 * r) as i32);
+                }
+                let mut list = vec![kept.len() as u8, plain.len() as u8];
+                list.extend(kept.iter().chain(&plain).map(|&r| r as u8));
+                let at = *self.lists.entry(list).or_insert_with_key(|l| Box::leak(l.clone().into_boxed_slice()).as_ptr() as usize);
+                let (base, vals, list) = (self.base, self.b.ins().stack_addr(I64, slot, 0), self.k64(at as u64));
+                let quiet = core::mem::replace(&mut self.quiet, true);
+                self.call_fn(vmj::leave_regs as *const () as usize, &[I64, I64, I64], None, &[base, vals, list]);
+                self.quiet = quiet;
+            }
         }
         let r = self.k32(pc as i64 | if throw { JIT_THROW as i64 } else { 0 });
         self.b.ins().return_(&[r]);
+    }
+
+    /// Leaves before the instruction at `pc` because what it was compiled for did not hold (a
+    /// guess: a proof, a cached form, an operand's kind): an `exit` the JIT counts (`left`), which
+    /// compiles the function again with `pc` and `with` generic once it happened too often.
+    pub(super) fn guess_failed(&mut self, pc: usize, with: Vec<u32>) {
+        self.spec.push((pc as u32, with));
+        // One exit an instruction and a state: its second guard jumps to the first one's.
+        if let Some((block, reps)) = self.guess_exits.get(&pc)
+            && *reps == self.reps
+        {
+            let block = *block;
+            self.b.ins().jump(block, &[]);
+            return;
+        }
+        let block = self.b.create_block();
+        self.b.set_cold_block(block);
+        self.b.ins().jump(block, &[]);
+        self.b.switch_to_block(block);
+        self.guess_exits.insert(pc, (block, self.reps.clone()));
+        self.exit(pc, false);
     }
 
     /// Leaves as `exit` when `c` is set, else continues in a new block.
@@ -902,7 +1162,10 @@ impl<'a> Gen<'a> {
     /// first, what it writes is the frame's after. Leaves when it raised. Returns the index of the
     /// instruction the handler went on to.
     fn step_vm(&mut self, i: &Ins) -> ir::Value {
-        let e = plan::effects(i.w);
+        let mut e = plan::effects(i.w);
+        if let Some(r) = plan::key_reg(&self.p.code, i.pc) {
+            e.reads.push(r);
+        }
         self.spill_for(&e);
         let r = self.step_call(i);
         self.vm_wrote(&e);
@@ -1022,6 +1285,9 @@ impl<'a> Gen<'a> {
 
     fn ins(&mut self, i: &Ins, edges: &Edges) {
         self.cur_op = (i.pc as u64 & 0xffff_ffff) << 8 | i.op() as u8 as u64;
+        if !i.keeps {
+            self.settle_all();
+        }
         // `TSUN_DERE_SIZES=1`: the IR this instruction is given, counted under its opcode.
         if crate::sizes_on() {
             let before = self.b.func.dfg.num_insts();
@@ -1120,7 +1386,7 @@ impl<'a> Gen<'a> {
                     }
                     _ => {
                         let v = self.bits(b);
-                        self.write_through(a, v, false);
+                        self.held(i, v);
                     }
                 }
             }
@@ -1141,7 +1407,7 @@ impl<'a> Gen<'a> {
             }
             Class::LoadKRef => {
                 let v = self.k64(self.p.k[opcode::bx(i.w)].bits());
-                self.write_through(i.a(), v, false);
+                self.held(i, v);
             }
             Class::LoadPrim => {
                 let v = self.k64(Value::prim(i.b() as u32).bits());
@@ -1150,7 +1416,7 @@ impl<'a> Gen<'a> {
             Class::GetMod => {
                 let addr = self.k64(unsafe { self.slots.add(opcode::bx(i.w)) } as u64);
                 let v = self.b.ins().load(I64, mem(), addr, 0);
-                self.write_through(i.a(), v, false);
+                self.held(i, v);
             }
             Class::SetMod => {
                 let v = self.bits(i.a());
@@ -1166,7 +1432,7 @@ impl<'a> Gen<'a> {
                 let cell = self.ptr(cell);
                 if i.class == Class::GetUp {
                     let v = self.b.ins().load(I64, mem(), cell, layout::CELL_VALUE);
-                    self.write_through(i.a(), v, false);
+                    self.held(i, v);
                 } else {
                     let v = self.bits(i.a());
                     self.incref_if_heap(v);
@@ -1177,7 +1443,7 @@ impl<'a> Gen<'a> {
                 let cell = self.bits(i.b());
                 let cell = self.ptr(cell);
                 let v = self.b.ins().load(I64, mem(), cell, layout::CELL_VALUE);
-                self.write_through(i.a(), v, false);
+                self.held(i, v);
             }
             Class::SetCell => {
                 let cell = self.bits(i.a());
@@ -1259,7 +1525,9 @@ impl<'a> Gen<'a> {
             Class::Ret | Class::RetUndef if self.plan.own_ret => self.ret_done(i),
             Class::Ret => {
                 let a = i.a();
-                if !self.reps[a].in_frame() {
+                if self.reps[a] == Rep::Borrowed {
+                    self.settle(&[a]);
+                } else if !self.reps[a].in_frame() {
                     // Only the result: `op_ret` reads nothing else and releases the window.
                     let v = self.bits(a);
                     self.set_frame(a, v);
@@ -1456,9 +1724,22 @@ impl<'a> Gen<'a> {
                 let t = self.b.ins().icmp_imm_u(IntCC::Equal, v, Value::TRUE.bits() as i64);
                 let f = self.b.ins().icmp_imm_u(IntCC::Equal, v, Value::FALSE.bits() as i64);
                 let boolean = self.b.ins().bor(t, f);
-                self.b.ins().brif(boolean, fast, &[], slow, &[]);
+                let (objb, nilb) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(boolean, fast, &[], objb, &[]);
                 self.b.switch_to_block(fast);
                 self.b.ins().jump(join, &[t.into()]);
+                // An object is true, undefined and null are false; a number, a string, a BigInt
+                // are the VM's to say.
+                self.b.switch_to_block(objb);
+                let obj = self.is_object(v);
+                let yes = self.b.ins().iconst(I8, 1);
+                self.b.ins().brif(obj, join, &[yes.into()], nilb, &[]);
+                self.b.switch_to_block(nilb);
+                let u = self.b.ins().icmp_imm_u(IntCC::Equal, v, Value::UNDEFINED.bits() as i64);
+                let n = self.b.ins().icmp_imm_u(IntCC::Equal, v, Value::NULL.bits() as i64);
+                let nil = self.b.ins().bor(u, n);
+                let no = self.b.ins().iconst(I8, 0);
+                self.b.ins().brif(nil, join, &[no.into()], slow, &[]);
                 self.b.switch_to_block(slow);
                 let r = self.call_fn(vmj::truthy as *const () as usize, &[I64], Some(I32), &[v]).unwrap();
                 let r = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
@@ -1578,8 +1859,41 @@ impl<'a> Gen<'a> {
         }
         let x = self.bits(a);
         let y = self.bits(b);
+        self.strict_eq_values(x, y)
+    }
+
+    /// `strict_eq` of two values as bits: two int32s by their bits, two numbers as doubles, an
+    /// object and anything by their bits (it is equal to itself alone), anything else (a string,
+    /// a BigInt, a primitive) the VM's function.
+    fn strict_eq_values(&mut self, x: ir::Value, y: ir::Value) -> ir::Value {
+        let (ints, dbl, other, same, slow, join) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let res = self.b.append_block_param(join, I8);
+        let both = self.b.ins().band(x, y);
+        let both = self.is_int(both);
+        self.b.ins().brif(both, ints, &[], dbl, &[]);
+        self.b.switch_to_block(ints);
+        let t = self.b.ins().icmp(IntCC::Equal, x, y);
+        self.b.ins().jump(join, &[t.into()]);
+        self.b.switch_to_block(dbl);
+        let fx = self.number_or(x, other);
+        let fy = self.number_or(y, other);
+        let t = self.b.ins().fcmp(FloatCC::Equal, fx, fy);
+        self.b.ins().jump(join, &[t.into()]);
+        self.b.switch_to_block(other);
+        let ox = self.is_object(x);
+        let oy = self.is_object(y);
+        let obj = self.b.ins().bor(ox, oy);
+        self.b.ins().brif(obj, same, &[], slow, &[]);
+        self.b.switch_to_block(same);
+        let t = self.b.ins().icmp(IntCC::Equal, x, y);
+        self.b.ins().jump(join, &[t.into()]);
+        self.b.switch_to_block(slow);
         let r = self.call_fn(vmj::strict_eq as *const () as usize, &[I64, I64], Some(I32), &[x, y]).unwrap();
-        self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0)
+        let t = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
+        self.b.ins().jump(join, &[t.into()]);
+        self.b.switch_to_block(join);
+        res
     }
 
     /// `NewEnd A C`: the object a constructor returned (R[A]) replaces the one `New` made (R[C]).
@@ -1601,6 +1915,66 @@ impl<'a> Gen<'a> {
         self.reps[c] = Rep::Frame;
     }
 
+    /// `v` as an int32 when it is a number (an int32 as it is, a double through ToInt32), else on
+    /// to `slow`.
+    pub(super) fn int32_or(&mut self, v: ir::Value, slow: Block) -> ir::Value {
+        let (int, other, dbl, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let res = self.b.append_block_param(join, I32);
+        let is_int = self.is_int(v);
+        self.b.ins().brif(is_int, int, &[], other, &[]);
+        self.b.switch_to_block(int);
+        let n = self.b.ins().ireduce(I32, v);
+        self.b.ins().jump(join, &[n.into()]);
+        self.b.switch_to_block(other);
+        let is_double = self.is_double(v);
+        self.b.ins().brif(is_double, dbl, &[], slow, &[]);
+        self.b.switch_to_block(dbl);
+        let f = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
+        let n = self.to_int32(f);
+        self.b.ins().jump(join, &[n.into()]);
+        self.b.switch_to_block(join);
+        res
+    }
+
+    /// `BitAnd` / `BitOr` / `BitXor` / `Shl` / `Shr` / `UShr` on any values (a step to the plan:
+    /// the registers are the frame's before and after): two numbers inline (each ToInt32, the
+    /// result an int32; `>>>` a result past `i32::MAX` is a double, the handler's), anything else
+    /// (a BigInt, a `valueOf`) the handler.
+    fn bit_op(&mut self, i: &Ins) {
+        let e = plan::effects(i.w);
+        self.spill_for(&e);
+        let x = self.peek_bits(i.b());
+        let y = self.peek_bits(i.c());
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let xi = self.int32_or(x, slow);
+        let yi = self.int32_or(y, slow);
+        let r = match i.op() {
+            Op::BitAnd => self.b.ins().band(xi, yi),
+            Op::BitOr => self.b.ins().bor(xi, yi),
+            Op::BitXor => self.b.ins().bxor(xi, yi),
+            Op::Shl => self.b.ins().ishl(xi, yi),
+            Op::Shr => self.b.ins().sshr(xi, yi),
+            _ => self.b.ins().ushr(xi, yi),
+        };
+        if i.op() == Op::UShr {
+            let big = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+            let fits = self.b.create_block();
+            self.b.ins().brif(big, slow, &[], fits, &[]);
+            self.b.switch_to_block(fits);
+        }
+        let v = self.box_int(r);
+        let before = self.reps.clone();
+        self.set_frame(i.a(), v);
+        self.reps = before;
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(slow);
+        self.step_call(i);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.vm_wrote(&e);
+    }
+
     /// Any other instruction: through its handler, then on to where the handler went.
     fn step(&mut self, i: &Ins, edges: &Edges) {
         if i.op() == Op::IterNext && i.target.is_some() {
@@ -1608,6 +1982,12 @@ impl<'a> Gen<'a> {
         }
         if i.op() == Op::IterInit {
             return self.iter_init(i);
+        }
+        if i.op() == Op::GuardGetter && i.target.is_some() {
+            return self.guard_getter(i, edges);
+        }
+        if matches!(i.op(), Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr) {
+            return self.bit_op(i);
         }
         if i.op() == Op::DefField {
             return self.def_field(i);

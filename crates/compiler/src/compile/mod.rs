@@ -227,6 +227,14 @@ struct FnCtx {
     /// Its `NewStruct`s of a class whose constructor was not compiled yet: where each one is, and
     /// the class (`fresh`).
     struct_fixups: Vec<(usize, BytePos)>,
+    /// The declared kinds of the values its instructions work on (`Proto::hints`): an element
+    /// instruction's place and the kind of array its receiver was declared, a `length`'s and the
+    /// kind of its receiver, a sum's or a relational compare's and a string's (`emit`,
+    /// `declared_kind`).
+    hints: Vec<(usize, u8)>,
+    /// The kind each register's value was declared, 0 for none: set where an expression is read
+    /// into a register (`expr_any`), cleared where a register is handed out again (`alloc`).
+    reg_hint: [u8; 256],
     /// The code's length when a place in it was last asked for (`here`: a jump's target, a
     /// statement's position, a stub's way back): an instruction there may be jumped to.
     label: usize,
@@ -698,6 +706,8 @@ impl FnCtx {
             stubs: Vec::new(),
             gated: false,
             struct_fixups: Vec::new(),
+            hints: Vec::new(),
+            reg_hint: [0; 256],
             label: 0,
             last_num: usize::MAX,
             last_elem: usize::MAX,
@@ -821,9 +831,31 @@ impl Compiler {
     }
 
     fn emit(&mut self, w: u32) -> usize {
+        use tsundere_core::opcode::{a, b, c, decode};
         let f = self.f();
         f.code.push(w);
-        f.code.len() - 1
+        let pos = f.code.len() - 1;
+        // An instruction takes the declared kind of the value it works on with it: an element's
+        // the kind of array of its receiver's register, `GetLenW`'s its receiver's (a `GetProp` of
+        // `length` too: `get_prop`), a sum's or a relational compare's a string's when an operand's
+        // register holds one. (A word that is no instruction, an instruction's second one, may
+        // read as one here: its place is no instruction's, and nothing looks a kind up there.)
+        let h = &f.reg_hint;
+        let string = |r: usize| if h[r] == 13 { 13 } else { 0 };
+        let kind = match decode(w & 0xff) {
+            Some(Op::GetElem | Op::GetElemI | Op::GetNumF | Op::GetNumFI | Op::GetNumW | Op::GetNumWI) if h[b(w)] != 13 => h[b(w)],
+            Some(Op::SetElem | Op::SetNumF | Op::SetNumW) if h[a(w)] != 13 => h[a(w)],
+            Some(Op::GetLenW) => h[b(w)],
+            Some(Op::Add) => string(b(w)).max(string(c(w))),
+            Some(Op::AddK | Op::AddI) => string(b(w)),
+            Some(Op::JLt | Op::JLe | Op::JNLt | Op::JNLe) => string(a(w)).max(string(b(w))),
+            Some(Op::JLtK | Op::JLeK | Op::JGtK | Op::JGeK | Op::JNLtK | Op::JNLeK | Op::JNGtK | Op::JNGeK) => string(a(w)),
+            _ => 0,
+        };
+        if kind != 0 {
+            f.hints.push((pos, kind));
+        }
+        pos
     }
 
     fn here(&mut self) -> usize {
@@ -848,6 +880,7 @@ impl Compiler {
         if f.next > 250 {
             return Err(self.err(span, "function needs more than 250 registers"));
         }
+        f.reg_hint[r..r + n].fill(0);
         f.max = f.max.max(f.next);
         Ok(r)
     }

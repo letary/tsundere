@@ -102,7 +102,10 @@ fn a_table_type_is_an_annotation() {
         assert!(entries(&types) > 0);
         let (want, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap_or_else(|e| panic!("{e}"));
         let (got, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(got, want, "{src}");
+        // The instructions: the declared kinds of arrays (`Proto::hints`, a `number[]` parameter's
+        // here) are an annotation's this test's table does not carry.
+        let code = |d: &str| d.lines().filter(|l| !l.trim_start().starts_with("declared:")).collect::<Vec<_>>().join("\n");
+        assert_eq!(code(&got), code(&want), "{src}");
         assert_eq!((used.kept, used.dropped.len()), (entries(&types), 0), "{src}");
         // Without the table the tree is untyped.
         let (untyped, _) = compile(&stripped, &cm, &TypeTable::default()).unwrap();

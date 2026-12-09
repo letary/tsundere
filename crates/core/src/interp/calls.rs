@@ -407,6 +407,9 @@ pub(super) unsafe fn enter(s: &mut St, fp: *mut Value, nargs: usize, ret: *const
                     s.pc = (*cl).code.add((r & !JIT_THROW) as usize);
                     return throw(s);
                 }
+                if let Some(left) = crate::vm::JIT_LEFT {
+                    left((*cl).proto as *mut crate::vm::Proto, r);
+                }
                 (*cl).code.add(r as usize)
             }
             None => (*cl).code,

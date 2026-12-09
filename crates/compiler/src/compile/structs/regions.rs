@@ -191,6 +191,9 @@ impl Compiler {
             }
         }
         self.structs.member_reads += 1;
+        // What it was declared, for the instruction that reads it (`emit`), as `expr_any` gives.
+        let hint = self.declared_kind(e);
+        self.f().reg_hint[t] = hint;
         Ok(t)
     }
 

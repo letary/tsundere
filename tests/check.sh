@@ -8,7 +8,7 @@
 #            profile at once, then the net (tests/run.ts) on the 11 executors they give.
 #   accept   before a branch is merged: in `check-fast`, the six builds of the net and the bench
 #            and test262's `mem-limit` one, all at once; each step starts when its build is done,
-#            all of them at once: the net on the 17 executors, `cargo test` (the workspace's, and
+#            all of them at once: the net on the 20 executors, `cargo test` (the workspace's, and
 #            tsundere-vm's with `dere`), tests/capi.ts, test262 (against `--t262-base` when given).
 #            `--fuzz` adds the fuzz build and a sample of the verifier's fuzzer: every 8th change
 #            the verifier accepts is run (`--fuzz-sample N`), 12 at a time (`--fuzz-jobs N`).
@@ -277,7 +277,7 @@ if [ "$level" != quick ]; then
   [ "$level" = release ] && [ $bench = 1 ] && line bench sum_bench
 fi
 # The net skips an executor whose binary is missing; here that is a failure.
-want=17
+want=20
 [ "$level" = quick ] && want=11
 if [ -f "$logs/net.log" ] && ! grep -q " cases, $want executors" "$logs/net.log"; then
   echo "  FAILED  the net ran on fewer than $want executors ($logs/net.log)"
