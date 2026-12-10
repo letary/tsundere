@@ -1123,9 +1123,7 @@ impl<'e> Context<'e> {
     /// # }
     /// ```
     pub fn function_with<M, F: crate::TypedFn<M>>(&self, name: &str, options: crate::FunctionOptions, f: F) -> Value<'e> {
-        let (host, length) = crate::typed::host_fn::<F, M>(self, name, options, f);
-        // A function's shape is its context's (`Function.prototype`).
-        Value::new(self.enter(false, |_| host::function(name, length, host)))
+        crate::typed::function::<F, M>(self, name, options, f)
     }
 
     /// A function named `name` with `length` (its declared parameters, as JS reads it) that takes

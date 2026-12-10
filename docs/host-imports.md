@@ -193,9 +193,10 @@ result's representation, is checked at run time (`op_calli`, below). What it get
 ## The unboxed call
 
 A typed call (`CallI`) of a function whose signature has a raw entry (`Signature::raw`: `r
-raw(data, status, a1, ..., an)`, which `tsundere-vm` makes for a typed function of numbers and
-booleans, and a C host may give `tsun_function_typed`) is made by compiled code with the numbers
-in machine registers (`codegen`, `raw_import`): no argument window, no boxing, no fast entry.
+raw(data, status, a1, ..., an)`, which `tsundere-vm` built with the JIT makes for a typed function
+of numbers and booleans, and a C host may give `tsun_function_typed`) is made by compiled code with
+the numbers in machine registers (`codegen`, `raw_import`): no argument window, no boxing, no fast
+entry.
 
 - **Arguments** are made from their typed registers as the host's own conversion makes them: a
   double as it is or cut to a single (`fdemote`, Rust's `as f32`), to a 64-bit integer saturating

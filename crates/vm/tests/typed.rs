@@ -692,35 +692,44 @@ fn signatures_and_the_raw_entry() {
         let kinds: Vec<TypeKind> = sig.params.iter().map(|p| p.kind).collect();
         assert_eq!(kinds, [TypeKind::U32, TypeKind::F32, TypeKind::F32, TypeKind::F32]);
         assert_eq!((sig.result.kind, sig.required, sig.flags), (TypeKind::F32, 4, 0));
-        assert!(!sig.raw.is_null(), "numbers in and out: a raw entry");
-        // The raw entry, called as compiled code would.
-        let data = tsundere_vm::shared::function_data(&set).unwrap();
-        // SAFETY: the raw entry of this signature: (data, status, u32, f32, f32, f32) -> f32.
-        let raw: unsafe extern "C" fn(*mut core::ffi::c_void, *mut u32, u32, f32, f32, f32) -> f32 = unsafe { core::mem::transmute(sig.raw) };
-        let mut status = 0u32;
-        // SAFETY: the function lives (`set`), no JS runs, the VM may be entered.
-        assert_eq!(unsafe { raw(data, &mut status, 7, 1.0, 2.0, 3.0) }, 130.0);
-        assert_eq!(status, 0);
-        // A fallible one: its error is pending, the status says so.
+        // A fallible one.
         let checked = ctx.function("checked", |x: f64| if x < 0.0 { Err(Throw::range_error("neg")) } else { Ok(x.sqrt()) });
-        let sig = checked.signature().unwrap();
-        assert_eq!(sig.flags, Signature::FALLIBLE);
-        // SAFETY: as above: (data, status, f64) -> f64.
-        let raw: unsafe extern "C" fn(*mut core::ffi::c_void, *mut u32, f64) -> f64 = unsafe { core::mem::transmute(sig.raw) };
-        let data = tsundere_vm::shared::function_data(&checked).unwrap();
-        assert_eq!(unsafe { raw(data, &mut status, 16.0) }, 4.0);
-        assert_eq!(unsafe { raw(data, &mut status, -1.0) }, 0.0);
-        assert_eq!(status, 1);
-        let pending = tsundere_vm::shared::take_pending(&ctx);
-        assert_eq!(pending.to_string(&ctx).unwrap(), "RangeError: neg");
+        assert_eq!(checked.signature().unwrap().flags, Signature::FALLIBLE);
         // A unit and a boolean.
         let flag = ctx.function("flag", |a: bool, b: u8| a && b > 1);
-        let sig = flag.signature().unwrap();
-        // SAFETY: (data, status, bool, u8) -> bool.
-        let raw: unsafe extern "C" fn(*mut core::ffi::c_void, *mut u32, bool, u8) -> bool = unsafe { core::mem::transmute(sig.raw) };
-        let data = tsundere_vm::shared::function_data(&flag).unwrap();
-        status = 0;
-        assert!(unsafe { raw(data, &mut status, true, 2) } && !unsafe { raw(data, &mut status, true, 1) } && status == 0);
+        if !cfg!(feature = "dere") {
+            // Compiled code is the raw entry's one caller: none without the JIT.
+            for f in [&set, &checked, &flag] {
+                assert!(f.signature().unwrap().raw.is_null(), "no JIT: no raw entry");
+            }
+        } else {
+            assert!(!sig.raw.is_null(), "numbers in and out: a raw entry");
+            // The raw entry, called as compiled code would.
+            let data = tsundere_vm::shared::function_data(&set).unwrap();
+            // SAFETY: the raw entry of this signature: (data, status, u32, f32, f32, f32) -> f32.
+            let raw: unsafe extern "C" fn(*mut core::ffi::c_void, *mut u32, u32, f32, f32, f32) -> f32 = unsafe { core::mem::transmute(sig.raw) };
+            let mut status = 0u32;
+            // SAFETY: the function lives (`set`), no JS runs, the VM may be entered.
+            assert_eq!(unsafe { raw(data, &mut status, 7, 1.0, 2.0, 3.0) }, 130.0);
+            assert_eq!(status, 0);
+            // The fallible one: its error is pending, the status says so.
+            let sig = checked.signature().unwrap();
+            // SAFETY: as above: (data, status, f64) -> f64.
+            let raw: unsafe extern "C" fn(*mut core::ffi::c_void, *mut u32, f64) -> f64 = unsafe { core::mem::transmute(sig.raw) };
+            let data = tsundere_vm::shared::function_data(&checked).unwrap();
+            assert_eq!(unsafe { raw(data, &mut status, 16.0) }, 4.0);
+            assert_eq!(unsafe { raw(data, &mut status, -1.0) }, 0.0);
+            assert_eq!(status, 1);
+            let pending = tsundere_vm::shared::take_pending(&ctx);
+            assert_eq!(pending.to_string(&ctx).unwrap(), "RangeError: neg");
+            // The unit and the boolean.
+            let sig = flag.signature().unwrap();
+            // SAFETY: (data, status, bool, u8) -> bool.
+            let raw: unsafe extern "C" fn(*mut core::ffi::c_void, *mut u32, bool, u8) -> bool = unsafe { core::mem::transmute(sig.raw) };
+            let data = tsundere_vm::shared::function_data(&flag).unwrap();
+            status = 0;
+            assert!(unsafe { raw(data, &mut status, true, 2) } && !unsafe { raw(data, &mut status, true, 1) } && status == 0);
+        }
         // No raw entry where a parameter or the result is not a number or a boolean.
         for f in [
             ctx.function("a", |s: &str| s.len() as u32),

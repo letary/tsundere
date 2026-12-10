@@ -169,7 +169,9 @@ pub struct Signature {
     /// `LEAF`, `FALLIBLE`, `MISSING_EMPTY`.
     pub flags: u8,
     /// The function as compiled code would call it, or null when its parameters are not all
-    /// numbers and booleans: `extern "C" fn(data, status: *mut u32, a1, ..., an) -> r`, each
+    /// numbers and booleans (and for every typed function of `tsundere-vm` built without its JIT,
+    /// the `dere` feature: compiled code is the one caller): `extern "C" fn(data, status: *mut
+    /// u32, a1, ..., an) -> r`, each
     /// argument and the result in its raw form (`F64` a double, `F32` a single, `I32` / `U32` /
     /// ... an integer of that width, `Bool` a byte 0 or 1, `Undefined` nothing). `data` is the
     /// `HostFn`'s; `status` is left alone on success and set to 1 when the function threw (the

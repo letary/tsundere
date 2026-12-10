@@ -19,11 +19,12 @@
 //! crate takes part through [`Struct`](crate::Struct) and [`host_type!`](crate::host_type).
 
 use core::ffi::{CStr, c_void};
+use core::marker::PhantomData;
 use std::borrow::Cow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use tsundere_core::host::{FastCall, HostFn, Signature, TypeDesc, TypeKind};
+use tsundere_core::host::{FastCall, Finalizer, HostCall, HostFn, Signature, TypeDesc, TypeKind};
 use tsundere_core::native::{Cx, Handle, Throw as Pending};
 
 use crate::engine::{Inner, LEAF, LENT, bar, barred, finalize, finish, panicked, unbar};
@@ -1723,7 +1724,9 @@ pub(crate) struct Head {
 }
 
 /// A typed function's state, shared by its calls (`Rc`: one more owner for each call, since the
-/// function object can be freed by what it runs).
+/// function object can be freed by what it runs). `head` first: `create`, which every type
+/// shares, writes it through the state's pointer.
+#[repr(C)]
 pub(crate) struct State<X> {
     head: Head,
     x: X,
@@ -1736,55 +1739,92 @@ pub(crate) struct Method<T: 'static, F> {
     f: F,
 }
 
-/// The `HostFn` of a typed function and its `length`.
-pub(crate) fn host_fn<F: TypedFn<M>, M>(ctx: &Context<'_>, name: &str, options: FunctionOptions, f: F) -> (HostFn, u8) {
-    let signature = F::SIGNATURE;
-    let length = options.length.unwrap_or(signature.required);
-    let host = host_of::<F>(ctx, name, signature, options, f, call_fn::<F, M>, F::FAST);
-    (host, length)
-}
-
-/// The `HostFn` of a typed method of `class` and its `length`.
-pub(crate) fn host_method<T: 'static, F: TypedMethod<T, M>, M>(ctx: &Context<'_>, name: &str, class: Class<T>, what: String, f: F) -> (HostFn, u8) {
-    let signature = F::SIGNATURE;
-    let length = signature.required;
-    let host = host_of::<Method<T, F>>(ctx, name, signature, FunctionOptions::new(), Method { class, what, f }, call_method::<T, F, M>, None);
-    (host, length)
-}
-
-fn host_of<X: 'static>(
-    ctx: &Context<'_>,
-    name: &str,
-    mut signature: Signature,
-    options: FunctionOptions,
-    x: X,
-    call: tsundere_core::host::HostCall,
+/// What the making of a typed function takes of its type, a constant per type (`FnEntries`,
+/// `MethodEntries`): its signature before the options' flags, its entries, the finalizer of its
+/// state. The type's own part of the making is the allocation of its state; the rest is `create`,
+/// one body for every type.
+pub(crate) struct Entries {
+    signature: Signature,
+    call: HostCall,
     fast: Option<FastCall>,
-) -> HostFn {
+    finalizer: Finalizer,
+}
+
+/// The entries of the typed function `F` of the parameters `M`.
+struct FnEntries<F, M>(PhantomData<(F, M)>);
+
+impl<F: TypedFn<M>, M> FnEntries<F, M> {
+    const ENTRIES: Entries = Entries { signature: F::SIGNATURE, call: call_fn::<F, M>, fast: F::FAST, finalizer: drop_state::<F> };
+}
+
+/// The entries of the typed method `F` of a class of `T`.
+struct MethodEntries<T, F, M>(PhantomData<(T, F, M)>);
+
+impl<T: 'static, F: TypedMethod<T, M>, M> MethodEntries<T, F, M> {
+    const ENTRIES: Entries = Entries { signature: F::SIGNATURE, call: call_method::<T, F, M>, fast: None, finalizer: drop_state::<Method<T, F>> };
+}
+
+/// The state of `x`, its head left for `create` to write.
+#[inline(always)]
+fn state_of<X: 'static>(x: X) -> *mut Head {
+    let state = Rc::into_raw(Rc::<State<X>>::new_uninit()) as *mut State<X>;
+    // SAFETY: the new allocation, which nothing else sees yet.
+    unsafe { (&raw mut (*state).x).write(x) };
+    state as *mut Head
+}
+
+/// The typed function `f` named `name` (`Context::function_with`).
+pub(crate) fn function<'e, F: TypedFn<M>, M>(ctx: &Context<'e>, name: &str, options: FunctionOptions, f: F) -> Value<'e> {
+    // SAFETY: the state of `F`, whose entries these are.
+    unsafe { create(ctx, name, options, &FnEntries::<F, M>::ENTRIES, state_of(f)) }
+}
+
+/// The typed method `f` of `class` named `name` (`Class::method` and its accessors).
+pub(crate) fn method<'e, T: 'static, F: TypedMethod<T, M>, M>(ctx: &Context<'e>, name: &str, class: Class<T>, what: String, f: F) -> Value<'e> {
+    // SAFETY: as `function`'s.
+    unsafe { create(ctx, name, FunctionOptions::new(), &MethodEntries::<T, F, M>::ENTRIES, state_of(Method { class, what, f })) }
+}
+
+/// The function object of a typed function over its state, whose head this writes: the
+/// signature with the options' flags, the `HostFn`, the `length` (the options', or the arguments
+/// the signature requires).
+///
+/// # Safety
+///
+/// `head` is the state `state_of` made of a value of the type `entries` belong to, whose head is
+/// not written yet; the state's count is handed over to the function object.
+#[inline(never)]
+unsafe fn create<'e>(ctx: &Context<'e>, name: &str, options: FunctionOptions, entries: &'static Entries, head: *mut Head) -> Value<'e> {
+    let s = &entries.signature;
     let empty = options.missing == Missing::Empty;
+    let mut flags = s.flags;
     if options.leaf {
-        signature.flags |= Signature::LEAF;
+        flags |= Signature::LEAF;
     }
     if empty {
-        signature.flags |= Signature::MISSING_EMPTY;
+        flags |= Signature::MISSING_EMPTY;
     }
-    let head = Head { signature, name: name.into(), leaf: options.leaf, empty, inner: ctx.inner, vm: ctx.inner.vm(), context: ctx.id };
-    let p = Rc::into_raw(Rc::new(State { head, x }));
-    HostFn {
+    let signature = Signature { params: s.params, result: s.result, required: s.required, flags, raw: s.raw };
+    // SAFETY: the state's head, written once, before the function object can see it; the state
+    // lives until its finalizer runs, with the function object.
+    unsafe { head.write(Head { signature, name: name.into(), leaf: options.leaf, empty, inner: ctx.inner, vm: ctx.inner.vm(), context: ctx.id }) };
+    let host = HostFn {
         context: ctx.inner as *const Inner as *mut c_void,
-        call,
-        data: p as *mut c_void,
+        call: entries.call,
+        data: head as *mut c_void,
         magic: ctx.id as i32,
-        finalizer: Some(drop_state::<X>),
-        // SAFETY: the state lives until its finalizer runs, with the function object.
-        signature: unsafe { &raw const (*p).head.signature },
-        fast,
-    }
+        finalizer: Some(entries.finalizer),
+        signature: unsafe { &raw const (*head).signature },
+        fast: entries.fast,
+    };
+    let length = options.length.unwrap_or(s.required);
+    // A function's shape is its context's (`Function.prototype`).
+    Value::new(ctx.enter(false, |_| tsundere_core::host::function(name, length, host)))
 }
 
 /// Drops a typed function's state (`HostFn::finalizer`), with its function object.
 unsafe extern "C" fn drop_state<X: 'static>(data: *mut c_void) {
-    // SAFETY: the `Rc` `host_of` made, its own count given back once.
+    // SAFETY: the `Rc` `state_of` made, its own count given back once.
     finalize(|| drop(unsafe { Rc::from_raw(data as *const State<X>) }));
 }
 
@@ -1793,7 +1833,7 @@ unsafe extern "C" fn drop_state<X: 'static>(data: *mut c_void) {
 ///
 /// # Safety
 ///
-/// The VM's call of the `HostFn` `host_of` made with this `X`.
+/// The VM's call of the `HostFn` `create` made over a state of this `X`.
 #[inline(always)]
 unsafe fn entered<X: 'static>(
     context: *mut c_void,
@@ -1821,9 +1861,11 @@ unsafe fn entered<X: 'static>(
     finish(inner, magic as u32, r)
 }
 
-/// `HostFn::call` of a typed function.
+/// `HostFn::call` of a typed function. Never inlined: the VM calls it through its pointer, and
+/// its one other caller, `slow_call`, would otherwise carry a second copy of the whole call.
+#[inline(never)]
 unsafe extern "C" fn call_fn<F: TypedFn<M>, M>(context: *mut c_void, data: *mut c_void, magic: i32, this: u64, argc: i32, argv: *const u64) -> u64 {
-    // SAFETY: the VM calls the `HostFn` `host_fn` made.
+    // SAFETY: the VM calls the `HostFn` `function` made.
     unsafe { entered::<F>(context, data, magic, this, argc, argv, |f, call| f.invoke(call)) }
 }
 
@@ -1838,7 +1880,7 @@ unsafe extern "C" fn call_fn<F: TypedFn<M>, M>(context: *mut c_void, data: *mut 
 ///
 /// # Safety
 ///
-/// `data` is the `HostFn::data` of a function `host_fn` made with this `F`; `argv` points at
+/// `data` is the `HostFn::data` of a function `function` made with this `F`; `argv` points at
 /// `argc` live words; the caller keeps the contract of `FastCall`.
 unsafe extern "C" fn fast_entry<F: TypedFn<M>, M>(data: *mut c_void, argv: *const u64, argc: usize) -> u64 {
     // SAFETY: the state of the function the caller holds; the engine lives while its functions
@@ -1878,7 +1920,7 @@ unsafe fn slow_call<F: TypedFn<M>, M>(data: *mut c_void, argv: *const u64, argc:
 
 /// `HostFn::call` of a typed method.
 unsafe extern "C" fn call_method<T: 'static, F: TypedMethod<T, M>, M>(context: *mut c_void, data: *mut c_void, magic: i32, this: u64, argc: i32, argv: *const u64) -> u64 {
-    // SAFETY: the VM calls the `HostFn` `host_method` made.
+    // SAFETY: the VM calls the `HostFn` `method` made.
     unsafe {
         entered::<Method<T, F>>(context, data, magic, this, argc, argv, |m, call| {
             // The instance is held for the call, so that its `T` lives through whatever the
@@ -1897,8 +1939,8 @@ unsafe extern "C" fn call_method<T: 'static, F: TypedMethod<T, M>, M>(context: *
 macro_rules! typed {
     ($raw:ident; $($p:ident $h:ident $r:ident $v:ident $l:ident,)*) => {
 
-        /// The raw entry of a typed function of these parameters (`Signature::raw`): the
-        /// arguments in their raw forms, the result in its.
+        /// The raw entry of a typed function of these parameters (`Signature::raw`, in a build
+        /// with the JIT): the arguments in their raw forms, the result in its.
         ///
         /// # Safety
         ///
@@ -1913,7 +1955,7 @@ macro_rules! typed {
             $($p: Param,)*
         {
             let p = data as *const State<F>;
-            // SAFETY: the state `host_fn` made, alive while its function is: one more owner for
+            // SAFETY: the state `function` made, alive while its function is: one more owner for
             // the call, as `entered` takes.
             let state = unsafe {
                 Rc::increment_strong_count(p);
@@ -1963,7 +2005,8 @@ macro_rules! typed {
                 result: <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::TYPE,
                 required: required(&[$($p::TYPE,)*]),
                 flags: if <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::FALLIBLE { Signature::FALLIBLE } else { 0 },
-                raw: if $($p::RAW &&)* <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::RAW {
+                // Compiled code is the raw entry's one caller: none in a build without the JIT.
+                raw: if cfg!(feature = "dere") && $($p::RAW &&)* <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::RAW {
                     $raw::<F, $($p,)*> as *const ()
                 } else {
                     core::ptr::null()

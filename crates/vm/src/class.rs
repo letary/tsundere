@@ -192,8 +192,7 @@ impl<T: 'static> Class<T> {
 
     /// The function of a typed method.
     fn typed<'e, M, F: crate::TypedMethod<T, M>>(&self, ctx: &Context<'e>, name: &str, what: String, f: F) -> Value<'e> {
-        let (host, length) = crate::typed::host_method::<T, F, M>(ctx, name, *self, what, f);
-        Value::new(ctx.enter(false, |_| tsundere_core::host::function(name, length, host)))
+        crate::typed::method::<T, F, M>(ctx, name, *self, what, f)
     }
 
     /// Defines a method on the prototype.
