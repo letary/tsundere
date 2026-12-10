@@ -11,14 +11,20 @@ Every opcode is one `#[inline(always)]` body over the state `St` (`pc`, `base`, 
 `vm`), in the submodule of its topic (`numbers.rs`, `props.rs`, `calls.rs`, ...). `for_each_op!`
 wraps the bodies twice ([bytecode.md](bytecode.md), "The opcode table"):
 
-- **Tail calls** (the default, `tail.rs`): one function per opcode, each ending in a guaranteed
-  tail call (`become`) to the next instruction's handler, with the state in argument registers
-  under a preserve-none calling convention. This is why the engine needs nightly Rust
+- **Tail calls** (x86-64 and AArch64, `tail.rs`): one function per opcode, each ending in a
+  guaranteed tail call (`become`) to the next instruction's handler, with the state in argument
+  registers under a preserve-none calling convention. This is why the engine needs nightly Rust
   (`explicit_tail_calls`).
-- **`loop { match }`** (the `loop-dispatch` feature of `tsundere-core`): the same bodies as the
-  arms of one function, for a target without tail calls and for comparison. One function holding
-  every opcode is at the mercy of the register allocator: `bun bench/run.ts` times it beside the
-  tail calls (on arm64 it was slower on every program, by up to 1.8 times on `fib`).
+- **`loop { match }`** (every other target, and the `loop-dispatch` feature of `tsundere-core` on
+  any): the same bodies as the arms of one function. One function holding every opcode is at the
+  mercy of the register allocator: `bun bench/run.ts` times it beside the tail calls (on arm64 it
+  was slower on every program, by up to 1.8 times on `fib`). On 32-bit ARM and x86 the tail calls
+  compile, but without the preserve-none convention (LLVM has it for x86-64 and AArch64 only):
+  the fifth argument goes through the stack and every handler saves and restores the
+  callee-saved registers, so there the loop is the one built, untimed against them.
+
+`crates/core/build.rs` makes the choice: the `tail_dispatch` cfg on the two targets, unless the
+feature asks for the loop.
 
 The rules every body follows (the module comment of `interp/mod.rs`):
 
@@ -27,8 +33,8 @@ The rules every body follows (the module comment of `interp/mod.rs`):
 - A register always holds a valid value, and a write releases what was there (`set`).
 - A slow path that can raise returns `Value::EXCEPTION`; the body tests that result only
   (`check!`), never a fast path's, and unwinds before it writes anything or moves `pc`.
-- A rare opcode's body may be out of line in the loop dispatcher (`cfg_attr(feature =
-  "loop-dispatch", inline(never))`), whose one function grows with every inlined body.
+- A rare opcode's body may be out of line in the loop dispatcher (`cfg_attr(not(tail_dispatch),
+  inline(never))`), whose one function grows with every inlined body.
 
 ## Frames
 

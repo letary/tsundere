@@ -3,8 +3,9 @@
 //! Every opcode is one `#[inline(always)]` body over the state `St`, in the submodule of its
 //! topic; `for_each_op!` below is the one list of them, with the number of words each instruction
 //! occupies. It is wrapped twice: as one function per opcode chained with guaranteed tail calls
-//! (the default, `tail.rs`), and as the arms of a `loop { match }` (the `loop-dispatch` feature,
-//! here). Same bodies, so the two are comparable.
+//! (`tail.rs`: the `tail_dispatch` cfg, which build.rs sets on x86-64 and AArch64), and as the
+//! arms of a `loop { match }` (here: every other target, and the `loop-dispatch` feature). Same
+//! bodies, so the two are comparable.
 //!
 //! ```text
 //! base     loads, moves, module slots, captured variables, jumps
@@ -35,7 +36,7 @@
 //!
 //! Rules a body follows:
 //! - A body is `#[inline(always)]`; a rare opcode's is out of line in the loop dispatcher
-//!   (`cfg_attr(feature = "loop-dispatch", inline(never))`: `SuperBase`, `GetRecv`, `SetRecv`,
+//!   (`cfg_attr(not(tail_dispatch), inline(never))`: `SuperBase`, `GetRecv`, `SetRecv`,
 //!   `GetElemKey`), whose one function grows with every inlined body (those four moved its
 //!   `mandelbrot` by 7%, out of line by none).
 //! - `St` never escapes by reference into a call that is not inlined: it must stay in registers.
@@ -529,7 +530,7 @@ macro_rules! define_ops {
         };
 
         /// Runs until `Halt`; returns the bits of the value it leaves.
-        #[cfg(feature = "loop-dispatch")]
+        #[cfg(not(tail_dispatch))]
         pub(crate) fn run(mut s: St) -> u64 {
             loop {
                 let i = unsafe { *s.pc };
@@ -550,9 +551,9 @@ for_each_op!(define_ops);
 
 // A file of its own under the `cfg`: the loop build does not enable the nightly features the tail
 // calls need, and a gated `become` is rejected even in code a `cfg` removes.
-#[cfg(not(feature = "loop-dispatch"))]
+#[cfg(tail_dispatch)]
 mod tail;
-#[cfg(not(feature = "loop-dispatch"))]
+#[cfg(tail_dispatch)]
 pub(crate) use tail::run;
 
 // After `for_each_op!`, which it uses (its steps).

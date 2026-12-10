@@ -172,11 +172,11 @@ impl Cx {
         unsafe { crate::typedarray::new(shape, elem, buffer.raw(), offset, len) }.map(Handle::from_raw)
     }
 
-    /// A new typed array of `len` zero elements of `elem` (at most `MAX_BYTES` of them), an
+    /// A new typed array of `len` zero elements of `elem` (at most `MAX_BYTES` bytes of them), an
     /// instance of `class` (the realm's class of `elem`) whose bytes are its own: in its cell when
     /// they fit, its buffer made when the program asks for it (`typedarray.rs`); else over a new
     /// ArrayBuffer of the realm's. V8's RangeError ("Array buffer allocation failed") when the
-    /// system refuses the bytes.
+    /// system refuses the bytes, or when they would be more than `MAX_BYTES`.
     pub fn new_typed_array(&mut self, class: &'static Class, elem: super::Elem, len: usize) -> Result<Handle, Throw> {
         let shape = crate::realm::typed_shape(class, elem);
         match unsafe { crate::typedarray::fresh(shape, elem, len) } {

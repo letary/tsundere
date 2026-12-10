@@ -9,6 +9,8 @@
 //! -vV`): its channel (a release that ends in `-nightly` or `-dev`) and its commit date. A
 //! compiler that cannot be asked, or answers what this does not read, is let through: the
 //! compile then says what it says.
+//!
+//! It also picks the interpreter's dispatcher for the target (`dispatch`).
 
 use std::process::Command;
 
@@ -24,6 +26,7 @@ const CHECKED_DATE: &str = "2026-12-03";
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    dispatch();
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let Ok(out) = Command::new(&rustc).arg("-vV").output() else { return };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -50,6 +53,20 @@ fn main() {
         // dependency's build script with `-vv` only).
         let tested = if date <= CHECKED_DATE { "known to build it too" } else { "newer than any it was checked with" };
         println!("cargo::warning=tsundere is built and tested with {PINNED}; this compiler, {this}, is {tested}");
+    }
+}
+
+/// The interpreter's dispatcher (`interp/tail.rs` or the loop of `interp/mod.rs`): `tail_dispatch`
+/// where the target has the preserve-none convention the tail calls carry their state in (x86-64
+/// and AArch64), unless the `loop-dispatch` feature asks for the loop. Elsewhere (32-bit ARM, x86)
+/// the tail calls still compile, but in the C convention: the fifth argument goes through the
+/// stack and every handler saves and restores the callee-saved registers, so the loop is taken.
+fn dispatch() {
+    println!("cargo::rustc-check-cfg=cfg(tail_dispatch)");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let looped = std::env::var_os("CARGO_FEATURE_LOOP_DISPATCH").is_some();
+    if !looped && matches!(arch.as_str(), "x86_64" | "aarch64") {
+        println!("cargo::rustc-cfg=tail_dispatch");
     }
 }
 

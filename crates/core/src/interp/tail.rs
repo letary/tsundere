@@ -1,6 +1,7 @@
-//! The default dispatcher: one function per opcode, each ending in a guaranteed tail call
-//! (`become`) to the next instruction's, with the state in argument registers (the preserve-none
-//! convention). Compiled only without `loop-dispatch`, with the two nightly features it needs.
+//! The dispatcher of x86-64 and AArch64: one function per opcode, each ending in a guaranteed tail
+//! call (`become`) to the next instruction's, with the state in argument registers (the
+//! preserve-none convention). Compiled only under the `tail_dispatch` cfg (build.rs: those two
+//! targets, without the `loop-dispatch` feature), with the two nightly features it needs.
 
 use super::{Ctl, Op, St};
 use crate::value::Value;

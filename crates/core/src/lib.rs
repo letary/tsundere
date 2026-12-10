@@ -4,15 +4,20 @@
 //! this crate. No stability: anything here may change in any release. Use `tsundere-vm`.
 //! Nightly Rust only: `nightly-2026-11-18` (`build.rs` names it to a build on any other compiler).
 
-// The tail-call dispatcher (interp/tail.rs) and its calling convention: only when it is built, so
-// that the loop-dispatch build depends on neither incomplete feature.
-#![cfg_attr(not(feature = "loop-dispatch"), feature(explicit_tail_calls))]
-#![cfg_attr(not(feature = "loop-dispatch"), feature(rust_preserve_none_cc))]
+// The tail-call dispatcher (interp/tail.rs) and its calling convention: only when it is built
+// (the `tail_dispatch` cfg, build.rs), so that the loop build depends on neither incomplete feature.
+#![cfg_attr(tail_dispatch, feature(explicit_tail_calls))]
+#![cfg_attr(tail_dispatch, feature(rust_preserve_none_cc))]
 // `Handle`'s niche (native.rs).
 #![feature(pattern_types)]
 // `Value` is neither `Send` nor `Sync` (value.rs).
 #![feature(negative_impls)]
 #![allow(incomplete_features)]
+
+// What compiled code reads inline (`interp/jit`) is the 64-bit layout, and Cranelift, the JIT's
+// back end, has no 32-bit ARM: the interpreter alone runs on a 32-bit target.
+#[cfg(all(feature = "jit", not(target_pointer_width = "64")))]
+compile_error!("tsundere's JIT (the `jit` / `dere` features) needs a 64-bit target");
 
 mod bigint;
 pub mod build;

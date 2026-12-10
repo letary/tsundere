@@ -192,11 +192,13 @@ pub(crate) struct Typed {
 }
 
 // Its named properties are where every kind's are (`object::Object::extra`).
-const _: () = assert!(core::mem::offset_of!(Typed, extra) == 16);
+const _: () = assert!(core::mem::offset_of!(Typed, extra) == crate::object::EXTRA);
 
-/// Where a typed array's own bytes start in its cell: they follow the struct.
-pub(crate) const TYPED_HEAD: usize = size_of::<Typed>();
-const _: () = assert!(TYPED_HEAD % 16 == 0);
+/// Where a typed array's own bytes start in its cell: they follow the struct, at the next 16
+/// bytes (the struct's own size on a 64-bit target; 40 bytes rounded up to 48 on a 32-bit one).
+pub(crate) const TYPED_HEAD: usize = size_of::<Typed>().next_multiple_of(16);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(TYPED_HEAD == size_of::<Typed>());
 
 /// The most bytes a typed array keeps in its own cell: the cell stays within the size classes.
 pub const OWN_MAX: usize = rt::MAX_SMALL - TYPED_HEAD;
@@ -379,16 +381,18 @@ pub(crate) unsafe fn new_own_copy(shape: *mut Shape, elem: Elem, bytes: &[u8]) -
     }
 }
 
-/// A new typed array of `len` zero elements of `elem` (at most `MAX_BYTES` of them) whose bytes
-/// are its own, of the empty shape `shape`: in its cell when they fit (`new_own`), else over a new
-/// ArrayBuffer of the realm's. `None` when the system refuses the buffer's bytes (`buffer`).
+/// A new typed array of `len` zero elements of `elem` (at most `MAX_BYTES` bytes of them) whose
+/// bytes are its own, of the empty shape `shape`: in its cell when they fit (`new_own`), else over
+/// a new ArrayBuffer of the realm's. `None` when the system refuses the buffer's bytes (`buffer`),
+/// or when they would be more than `MAX_BYTES` (a host's length: a 32-bit `usize` would wrap).
 pub(crate) unsafe fn fresh(shape: *mut Shape, elem: Elem, len: usize) -> Option<Value> {
     unsafe {
+        let bytes = len.checked_mul(elem.size()).filter(|&b| b <= MAX_BYTES)?;
         if let Some(t) = new_own(shape, elem, len) {
             return Some(t);
         }
         let proto = crate::realm::intrinsic_prototype(crate::native::Intrinsic::ArrayBufferPrototype).expect("the realm has no ArrayBuffer");
-        let data: crate::object::HostData = Box::new(buffer(len * elem.size())?);
+        let data: crate::object::HostData = Box::new(buffer(bytes)?);
         let b = crate::object::alloc_host(rt::root_shape(proto.ptr(), crate::realm::INSTANCE_SLOTS), data);
         let t = new(shape, elem, b, 0, len).expect("a view of a buffer made for it");
         decref(b);

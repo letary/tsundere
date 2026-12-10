@@ -189,8 +189,8 @@ unsafe fn super_base_error(vm: *mut Vm, p: Value, key: u32, k: Value, verb: &str
 /// `super(...)` constructs from an arrow function, where the running function is not the
 /// constructor (GetSuperConstructor, from `%shome`). R[B] comes from a binding of the class's or
 /// the object literal's: anything but an object gives undefined.
-#[cfg_attr(not(feature = "loop-dispatch"), inline(always))]
-#[cfg_attr(feature = "loop-dispatch", inline(never))]
+#[cfg_attr(tail_dispatch, inline(always))]
+#[cfg_attr(not(tail_dispatch), inline(never))]
 pub(super) unsafe fn op_superbase(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let o = *reg(s, b(i));
@@ -222,8 +222,8 @@ fn recv_key(js: Js, key: u32, k: Value) -> Value {
 /// receiver (GetValue, ECMA-262 6.2.5.5): an assignment's read. The key word is `GetSuper`'s; a
 /// key register gets the key converted, which the reference keeps for the write (`SetRecv`
 /// converts nothing again).
-#[cfg_attr(not(feature = "loop-dispatch"), inline(always))]
-#[cfg_attr(feature = "loop-dispatch", inline(never))]
+#[cfg_attr(tail_dispatch, inline(always))]
+#[cfg_attr(not(tail_dispatch), inline(never))]
 pub(super) unsafe fn op_getrecv(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let key = *s.pc.add(1);
@@ -261,8 +261,8 @@ unsafe fn get_recv(vm: *mut Vm, base: *mut Value, o: Value, this: Value, key: u3
 /// base R[A] was taken when the reference was made, with `this` (R[B]) as the receiver (PutValue,
 /// ECMA-262 6.2.5.6; OrdinarySet: `descriptor::set_with_receiver`). A write refused is a TypeError
 /// (strict code). The key word is `GetSuper`'s.
-#[cfg_attr(not(feature = "loop-dispatch"), inline(always))]
-#[cfg_attr(feature = "loop-dispatch", inline(never))]
+#[cfg_attr(tail_dispatch, inline(always))]
+#[cfg_attr(not(tail_dispatch), inline(never))]
 pub(super) unsafe fn op_setrecv(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let key = *s.pc.add(1);

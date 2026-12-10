@@ -169,8 +169,8 @@ unsafe fn get_elem(s: &mut St, i: u32, ix: Value) -> Ctl {
 /// converts nothing again (EvaluatePropertyAccessWithExpressionKey, GetValue, PutValue: ECMA-262
 /// 13.3.3, 6.2.5.5, 6.2.5.6). The fast path is `GetElem`'s, with the key copied; nothing is
 /// written when it raises.
-#[cfg_attr(not(feature = "loop-dispatch"), inline(always))]
-#[cfg_attr(feature = "loop-dispatch", inline(never))]
+#[cfg_attr(tail_dispatch, inline(always))]
+#[cfg_attr(not(tail_dispatch), inline(never))]
 pub(super) unsafe fn op_getelemkey(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, b(i));

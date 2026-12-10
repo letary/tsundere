@@ -263,10 +263,14 @@ pub(crate) unsafe fn host_empty(o: *mut Object) {
     }
 }
 
-/// The words a host object keeps its data's box in (`HostData`, two words), after its inline
-/// slots: the data's pointer is one load from the object, with no box of the box.
+/// The words a host object keeps its data's box in (`HostData`: two words on a 64-bit target, one
+/// on a 32-bit one), after its inline slots: the data's pointer is one load from the object, with
+/// no box of the box.
 const HOST_WORDS: usize = size_of::<HostData>() / 8;
-const _: () = assert!(size_of::<HostData>() == 16 && align_of::<HostData>() == 8);
+// It fills whole value slots, which are aligned enough for it.
+const _: () = assert!(size_of::<HostData>() % 8 == 0 && align_of::<HostData>() <= 8);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<HostData>() == 16);
 
 /// Where a host object keeps the box of its data: after its inline slots.
 #[inline(always)]
@@ -324,15 +328,19 @@ pub(crate) unsafe fn host_data<'a>(v: Value) -> Option<&'a mut dyn core::any::An
     }
 }
 
-// The own properties of every kind that has them are at the same place.
+// The own properties of every kind that has them are at the same place: right after `Obj` (16
+// bytes on a 64-bit target, which the JIT's layout builds on; 12 on a 32-bit one).
+pub(crate) const EXTRA: usize = core::mem::offset_of!(Object, extra);
 const _: () = assert!(
-    core::mem::offset_of!(Object, extra) == 16
-        && core::mem::offset_of!(Closure, extra) == 16
-        && core::mem::offset_of!(Native, extra) == 16
-        && core::mem::offset_of!(Bound, extra) == 16
-        && core::mem::offset_of!(Proxy, extra) == 16
-        && core::mem::offset_of!(Array, extra) == 16
+    core::mem::offset_of!(Closure, extra) == EXTRA
+        && core::mem::offset_of!(Native, extra) == EXTRA
+        && core::mem::offset_of!(Bound, extra) == EXTRA
+        && core::mem::offset_of!(Proxy, extra) == EXTRA
+        && core::mem::offset_of!(Array, extra) == EXTRA
+        && EXTRA == size_of::<Obj>()
 );
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(EXTRA == 16);
 
 /// A function made by `bind`: calling it calls `target` with `this` and the bound arguments (they
 /// follow the struct) before the call's own. Its `name` ("bound " and the target's) and `length`
@@ -448,7 +456,9 @@ unsafe fn try_elems_alloc(n: usize) -> Option<(*mut Value, usize)> {
             h.write(Header { rc: 0, kind: KIND_ELEMS, a: 0, b: 0, c: 0 });
             Some(((h as *mut Value).add(1), (room - 8) / 8))
         } else {
-            let p = alloc(values_layout(n)) as *mut Value;
+            // A size past what a layout can hold (a 32-bit target: past 2^28 values) is refused
+            // as the system's refusal is, not as out of memory.
+            let p = alloc(Layout::array::<Value>(n).ok()?) as *mut Value;
             (!p.is_null()).then_some((p, n))
         }
     }
@@ -1004,8 +1014,10 @@ pub(crate) unsafe fn array_reserve(a: *mut Array, n: usize) -> Result<(), Grow> 
         let n = n.min(limit);
         let p = (*a).elems;
         if old > BLOCK_MAX && p != inline_elems(a) {
-            // A block of the system allocator becomes a larger one (or stays as it was).
-            let q = realloc(p as *mut u8, values_layout(old), values_layout(n).size()) as *mut Value;
+            // A block of the system allocator becomes a larger one (or stays as it was). Room past
+            // what a layout can hold (a 32-bit target: past 2^28 values) is the RangeError too.
+            let Ok(new) = Layout::array::<Value>(n) else { return Err(Grow::Memory) };
+            let q = realloc(p as *mut u8, values_layout(old), new.size()) as *mut Value;
             if q.is_null() {
                 return Err(Grow::Memory);
             }
