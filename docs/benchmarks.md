@@ -1,8 +1,8 @@
 # Benchmarks
 
 Seventeen programs on tsundere, QuickJS, V8 and as native Rust; what a call of a host function
-costs; start-up. Measured 2026-12-06 on a desktop x64 (AMD Ryzen 9 9900X, Windows 11), tsundere
-a11f661, node v24.15.0, QuickJS 2026-06-04.
+costs; start-up. Measured 2026-12-10 on a desktop x64 (AMD Ryzen 9 9900X, Windows 11), tsundere
+62a67cc, node v24.15.0, QuickJS 2026-06-04.
 
 ## Who is who
 
@@ -24,38 +24,38 @@ eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has not
 
 | | tsun | tsun-dere | qjs | v8-jitless | v8 | native |
 |---|---|---|---|---|---|---|
-| mandelbrot | 84.2 | 14.8 | 358 | 249 | 13.5 | 12.6 |
-| intloop | 113 | 25.1 | 243 | 150 | 13.7 | 2.73 |
-| fib | 259 | 69.8 | 537 | 382 | 51.5 | 14.1 |
-| particles | 152 | 64.3 | 418 | 360 | 16.0 | 9.78 |
-| mat4 | 96.9 | 51.7 | 313 | 283 | 8.50 | 3.75 |
-| mat4struct | 172 | 82.7 | 538 | 377 | 15.9 | 2.99 |
-| vecmath | 167 | 110 | 760 | 340 | 16.9 | 2.09 |
-| nbody | 224 | 128 | 677 | 346 | 30.5 | 3.09 |
-| raysphere | 72.7 | 60.2 | 261 | 135 | 10.7 | 1.18 |
-| array | 89.7 | | 220 | 138 | 19.3 | 4.38 |
-| classes | 185 | | 526 | 234 | 14.6 | 2.66 |
-| collections | 96.9 | | 218 | 127 | 67.2 | 45.6 |
-| concat | 65.7 | | 204 | 54.3 | 16.6 | 13.0 |
-| parser | 88.7 | | 304 | 91.3 | 26.0 | 24.7 |
-| regexp | 94.4 | | 164 | 48.3 | 18.6 | |
-| strings | 106 | | 234 | 133 | 81.7 | |
-| table | 94.7 | | 132 | 162 | 144 | |
+| mandelbrot | 83.8 | 14.8 | 360 | 249 | 13.5 | 12.6 |
+| intloop | 114 | 18.6 | 243 | 151 | 13.9 | 2.70 |
+| fib | 206 | 84.9 | 547 | 397 | 51.7 | 14.0 |
+| particles | 154 | 38.0 | 416 | 357 | 16.0 | 9.84 |
+| mat4 | 97.8 | 28.5 | 312 | 289 | 8.40 | 3.78 |
+| mat4struct | 167 | 60.9 | 542 | 381 | 16.2 | 3.00 |
+| vecmath | 154 | 107 | 768 | 345 | 17.3 | 2.11 |
+| nbody | 211 | 118 | 682 | 351 | 29.5 | 3.12 |
+| raysphere | 68.9 | 54.9 | 262 | 137 | 10.8 | 1.19 |
+| array | 91.0 | | 222 | 142 | 19.6 | 4.45 |
+| classes | 182 | | 525 | 233 | 14.9 | 2.69 |
+| collections | 75.7 | | 218 | 127 | 67.4 | 44.6 |
+| concat | 65.6 | | 204 | 53.0 | 16.6 | 13.6 |
+| parser | 87.6 | | 307 | 91.9 | 26.5 | 24.5 |
+| regexp | 90.2 | | 163 | 48.3 | 18.5 | |
+| strings | 98.8 | | 236 | 131 | 82.7 | |
+| table | 97.0 | | 129 | 160 | 145 | |
 
 What the numbers say:
 
-- **Against the interpreters, `tsun` wins.** It is 1.4 to 4.6 times as fast as QuickJS on every
+- **Against the interpreters, `tsun` wins.** It is 1.3 to 5.0 times as fast as QuickJS on every
   program, and faster than V8's interpreter on all but `concat` and `regexp`.
-- **`tsun-dere` is 1.2 to 5.7 times `tsun`** where the types are declared: most on loops of
+- **`tsun-dere` is 1.3 to 6.1 times `tsun`** where the types are declared: most on loops of
   arithmetic (`mandelbrot`, `intloop`), least where every operation makes a new vector
   (`vecmath`, `nbody`, `raysphere`: the objects are still allocated, the methods still called;
   "Through a bundler", below, is the same code with them gone).
   Its column includes the compile: one cold run of `main`.
 - **Code that declares nothing is interpreted**, with the JIT or without. There V8's JIT is
-  1.3 to 13 times as fast as `tsun` (and slower on `table`).
+  1.1 to 12 times as fast as `tsun` (and slower on `table`).
 - **V8's JIT is ahead of `tsun-dere`** on every typed program but `mandelbrot` (about equal): by
-  1.4 times on `fib`, 4 on `particles`, 6.5 on `vecmath`.
-- **Native code** is 1.2 (`mandelbrot`) to 70 times as fast as tsundere's best.
+  1.6 times on `fib`, 2.4 on `particles`, 6.2 on `vecmath`.
+- **Native code** is 1.2 (`mandelbrot`) to 68 times as fast as tsundere's best.
 
 What each program stresses: `mandelbrot`, `intloop`, `fib` arithmetic, loops and calls;
 `particles`, `mat4` fields and typed arrays read and written in place; `mat4struct`, `vecmath`,
@@ -71,7 +71,8 @@ writes a vector class's methods out at their calls and replaces a vector that do
 its three numbers, and [`tsun`](https://github.com/den59k/tsun) runs a project through it. The
 table above is the engine alone. These are the four programs that make an object per operation,
 as written and through chisel (the typed source bundled, then run; V8 runs the JavaScript chisel
-writes for the same bundle). Best of 7, the checksums the same.
+writes for the same bundle). Best of 7, the checksums the same. Measured 2026-12-06 (tsundere
+a11f661), before the table above: its columns as written are that day's.
 
 | | tsun | tsun, chisel | tsun-dere | tsun-dere, chisel | v8-jitless, chisel | v8 | v8, chisel | native |
 |---|---|---|---|---|---|---|---|---|
@@ -104,11 +105,11 @@ stores three floats (the typed source; the loop itself is the first row).
 
 | | tsun | tsun-dere | native |
 |---|---|---|---|
-| the loop alone | 2.58 | 0.44 | |
-| `api.set4(...)`, a property of a global object | 11.0 | 9.63 | |
-| through a local (`const set4 = api.set4`) | 8.37 | 3.94 | |
-| imported from `host:bench` with a declared signature | 7.79 | 1.79 | |
-| the same Rust function called directly | | | 0.92 |
+| the loop alone | 2.57 | 0.26 | |
+| `api.set4(...)`, a property of a global object | 11.0 | 10.3 | |
+| through a local (`const set4 = api.set4`) | 8.34 | 5.27 | |
+| imported from `host:bench` with a declared signature | 7.83 | 1.68 | |
+| the same Rust function called directly | | | 0.91 |
 
 An imported function with a declared signature gets its numbers in machine registers from
 compiled code: 1.4 ns above the loop ([host-imports.md](host-imports.md)). The other engines'
@@ -116,8 +117,8 @@ host functions were not measured in this run.
 
 ## Start-up
 
-An empty program's whole process, best of 7: `tsun` and `tsun-dere` 5.0 ms, QuickJS 3.4, a Rust
-program 3.9, node 39 to 41.
+An empty program's whole process, best of 7: `tsun` and `tsun-dere` 6.0 to 6.6 ms, QuickJS 3.9, a
+Rust program 4.4, node 28 to 32.
 
 ## How it is measured
 

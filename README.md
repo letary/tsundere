@@ -29,12 +29,12 @@ Milliseconds, x64, lower is better
 
 | | tsundere | with `dere` | QuickJS | V8, no JIT | V8 |
 |---|---|---|---|---|---|
-| `mandelbrot`: doubles in loops (typed) | 84 | 15 | 358 | 249 | 14 |
-| `particles`: struct fields in place (typed) | 152 | 64 | 418 | 360 | 16 |
-| `vecmath`: a new vector per operation (typed) | 167 | 110 | 760 | 340 | 17 |
-| `classes`: plain JavaScript, no types | 185 | | 526 | 234 | 15 |
+| `mandelbrot`: doubles in loops (typed) | 84 | 15 | 360 | 249 | 14 |
+| `particles`: typed fields in place (typed) | 154 | 38 | 416 | 357 | 16 |
+| `vecmath`: a new vector per operation (typed) | 154 | 107 | 768 | 345 | 17 |
+| `classes`: plain JavaScript, no types | 182 | | 525 | 233 | 15 |
 
-Among interpreters it is the fast one: 1.4 to 4.6 times QuickJS on every program of the suite.
+Among interpreters it is the fast one: 1.3 to 5.0 times QuickJS on every program of the suite.
 Against V8's JIT it mostly is not, and it does not pretend otherwise: `dere` compiles only code
 that declares its types. Nor does the engine inline a method or remove an object: that is the
 bundler's work, and through [chisel](https://github.com/letary/chisel) `vecmath` runs in 39 ms
