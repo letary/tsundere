@@ -51,7 +51,33 @@ pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> 
         let h = f.ptr::<Header>();
         let r = match (*h).kind {
             KIND_CLOSURE => return enter(vm, base, fp, nargs),
-            KIND_NATIVE => crate::interp::calls::call_builtin(vm, h as *const Native, fp, nargs),
+            KIND_NATIVE => {
+                // A host function with a fast entry: that entry is the call, on the window's
+                // arguments as they are (`op_callh`).
+                let n = h as *const Native;
+                let host = (*n).host;
+                if !host.is_null()
+                    && let Some(fast) = (*host).fast
+                {
+                    #[cfg(feature = "profile")]
+                    crate::profile::count(&crate::profile::NATIVE);
+                    #[cfg(feature = "stats")]
+                    crate::gc::stress(vm);
+                    #[cfg(feature = "profile")]
+                    let saved = crate::profile::native_begin(crate::profile::T_FAST | n as u64);
+                    let r = Value(fast((*host).data, fp.add(4) as *const u64, nargs));
+                    #[cfg(feature = "profile")]
+                    crate::profile::native_end(vm, crate::profile::T_FAST | n as u64, saved);
+                    if r == Value::EXCEPTION {
+                        return CALL_THREW;
+                    }
+                    // R[A] still holds the function: an object, whose count goes with no test.
+                    *fp = r;
+                    crate::object::decref(f);
+                    return CALL_DONE;
+                }
+                crate::interp::calls::call_builtin(vm, n, fp, nargs)
+            }
             _ => crate::interp::calls::call_other(vm, fp, nargs),
         };
         if r == Value::EXCEPTION {

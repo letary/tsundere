@@ -29,8 +29,20 @@ compiled code; closures made before take the code at their next call.
 - A function with a loop (an instruction that jumps back) is compiled at its first call. Compiled
   code is entered only at a function's start (there is no entry into compiled code in the middle
   of a function), so the loop of a function compiled later would run interpreted to its end.
-- Any other function at its second call (`TSUN_DERE_WAIT=n`: its nth). A function called once,
-  as start-up code is, is not compiled at all.
+- Any other function at its 50th call (`TSUN_DERE_WAIT=n`: its nth). A function called a few
+  times, as start-up code is, is not compiled at all, and one that is compiled ran often enough
+  for the sites of its usual paths to tell what they see.
+- **Code made at a function's first call is made again at its 50th** (the same `n`): nothing of
+  the function had run, so every site was compiled for whatever may come. That code counts its
+  entries down in a word, and at the last calls the JIT (`tier`), which compiles the function
+  from what its sites saw by now; the call that counted the last goes on to the new code, and so
+  does the old code from then on (the word at its entry: "Guesses and exits"). Not without the
+  count of exits (`TSUN_DERE_RECOMPILE=0`, `TSUN_DERE_GUESS=0`).
+- **A function compiled after it ran** (the two above: `plan::warm`) takes a site that still has
+  not run as one on a path seldom taken: a property read there is its handler's call alone, no
+  inline form of a cache the site does not have. On a game's run the
+  functions made again came to 9 % less code (16.1 MB for 17.8), for half as much compiling again
+  (7.4 s for 5.0 in all): the reads are a seventh of the code, its calls and exits half.
 - A function with no instruction the plan counts as typed (`plan::may_compile`: below) is never
   asked about, and its closures have no code.
 - **A small function the JIT left interpreted, when compiled code calls it**
@@ -49,7 +61,12 @@ enter `lazy_entry`, whose `JIT_LEAVE` would make the caller leave its compiled c
 
 **What `plan::analyze` compiles**: the code reachable from pc 0, when
 
-- at least a tenth of its instructions are typed (`..F` / `..W`, the guarded accesses, the gates;
+- at least half of its instructions are typed (`TSUN_DERE_SHARE=n`: n %). It was a tenth, and a
+  game ran slower compiled than interpreted for it: an untyped instruction is some 300 bytes of
+  machine code, which a long function run once a frame runs slower than the interpreter runs
+  its handler. The frame's script phase by the share, one run each (the interpreter's 1051 to
+  1118 us): every function compiled 2647, a tenth 1293 to 1391, a fifth 1181, 40 % 1119, a half
+  1108, 60 % 1087, 80 % 1091. Typed are `..F` / `..W`, the guarded accesses, the gates;
   a `NewStruct`, a `GetNumsF` / `GetElems` run count as the reads they stand for; in the
   constructor of a class with typed fields, `Proto::layout_fields`, its stores and its fields'
   definitions, `DefField` / `InitFields`, which are converting stores into a typed layout's
@@ -159,8 +176,8 @@ What it gives, on the developer's machine (x64, ns an iteration, each loop's own
 | two objects read, a number field of each | 3.7 | 2.2 |
 | a getter and the method it calls, both inlined: fields, a module's object, a typed array's element | 17.9 | 11.0 |
 
-**A property read whose site has not run** (a function with a loop is compiled at its first call)
-is compiled for what it may become: `length` an array's or a typed array's, read from the cell;
+**A property read whose site has not run**, in code made at the function's first call (a function
+with a loop's), is compiled for what it may become: `length` an array's or a typed array's, read from the cell;
 anything else every form one shape's cache proves (an own inline slot, an own slot past them, a
 slot up the prototype chain), each behind a test of the site's opcode as it is then. An own
 inline slot alone was the guess before, and a method's read in such a function was the VM's every
@@ -282,12 +299,26 @@ a field group's proof), a value that is not that makes it leave before the instr
 interpreter runs the rest of the call: the code holds no slow path for it. A guess that fails
 again and again would make the function slower than interpreted, so the JIT counts
 (`tsundere_core::vm::JIT_LEFT`, called where the interpreter takes over a call compiled code left;
-the JIT's `left`): the second time code leaves at one guess, the instruction (and what shares its
+the JIT's `left`): when code has left at one guess as often as compiling the function again is
+worth (256 exits and 32 more for every word of its bytecode: a compile costs about 100 us an
+instruction, an exit a few ns an instruction, so a guess that fails on every pass of a loop is
+given up within milliseconds and one that fails once a frame in a long function is not, for
+hours; `TSUN_DERE_LEFT=n` gives it up at the `n`th exit), the instruction (and what shares its
 guess: the accesses of its field group) is compiled generic from then on, with its own cache and
 slow path, and the function is compiled again, eight times at most. Nothing that holds the old
 code is touched: a closure's entry, a call site's, an address in a caller's code all enter the old
 code, whose first instructions read a word (0, or the newest code's entry) and go on to the new
 code on the same frame. `TSUN_DERE_RECOMPILE=0`: nothing is counted or compiled again.
+
+**A typed field's miss.** The guard of a `GetField*` tests what the source declares, and its
+miss is the access as written, which compiled code does not hold: it leaves there (`plan::cold`).
+A declaration of several kinds of value (`Vec3 | number[]`: the compiler's guess is its one
+class) makes that miss a path of the program, so what comes decides. The interpreter marks the
+instruction the first time it takes its miss (`opcode::MISSED`, a bit of the miss word), and a
+function compiled after that holds the miss compiled from the start; a miss compiled code meets
+later is an exit the JIT counts like any guess, and the function is compiled again with it. A
+method storing three fields of a parameter declared a class or an array, called with arrays:
+59.1 ns when it left at every call, 43.6 compiled with the miss, the interpreter's 51.4.
 
 What is a guess: a field group's proof; arithmetic, `-x` and the relational compares on any
 values, compiled for numbers (two int32s, two doubles), anything else an exit where the handler's
@@ -337,6 +368,25 @@ call reports `CALL_THREW`. The interpreter's calls use no native stack, compiled
 when the native stack is within 64 KB of the budget (`NATIVE_RESERVE`) a call does nothing
 (`CALL_LEAVE`) and compiled code exits to the interpreter at it: a deep recursion through compiled
 functions continues interpreted.
+
+A closure with compiled code is entered by that call itself (`vmj::enter`: its code runs on the
+window, and its return is the call's), and a host function with a fast entry by its fast entry
+on the window's arguments (as the interpreter's `CallH`).
+
+**Which calls are made how.** A call whose callee is known only where it runs (a method, a value
+called) is the VM's call and nothing else. It used to be a direct call made at the site (below)
+with a host function's fast entry and the VM's call beside it: the guards, the frame, the
+returns and three exits, a kilobyte at every site, for a fifth of the call's time.
+
+| a method that adds two numbers, called from compiled code | ns a call | bytes a site |
+|---|---|---|
+| the interpreter | 13.0 | |
+| the VM's call | 13.6 | 141 |
+| the direct call at the site (`TSUN_DERE_INLINE_CALLS=1`) | 10.6 | 1161 |
+
+A game's run: `CallM` 1150 bytes a site to 367, `Call` 1210 to 249, all live code 24.7 MB to
+20.0, compiling 7.4 s to 5.8. A call of a function known when the caller is compiled (a `CallT`,
+a typed function's slot, an import) is made at the site as before.
 
 **Direct calls** (`codegen`, `call_up` and `direct`): a `Call`, `CallM` or `CallT` whose
 callee has compiled code the site can enter enters it from compiled code, with no call of the VM.
@@ -528,22 +578,24 @@ instruction cache coherent).
 | Variable | Effect |
 |---|---|
 | `TSUN_DERE=0` | the JIT is not installed: the plain interpreter, same binary |
-| `TSUN_DERE_SHARE=n` | a function is compiled when at least n % of its instructions are typed (10 without it): a measurement's switch ("Code size") |
+| `TSUN_DERE_SHARE=n` | a function is compiled when at least n % of its instructions are typed (50 without it; the tests' executors that force nothing: 10) |
 | `TSUN_DERE_ALL=1` | compile every function, typed or not, at its first call |
 | `TSUN_DERE_LOG=1` | list what was compiled (where it can leave, what it steps through) or refused, with the compile time |
 | `TSUN_DERE_CLIF=1` | also print the optimised IR and the machine code |
 | `TSUN_DERE_COUNT=1` | count, at each site, the steps, calls, slow paths and exits, and print the busiest sites and functions at exit; `TSUN_DERE_COUNT=<file>` also writes the report there every 5 s (a host a time limit stops prints nothing) |
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
 | `TSUN_DERE_COLD=0` | compile the misses of the guards on declared typed fields too (a comparison) |
-| `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call (2 when not set) |
+| `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call, and one compiled at its first call again at its nth (50 when not set; the tests' executors: 2) |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
 | `TSUN_DERE_POLY=0` | a property read at a site that sees several shapes goes through the VM, not the compiled probe of the shared cache (a comparison) |
 | `TSUN_DERE_SPREAD=1` | each compiled function in a memory mapping of its own, as `cranelift-jit` gives them (a comparison: "Code size") |
 | `TSUN_DERE_RET_INLINE=n` | a compiled return releases up to n registers inline (8 without it), more through the VM (a measurement's switch) |
+| `TSUN_DERE_LEFT=n` | a guess is given up at its `n`th exit, whatever the function's size (the tests' executors: 2) |
 | `TSUN_DERE_RECOMPILE=0` | a guess that keeps failing is not given up: no count of the exits, no second compile (a comparison: "Guesses and exits") |
 | `TSUN_DERE_BORROW=0` | no uncounted values: every value that may be a heap value is counted and stored where it is read (a comparison: "Representations") |
 | `TSUN_DERE_BORROW=check` | every read of an uncounted register tests that its value is alive, and the process ends where one is not (the `jit-kept` executors) |
 | `TSUN_DERE_GROUPS=0` | every typed field access tests its receiver itself, no field groups (a comparison) |
+| `TSUN_DERE_INLINE_CALLS=1` | a call of a callee known only where it runs is a direct call made at the site, as it was (a comparison: "Calls") |
 | `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |
 | `TSUN_DERE_PERFMAP=1` | name compiled code in `perf-<pid>.map` in the temporary directory (Linux `perf`) |

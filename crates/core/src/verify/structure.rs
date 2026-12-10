@@ -84,7 +84,7 @@ pub(super) fn jump_target(op: Op, code: &[u32], pc: usize) -> Option<i64> {
     // next instruction.
     if form.aux.has_miss() {
         let len = opcode::len(op);
-        return Some((pc + len) as i64 + code[pc + len - 1] as i32 as i64);
+        return Some((pc + len) as i64 + opcode::miss_offset(code[pc + len - 1]) as i64);
     }
     None
 }

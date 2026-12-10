@@ -422,6 +422,30 @@ impl Compiler {
     /// value must have that type, widen to it (`i32` -> `f64`) or be a literal that fits. `blame`:
     /// the table's entries the place has its type by. A rejected flow that the compile goes on
     /// after (`type_note`) is compiled untyped.
+    /// `dst = e` for an argument of a typed function's call: as `texpr_to`, but a value of no
+    /// number type, or an `f64` for an `i32` parameter, is converted as the parameter's gate
+    /// converts it (`f64(x)`, `i32(x)`), where a typed place asks for the gate to be written. A
+    /// method declared with the same parameters converts what it is given at its entry, so the
+    /// caller of a typed function writes what the caller of a method does: a function a library
+    /// declares typed takes its users' values as they are.
+    pub(super) fn targ_to(&mut self, e: &Expr, dst: usize, want: Ty, place: &str, blame: &[BytePos]) -> R<()> {
+        // A literal that is no number (`f("a")`, `f({})`, `f(() => 1)`) is the author's slip, and
+        // stays the error it was.
+        let slip = matches!(unparen(e), Expr::Lit(Lit::Str(_) | Lit::Bool(_) | Lit::Null(_) | Lit::Regex(_) | Lit::BigInt(_)) | Expr::Tpl(_) | Expr::Object(_) | Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_) | Expr::Class(_));
+        if !slip && !matches!(unparen(e), Expr::Cond(_) | Expr::Seq(_)) {
+            let mut et = self.ety(e);
+            if et == ETy::Dyn && self.may_convert() {
+                self.conv_view = true;
+                et = self.ety(e);
+                self.conv_view = false;
+            }
+            if et == ETy::Dyn || (et == ETy::F64 && want == Ty::I32) {
+                return self.as_written_then(e, dst, if want == Ty::I32 { Op::ToI32 } else { Op::ToF64 });
+            }
+        }
+        self.texpr_to(e, dst, want, place, blame)
+    }
+
     pub(super) fn texpr_to(&mut self, e: &Expr, dst: usize, want: Ty, place: &str, blame: &[BytePos]) -> R<()> {
         match unparen(e) {
             // Branch by branch; the parts before the last.
@@ -447,6 +471,12 @@ impl Compiler {
                 return r;
             }
             self.conv_view = false;
+        }
+        // A lone read of a field declared `i32` into an `i32` place (`get count(): i32 { return
+        // this._count }`): the read gives a double only because its miss converts what an object
+        // that is not the instance holds; `i32(x)` of it is what the field's declaration says.
+        if want == Ty::I32 && et == ETy::F64 && self.spec.is_none() && self.guard_of(e).is_some_and(|g| g.kind == Ty::I32) {
+            return self.as_written_then(e, dst, Op::ToI32);
         }
         match (et, want) {
             (ETy::Lit(n), Ty::F64) => self.load_val(dst, Value::number(n))?,

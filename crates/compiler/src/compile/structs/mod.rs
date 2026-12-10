@@ -137,6 +137,10 @@ pub(super) struct ObjInfo {
     /// the classes it extends that the module declares.
     pub(super) methods: HashMap<String, BytePos>,
     pub(super) getters: HashMap<String, BytePos>,
+    /// A class's static methods declared to return a number type (the class's own and those of
+    /// the classes it extends): a call on the class itself reads its result as a number
+    /// (`convert::method_of`).
+    pub(super) statics: HashMap<String, BytePos>,
     /// A class's typed fields (docs/language.md, "Typed fields"): each one's name, the slot the
     /// compile guesses it is in (its instruction proves the slot at run time) and its kind. An
     /// object type's properties declared `f64` / `i32` (`Hint::Typed`) alike, by their order in the
@@ -292,7 +296,7 @@ impl Structs {
                     .collect();
                 let typed = props.iter().enumerate().filter_map(|(slot, (n, h))| if let Hint::Typed(k) = h { Some((n.clone(), slot, k.ty())) } else { None }).collect();
                 self.typed_fields |= !kinds.is_empty();
-                self.objs.push(ObjInfo { fields, nums, methods: HashMap::new(), getters: HashMap::new(), typed, kinds, layout: Vec::new() });
+                self.objs.push(ObjInfo { fields, nums, methods: HashMap::new(), getters: HashMap::new(), statics: HashMap::new(), typed, kinds, layout: Vec::new() });
                 Pred::Obj(self.objs.len() - 1)
             }
             Hint::DenseArray(k) => Pred::Dense(k.ty(), false),

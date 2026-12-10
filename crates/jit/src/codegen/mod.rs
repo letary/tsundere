@@ -201,6 +201,9 @@ pub struct Gen<'a> {
     /// The word this code reads at its entry: 0, or the entry of the code the function was
     /// compiled to again, which it then calls (`run`).
     cell: *mut usize,
+    /// In code made at the function's first call: the word that counts its entries down, and the
+    /// JIT's function it calls at the last (`tier`), which compiles the function again.
+    tier: Option<(*mut usize, usize)>,
     /// Where this code leaves because a guess failed (`guess_failed`): the instruction, and the
     /// instructions whose guess is given up with it.
     spec: Vec<(u32, Vec<u32>)>,
@@ -224,7 +227,7 @@ fn raw() -> MemFlagsData {
 
 impl<'a> Gen<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mut b: FunctionBuilder<'a>, p: &'a Proto, plan: &'a Plan, fns: Fns, fuel: Option<Fuel>, call_conv: CallConv, self_ref: Option<ir::FuncRef>, module: &'a mut cranelift_jit::JITModule, cell: *mut usize) -> Gen<'a> {
+    pub fn new(mut b: FunctionBuilder<'a>, p: &'a Proto, plan: &'a Plan, fns: Fns, fuel: Option<Fuel>, call_conv: CallConv, self_ref: Option<ir::FuncRef>, module: &'a mut cranelift_jit::JITModule, cell: *mut usize, tier: Option<(*mut usize, usize)>) -> Gen<'a> {
         let n = plan.entry.rep.len();
         let vi = (0..n).map(|_| b.declare_var(I32)).collect();
         let vf = (0..n).map(|_| b.declare_var(F64)).collect();
@@ -291,6 +294,7 @@ impl<'a> Gen<'a> {
             kept: None,
             check: plan::borrow() == plan::Borrow::Check,
             cell,
+            tier,
             spec: Vec::new(),
             lists: HashMap::new(),
             guess_exits: HashMap::new(),
@@ -319,6 +323,33 @@ impl<'a> Gen<'a> {
             let r = self.b.inst_results(call)[0];
             self.b.ins().return_(&[r]);
             self.b.switch_to_block(cont);
+            // Code made at the first call: its entries counted down, and at the last the function
+            // compiled again from what its sites saw (the JIT's `tier`); the new code takes this
+            // call too.
+            if let Some((count, tier)) = self.tier {
+                let at = self.k64(count as u64);
+                let n = self.b.ins().load(I64, mem(), at, 0);
+                let n = self.b.ins().iadd_imm_s(n, -1);
+                self.b.ins().store(mem(), n, at, 0);
+                let (last, made, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.set_cold_block(last);
+                self.b.set_cold_block(made);
+                self.b.ins().brif(n, cont, &[], last, &[]);
+                self.b.switch_to_block(last);
+                let mut tsig = Signature::new(self.call_conv);
+                tsig.params.push(AbiParam::new(I64));
+                tsig.returns.push(AbiParam::new(I64));
+                let tsig = self.b.import_signature(tsig);
+                let (f, p) = (self.k64(tier as u64), self.k64(self.p as *const Proto as u64));
+                let call = self.b.ins().call_indirect(tsig, f, &[p]);
+                let newer = self.b.inst_results(call)[0];
+                self.b.ins().brif(newer, made, &[], cont, &[]);
+                self.b.switch_to_block(made);
+                let call = self.b.ins().call_indirect(sig, newer, &[base, vm]);
+                let r = self.b.inst_results(call)[0];
+                self.b.ins().return_(&[r]);
+                self.b.switch_to_block(cont);
+            }
         }
         self.prof_code();
         self.prof_put(1, 0);
@@ -1539,6 +1570,9 @@ impl<'a> Gen<'a> {
                 let pc = self.k32(i.pc as i64);
                 self.b.ins().return_(&[pc]);
             }
+            // A miss left to the interpreter is a guess that it is not taken (`plan::cold`): the
+            // JIT counts the exits, and compiles the miss once they are too many.
+            Class::Exit if i.guess => self.guess_failed(i.pc, Vec::new()),
             Class::Exit => self.exit(i.pc, false),
         }
     }

@@ -86,11 +86,23 @@ pub unsafe fn compile(p: *mut Proto) -> Option<JitEntry> {
 // ---------------------------------------------------------------------------------------------
 // Guesses that fail (docs/jit.md, "Guesses and exits")
 
-/// The times compiled code may leave at one guess before the function is compiled again without
-/// it, and the times a function is compiled again for one guess at a time (after that, once more
-/// with no guess at all).
-const LEFT_LIMIT: u8 = 2;
+/// The times a function is compiled again for one guess at a time (after that, once more with no
+/// guess at all).
 const RECOMPILES: u32 = 8;
+
+/// The times compiled code of `p` may leave at one guess before the function is compiled again
+/// without it: what compiling it again costs, in exits. A compile takes about 100 us for each of
+/// the function's instructions, and an exit loses a few ns for each (the rest of the call runs
+/// interpreted), so a guess is given up only after tens of exits for every word of the function:
+/// one that fails on every pass of a loop within milliseconds, one that fails once a frame in a
+/// long function not within an hour, where compiling it again (a quarter of a second) would
+/// cost more than every exit it saves. `TSUN_DERE_LEFT=n`: after `n` exits, whatever the size
+/// (a test's: 2 compiles again at once).
+fn left_limit(p: &Proto) -> u32 {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    N.get_or_init(|| std::env::var("TSUN_DERE_LEFT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0))
+        .unwrap_or(256 + 32 * p.code.len() as u32)
+}
 
 /// What the JIT keeps of a function it compiled: where its code leaves when a guess fails (the
 /// instructions' indices, sorted) and how often each did; the guesses given up for good (the
@@ -100,7 +112,7 @@ const RECOMPILES: u32 = 8;
 struct Watch {
     spec: Vec<u32>,
     with: Vec<Vec<u32>>,
-    hits: Vec<u8>,
+    hits: Vec<u32>,
     generic: std::collections::HashSet<usize>,
     cells: Vec<*mut usize>,
     recompiles: u32,
@@ -112,7 +124,7 @@ thread_local! {
 
 /// Installed as `JIT_LEFT`: compiled code of `p` left before the instruction `pc`. Where that is
 /// a guess (a proof of a value's declared fields, a cached form, an operand's kind), it is
-/// counted; at `LEFT_LIMIT` the instruction is compiled generic from now on and the function
+/// counted; at `left_limit` the instruction is compiled generic from now on and the function
 /// compiled again: the code it had goes on to the new code at its entry (the closures and call
 /// sites that hold it need nothing), and new closures get the new code.
 ///
@@ -125,7 +137,7 @@ pub unsafe fn left(p: *mut Proto, pc: u32) {
         let Some(rec) = w.get_mut(&(p as usize)) else { return false };
         let Ok(k) = rec.spec.binary_search(&pc) else { return false };
         rec.hits[k] = rec.hits[k].saturating_add(1);
-        if rec.hits[k] < LEFT_LIMIT {
+        if rec.hits[k] < left_limit(unsafe { &*p }) {
             return false;
         }
         rec.generic.insert(pc as usize);
@@ -142,7 +154,8 @@ pub unsafe fn left(p: *mut Proto, pc: u32) {
     });
     if again {
         if env("TSUN_DERE_LOG") {
-            eprintln!("tsundere-jit: {} left too often before pc {pc}: compiled again", unsafe { &(*p).name });
+            let op = unsafe { (&(*p).code).get(pc as usize) }.and_then(|w| tsundere_core::opcode::decode(*w & 0xff));
+            eprintln!("tsundere-jit: {} left too often before pc {pc} ({op:?}, declared {:?}): compiled again", unsafe { &(*p).name }, unsafe { (*p).hint(pc as usize) });
         }
         if let Some(entry) = unsafe { compile_in(p, true) }.entry {
             unsafe { interp::jit::replace_compiled(p, entry) };
@@ -189,8 +202,27 @@ pub unsafe fn wait(p: *const tsundere_core::vm::Proto) -> u32 {
     if plan::has_loop(p) { 1 } else { calls() }
 }
 
-/// The calls a function with no loop waits for (`wait`).
-const CALLS: u32 = 2;
+/// The calls a function with no loop waits for (`wait`), and the calls code made at a function's
+/// first call counts before the function is compiled again (`tier`): enough for the sites of its
+/// usual paths to have run, so their caches tell what they see.
+const CALLS: u32 = 50;
+
+/// What code made at a function's first call (one with a loop, a small callee: nothing of it had
+/// run, so every site is compiled for whatever may come) calls at its `calls`th entry: the
+/// function is compiled again, from what its sites saw by now (`plan::warm`), and the new code's
+/// entry is what the caller goes on to; 0 when it could not be.
+extern "C" fn tier(p: *mut Proto) -> usize {
+    if env("TSUN_DERE_LOG") {
+        eprintln!("tsundere-jit: {} was called {} times: compiled again from what its sites saw", unsafe { &(*p).name }, calls());
+    }
+    match unsafe { compile_in(p, true) }.entry {
+        Some(entry) => {
+            unsafe { interp::jit::replace_compiled(p, entry) };
+            entry as usize
+        }
+        None => 0,
+    }
+}
 
 fn calls() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -563,6 +595,13 @@ impl Jit {
             r.refused = Some("TSUN_DERE_SKIP".to_string());
             return r;
         }
+        // Whether it ran enough for its sites to tell anything: not code made at its first call.
+        let first = WATCH.with(|w| w.borrow().get(&(p as *const Proto as usize)).is_none_or(|r| r.cells.is_empty()));
+        let cold = first && (unsafe { wait(p) } == 1 || plan::FORCED.get() == p as *const Proto);
+        plan::WARM.set(record && !cold && plan::guessing());
+        // Code made at the first call counts its entries, to be made again (`tier`).
+        let tier_at: Option<(*mut usize, usize)> =
+            (record && cold && plan::guessing()).then(|| (Box::leak(Box::new(calls() as usize)) as *mut usize, tier as *const () as usize));
         // The guesses given up for this function (`left`).
         let generic = WATCH.with(|w| w.borrow().get(&(p as *const Proto as usize)).map(|r| r.generic.clone()).unwrap_or_default());
         let analyzed = plan::GENERIC.with(|g| {
@@ -625,7 +664,7 @@ impl Jit {
         let cell: *mut usize = Box::leak(Box::new(0usize));
         let spec = {
             let b = cranelift_frontend::FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
-            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv, Some(self_ref), &mut self.module, cell).run(config)
+            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv, Some(self_ref), &mut self.module, cell, tier_at).run(config)
         };
         let t2 = Instant::now();
         let (module, ctx) = (&mut self.module, &mut self.ctx);

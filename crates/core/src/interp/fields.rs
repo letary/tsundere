@@ -160,7 +160,17 @@ unsafe fn prove_slot(pc: *mut u32, x: Value) -> Option<usize> {
 #[inline(always)]
 unsafe fn go(s: &mut St, hit: bool) -> Ctl {
     unsafe {
-        let off = if hit { 0 } else { *s.pc.add(FIELD_MISS) as i32 as isize };
+        let off = if hit {
+            0
+        } else {
+            // The first miss marks the instruction (`opcode::MISSED`), for the JIT.
+            let at = s.pc.add(FIELD_MISS) as *mut u32;
+            let w = *at;
+            if w & crate::opcode::MISSED == 0 && !cfg!(feature = "no-ic") {
+                *at = w | crate::opcode::MISSED;
+            }
+            crate::opcode::miss_offset(w)
+        };
         s.pc = s.pc.offset(FIELD_LEN as isize + off);
     }
     Ctl::Next

@@ -24,7 +24,9 @@ fn rejects_unproven_flows() {
     // A dynamic value into a typed place.
     rejects("function f(x: unknown): f64 { return x; }", "dynamic: convert it with f64(x)");
     rejects("function f(x) { const y: f64 = x; }", "dynamic: convert it with f64(x)");
-    rejects("function f(x: f64) {} f(JSON.parse('2'));", "dynamic: convert it with f64(x)");
+    // An argument is converted at the call, as a method's parameter is at its entry; a literal
+    // of another kind is still a slip.
+    rejects("function f(x: f64) {} f('2');", "dynamic: convert it with f64(x)");
     // f64 into i32.
     rejects("function f(x: f64) { const y: i32 = x; }", "convert it with i32(x)");
     // i32 arithmetic is f64 unless wrapped or a proven loop step.

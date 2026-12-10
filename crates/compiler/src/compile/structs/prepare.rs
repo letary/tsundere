@@ -14,7 +14,10 @@ pub(super) struct Found {
     methods: HashMap<String, BytePos>,
     /// Its instance getters, by name: where each one's function starts (its result's prediction).
     getters: HashMap<String, BytePos>,
-    /// Its instance methods' results declared `f64` / `i32`, by where each function starts.
+    /// Its static methods declared to return `f64` / `i32`, by name: where each one's function
+    /// starts (`Vec3.dot(a, b)`, a call on the class itself).
+    statics: HashMap<String, BytePos>,
+    /// Its methods' and getters' results declared `f64` / `i32`, by where each function starts.
     results: Vec<(BytePos, Ty)>,
     /// The class it extends, when that is a name.
     heritage: Option<String>,
@@ -103,11 +106,25 @@ impl Classes<'_> {
                 _ => None,
             })
             .collect();
+        let statics = c
+            .body
+            .iter()
+            .filter_map(|m| match m {
+                ClassMember::Method(m) if m.is_static && m.kind == MethodKind::Method && ann_ty(m.function.return_type.as_deref()) != Ty::Dyn => match &m.key {
+                    PropName::Ident(id) => Some((id.sym.to_string(), m.function.span.lo)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         let results = c
             .body
             .iter()
             .filter_map(|m| match m {
-                ClassMember::Method(m) if !m.is_static && m.kind == MethodKind::Method => Some((m.function.span.lo, ann_ty(m.function.return_type.as_deref()))),
+                // A static method's: a call on the class itself reads it (`statics`).
+                ClassMember::Method(m) if m.is_static && m.kind == MethodKind::Method => Some((m.function.span.lo, ann_ty(m.function.return_type.as_deref()))),
+                // A getter's too: a read of it is what a call of it gives (`convert::num_prop`).
+                ClassMember::Method(m) if !m.is_static && matches!(m.kind, MethodKind::Method | MethodKind::Getter) => Some((m.function.span.lo, ann_ty(m.function.return_type.as_deref()))),
                 _ => None,
             })
             .filter(|(_, t)| *t != Ty::Dyn)
@@ -118,6 +135,7 @@ impl Classes<'_> {
             typed,
             methods,
             getters,
+            statics,
             results,
             heritage,
             layout,
@@ -213,6 +231,7 @@ struct ClassHints {
     layout: Vec<(String, usize, Ty)>,
     methods: HashMap<String, BytePos>,
     getters: HashMap<String, BytePos>,
+    statics: HashMap<String, BytePos>,
 }
 
 /// How many times the module declares each name (a binding, a function, a class, at any depth).
@@ -952,7 +971,11 @@ impl Compiler {
                 let mut hints: Vec<(String, Hint)> = Vec::new();
                 let mut methods: HashMap<String, BytePos> = HashMap::new();
                 let mut getters: HashMap<String, BytePos> = HashMap::new();
+                let mut statics: HashMap<String, BytePos> = HashMap::new();
                 for &j in &chain {
+                    for (n, at) in &found[j].statics {
+                        statics.entry(n.clone()).or_insert(*at);
+                    }
                     for (n, h) in own_hints(&found[j], &read) {
                         if !hints.iter().any(|(m, _)| *m == n) {
                             hints.push((n, h));
@@ -974,9 +997,11 @@ impl Compiler {
                         hints.push((n.clone(), Hint::Number));
                     }
                 }
-                if !hints.is_empty() || !typed.is_empty() {
+                // A class with nothing declared of its instances but static methods of a number
+                // type (a namespace of functions: `Mathf.lerp`) has its entry for those.
+                if !hints.is_empty() || !typed.is_empty() || !statics.is_empty() {
                     let layout = layout.iter().enumerate().map(|(slot, (n, t))| (n.clone(), slot, *t)).collect();
-                    class_hints.push(ClassHints { pos: c.pos, hints, typed, layout, methods, getters });
+                    class_hints.push(ClassHints { pos: c.pos, hints, typed, layout, methods, getters, statics });
                 }
             }
             let now: HashSet<BytePos> = class_hints.iter().map(|h| h.pos).collect();
@@ -993,6 +1018,7 @@ impl Compiler {
                 nums: HashSet::new(),
                 methods: h.methods.clone(),
                 getters: h.getters.clone(),
+                statics: h.statics.clone(),
                 typed: h.typed.clone(),
                 kinds: Vec::new(),
                 layout: h.layout.clone(),
@@ -1070,7 +1096,7 @@ impl Compiler {
             for (at, t) in &c.results {
                 s.method_results.insert(*at, *t);
             }
-            for at in c.methods.values() {
+            for at in c.methods.values().chain(c.getters.values()).chain(c.statics.values()) {
                 if !at.is_dummy()
                     && !self.table.is_dropped(*at)
                     && let Some(t) = table.results.get(at)

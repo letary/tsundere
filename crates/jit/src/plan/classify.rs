@@ -261,7 +261,7 @@ pub(super) fn jump_target(code: &[u32], pc: usize, op: Op) -> Result<Option<usiz
     }
     match opcode::form(op).aux {
         Aux::Jump => to(word(pc + 1)? as i32 as isize),
-        a if a.has_miss() => to(word(next - 1)? as i32 as isize),
+        a if a.has_miss() => to(opcode::miss_offset(word(next - 1)?)),
         _ => Ok(None),
     }
 }

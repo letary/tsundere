@@ -289,6 +289,19 @@ pub fn quiet(op: Op) -> bool {
     )
 }
 
+/// The mark the interpreter leaves in a typed field instruction's miss word the first time the
+/// instruction takes its miss (`interp::fields::go`): what the value's declaration promised did
+/// not hold there once, so the miss is a path of the program (a parameter declared `Vec3 |
+/// number[]` that gets an array), and compiled code holds it instead of leaving at it (the JIT's
+/// `plan::cold`). The offset is the word's other 31 bits (`miss_offset`).
+pub const MISSED: u32 = 1 << 31;
+
+/// The offset in an instruction's miss word (`Aux::has_miss`), from the next instruction: signed,
+/// without the interpreter's mark (`MISSED`).
+pub fn miss_offset(w: u32) -> isize {
+    ((w << 1) as i32 >> 1) as isize
+}
+
 /// The word of an instruction in its generic form: a `CallH` as the `Call` or `CallM` the
 /// interpreter made it from (`interp/calls.rs`), and those two with C 0 (the interpreter's mark,
 /// `CALL_POLY`, cleared); any other word as it is. What a reader that plans from the code (the

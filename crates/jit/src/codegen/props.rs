@@ -66,87 +66,94 @@ impl<'a> Gen<'a> {
         self.b.set_cold_block(slow);
         let got = self.b.append_block_param(hit, I64);
         let v = self.b.append_block_param(join, I64);
-        let obj = self.is_object(x);
-        let obj = self.guard(obj);
-        self.b.ins().brif(obj, objb, &[], slow, &[]);
-
-        self.b.switch_to_block(objb);
-        let xp = self.ptr(x);
-        let (w, op) = self.word_at(pcp);
         // The site as it is now, when the function is compiled; one that has not run yet (a
         // function with a loop is compiled at its first call) as what it is likely to become.
         let form = self.read_form(i);
-        if form == Op::GetArrLen {
-            // `length` of an array or a typed array, as `op_getarrlen` reads it (the cell's own
-            // count, whatever the shape); a string's and anything else's is the VM's.
-            let is_len = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetArrLen as i64);
-            self.b.ins().brif(is_len, formb, &[], slow, &[]);
-            self.b.switch_to_block(formb);
-            let (arr, other, typed) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-            let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
-            let is_arr = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::ARRAY as i64);
-            self.b.ins().brif(is_arr, arr, &[], other, &[]);
-            self.b.switch_to_block(other);
-            let is_typed = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::TYPED as i64);
-            self.b.ins().brif(is_typed, typed, &[], slow, &[]);
-            self.b.switch_to_block(arr);
-            let len = self.b.ins().load(I32, mem(), xp, layout::ARRAY_LEN);
-            let v = self.box_int(len);
-            self.b.ins().jump(hit, &[v.into()]);
-            self.b.switch_to_block(typed);
-            let len = self.b.ins().load(I32, mem(), xp, layout::TYPED_LEN);
-            let v = self.box_int(len);
-            self.b.ins().jump(hit, &[v.into()]);
-        } else if form == Op::GetPropPoly && !poly_off() {
-            let is_poly = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropPoly as i64);
-            self.b.ins().brif(is_poly, formb, &[], slow, &[]);
-            self.b.switch_to_block(formb);
-            self.poly_probe(xp, self.p.code[i.pc + 1], hit, slow);
+        // In a function that ran before it was compiled (`plan::warm`), a site that still has not
+        // run is on a path seldom taken: the handler's call alone, no form of a cache it has not.
+        let unrun = plan::warm() && form == Op::GetProp;
+        if unrun {
+            self.b.ins().jump(slow, &[]);
         } else {
-            // The forms a shape's cache proves: the site's own, or all three for a site that has
-            // not run (each a test of the site's opcode as it is then).
-            let forms: &[Op] = match form {
-                Op::GetPropProto => &[Op::GetPropProto],
-                Op::GetPropExtra => &[Op::GetPropExtra],
-                Op::GetProp => &[Op::GetPropOwn, Op::GetPropProto, Op::GetPropExtra],
-                _ => &[Op::GetPropOwn],
-            };
-            let same = self.same_shape(xp, pcp, 2);
-            self.b.ins().brif(same, sameb, &[], slow, &[]);
-            self.b.switch_to_block(sameb);
-            for (k, &form) in forms.iter().enumerate() {
-                let then = if k == 0 { formb } else { self.b.create_block() };
-                let next = if k + 1 == forms.len() { slow } else { self.b.create_block() };
-                let is_form = self.b.ins().icmp_imm_u(IntCC::Equal, op, form as i64);
-                self.b.ins().brif(is_form, then, &[], next, &[]);
-                self.b.switch_to_block(then);
-                let r = match form {
-                    Op::GetPropProto => {
-                        let fresh = self.b.create_block();
-                        let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::GetProp) as i32 - 1));
-                        let now = self.k64(vmj::proto_epoch() as u64);
-                        let now = self.b.ins().load(I32, mem(), now, 0);
-                        let ok = self.b.ins().icmp(IntCC::Equal, epoch, now);
-                        self.b.ins().brif(ok, fresh, &[], slow, &[]);
-                        self.b.switch_to_block(fresh);
-                        let at = self.b.ins().load(I64, raw(), pcp, 16);
-                        self.b.ins().load(I64, mem(), at, 0)
-                    }
-                    // An own property past the inline slots (a function's, a class's static
-                    // method: `Mat4.compose`; a namespace's: `Math.floor`).
-                    Op::GetPropExtra => {
-                        let extra = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
-                        let at = self.slot_c(extra, w, 0);
-                        self.b.ins().load(I64, mem(), at, 0)
-                    }
-                    _ => {
-                        let at = self.slot_c(xp, w, layout::INLINE);
-                        self.b.ins().load(I64, mem(), at, 0)
-                    }
+            let obj = self.is_object(x);
+            let obj = self.guard(obj);
+            self.b.ins().brif(obj, objb, &[], slow, &[]);
+
+            self.b.switch_to_block(objb);
+            let xp = self.ptr(x);
+            let (w, op) = self.word_at(pcp);
+            if form == Op::GetArrLen {
+                // `length` of an array or a typed array, as `op_getarrlen` reads it (the cell's own
+                // count, whatever the shape); a string's and anything else's is the VM's.
+                let is_len = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetArrLen as i64);
+                self.b.ins().brif(is_len, formb, &[], slow, &[]);
+                self.b.switch_to_block(formb);
+                let (arr, other, typed) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let kind = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
+                let is_arr = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::ARRAY as i64);
+                self.b.ins().brif(is_arr, arr, &[], other, &[]);
+                self.b.switch_to_block(other);
+                let is_typed = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::TYPED as i64);
+                self.b.ins().brif(is_typed, typed, &[], slow, &[]);
+                self.b.switch_to_block(arr);
+                let len = self.b.ins().load(I32, mem(), xp, layout::ARRAY_LEN);
+                let v = self.box_int(len);
+                self.b.ins().jump(hit, &[v.into()]);
+                self.b.switch_to_block(typed);
+                let len = self.b.ins().load(I32, mem(), xp, layout::TYPED_LEN);
+                let v = self.box_int(len);
+                self.b.ins().jump(hit, &[v.into()]);
+            } else if form == Op::GetPropPoly && !poly_off() {
+                let is_poly = self.b.ins().icmp_imm_u(IntCC::Equal, op, Op::GetPropPoly as i64);
+                self.b.ins().brif(is_poly, formb, &[], slow, &[]);
+                self.b.switch_to_block(formb);
+                self.poly_probe(xp, self.p.code[i.pc + 1], hit, slow);
+            } else {
+                // The forms a shape's cache proves: the site's own, or all three for a site that has
+                // not run (each a test of the site's opcode as it is then).
+                let forms: &[Op] = match form {
+                    Op::GetPropProto => &[Op::GetPropProto],
+                    Op::GetPropExtra => &[Op::GetPropExtra],
+                    Op::GetProp => &[Op::GetPropOwn, Op::GetPropProto, Op::GetPropExtra],
+                    _ => &[Op::GetPropOwn],
                 };
-                self.b.ins().jump(hit, &[r.into()]);
-                if next != slow {
-                    self.b.switch_to_block(next);
+                let same = self.same_shape(xp, pcp, 2);
+                self.b.ins().brif(same, sameb, &[], slow, &[]);
+                self.b.switch_to_block(sameb);
+                for (k, &form) in forms.iter().enumerate() {
+                    let then = if k == 0 { formb } else { self.b.create_block() };
+                    let next = if k + 1 == forms.len() { slow } else { self.b.create_block() };
+                    let is_form = self.b.ins().icmp_imm_u(IntCC::Equal, op, form as i64);
+                    self.b.ins().brif(is_form, then, &[], next, &[]);
+                    self.b.switch_to_block(then);
+                    let r = match form {
+                        Op::GetPropProto => {
+                            let fresh = self.b.create_block();
+                            let epoch = self.b.ins().load(I32, raw(), pcp, 4 * (opcode::len(Op::GetProp) as i32 - 1));
+                            let now = self.k64(vmj::proto_epoch() as u64);
+                            let now = self.b.ins().load(I32, mem(), now, 0);
+                            let ok = self.b.ins().icmp(IntCC::Equal, epoch, now);
+                            self.b.ins().brif(ok, fresh, &[], slow, &[]);
+                            self.b.switch_to_block(fresh);
+                            let at = self.b.ins().load(I64, raw(), pcp, 16);
+                            self.b.ins().load(I64, mem(), at, 0)
+                        }
+                        // An own property past the inline slots (a function's, a class's static
+                        // method: `Mat4.compose`; a namespace's: `Math.floor`).
+                        Op::GetPropExtra => {
+                            let extra = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
+                            let at = self.slot_c(extra, w, 0);
+                            self.b.ins().load(I64, mem(), at, 0)
+                        }
+                        _ => {
+                            let at = self.slot_c(xp, w, layout::INLINE);
+                            self.b.ins().load(I64, mem(), at, 0)
+                        }
+                    };
+                    self.b.ins().jump(hit, &[r.into()]);
+                    if next != slow {
+                        self.b.switch_to_block(next);
+                    }
                 }
             }
         }

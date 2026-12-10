@@ -671,6 +671,10 @@ thread_local! {
     /// The instructions of the function being planned whose guess was given up (the JIT's `left`):
     /// each is compiled with its whole slow path, where it would leave compiled code on a miss.
     pub static GENERIC: std::cell::RefCell<std::collections::HashSet<usize>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Whether the function being compiled ran enough for its sites to tell what they see (the
+    /// JIT's `Jit::compile`): a site that has still not run is then one that seldom does, and is
+    /// compiled as its handler's call alone (`warm`).
+    pub static WARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The function `compile_callee` compiles now: `analyze` takes it whatever its typed share.
     pub static FORCED: std::cell::Cell<*const Proto> = const { std::cell::Cell::new(std::ptr::null()) };
 }
@@ -756,6 +760,13 @@ pub fn declared_len(p: &Proto, pc: usize) -> Option<LenOf> {
     len.then_some(of)
 }
 
+/// Whether the function being compiled ran before (`WARM`): it was called `calls` times
+/// interpreted, or its first code, made at its first call, counted them (docs/jit.md, "What is
+/// compiled, and when").
+pub fn warm() -> bool {
+    WARM.get()
+}
+
 /// An array the source declared the receiver of an element's read to be (`Proto::hints`: 10 to
 /// 12), which compiled code reads as that array alone: a dense array of doubles or of int32s
 /// (their kind and an index inside, one load), an array of any other elements (one without
@@ -796,6 +807,12 @@ pub fn declared_elem(p: &Proto, pc: usize) -> Option<Elem> {
     }
 }
 
+/// Whether the interpreter took the miss of the typed field instruction at `pc` before the
+/// function was compiled (`opcode::MISSED`, the mark in its miss word).
+fn missed(class: Class, code: &[u32], pc: usize) -> bool {
+    matches!(class, Class::GetField(_)) && code.get(pc + opcode::len(opcode::op_of(code[pc])) - 1).is_some_and(|w| w & opcode::MISSED != 0)
+}
+
 /// The most instructions a typed function compiled whatever its typed share has (`analyze`).
 const SMALL_TYPED: usize = 24;
 
@@ -809,6 +826,11 @@ const SMALL_TYPED: usize = 24;
 /// as that code ran compiled, since it has no typed instruction. The misses of element accesses
 /// (a hole, an index past the end) are part of what a correct program does, and stay compiled.
 /// `TSUN_DERE_COLD=0` compiles these too (to price them).
+///
+/// Not a `GetField*` the interpreter saw miss (`missed`): there the declaration is of several
+/// kinds of value (`Vec3 | number[]`, the compiler's guess its one class) and another one comes,
+/// so the miss is held compiled from the start, where it would leave again and again until the
+/// function was compiled once more without the guess.
 fn cold(class: Class) -> bool {
     matches!(class, Class::GetField(_) | Class::NewStruct) && std::env::var_os("TSUN_DERE_COLD").is_none_or(|v| v != "0")
 }
@@ -842,7 +864,9 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         let ins = Ins { pc, w, class, target, call_ret: None, keeps: false, guess: guessing() && guesses(class, p, pc) && !generic(pc), either: false };
         if let Some(t) = target {
             leaders.push(t);
-            if cold(class) { misses.push(t) } else { work.push(t) }
+            // A miss left to the interpreter, unless it is taken: the interpreter saw it
+            // (`missed`), or compiled code left at it too often (`generic`: the exit is a guess).
+            if cold(class) && !missed(class, code, pc) && !generic(t) { misses.push(t) } else { work.push(t) }
         }
         if ins.falls() {
             let next = ins.next();
@@ -858,7 +882,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     for pc in misses {
         let Some(&w) = code.get(pc) else { return Err(format!("control reaches pc {pc}, past the end")) };
         let w = opcode::generic(w);
-        found.entry(pc).or_insert(Ins { pc, w, class: Class::Exit, target: None, call_ret: None, keeps: false, guess: false, either: false });
+        found.entry(pc).or_insert(Ins { pc, w, class: Class::Exit, target: None, call_ret: None, keeps: false, guess: guessing(), either: false });
     }
     let mut ins: Vec<Ins> = found.into_values().collect();
     ins.sort_by_key(|i| i.pc);
@@ -1550,12 +1574,14 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
 
 
 /// The share of a function's instructions, in percent, that must be typed for it to be compiled
-/// (10; `TSUN_DERE_SHARE=n` sets it, for a measurement): an untyped instruction is hundreds of
-/// bytes of machine code (docs/jit.md, "Code size"), so a function that is mostly untyped costs
-/// more compiled than it gains. Read once.
+/// (50; `TSUN_DERE_SHARE=n` sets it): an untyped instruction is hundreds of bytes of machine code
+/// (docs/jit.md, "Code size"), which a long function run once a frame runs slower than the
+/// interpreter runs its handler. A game's frame by the share (the interpreter's 1051 to 1118 us):
+/// every function compiled 2647, at 10 % 1293 to 1391, at 20 % 1181, at 40 % 1119, at 50 % 1108,
+/// at 60 % 1087, at 80 % 1091. Read once.
 fn typed_share() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("TSUN_DERE_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(10))
+    *N.get_or_init(|| std::env::var("TSUN_DERE_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(50))
 }
 
 /// How uncounted values are compiled (`TSUN_DERE_BORROW`; see "Uncounted values"). Read once.

@@ -107,24 +107,26 @@ const allExecutors: Executor[] = [
   { name: "tree", exe: tsunExe, pre: [], env: { TSUN_TREE: "1" } },
   { name: "loop", exe: build("target/loop"), pre: [] },
   { name: "stats", exe: build("target/stats"), pre: ["--stats"], stats: true },
-  { name: "jit", exe: jitExe, pre: [] },
+  { name: "jit", exe: jitExe, pre: [], env: { TSUN_DERE_LEFT: "2", TSUN_DERE_WAIT: "2", TSUN_DERE_SHARE: "10" } },
   { name: "jit-off", exe: jitExe, pre: [], env: { TSUN_DERE: "0" } },
-  ...[1, 7, 100].map((n) => ({ name: `jit-fuel${n}`, exe: jitExe, pre: [], env: { TSUN_DERE_FUEL: String(n) }, family: ["jit"] })),
+  ...[1, 7, 100].map((n) => ({ name: `jit-fuel${n}`, exe: jitExe, pre: [], env: { TSUN_DERE_FUEL: String(n), TSUN_DERE_WAIT: "2", TSUN_DERE_SHARE: "10" }, family: ["jit"] })),
   // Every function compiled, typed or not (`TSUN_DERE_ALL=1`): every instruction the JIT runs.
-  { name: "jit-all", exe: jitExe, pre: [], env: { TSUN_DERE_ALL: "1" }, family: ["jit"] },
-  { name: "jit-all-fuel7", exe: jitExe, pre: [], env: { TSUN_DERE_ALL: "1", TSUN_DERE_FUEL: "7" }, family: ["jit"] },
+  // With the fuel, the calls of a callee known where it runs are made at the site too
+  // (`TSUN_DERE_INLINE_CALLS=1`), which nothing else runs now.
+  { name: "jit-all", exe: jitExe, pre: [], env: { TSUN_DERE_ALL: "1", TSUN_DERE_LEFT: "2", TSUN_DERE_WAIT: "2" }, family: ["jit"] },
+  { name: "jit-all-fuel7", exe: jitExe, pre: [], env: { TSUN_DERE_ALL: "1", TSUN_DERE_LEFT: "2", TSUN_DERE_WAIT: "2", TSUN_DERE_FUEL: "7", TSUN_DERE_INLINE_CALLS: "1" }, family: ["jit"] },
   // Uncounted values (docs/jit.md, "Uncounted values"): every read of one tested to be of a live
   // value (`TSUN_DERE_BORROW=check`), with every function compiled, and with exits and slow paths
   // forced; and none made (`TSUN_DERE_BORROW=0`), the code a comparison measures against.
-  { name: "jit-kept", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "check", TSUN_DERE_ALL: "1" }, family: ["jit"] },
-  { name: "jit-kept-fuel3", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "check", TSUN_DERE_ALL: "1", TSUN_DERE_FUEL: "3" }, family: ["jit"] },
-  { name: "jit-counted", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "0", TSUN_DERE_ALL: "1" }, family: ["jit"] },
-  { name: "jit-stats", exe: jitStatsExe, pre: ["--stats"], stats: true, family: ["jit", "stats"] },
-  { name: "jit-stats-fuel7", exe: jitStatsExe, pre: ["--stats"], env: { TSUN_DERE_FUEL: "7" }, stats: true, family: ["jit", "stats"] },
+  { name: "jit-kept", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "check", TSUN_DERE_ALL: "1", TSUN_DERE_LEFT: "2", TSUN_DERE_WAIT: "2" }, family: ["jit"] },
+  { name: "jit-kept-fuel3", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "check", TSUN_DERE_ALL: "1", TSUN_DERE_LEFT: "2", TSUN_DERE_WAIT: "2", TSUN_DERE_FUEL: "3" }, family: ["jit"] },
+  { name: "jit-counted", exe: jitExe, pre: [], env: { TSUN_DERE_BORROW: "0", TSUN_DERE_ALL: "1", TSUN_DERE_LEFT: "2", TSUN_DERE_WAIT: "2" }, family: ["jit"] },
+  { name: "jit-stats", exe: jitStatsExe, pre: ["--stats"], env: { TSUN_DERE_SHARE: "10" }, stats: true, family: ["jit", "stats"] },
+  { name: "jit-stats-fuel7", exe: jitStatsExe, pre: ["--stats"], env: { TSUN_DERE_FUEL: "7", TSUN_DERE_SHARE: "10" }, stats: true, family: ["jit", "stats"] },
   // Inlined bodies behind their guards wherever the compiler's own guess names a target
   // (`TSUN_INLINE_OWN=2`, test scaffolding): every case gives what its calls give.
   { name: "inline", exe: tsunExe, pre: [], env: { TSUN_INLINE_OWN: "2", TSUN_VERIFY: "1" }, family: ["inline"] },
-  { name: "jit-inline", exe: jitExe, pre: [], env: { TSUN_INLINE_OWN: "2", TSUN_DERE_ALL: "1", TSUN_DERE_FUEL: "7" }, family: ["jit", "inline"] },
+  { name: "jit-inline", exe: jitExe, pre: [], env: { TSUN_INLINE_OWN: "2", TSUN_DERE_ALL: "1", TSUN_DERE_LEFT: "2", TSUN_DERE_WAIT: "2", TSUN_DERE_FUEL: "7" }, family: ["jit", "inline"] },
 ];
 
 type Case = {

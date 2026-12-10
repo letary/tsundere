@@ -500,11 +500,19 @@ impl<'a> Gen<'a> {
             // A host function's fast entry, called from here (`host_call`), at a site that enters
             // no callee directly; else the VM's call, on the window where the bytecode has it.
             let host = (typed.is_none() && i.op() != Op::CallT && a + 4 + n <= nregs).then(|| self.b.create_block());
-            self.direct(i, d, generic, done, host);
-            if let Some(hb) = host {
-                self.reps = before.clone();
-                self.b.switch_to_block(hb);
-                self.host_call(i, a, n, done, generic);
+            if typed.is_none() && d.callee.is_none() && !inline_calls() {
+                // A callee known only where the call runs (a method, a value called): the VM's
+                // call, which enters the callee's compiled code itself, or a host function's fast
+                // entry (`vmj::call`). The same guards, frame and returns made here took a
+                // kilobyte at every such site for a fifth of the call's time ("Calls").
+                self.b.ins().jump(generic, &[]);
+            } else {
+                self.direct(i, d, generic, done, host);
+                if let Some(hb) = host {
+                    self.reps = before.clone();
+                    self.b.switch_to_block(hb);
+                    self.host_call(i, a, n, done, generic);
+                }
             }
         }
         self.reps = before.clone();
@@ -1239,4 +1247,11 @@ impl<'a> Gen<'a> {
 fn ret_inline() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("TSUN_DERE_RET_INLINE").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+}
+
+/// `TSUN_DERE_INLINE_CALLS=1`: a call of a callee known only where it runs enters it from the
+/// site, as every such call did (a comparison: docs/jit.md, "Calls").
+fn inline_calls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSUN_DERE_INLINE_CALLS").is_ok_and(|v| v != "0"))
 }

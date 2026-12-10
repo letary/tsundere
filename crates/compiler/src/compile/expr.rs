@@ -996,7 +996,7 @@ impl Compiler {
                 }
                 (t, key) => {
                     let blame: Vec<_> = key.into_iter().collect();
-                    self.texpr_to(&arg.expr, w + 4 + i, t, &format!("argument {} of `{fname}`", i + 1), &blame)?
+                    self.targ_to(&arg.expr, w + 4 + i, t, &format!("argument {} of `{fname}`", i + 1), &blame)?
                 }
             }
         }

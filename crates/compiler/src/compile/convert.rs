@@ -96,7 +96,28 @@ impl Compiler {
     pub(super) fn num_prop(&self, e: &Expr) -> bool {
         let Expr::Member(m) = unparen(e) else { return false };
         let MemberProp::Ident(f) = &m.prop else { return false };
-        matches!(self.pred_of(&m.obj), Pred::Obj(i) if self.structs.objs[i].nums.contains(f.sym.as_str()))
+        let Pred::Obj(i) = self.pred_of(&m.obj) else { return false };
+        let o = &self.structs.objs[i];
+        // A getter declared to return a number type is read the same: what it returns is that
+        // number, and `+x` of it is `x` (`get slip(): f64`, read as `wheel.slip`).
+        o.nums.contains(f.sym.as_str()) || o.getters.get(f.sym.as_str()).is_some_and(|at| self.structs.method_results.get(at).is_some_and(|t| *t != Ty::Dyn))
+    }
+
+    /// Whether a leaf of the arithmetic `e` is a call of a method declared to return a number
+    /// type, on a predicted instance (`numeric_call`'s last case): `wheel.grip() * 2`.
+    fn has_method_num(&self, e: &Expr) -> bool {
+        match unparen(e) {
+            Expr::Bin(b) => self.has_method_num(&b.left) || self.has_method_num(&b.right),
+            Expr::Unary(u) => self.has_method_num(&u.arg),
+            Expr::Call(c) => {
+                let Callee::Expr(callee) = &c.callee else { return false };
+                let Expr::Member(m) = unparen(callee) else { return false };
+                let MemberProp::Ident(f) = &m.prop else { return false };
+                !c.args.iter().any(|a| a.spread.is_some())
+                    && self.method_of(&m.obj, f.sym.as_str()).is_some_and(|at| self.structs.method_results.get(&at).is_some_and(|t| *t != Ty::Dyn))
+            }
+            _ => false,
+        }
     }
 
     /// Whether `e`, whose value goes to no typed place, is arithmetic that reads a number by its
@@ -119,7 +140,7 @@ impl Compiler {
             Expr::Unary(u) => u.op == UnaryOp::Minus,
             _ => false,
         };
-        if !arith || !(self.has_num_prop(e) || self.has_field_read(e)) {
+        if !arith || !(self.has_num_prop(e) || self.has_field_read(e) || self.has_method_num(e)) {
             return false;
         }
         self.conv_view = true;
@@ -203,6 +224,8 @@ impl Compiler {
     fn method_of(&self, obj: &Expr, name: &str) -> Option<BytePos> {
         match self.pred_of(obj) {
             Pred::Obj(i) => self.structs.objs[i].methods.get(name).copied(),
+            // The class itself: a static method (`Vec3.dot(a, b)`).
+            Pred::ObjClass(i) => self.structs.objs[i].statics.get(name).copied(),
             _ => None,
         }
     }
@@ -246,6 +269,12 @@ impl Compiler {
         match unparen(e) {
             Expr::Member(m) => {
                 let MemberProp::Ident(f) = &m.prop else { unreachable!("a number property's read") };
+                // A getter's read is the read as written, which a bundler's target makes the
+                // getter's body in place (`GuardGetter`), and then the conversion; `GetPropN`
+                // would call the getter through the VM at every read.
+                if matches!(self.pred_of(&m.obj), Pred::Obj(i) if !self.structs.objs[i].nums.contains(f.sym.as_str())) {
+                    return self.as_written_then(e, dst, Op::ToF64);
+                }
                 let mark = self.mark();
                 let r = self.conv_recv(&m.obj)?;
                 self.emit(enc_abc(Op::GetPropN, dst as u32, r as u32, 0));
@@ -269,7 +298,7 @@ impl Compiler {
 
     /// `dst = gate(e)`: `e` as written (its receiver and its arguments are no typed tree), then the
     /// conversion `gate` (`ToF64` / `ToI32`).
-    fn as_written_then(&mut self, e: &Expr, dst: usize, gate: Op) -> R<()> {
+    pub(super) fn as_written_then(&mut self, e: &Expr, dst: usize, gate: Op) -> R<()> {
         let m = self.mark();
         let r = self.alloc(1, e.span())?;
         let was = core::mem::replace(&mut self.conv_view, false);

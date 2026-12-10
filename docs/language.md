@@ -102,6 +102,12 @@ It is a hint ("Number hints", below).
   a literal that fits, another typed place, arithmetic on typed values, a typed function's result
   or a gate; anything else is a compile error that names the fix (`` `n` is f64, but this value
   is dynamic: convert it with f64(x) ``). `i32` widens to `f64` implicitly; nothing narrows.
+  **An argument of a typed function's call is the exception**: a value of no number type (a
+  property, an element, an `any`), or an `f64` for an `i32` parameter, is converted as the
+  parameter's gate converts it, with nothing written. A method's parameter is converted at its
+  entry whatever the caller wrote (below), and a function a library declares typed must take its
+  users' values the same way, not fail their build. A literal of another kind (`f("a")`,
+  `f({})`) is still the error: nobody means it.
 - **The gates** `f64(x)` and `i32(x)` are the only run-time conversions: `+x` and `x | 0`, with
   JS's ToNumber (a string parsed, an object's `valueOf` run), so they never fail.
 - **Arithmetic.** `+ - * / %` on typed operands is an `f64`, as JS computes in doubles. An `i32`
@@ -307,7 +313,12 @@ cannot type stays dynamic.
 
 - **Exact flows** (a typed value, a tree of guarded reads, `Math.f(...)`, a method of a
   predicted instance declared to return a number, a branch narrowed by `typeof v === "number"`)
-  type the variable as they are.
+  type the variable as they are. A method or a getter declared `f64` / `i32` is such a number
+  where it is called or read, with no gate around it: `const a = wheel.slip * 2` of `get slip():
+  f64` is typed arithmetic and `a` an `f64`, and so is `wheel.grip() * a`. The read or the call
+  is made as written (a bundler's target puts the body in place) and converted, so an object
+  that passes for the instance with something else there gives `+x` of it, as a property
+  declared `f64` does.
 - **A converted flow** is a lone read of a field or an element (`const x = a[i]`): the variable
   holds `+x` where the text holds `x`. That differs only for `undefined`, so such a variable is
   typed only when no use of it can tell (`infer.rs`, `Use`, has the table: arithmetic and
