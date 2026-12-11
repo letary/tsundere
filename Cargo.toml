@@ -8,7 +8,7 @@ default-members = ["crates/builtins", "crates/capi", "crates/compiler", "crates/
 edition = "2024"
 # One version for every crate. A change of the bytecode file's format (`file::VERSION`) is a new
 # minor version, as is a change of the SWC versions the `bundler` feature takes.
-version = "0.2.1"
+version = "0.2.2"
 license = "MIT"
 repository = "https://github.com/letary/tsundere"
 # No `rust-version`: the engine builds on the nightly of rust-toolchain.toml only (it uses unstable
@@ -19,12 +19,12 @@ repository = "https://github.com/letary/tsundere"
 [workspace.dependencies]
 # The workspace's crates as dependencies: the path, and the version crates.io needs beside it
 # (keep it the workspace's). Dev-dependencies name the path alone, so that publishing strips them.
-tsundere-builtins = { path = "crates/builtins", version = "0.2.1" }
-tsundere-compiler = { path = "crates/compiler", version = "0.2.1" }
-tsundere-core = { path = "crates/core", version = "0.2.1" }
-tsundere-jit = { path = "crates/jit", version = "0.2.1" }
-tsundere-regexp = { path = "crates/regexp", version = "0.2.1" }
-tsundere-vm = { path = "crates/vm", version = "0.2.1" }
+tsundere-builtins = { path = "crates/builtins", version = "0.2.2" }
+tsundere-compiler = { path = "crates/compiler", version = "0.2.2" }
+tsundere-core = { path = "crates/core", version = "0.2.2" }
+tsundere-jit = { path = "crates/jit", version = "0.2.2" }
+tsundere-regexp = { path = "crates/regexp", version = "0.2.2" }
+tsundere-vm = { path = "crates/vm", version = "0.2.2" }
 # The SWC the compiler parses with and `tsundere-vm`'s `bundler` feature re-exports: the same for
 # both, so that a bundler's tree is the compiler's.
 swc_common = "28.0.0"
