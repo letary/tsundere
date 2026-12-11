@@ -150,6 +150,14 @@ function f(v: number, c: C) { return v * c.g }";
 fn a_math_call_is_one_instruction_and_a_math_constant_a_number() {
     // `Math.f(x)` of the realm's `Math`: `MathF`, the call as written after it for the miss.
     typed("function f(x: number, y: number) { return Math.abs(x) + Math.max(x, y) }", "f", &["MathF", "GetProp", "CallM"], &[]);
+    // Where its result flows into typed code: `MathNF`, the double with no conversion, then the
+    // call as written and its `ToF64` for the miss; a lone variable is read from its register.
+    typed("function f(x: f64, y: f64): f64 { return Math.sqrt(x) + Math.max(x, y) }", "f", &["MathNF", "GetProp", "CallM", "ToF64"], &["MathF"]);
+    let d = dis("function f(x: f64): f64 { return Math.sqrt(x) }", "f");
+    assert!(d.lines().any(|l| l.contains("MathNF") && l.contains("r1")), "the argument is not read from its register:\n{d}");
+    // Not a function `MathF` has (the call, then `ToF64` / `ToI32`), nor in a generator.
+    typed("function f(x: f64): f64 { return Math.sinh(x) + Math.imul(x, 2) }", "f", &["CallM", "ToF64", "ToI32"], &["MathNF", "MathF"]);
+    typed("function* f(x: number) { const a = Math.abs(x); yield a }", "f", &["MathF"], &["MathNF"]);
     // `x.charCodeAt(i)`: `StrCodeAt` after the receiver and the argument, the method's read and
     // its call as written after it for the miss; not with another count of arguments.
     typed("function f(s: string, i: number) { return s.charCodeAt(i) }", "f", &["StrCodeAt", "GetProp", "CallM"], &[]);

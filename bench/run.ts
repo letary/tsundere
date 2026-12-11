@@ -14,6 +14,7 @@
 //   tsun-loop   target/loop/release/tsun-dev.exe (--features loop-dispatch, if built)
 //   tsun-noic   target/noic/release/tsun-dev.exe (--features no-ic, if built)
 //   qjs        bench/engines/qjs.exe: the QuickJS the LeCodes desktop host links (bench/build-qjs.sh)
+//   hermes     bench/engines/hermes.exe -O: the Hermes React Native ships (bench/build-hermes.sh)
 //   v8-nojit   node --jitless
 //   jsc-nojit  bun with BUN_JSC_useJIT=0
 //
@@ -36,12 +37,15 @@ const runs = runsAt >= 0 ? Number(args[runsAt + 1]) : 5;
 const filter = args.find((a, i) => !a.startsWith("--") && (runsAt < 0 || i !== runsAt + 1));
 
 const PRELUDE = "const now = () => performance.now(); const print = console.log;\n";
+// Hermes's command line has `print` but no `performance`: its clock is `Date.now()`, whole milliseconds.
+const HERMES_PRELUDE = "const now = () => Date.now();\n";
 
 type Engine = {
   name: string;
   exe: string;
   args: (file: string) => string[];
-  prelude: boolean;
+  // Put before the program: what the engine lacks of `now` / `print`.
+  prelude?: string;
   env?: Record<string, string>;
   // The program's source file; none: the engine skips the program. Default bench/<name>.js.
   source?: (name: string) => string | undefined;
@@ -53,14 +57,15 @@ const typedSource = (name: string) => {
 };
 
 const engines: Engine[] = [
-  { name: "tsun", exe: join(root, "target/release/tsun-dev.exe"), args: (f) => ["run", f], prelude: false },
-  { name: "tsun-typed", exe: join(root, "target/release/tsun-dev.exe"), args: (f) => ["run", f], prelude: false, source: typedSource },
-  { name: "tsun-jit", exe: join(root, "target/jit/release/tsun-dev.exe"), args: (f) => ["run", f], prelude: false, source: typedSource },
-  { name: "tsun-loop", exe: join(root, "target/loop/release/tsun-dev.exe"), args: (f) => ["run", f], prelude: false },
-  { name: "tsun-noic", exe: join(root, "target/noic/release/tsun-dev.exe"), args: (f) => ["run", f], prelude: false },
-  { name: "qjs", exe: join(bench, "engines/qjs.exe"), args: (f) => [f], prelude: false },
-  { name: "v8-nojit", exe: "node", args: (f) => ["--jitless", f], prelude: true },
-  { name: "jsc-nojit", exe: "bun", args: (f) => [f], prelude: true, env: { BUN_JSC_useJIT: "0" } },
+  { name: "tsun", exe: join(root, "target/release/tsun-dev.exe"), args: (f) => ["run", f] },
+  { name: "tsun-typed", exe: join(root, "target/release/tsun-dev.exe"), args: (f) => ["run", f], source: typedSource },
+  { name: "tsun-jit", exe: join(root, "target/jit/release/tsun-dev.exe"), args: (f) => ["run", f], source: typedSource },
+  { name: "tsun-loop", exe: join(root, "target/loop/release/tsun-dev.exe"), args: (f) => ["run", f] },
+  { name: "tsun-noic", exe: join(root, "target/noic/release/tsun-dev.exe"), args: (f) => ["run", f] },
+  { name: "qjs", exe: join(bench, "engines/qjs.exe"), args: (f) => [f] },
+  { name: "hermes", exe: join(bench, "engines/hermes.exe"), args: (f) => ["-O", "-w", f], prelude: HERMES_PRELUDE },
+  { name: "v8-nojit", exe: "node", args: (f) => ["--jitless", f], prelude: PRELUDE },
+  { name: "jsc-nojit", exe: "bun", args: (f) => [f], prelude: PRELUDE, env: { BUN_JSC_useJIT: "0" } },
 ].filter((e) => !e.exe.includes(root) || existsSync(e.exe));
 
 const driver = readFileSync(join(bench, "driver.js"), "utf8");
@@ -74,8 +79,8 @@ type Cell = { ms: number; sum: number } | { error: string };
 
 function run(e: Engine, name: string, src: string): Cell {
   const source = readFileSync(src, "utf8") + "\n" + driver;
-  const file = join(tmp, `${name}${e.prelude ? ".pre" : ""}${src.endsWith(".ts") ? ".ts" : ".js"}`);
-  writeFileSync(file, (e.prelude ? PRELUDE : "") + source);
+  const file = join(tmp, `${name}.${e.name}${src.endsWith(".ts") ? ".ts" : ".js"}`);
+  writeFileSync(file, (e.prelude ?? "") + source);
   let best = Infinity;
   let sum = NaN;
   for (let i = 0; i < runs; i++) {

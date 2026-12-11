@@ -527,6 +527,7 @@ impl<'a> Gen<'a> {
             vmj::loose_eq_primitive as *const () as usize,
             vmj::prove_fields as *const () as usize,
             vmj::check_kept as *const () as usize,
+            vmj::math_f as *const () as usize,
             f.fmod,
             f.to_int32,
             f.mul_wrap,
@@ -1400,6 +1401,7 @@ impl<'a> Gen<'a> {
             }
             Class::StrCode => self.str_code(i, edges),
             Class::MathF => self.math_f(i, edges),
+            Class::MathN => self.math_n(i, edges),
             Class::Move => {
                 let (a, b) = (i.a(), i.b());
                 match self.reps[b] {

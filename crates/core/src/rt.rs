@@ -410,16 +410,21 @@ unsafe fn chunk_alloc() -> *mut u8 {
 
 #[inline(always)]
 pub(crate) unsafe fn free(p: *mut u8, size: usize) {
+    unsafe { free_to(p, free_head(size)) }
+}
+
+/// `free` of a cell into the free list at `head`, its size class's (`free_head`, which a shape may
+/// keep: `Shape::free_list`): marked free, then pushed.
+#[inline(always)]
+pub(crate) unsafe fn free_to(p: *mut u8, head: *mut *mut u8) {
     unsafe {
         if cfg!(feature = "stats") {
             FREES += 1;
         }
-        let class = (size - 1) >> CLASS_SHIFT;
-        let heap = &raw mut (*rt()).heap;
         let cell = p as *mut FreeCell;
         (*cell).hdr.kind = KIND_FREE;
-        (*cell).next = (*heap).free[class];
-        (*heap).free[class] = cell;
+        (*cell).next = *head as *mut FreeCell;
+        *head = cell as *mut u8;
     }
 }
 

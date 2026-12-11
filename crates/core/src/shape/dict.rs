@@ -49,6 +49,7 @@ impl Shape {
                 holes: 0,
                 stamp: super::next_stamp(),
                 kinds: None,
+                free_list: core::ptr::null_mut(),
             }))
         }
     }

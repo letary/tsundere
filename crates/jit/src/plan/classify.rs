@@ -118,6 +118,7 @@ pub(super) fn classify(w: u32, p: &Proto) -> Class {
         Op::GetFieldD => GetFieldD,
         Op::SetFieldD => SetFieldD,
         Op::MathF => MathF,
+        Op::MathNF => MathN,
         Op::StrCodeAt => StrCode,
         Op::GetNumF => GetNum { int: false, imm: false },
         Op::GetNumFI => GetNum { int: false, imm: true },
@@ -200,6 +201,7 @@ pub fn effects(w: u32) -> Effects {
         | GetElemF | GetElemW | GetElemV | GetTypedF | GetTypedW | GetNumF | GetNumW => e(&[b, c], &[a]),
         GetNumsF | GetElems => e(&[b], &range(a, (c >> 4) + 1)),
         MathF => e(&range(a + 4, b), &[a]),
+        MathNF => e(&range(b, tsundere_core::interp::MATH_FNS[c].1 as usize), &[a]),
         StrCodeAt => e(&[a + 3, a + 4], &[a]),
         Neg | AddK | SubK | MulK | DivK | ModK | AddI | SubI | Incr | ToNum | ToNumeric | BitNot | TypeOf | ToStr | ToKey | GetElemI | DelProp
         | GetFieldF | GetFieldW | GetFieldV | GetLenW | GetNumFI | GetNumWI | GetCell | ToF64 | ToI32 | GetFieldNF | GetFieldNW | GetPropN | GetFieldD => e(&[b], &[a]),

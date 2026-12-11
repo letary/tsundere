@@ -328,6 +328,10 @@ break it, are gone: language.md, "Struct classes (removed)".)
   still what they held: a property added or deleted, an accessor, a new prototype, `freeze`, a
   field made read-only, the object made a prototype. An internal key (a private name, a `WeakMap`
   entry) keeps the kinds.
+- The free reads by it too: an object of a layout whose every field is a number holds nothing in
+  its slots, and its cell is given back with no loop over them ([values.md](values.md),
+  "Reference counting"). An internal key's slot is past the fields, so a shape with one is freed
+  as any.
 
 ## Objects with native data
 

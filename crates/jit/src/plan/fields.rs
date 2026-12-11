@@ -91,6 +91,10 @@ fn site(i: &Ins, p: &Proto) -> Option<(usize, Field)> {
         // The slot is the cache's; a value of another shape with the property there passes too.
         Class::GetProp if own_site(i, p, Op::GetPropOwn) => (i.b(), FIELD_READ),
         Class::SetProp if own_site(i, p, Op::SetPropOwn) => (i.a(), FIELD_WRITE),
+        // A store whose site's cache found a number's slot of a typed layout (`SetPropNum`: a
+        // typed value written to a typed field, which the compiler leaves a property's write):
+        // the store of a typed field, proved as `SetFieldF` / `W`'s is.
+        Class::SetProp if num_store(i, p).is_some() => (i.a(), if num_store(i, p) == Some(true) { FIELD_I32 } else { FIELD_F64 }),
         _ => return None,
     };
     let atom = *p.code.get(i.pc + 1)?;
@@ -101,6 +105,17 @@ fn site(i: &Ins, p: &Proto) -> Option<(usize, Field)> {
 /// an own inline slot), while compiled code is made of guesses (`guessing`).
 fn own_site(i: &Ins, p: &Proto, form: Op) -> bool {
     guessing() && p.code.get(i.pc).is_some_and(|w| opcode::decode(*w & 0xff) == Some(form))
+}
+
+/// Whether the property write `i` is in the cached form of a typed field's store now
+/// (`SetPropNum`: its site ran, and found a number's slot of a typed layout), while compiled code
+/// is made of guesses; and whether the slot is an `I32` one (the site's last word: 0 `F64`, 1
+/// `I32`).
+pub fn num_store(i: &Ins, p: &Proto) -> Option<bool> {
+    if i.class != Class::SetProp || !own_site(i, p, Op::SetPropNum) {
+        return None;
+    }
+    Some(*p.code.get(i.pc + opcode::len(Op::SetProp) - 1)? != 0)
 }
 
 /// Whether an access is a lead of its group even when it is alone in it: one whose handler may run

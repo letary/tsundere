@@ -36,6 +36,7 @@ Conventions of the names, which the table keeps:
 | `GetProp*`, `SetProp*` | a property access with its 7-word cache; the generic form rewrites itself |
 | `GetFieldD`, `SetFieldD` | a declared field's read or write, of any kind, off a receiver predicted its class's instance: the cached read or write of one shape, the generic one its slow path ([language.md](language.md), "Declared fields") |
 | `MathF` | `Math.f(x)` computed in place, with the offset of the code after the call as written ("Math calls", below) |
+| `MathNF` | the same where the result flows into typed code: the double, with no conversion after ("Math calls") |
 | `StrCodeAt` | `s.charCodeAt(i)` taken in place, with the offset of the code after the call as written ("String calls", below) |
 | `IterNextPair` | a `for..of` step and the `[a, b]` of its value in one instruction ("Pair loops", below) |
 | `GuardFn`, `GuardGetter` | the guard of an inlined method's or getter's body, with the function it proves and the offset of the call or the read as written ("Inlined calls", below) |
@@ -86,6 +87,30 @@ x64, interpreted, ns a call (the loop around it taken off): `Math.abs(x)` 5.6 as
 `Math.max(a, b)` 7.6 and 4.4, `Math.sqrt(x)` 5.6 and 3.3. Compiled code takes the call as written
 every time (it knows the callee by its function and computes it inline: [jit.md](jit.md)), so it
 runs what it ran.
+
+**Where the result flows into typed code** (a typed variable, typed arithmetic:
+[language.md](language.md), "Inference") the call as written is followed by `ToF64`, and the
+instruction before them is `MathNF`:
+
+```text
+MathNF  dst, x, f  -> done
+<the arguments into the window, where they are not there>
+GetMod  w+3, Math
+GetProp w, w+3, .f
+CallM   w, n
+ToF64   dst, w
+done:
+```
+
+The proof and the arithmetic are `MathF`'s; the result is the kernel's double written to `dst`
+as it is, where `MathF` makes an int32 of an integer for `ToF64` to make a double of again. The
+arguments are the registers from `x`: the window's, or, for a lone argument that is a variable in
+a register, the variable's own (it is moved into the window after the instruction, for the call
+alone). The verifier holds `dst` a double on the jump's edge, and untouched on the other.
+
+x64, ns an iteration of a typed loop, `s += Math.sqrt(x)` and `s += Math.abs(x)` (the loop with
+a multiplication there: 3.8 interpreted, 0.44 compiled): interpreted 6.7 and 6.7 with `MathF`,
+5.4 and 4.9 with `MathNF`; compiled 2.0 and 1.9, now 1.7 and 1.0 ([jit.md](jit.md)).
 
 The compiler also knows the numbers of `Math` (`Math.PI`, `Math.E`, ...: read-only by the
 specification) in a module that never binds or assigns a `Math`, and folds arithmetic of
@@ -241,13 +266,13 @@ debug          the rest of the file, optional: sources, positions, real names
 
 A file belongs to the engine that wrote it. Its header carries:
 
-- **`VERSION`** (`bytecode`, 13 at this commit): changed by hand when the layout changes, or
+- **`VERSION`** (`bytecode`, 14 at this commit): changed by hand when the layout changes, or
   when an opcode keeps its name and form but not its meaning, and with each format the engine
   releases (11: `StrCodeAt`; 12: `IterNextPair`, a function's layout fields with their kinds
   and its layout values, an object literal's shape with its slots' kinds, `NewStruct` of six
   words, of any class with its layout's values, a field given no argument by its two bits of
   the dense word, and `InitFields`, and the guards of inlined bodies, `GuardFn` and `GuardGetter`;
-  no struct class's fields any more, nor `ClassClose`);
+  no struct class's fields any more, nor `ClassClose`; 14: `MathNF`);
 - **the opcode table's fingerprint** (`bytecode::opcodes`): an FNV-1a hash of every opcode's name,
   length and form, in order. Adding, removing, reordering or reshaping an opcode changes it with
   nobody having to remember a number.

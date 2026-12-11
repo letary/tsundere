@@ -228,6 +228,17 @@ an index, an inlined getter's guard).
   written. They count as typed for the compile policy. Outside a group (`TSUN_DERE_GROUPS=0`)
   each tests the instruction's cache inline and calls the handler's slow path (`vmj::decl_get`,
   `decl_set`).
+- **A typed value written to a typed field** with nothing guarded in the value (`p.x = v`) is a
+  property's write in the bytecode (`SetProp`: to the interpreter its cache, `SetPropNum`, is as
+  fast as a guarded write, and one instruction where that is two). Compiled, it tested the
+  site's cache, its form and the value at every store. A site in that form when the function is
+  compiled is a typed field's store of its group now (`plan::num_store`), as a site in the form
+  of an own slot is a declared field's: a number compiled code holds as one is stored with no
+  test (a double into an `i32` field through ToInt32, as the write converts it), a value in the
+  frame after a test that it is a number, and anything the write would have to convert is the
+  guess failed. Only a site that ran tells: a function with a loop is compiled at its first
+  call, and has such stores from its second compile. `vecmath`'s step with its vectors written
+  in place (six such stores of two instances): 18.7 ms, now 13.5.
 - **Slots.** A typed field instruction proves its slot at run time with the shape and keeps it
   in its C ([objects.md](objects.md), "Class layouts"). A group fixes each field's slot when it
   is compiled (the C of an access of it the interpreter proved, else the compiler's guess), so
@@ -271,6 +282,16 @@ an index, an inlined getter's guard).
   of it (`vmj::math_f`, what the interpreter's instruction does) called with the arguments as
   values, with no window stored: `Math.hypot(i, 3)` in a loop 41 ns an iteration as the call as
   written, 6 now (14 interpreted).
+- **`MathNF`** (the same call where its result is a double of typed code: [bytecode.md](bytecode.md),
+  "Math calls") is computed where it stands, and the call as written after it is its miss. A
+  function of the intrinsics above is computed inline under the interpreter's own proof, each
+  word read from the realm's table when the code runs (`vmj::math_proof`: the module's `Math`
+  the realm's object, with its shape, its function's slot holding what the realm put there),
+  then every argument a number; any other is `vmj::math_f`, whose number is the double. The
+  result is a double in a machine register: the call as written stores its result boxed in the
+  frame, releases what the slot held, and `ToF64` tests it again. The instruction runs with
+  uncounted registers as they are (its calls release nothing and run no code). `s +=
+  Math.sqrt(x)` in a typed loop: 2.0 ns an iteration before, 1.7 now; `Math.abs(x)` 1.9 and 1.0.
 - **Inlined calls** ([language.md](language.md), "Inlined calls"): an inlined method's guard
   (`GuardFn`) is a load of the callee's `Proto`, a compare with the function's address (known
   when the caller is compiled) and a branch; an inlined getter's (`GuardGetter`) runs through its
@@ -281,7 +302,14 @@ an index, an inlined getter's guard).
   constructor caches its instance shape, `NewStruct` (under the cache's epoch and
   `Proto::inst_whole`), and `new T(n)` of a typed array take a cell
   off the heap's free list in machine code, and call the VM only when the list is empty. A literal
-  that the next instruction makes dense is made dense at once.
+  that the next instruction makes dense is made dense at once. A cell goes back through the VM
+  (`vmj::release` where a store releases, `vmj::free` where compiled code gave the last count back
+  itself), whose free of an object of numbers is a few tests and a push ([values.md](values.md),
+  "Reference counting"). The same tests and push in machine code were measured and left out: a
+  vector made and dropped in a loop, 4.5 ns an iteration through the VM, 4.2 inline; one that dies
+  at a typed callee's return, 20.1 to 20.6 and 19.6; vecmath.ts the same, mat4struct.ts 1 % less;
+  for 13 to 22 % more machine code with the free inline where compiled code gives a count back
+  itself, 21 to 41 % with every release inline (vecmath.ts: 30.2 KB, 35.2, 41.1).
 - **Field definitions** (`codegen/props.rs`): a class's `DefField` writes its cached forms
   inline (the field there from `new`, its slot given the value as its kind holds it; an add into
   a free inline slot), anything else through the VM (`vmj::def_field`, which converts and caches);

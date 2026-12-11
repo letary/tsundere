@@ -281,6 +281,15 @@ pub unsafe extern "C" fn math_f(slots: *const Value, f: u32, x: u64, y: u64) -> 
         }
     }
 }
+/// What compiled code proves a `MathNF` of the function `f` of `MATH_FNS` by, as the
+/// interpreter's instruction does (`math::number`), each word read when the code runs: the
+/// addresses of the realm's `Math` object's bits, of its shape, of the address of the function's
+/// slot (null there: no proof) and of the bits the realm put in it; then the module slot of the
+/// global `Math`. `None`: the realm has no such function.
+pub fn math_proof(f: usize) -> Option<[usize; 5]> {
+    crate::interp::math::proof(f)
+}
+
 /// `math_f`'s answer for a call it does not compute.
 pub const MATH_NONE: u64 = Value::EXCEPTION.bits();
 

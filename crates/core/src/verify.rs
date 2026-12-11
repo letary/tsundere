@@ -332,7 +332,7 @@ fn typed_code(p: &Proto) -> bool {
             op,
             AddF | AddKF | SubF | SubKF | MulF | MulKF | DivF | DivKF | ModF | ModKF | DivW | AddIW | SubIW | BitAndW | BitOrW | BitXorW | ShlW | ShrW
                 | UShrW | WToF | ToF64 | ToI32 | AddWrap | SubWrap | MulWrap | GetFieldF | GetFieldW | GetFieldNF | GetFieldNW | GetPropN | GetElemF
-                | GetElemW | GetTypedF | GetTypedW | GetNumF | GetNumFI | GetNumW | GetNumWI | GetLenW | GetNumsF
+                | GetElemW | GetTypedF | GetTypedW | GetNumF | GetNumFI | GetNumW | GetNumWI | GetLenW | GetNumsF | MathNF
         ) {
             return true;
         }

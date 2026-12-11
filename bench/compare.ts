@@ -16,6 +16,7 @@
 //   tsun-typed      `tsun .ts`: target/release/tsun-dev.exe on bench/typed/<name>.ts
 //   tsun-typed-jit  `tsun-jit .ts`: target/jit/release/tsun-dev.exe on bench/typed/<name>.ts
 //   qjs             bench/engines/qjs.exe (bench/build-qjs.sh) on the plain program
+//   hermes          bench/engines/hermes.exe -O (bench/build-hermes.sh) on the plain program
 //   v8-jitless      node --jitless on the plain program
 //   v8              node on the plain program
 //   native          target/native/release/bench-native.exe <name> (bench/native, Rust)
@@ -50,6 +51,8 @@ const filter = args.find((a, i) => !a.startsWith("--") && !["--rounds", "--save"
 
 const HOST_CALLS = 10_000_000;
 const PRELUDE = "const now = () => performance.now(); const print = console.log;\n";
+// Hermes's command line has `print` but no `performance`: its clock is `Date.now()`, whole milliseconds.
+const HERMES_PRELUDE = "const now = () => Date.now();\n";
 const addon = join(bench, "engines/hostcalls.node").replaceAll("\\", "/");
 const NODE_HOST = `globalThis.api = require(${JSON.stringify(addon)});\n`;
 
@@ -69,21 +72,27 @@ type Engine = {
   exe: string;
   args: (file: string) => string[];
   source: (p: Program) => string | undefined;
-  prelude?: boolean;
+  // Put before the program: what the engine lacks of `now` / `print`.
+  prelude?: string;
+  // node: the host calls' `api` is the addon.
+  nodeHost?: boolean;
   native?: boolean;
 };
 
 const tsunInterp = join(root, "target/release/tsun-dev.exe");
 const tsunJit = join(root, "target/jit/release/tsun-dev.exe");
 const nativeExe = join(root, "target/native/release/bench-native.exe");
+const hermesExe = join(bench, "engines/hermes.exe");
 const engines: Engine[] = [
   { name: "tsun", label: "tsun .js", exe: tsunInterp, args: (f) => ["run", f], source: (p) => p.plain },
   { name: "tsun-jit", label: "tsun-jit .js", exe: tsunJit, args: (f) => ["run", f], source: (p) => p.plain },
   { name: "tsun-typed", label: "tsun .ts", exe: tsunInterp, args: (f) => ["run", f], source: (p) => p.typed },
   { name: "tsun-typed-jit", label: "tsun-jit .ts", exe: tsunJit, args: (f) => ["run", f], source: (p) => p.typed },
   { name: "qjs", exe: join(bench, "engines/qjs.exe"), args: (f) => [f], source: (p) => p.plain },
-  { name: "v8-jitless", exe: "node", args: (f) => ["--jitless", f], source: (p) => p.plain, prelude: true },
-  { name: "v8", exe: "node", args: (f) => [f], source: (p) => p.plain, prelude: true },
+  // -O: the bytecode React Native ships (hermesc -O); compiled before `main` runs. No host calls.
+  { name: "hermes", exe: hermesExe, args: (f) => ["-O", "-w", f], source: (p) => (p.table === "host" ? undefined : p.plain), prelude: HERMES_PRELUDE },
+  { name: "v8-jitless", exe: "node", args: (f) => ["--jitless", f], source: (p) => p.plain, prelude: PRELUDE, nodeHost: true },
+  { name: "v8", exe: "node", args: (f) => [f], source: (p) => p.plain, prelude: PRELUDE, nodeHost: true },
   { name: "native", exe: nativeExe, args: (f) => [f], source: (p) => p.native, native: true },
 ].filter((e) => !e.exe.includes(root) || existsSync(e.exe));
 
@@ -143,7 +152,7 @@ const driver = readFileSync(join(bench, "driver.js"), "utf8");
 function prepare(e: Engine, p: Program, src: string): string {
   if (e.native) return src;
   const host = p.table === "host";
-  const pre = e.prelude ? PRELUDE + (host ? NODE_HOST : "") : "";
+  const pre = (e.prelude ?? "") + (host && e.nodeHost ? NODE_HOST : "");
   const ext = src.endsWith(".ts") ? ".ts" : ".js";
   const file = join(tmp, `${p.name.replaceAll("/", "-")}.${e.name}${ext}`);
   writeFileSync(file, pre + readFileSync(src, "utf8") + "\n" + driver);
@@ -184,6 +193,13 @@ if (load) {
     node: sh("node", ["--version"]),
     v8: sh("node", ["-p", "process.versions.v8"]),
     quickjs: qjsVersion,
+    hermes: (() => {
+      try {
+        return readFileSync(join(bench, "engines/hermes.version"), "utf8").trim();
+      } catch {
+        return "?";
+      }
+    })(),
     rustc: sh("rustc", ["--version"]),
     cpu: sh("powershell", ["-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"]),
     os: sh("powershell", ["-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).Caption"]),
@@ -265,7 +281,7 @@ const med = (runs: Run[] | undefined, key: "ms" | "wall") => median(ok(runs).map
 const has = (runs: Run[] | undefined) => ok(runs).length > 0;
 const errCell = (runs: Run[] | undefined) => (runs && runs.length && !has(runs) ? "error" : "");
 
-console.log(`Measured ${meta.date}, ${meta.rounds} rounds. tsundere ${meta.tsundere}; node ${meta.node} (V8 ${meta.v8}); QuickJS ${meta.quickjs}; ${meta.rustc}; ${meta.cpu}, ${meta.os}.`);
+console.log(`Measured ${meta.date}, ${meta.rounds} rounds. tsundere ${meta.tsundere}; node ${meta.node} (V8 ${meta.v8}); QuickJS ${meta.quickjs}; Hermes ${meta.hermes ?? "?"}; ${meta.rustc}; ${meta.cpu}, ${meta.os}.`);
 
 table("Programs, ms (best of the rounds; timed inside the program):", progRows, (r) => (has(r) ? fmt(best(r, "ms")) : errCell(r)));
 table("Programs, ms (median of the rounds):", progRows, (r) => (has(r) ? fmt(med(r, "ms")) : errCell(r)));
@@ -285,7 +301,7 @@ table("Outside the timed part (process wall time less the timed `main`), ms, bes
 // program on the JIT build.
 if (!progRows.length) process.exit(bad ? 1 : 0);
 console.log("\nRatios (the other engine's time / tsundere's, best times; above 1: tsundere is faster):\n");
-const cols = ["JIT speed-up", "qjs", "v8-jitless", "v8", "native"];
+const cols = ["JIT speed-up", "qjs", "hermes", "v8-jitless", "v8", "native"];
 console.log(`| | tsundere ran | ${cols.join(" | ")} |`);
 console.log(`|---|---|${cols.map(() => "---").join("|")}|`);
 // The logs of the ratios, for the geometric means: of every program, of the typed ones, of the plain.
@@ -299,6 +315,7 @@ for (const p of progRows) {
   const vals: (number | undefined)[] = [
     interp / t,
     has(r.qjs) ? best(r.qjs, "ms") / t : undefined,
+    has(r.hermes) ? best(r.hermes, "ms") / t : undefined,
     has(r["v8-jitless"]) ? best(r["v8-jitless"], "ms") / t : undefined,
     has(r.v8) ? best(r.v8, "ms") / t : undefined,
     has(r.native) ? best(r.native, "ms") / t : undefined,

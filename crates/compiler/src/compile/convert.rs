@@ -23,6 +23,8 @@
 //!   functions return numbers), and a method of a predicted instance declared to return `f64` /
 //!   `i32` (its class's method returns its type; another object's, by TypeScript, a number): the
 //!   call as written, then `ToF64` (`ToI32` for `Math.imul` / `Math.clz32`), so the value is typed.
+//!   A call of a `Math` function the interpreter computes itself (`MathF`'s) is `MathNF` before
+//!   those two, which gives the double and jumps over them (`expr::math_num`).
 //! - **Comparisons**: `i < a.length` of a predicted array compares int32s, the `length` a converting
 //!   read (`cond::compare`). Any other comparison, and every test, is compiled as written.
 
@@ -255,6 +257,11 @@ impl Compiler {
             return Ok(true);
         }
         if let Some(t) = self.numeric_call(e) {
+            // A function of `Math` the interpreter computes itself: one instruction for the
+            // call and its conversion (`MathNF`).
+            if t == Ty::F64 && self.math_num(e, dst)? {
+                return Ok(true);
+            }
             self.as_written_then(e, dst, if t == Ty::I32 { Op::ToI32 } else { Op::ToF64 })?;
             return Ok(true);
         }

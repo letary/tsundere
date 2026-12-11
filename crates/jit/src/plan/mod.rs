@@ -92,7 +92,7 @@ mod policy;
 mod sites;
 
 pub use self::classify::*;
-pub use self::fields::{Field, Pooled};
+pub use self::fields::{Field, Pooled, num_store};
 pub use self::liveness::*;
 pub use self::policy::*;
 use self::sites::*;
@@ -255,7 +255,7 @@ pub enum MathFn {
 }
 
 impl MathFn {
-    fn of(name: &str) -> Option<MathFn> {
+    pub fn of(name: &str) -> Option<MathFn> {
         Some(match name {
             "sqrt" => MathFn::Sqrt,
             "abs" => MathFn::Abs,
@@ -404,6 +404,10 @@ pub enum Class {
     /// never taken. Any other is the VM's `math_f` on the arguments as values: a number in R[A]
     /// and the jump, else the call as written.
     MathF,
+    /// `MathNF`: the double of a function compiled code computes itself, inline under the
+    /// interpreter's proof read from the realm's table; of any other, the VM's `math_f` on the
+    /// arguments as values. A double in R[A] on the jump's edge, else the call as written.
+    MathN,
     /// `StrCodeAt`: the receiver and the index given to the VM's `str_code_at` as values (it runs
     /// no code and reads no frame); the unit an int32 on the jump's edge, else the call as written.
     StrCode,
@@ -499,6 +503,7 @@ impl Class {
                 | Class::SetNum { .. }
                 | Class::CallI { .. }
                 | Class::StrCode
+                | Class::MathN
                 // A declared field's access: a load at a slot its group proved, where an untyped
                 // read is a site's cache read from the code at run time (docs/jit.md, "Code size").
                 | Class::GetFieldD
@@ -1546,6 +1551,16 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             write(&mut hit, i.a(), Rep::Int)?;
             return Ok(Some(hit));
         }
+        // The jump's edge has the double in R[A]; the other the call as written.
+        Class::MathN => {
+            let n = tsundere_core::interp::MATH_FNS.get(i.c()).ok_or_else(|| format!("{} names no Math function", i.c()))?.1 as usize;
+            for r in i.b()..i.b() + n {
+                load(st, r)?;
+            }
+            let mut hit = st.clone();
+            write(&mut hit, i.a(), Rep::Float)?;
+            return Ok(Some(hit));
+        }
         Class::MathF => {
             for r in i.a() + 4..i.a() + 4 + i.b() {
                 load(st, r)?;
@@ -1635,6 +1650,8 @@ fn keeps(class: Class, pooled: bool) -> bool {
         | Class::Neg
         | Class::Cmp(_)
         | Class::GuardFn
+        // Its calls (`sin`, `cos`, `vmj::math_f`) release nothing and run no code.
+        | Class::MathN
         | Class::Ret
         | Class::RetUndef
         | Class::Exit => true,

@@ -20,6 +20,16 @@
 //! One difference from the text: `Math` and its function are looked at after the arguments are
 //! evaluated, and the text reads `Math.f` before them. Only an argument that replaces `Math` or
 //! `Math.f` while it is evaluated can tell.
+//!
+//!   MathNF A B C   [done]
+//!
+//! The same call where its result flows into typed code (docs/language.md, "Inference": the call
+//! as written, then `ToF64`): R[A] = `+Math.f(R[B], ...)`, a double. The arguments are the
+//! registers from R[B] (any registers: a variable's own, or the window's), the proof and the
+//! kernel are `MathF`'s, and the result is the kernel's double as it is, with no int32 made of it
+//! and no conversion after. On the jump R[A] holds the double; otherwise nothing is written and
+//! the code after the instruction runs: the arguments moved into the window where they are not
+//! there, the call as written and its `ToF64` into R[A], where the jump lands after.
 
 use super::{Ctl, St, reg, set};
 use crate::native::MathKernel;
@@ -124,6 +134,13 @@ impl Table {
 /// (see the module comment).
 #[inline(always)]
 pub(crate) unsafe fn compute(slots: *const Value, f: usize, args: *const Value) -> Option<Value> {
+    unsafe { number(slots, f, args).map(Value::literal) }
+}
+
+/// `compute`'s result as the kernel gives it: the double `MathNF` holds (`+r` of what `compute`
+/// returns: an int32 there is this double).
+#[inline(always)]
+pub(crate) unsafe fn number(slots: *const Value, f: usize, args: *const Value) -> Option<f64> {
     unsafe {
         let t = &(*crate::realm::state()).math;
         // Without a `Math` the realm has no such global: no slot is read.
@@ -142,12 +159,30 @@ pub(crate) unsafe fn compute(slots: *const Value, f: usize, args: *const Value) 
             MathKernel::One(k) => k((*args).to_f64()?),
             MathKernel::Two(k) => k((*args).to_f64()?, (*args.add(1)).to_f64()?),
         };
-        Some(Value::literal(r))
+        Some(r)
+    }
+}
+
+/// Where the words `number` proves the function `f` by are, for compiled code to read them when
+/// it runs (the table is the current context's, exchanged with it): the realm's `Math` object's
+/// bits, its shape, the address of the function's slot (null: the table has no such function) and
+/// the bits the realm put there; and the module slot of the global `Math`. `None`: this realm has
+/// no `Math`, or no such function with a kernel.
+#[cfg(feature = "jit")]
+pub(crate) fn proof(f: usize) -> Option<[usize; 5]> {
+    unsafe {
+        let t = &raw const (*crate::realm::state()).math;
+        if (*t).object == NONE || (*t).fns[f].slot.is_null() || (*t).fns[f].kernel.is_none() {
+            return None;
+        }
+        let e = &raw const (*t).fns[f];
+        Some([&raw const (*t).object as usize, &raw const (*t).shape as usize, &raw const (*e).slot as usize, &raw const (*e).expected as usize, (*t).global])
     }
 }
 
 /// The words of `MathF`: the instruction and its jump.
 const MATH_LEN: usize = crate::opcode::len(crate::opcode::Op::MathF);
+const _: () = assert!(crate::opcode::len(crate::opcode::Op::MathNF) == MATH_LEN);
 
 /// `MathF A B C` + jump: R[A] = `Math.f(R[A+4], ...)` and the jump, or the next instruction.
 #[inline(always)]
@@ -158,6 +193,23 @@ pub(super) unsafe fn op_mathf(s: &mut St, i: u32) -> Ctl {
         let off = match compute(super::base::module_slots(s.k), c(i), w.add(4)) {
             Some(v) => {
                 set(w, v);
+                *s.pc.add(MATH_LEN - 1) as i32 as isize
+            }
+            None => 0,
+        };
+        s.pc = s.pc.offset(MATH_LEN as isize + off);
+        Ctl::Next
+    }
+}
+
+/// `MathNF A B C` + jump: R[A] = `+Math.f(R[B], ...)`, a double, and the jump, or the next
+/// instruction (the module comment, "MathNF").
+#[inline(always)]
+pub(super) unsafe fn op_mathnf(s: &mut St, i: u32) -> Ctl {
+    unsafe {
+        let off = match number(super::base::module_slots(s.k), c(i), reg(s, b(i))) {
+            Some(r) => {
+                set(reg(s, a(i)), Value::number(r));
                 *s.pc.add(MATH_LEN - 1) as i32 as isize
             }
             None => 0,

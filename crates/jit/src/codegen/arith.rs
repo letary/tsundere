@@ -215,8 +215,19 @@ impl<'a> Gen<'a> {
             };
             xs.push(x);
         }
+        let r = self.math_value(m.f, &xs);
+        let r = self.canonical(r);
+        let v = self.b.ins().bitcast(I64, MemFlagsData::new(), r);
+        // The result replaces the callee, as `call` sets it.
+        self.set_frame(a, v);
+        self.b.ins().jump(done, &[]);
+    }
+
+    /// What the `Math` function `f` (no `Imul`) computes for the doubles `xs`, as its builtin
+    /// does (`builtins/math.rs`), before its NaN is made the canonical one.
+    fn math_value(&mut self, f: MathFn, xs: &[ir::Value]) -> ir::Value {
         let x = xs[0];
-        let r = match m.f {
+        match f {
             MathFn::Sqrt => self.b.ins().sqrt(x),
             MathFn::Abs => self.b.ins().fabs(x),
             MathFn::Floor => self.b.ins().floor(x),
@@ -252,13 +263,8 @@ impl<'a> Gen<'a> {
             MathFn::Max => self.b.ins().fmax(x, xs[1]),
             MathFn::Sin => self.call_fn(self.fns.sin, &[F64], Some(F64), &[x]).unwrap(),
             MathFn::Cos => self.call_fn(self.fns.cos, &[F64], Some(F64), &[x]).unwrap(),
-            MathFn::Imul => unreachable!("made above"),
-        };
-        let r = self.canonical(r);
-        let v = self.b.ins().bitcast(I64, MemFlagsData::new(), r);
-        // The result replaces the callee, as `call` sets it.
-        self.set_frame(a, v);
-        self.b.ins().jump(done, &[]);
+            MathFn::Imul => unreachable!("an int32's function"),
+        }
     }
 
     /// The double a number value is (an int32 converted), else a jump to `slow`.
@@ -546,6 +552,97 @@ impl<'a> Gen<'a> {
         // A number over what the register held, which is released.
         self.set_frame(a, r);
         self.reps[a] = Rep::Frame;
+        self.goto_as(target, edges.1.as_ref().unwrap());
+        self.reps = before;
+        self.b.switch_to_block(missb);
+        self.goto_as(fall, &edges.0);
+    }
+
+    /// `MathNF` (`interp/math.rs`): R[A] a double on the jump's edge, the call as written on the
+    /// other. A function compiled code computes itself is computed inline under the
+    /// interpreter's proof, each word read from the realm's table (`vmj::math_proof`): the
+    /// module's `Math` the realm's object, with its shape, its function's slot holding what the
+    /// realm put there; then every argument a number. Any other function is the VM's `math_f` on
+    /// the arguments as values, whose number is the double. The fuel mode sends every third to
+    /// the call as written.
+    pub(super) fn math_n(&mut self, i: &Ins, edges: &Edges) {
+        let (fall, target) = self.succs();
+        let (a, b) = (i.a(), i.b());
+        let (name, args) = tsundere_core::interp::MATH_FNS[i.c()];
+        let n = args as usize;
+        let inline = MathFn::of(name).filter(|f| f.arity() == n && *f != MathFn::Imul).zip(vmj::math_proof(i.c()));
+        let missb = self.b.create_block();
+        self.b.set_cold_block(missb);
+        // The operands first: both edges have them as they are read here.
+        let typed = |s: &mut Self, r: usize| match s.reps[r] {
+            Rep::Float => Some(s.b.use_var(s.vf[r])),
+            Rep::Int => {
+                let x = s.b.use_var(s.vi[r]);
+                Some(s.b.ins().fcvt_from_sint(F64, x))
+            }
+            _ => None,
+        };
+        let r = match inline {
+            Some((f, [object, shape, slot, expected, global])) => {
+                let ops: Vec<(Option<ir::Value>, ir::Value)> = (b..b + n)
+                    .map(|r| match typed(self, r) {
+                        Some(x) => (Some(x), x),
+                        None => (None, self.bits(r)),
+                    })
+                    .collect();
+                let word = |s: &mut Self, at: usize| {
+                    let at = s.k64(at as u64);
+                    s.b.ins().load(I64, mem(), at, 0)
+                };
+                let next = |s: &mut Self, ok: ir::Value| {
+                    let then = s.b.create_block();
+                    s.b.ins().brif(ok, then, &[], missb, &[]);
+                    s.b.switch_to_block(then);
+                };
+                let math = word(self, unsafe { self.slots.add(global) } as usize);
+                let want = word(self, object);
+                let same = self.b.ins().icmp(IntCC::Equal, math, want);
+                let same = self.guard(same);
+                next(self, same);
+                let cell = self.ptr(math);
+                let has = self.b.ins().load(I64, mem(), cell, layout::SHAPE);
+                let want = word(self, shape);
+                let same = self.b.ins().icmp(IntCC::Equal, has, want);
+                next(self, same);
+                let at = word(self, slot);
+                let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, at, 0);
+                next(self, some);
+                let has = self.b.ins().load(I64, mem(), at, 0);
+                let want = word(self, expected);
+                let same = self.b.ins().icmp(IntCC::Equal, has, want);
+                next(self, same);
+                let xs: Vec<ir::Value> = ops
+                    .into_iter()
+                    .map(|(x, v)| match x {
+                        Some(x) => x,
+                        None => self.number_or(v, missb),
+                    })
+                    .collect();
+                let r = self.math_value(f, &xs);
+                self.canonical(r)
+            }
+            None => {
+                let x = self.bits(b);
+                let y = if n > 1 { self.bits(b + 1) } else { self.k64(0) };
+                let slots = self.k64(self.slots as u64);
+                let f = self.b.ins().iconst(I32, i.c() as i64);
+                let r = self.call_fn(vmj::math_f as *const () as usize, &[I64, I32, I64, I64], Some(I64), &[slots, f, x, y]).unwrap();
+                let hit = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, vmj::MATH_NONE as i64);
+                let hit = self.guard(hit);
+                let hitb = self.b.create_block();
+                self.b.ins().brif(hit, hitb, &[], missb, &[]);
+                self.b.switch_to_block(hitb);
+                // A number, as `Value::literal` made it: an int32 or a double.
+                self.number_or(r, missb)
+            }
+        };
+        let before = self.reps.clone();
+        self.set(a, Rep::Float, r);
         self.goto_as(target, edges.1.as_ref().unwrap());
         self.reps = before;
         self.b.switch_to_block(missb);

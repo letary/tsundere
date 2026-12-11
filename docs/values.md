@@ -141,6 +141,17 @@ Every heap cell carries a non-atomic count in its header; the engine is single-t
 - **Freeing** is `object::free_one`, per kind: an object releases its slots, its overflow array,
   its native data and, for a counted shape, its prototype ([objects.md](objects.md), "Shapes").
   A free cell keeps a header marked `KIND_FREE`.
+- **An object of numbers** (an instance or a literal of a typed layout whose every field is
+  `f64` / `i32`: a `Vec3`) holds no reference but the count its shape may hold on its prototype,
+  so its free is its cell given back. Its shape keeps the free list of its size class
+  (`Shape::free_list`, set when the layout is made), and `free_object` tests the header (a plain
+  object, no native data), that list, the weak references' filter and that the prototype keeps
+  a count after this one's, then pushes the cell, with no loop over the slots and no queue
+  (`free_numbers`); a test that fails is the whole free, as before. x64, a vector made and
+  dropped in a loop: 6.3 ns an iteration compiled before, 4.5 now (2.7 for the same work on one
+  vector kept), 21.1 and 18.4 interpreted; one freed from an array, 4.0 ns compiled before, 1.0
+  now. bench/typed/vecmath.ts: 106 ms compiled before, 96 now (interpreted 155 and 145);
+  mat4struct.ts 62 and 57 (167 and 162).
 - Counts balance: the `stats` build (`tsun-dev run --stats`) prints what is still live at exit,
   and the test net requires nothing to be.
 

@@ -27,14 +27,16 @@ to: a value it cannot prove is a compile error that names the fix.
 Milliseconds, x64, lower is better
 ([all seventeen programs and the method](https://github.com/letary/tsundere/blob/main/docs/benchmarks.md)):
 
-| | tsundere | with `dere` | QuickJS | V8, no JIT | V8 |
-|---|---|---|---|---|---|
-| `mandelbrot`: doubles in loops (typed) | 84 | 15 | 360 | 249 | 14 |
-| `particles`: typed fields in place (typed) | 154 | 38 | 416 | 357 | 16 |
-| `vecmath`: a new vector per operation (typed) | 154 | 107 | 768 | 345 | 17 |
-| `classes`: plain JavaScript, no types | 182 | | 525 | 233 | 15 |
+| | tsundere | with&nbsp;`dere` | QuickJS | Hermes | V8,&nbsp;no&nbsp;JIT | V8 |
+|---|---|---|---|---|---|---|
+| `mandelbrot`: doubles in loops (typed) | 84 | 15 | 360 | 87 | 251 | 14 |
+| `particles`: typed fields in place (typed) | 151 | 27 | 421 | 154 | 364 | 16 |
+| `vecmath`: a new vector per operation (typed) | 143 | 96 | 779 | 225 | 333 | 17 |
+| `classes`: plain JavaScript, no types | 183 | | 523 | 243 | 233 | 15 |
 
-Among interpreters it is the fast one: 1.3 to 5.0 times QuickJS on every program of the suite.
+Among interpreters it is the fast one: 1.3 to 5.4 times QuickJS and 1.02 to 2.2 times Hermes on
+every program of the suite. Hermes comes closest where it is told nothing: its compiler finds the
+numbers itself, and `mandelbrot` without its types runs in 153 ms here and 87 on Hermes.
 Against V8's JIT it mostly is not, and it does not pretend otherwise: `dere` compiles only code
 that declares its types. Nor does the engine inline a method or remove an object: that is the
 bundler's work, and through [chisel](https://github.com/letary/chisel) `vecmath` runs in 39 ms

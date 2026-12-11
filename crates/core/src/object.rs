@@ -786,6 +786,11 @@ pub(crate) fn freeing() -> bool {
 #[inline(never)]
 pub(crate) unsafe fn free_object(h: *mut Header) {
     unsafe {
+        // An object that frees nothing with it goes at once, inside another's free too: nothing
+        // can recur.
+        if free_numbers(h) {
+            return;
+        }
         if FREEING {
             (*(&raw mut FREE_QUEUE)).push(h);
             return;
@@ -800,6 +805,34 @@ pub(crate) unsafe fn free_object(h: *mut Header) {
             }
         }
         FREEING = false;
+    }
+}
+
+/// `free_one` of a plain object whose freeing is giving its cell back (`Shape::free_list`: a typed
+/// layout of numbers alone, whose slots hold no reference and which has no overflow array), with
+/// no native data and no weak reference to it, and whose shape's count on its prototype, if it
+/// holds one, is not the prototype's last: that count given back and the cell freed, with no loop
+/// over the slots and no queue. False, with nothing done, for any other cell.
+#[inline(always)]
+unsafe fn free_numbers(h: *mut Header) -> bool {
+    unsafe {
+        if (*h).kind != KIND_OBJECT || (*h).b & HOST != 0 {
+            return false;
+        }
+        let shape = (*(h as *mut Obj)).shape;
+        let head = (*shape).free_list;
+        if head.is_null() || crate::weak::watched(h) {
+            return false;
+        }
+        if (*shape).counted {
+            let p = (*shape).proto as *mut Header;
+            if (*p).rc == 1 {
+                return false;
+            }
+            (*p).rc -= 1;
+        }
+        rt::free_to(h as *mut u8, head);
+        true
     }
 }
 

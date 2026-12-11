@@ -102,7 +102,9 @@
 //! arrive at, which carries `kinds`: what each slot holds, a double (`F64`), an int32 (`I32`) or
 //! any value (`Dyn`), from the moment the object is made (`structs.rs` keeps every store to a
 //! number's slot so). It is a shape of the tree of the class's prototype, so the class's instances
-//! share it and the shapes are freed with the rest of that tree.
+//! share it and the shapes are freed with the rest of that tree. A layout whose every field is a
+//! number keeps its objects' free list (`free_list`): such an object holds no reference but its
+//! count on the prototype, and its free gives the cell back with no more (`object::free_numbers`).
 //!
 //! An object literal whose type declares properties `f64` / `i32` (docs/objects.md, "Literal
 //! layouts") has the same: its keys in the literal's order, with the kinds its type gives them,
@@ -233,6 +235,10 @@ pub struct Shape {
     /// A typed layout's slot kinds, one for each of its fields ("Typed layouts"); `None` for every
     /// other shape.
     pub(crate) kinds: Option<Box<[Ty]>>,
+    /// The free list of its objects' size class when freeing one of them is giving the cell back
+    /// and nothing else (a typed layout of numbers alone: `numbers_free_list`); null for every
+    /// other shape.
+    pub(crate) free_list: *mut *mut u8,
 }
 
 const LINEAR_LIMIT: usize = 8;
@@ -297,6 +303,7 @@ impl Shape {
             holes: 0,
             stamp: 0,
             kinds: None,
+            free_list: core::ptr::null_mut(),
         }));
         if root.is_null() {
             unsafe { (*s).root = s };
@@ -614,8 +621,25 @@ unsafe fn layout_from(root: *mut Shape, fields: &[(u32, Ty)]) -> *mut Shape {
         }
         let t = Shape::new((*s).proto, (*s).inline_cap, (*s).keys.clone(), (*s).flags.clone(), (*s).counted, (*s).root, (*s).kind, (*s).is_proto);
         (*t).kinds = Some(fields.iter().map(|f| f.1).collect());
+        (*t).free_list = numbers_free_list(&*t);
         (*s).transitions.insert(key, t);
         t
+    }
+}
+
+/// `Shape::free_list` of a typed layout `s`: its objects' free list when each of its keys is a
+/// field of a number's kind in an inline slot and its cell is of the size classes. Such an object
+/// holds no reference but the one its shape may count on its prototype: every slot `free_one`
+/// releases holds a number for as long as the object has the shape ("Typed layouts"), and none is
+/// in an overflow array. An internal key added (a private name, a `WeakMap`'s entry) is a key
+/// past the kinds, which the shape that has it does not pass this on to (`child_with`).
+fn numbers_free_list(s: &Shape) -> *mut *mut u8 {
+    let size = crate::object::OBJECT_HEAD + 8 * s.inline_cap as usize;
+    let numbers = s.kinds.as_deref().is_some_and(|k| k.len() == s.keys.len() && k.iter().all(|t| *t != Ty::Dyn));
+    if numbers && s.kind == RootKind::Object && !s.dict && s.keys.len() <= s.inline_cap as usize && size <= crate::rt::MAX_SMALL {
+        crate::rt::free_head(size)
+    } else {
+        core::ptr::null_mut()
     }
 }
 

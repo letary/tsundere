@@ -258,6 +258,9 @@ impl<'a> Gen<'a> {
     /// property added to a free inline slot (`SetPropAdd`), anything else through `vmj::set_prop`.
     pub(super) fn set_prop(&mut self, i: &Ins) {
         if self.plan.pooled.contains_key(&i.pc) {
+            if let Some(int) = plan::num_store(i, self.p) {
+                return self.set_num_pooled(i, int);
+            }
             let v = self.bits(i.b());
             let (xp, at) = self.pooled(i, i.a()).expect("a pooled write");
             self.incref_if_heap(v);
@@ -357,6 +360,68 @@ impl<'a> Gen<'a> {
         self.b.ins().jump(done, &[]);
 
         self.b.switch_to_block(done);
+    }
+
+    /// A pooled write into a number's slot of a typed layout (`plan::num_store`: a property's
+    /// write whose site is `SetPropNum`, the slot `int` an `I32` one): the value as the slot's
+    /// kind holds it (`structs::value_of_kind`), stored at the slot the group proved, nothing
+    /// released or counted. A number compiled code holds as one takes no test (an int32 widened,
+    /// a double into an `I32` slot through ToInt32, as the write converts it); a value in the
+    /// frame is tested, and what the generic write would have to convert (anything but a number;
+    /// a double for an `I32` slot) is its guess failed: the interpreter writes.
+    fn set_num_pooled(&mut self, i: &Ins, int: bool) {
+        let r = i.b();
+        let rep = self.reps[r];
+        let v = if matches!(rep, Rep::Float | Rep::Int) { None } else { Some(self.bits(r)) };
+        let (xp, at) = self.pooled(i, i.a()).expect("a pooled write");
+        let stored = match (rep, v) {
+            (Rep::Float, _) => {
+                let f = self.b.use_var(self.vf[r]);
+                if int {
+                    let n = self.to_int32(f);
+                    self.box_int(n)
+                } else {
+                    self.b.ins().bitcast(I64, MemFlagsData::new(), f)
+                }
+            }
+            (Rep::Int, _) => {
+                let n = self.b.use_var(self.vi[r]);
+                if int {
+                    self.box_int(n)
+                } else {
+                    let f = self.b.ins().fcvt_from_sint(F64, n);
+                    self.b.ins().bitcast(I64, MemFlagsData::new(), f)
+                }
+            }
+            (_, Some(v)) => {
+                let (store, out) = (self.b.create_block(), self.b.create_block());
+                self.b.set_cold_block(out);
+                let stored = self.b.append_block_param(store, I64);
+                let is_int = self.is_int(v);
+                if int {
+                    self.b.ins().brif(is_int, store, &[v.into()], out, &[]);
+                } else {
+                    let (intv, other) = (self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(is_int, intv, &[], other, &[]);
+                    self.b.switch_to_block(intv);
+                    let n = self.b.ins().ireduce(I32, v);
+                    let f = self.b.ins().fcvt_from_sint(F64, n);
+                    let f = self.b.ins().bitcast(I64, MemFlagsData::new(), f);
+                    self.b.ins().jump(store, &[f.into()]);
+                    self.b.switch_to_block(other);
+                    let is_double = self.is_double(v);
+                    self.b.ins().brif(is_double, store, &[v.into()], out, &[]);
+                }
+                self.b.switch_to_block(out);
+                let saved = self.reps.clone();
+                self.guess_failed(i.pc, Vec::new());
+                self.reps = saved;
+                self.b.switch_to_block(store);
+                stored
+            }
+            _ => unreachable!("a register's bits"),
+        };
+        self.b.ins().store(mem(), stored, xp, at);
     }
 
     /// `DefField A B` (a class's instance field, a step to the plan: it reads R[A] and R[B] and

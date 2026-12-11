@@ -1063,6 +1063,54 @@ impl Compiler {
         }
     }
 
+    /// `dst = +Math.f(...)` for a call of a function `MathF` has whose result flows into typed
+    /// code (`convert`, `numeric_call`): the arguments, then `MathNF`, which computes the double
+    /// into `dst` and jumps over the rest; then the call as written and its `ToF64`, as
+    /// `as_written_then` compiles them. A lone argument that is a variable in a register is read
+    /// from there, and moved into the window only after the instruction, for the call. `false`,
+    /// with nothing emitted: no such call.
+    pub(super) fn math_num(&mut self, e: &Expr, dst: usize) -> R<bool> {
+        let Expr::Call(c) = unparen(e) else { return Ok(false) };
+        let Callee::Expr(callee) = &c.callee else { return Ok(false) };
+        let n = c.args.len();
+        if has_spread(&c.args) {
+            return Ok(false);
+        }
+        let Some((f, atom)) = self.math_call(callee, n) else { return Ok(false) };
+        let Expr::Member(mem) = unparen(callee) else { unreachable!("a Math call") };
+        let was = core::mem::replace(&mut self.conv_view, false);
+        let m = self.mark();
+        let done = (|| {
+            let w = self.window(n, None, c.span)?;
+            let own = match (n, c.args.first().map(|a| unparen(&a.expr))) {
+                (1, Some(Expr::Ident(id))) if !self.in_tdz(id.sym.as_str()) => match self.resolve(id.sym.as_str()) {
+                    Some(super::scope::Resolved::Reg(r)) => Some(r),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if own.is_none() {
+                for (i, arg) in c.args.iter().enumerate() {
+                    self.expr_to(&arg.expr, w + 4 + i)?;
+                }
+            }
+            let hit = self.emit(enc_abc(Op::MathNF, dst as u32, own.unwrap_or(w + 4) as u32, f as u32));
+            self.emit(0);
+            if own.is_some() {
+                self.expr_to(&c.args[0].expr, w + 4)?;
+            }
+            self.expr_to(&mem.obj, w + 3)?;
+            self.get_prop(w, w + 3, atom);
+            self.emit(enc_abc(Op::CallM, w as u32, n as u32, 0));
+            self.emit(enc_abc(Op::ToF64, dst as u32, w as u32, 0));
+            let done = self.here();
+            self.patch(Patch::Aux(hit), done)
+        })();
+        self.release(m);
+        self.conv_view = was;
+        done.map(|_| true)
+    }
+
     /// The function of `MathF` and its name's atom, when `callee` is `Math.f` of the realm's
     /// `Math` and `MathF` has `f` of `n` arguments (`interp/math.rs`).
     fn math_call(&self, callee: &Expr, n: usize) -> Option<(usize, u32)> {

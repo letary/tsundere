@@ -104,6 +104,10 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::GuardFn => both(&[a], &[]),
         Class::Jmp | Class::RetUndef => both(&[], &[]),
         Class::StrCode => UseDef { uses: set(&[a + 3, a + 4]), def_fall: Regs::default(), def_jump: set(&[a]) },
+        Class::MathN => {
+            let n = tsundere_core::interp::MATH_FNS[opcode::c(w)].1 as usize;
+            UseDef { uses: set(&(b..b + n).collect::<Vec<_>>()), def_fall: Regs::default(), def_jump: set(&[a]) }
+        }
         Class::MathF => UseDef { uses: set(&(a + 4..a + 4 + b).collect::<Vec<_>>()), def_fall: Regs::default(), def_jump: set(&[a]) },
         Class::Step => {
             let e = effects(w);

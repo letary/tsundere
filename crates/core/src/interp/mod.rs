@@ -492,6 +492,7 @@ macro_rules! for_each_op {
             CallI(2, abx(Reg, Slot).aux(Aux::Mode)) => calls::op_calli,
             GetPropN(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_getpropn,
             MathF(2, abc(Reg, Count, Mode).aux(Aux::Jump)) => math::op_mathf,
+            MathNF(2, abc(Reg, Reg, Mode).aux(Aux::Jump)) => math::op_mathnf,
             StrCodeAt(2, abc(Reg, No, No).aux(Aux::Jump)) => strcode::op_strcodeat,
             IterNextPair(2, abc(Reg, Reg, Reg).aux(Aux::Jump)) => iter::op_iternextpair,
             GuardFn(3, abc(Reg, No, No).aux(Aux::FnGuard)) => guards::op_guardfn,

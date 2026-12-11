@@ -182,7 +182,7 @@ pub const MAGIC: [u8; 4] = *b"\0tsu";
 
 /// The layout's version: changed with the layout above, or when an opcode keeps its name and
 /// form but not its meaning. A change of the opcode table itself shows in its fingerprint.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 /// The most keys and inline slots an object literal's shape has (the compiler's bound).
 const LITERAL_SLOTS: u32 = 60;

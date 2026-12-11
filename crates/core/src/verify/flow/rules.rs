@@ -668,6 +668,16 @@ impl Walker<'_> {
                 hit.regs[a] = Kind::Val;
                 out.jump = Jump::Own(hit);
             }
+            // `+Math.f` of the registers from R[B] (`interp/math.rs`, "MathNF"): the arguments are
+            // read as values; R[A] is the result, a double, where it jumps, as it was where it
+            // falls into the call as written. Nothing is raised.
+            MathNF => {
+                let (_, args) = crate::interp::MATH_FNS.get(c).ok_or_else(|| format!("{c} names no Math function"))?;
+                self.vals(st, b, *args as usize, "the arguments")?;
+                let mut hit = st.clone();
+                hit.regs[a] = Kind::F64;
+                out.jump = Jump::Own(hit);
+            }
             // `s.charCodeAt(i)` of the window's receiver and argument (`interp/strcode.rs`): both
             // read as values; R[A] is the unit, an int32, where it jumps, as it was where it falls
             // into the call as written. Nothing is raised.
