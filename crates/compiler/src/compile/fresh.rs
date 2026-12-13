@@ -728,13 +728,10 @@ impl Visit for AllClasses<'_> {
                 self.out.insert(c.span.lo, found);
             }
         }
-        // A bundler's struct class as it is compiled (`structs::zero_fields`).
-        let zeroed = self.s.zero_fields.get(&c.span.lo).map(|f| super::structs::zero_fields(c, f));
-        let as_compiled = zeroed.as_ref().unwrap_or(c);
         if self.layouts
-            && let Some(d) = direct_class(as_compiled, self.s)
+            && let Some(d) = direct_class(c, self.s)
         {
-            let paths = class_store_paths(as_compiled, &d.fields, self.param_ty);
+            let paths = class_store_paths(c, &d.fields, self.param_ty);
             if !paths.is_empty() {
                 self.stores.insert(c.span.lo, paths);
             }

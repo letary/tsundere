@@ -99,9 +99,6 @@ impl TypedArray {
 /// arrays"). A class is named by where its `Class` node starts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hint {
-    /// Deprecated: an instance of a class of `TypeTable::structs`, which is `Class` of that class
-    /// (docs/language.md, "Types from a bundler").
-    Struct(BytePos),
     /// An instance of a class whose fields are declared with hints (`TypeTable::field_hints`).
     Class(BytePos),
     /// An object of an annotated type (an object literal type, an interface): each property's
@@ -109,9 +106,6 @@ pub enum Hint {
     Object(Vec<(String, Hint)>),
     /// A dense array of numbers of the type: `f64[]`, `i32[]`.
     DenseArray(NumType),
-    /// Deprecated: an array of instances of a class of `TypeTable::structs`, which is
-    /// `ClassArray` of that class.
-    StructArray(BytePos),
     /// An array of instances of the class (`Vec3[]`, `Enemy[]`): its elements are predicted as a
     /// place declared `Class` of it is.
     ClassArray(BytePos),
@@ -158,21 +152,7 @@ pub struct TypeTable {
     /// function declared there converts as that gate does, when its body is the gate's JS form
     /// (`return +x`, `return x | 0`).
     pub gates: HashMap<BytePos, NumType>,
-    /// Deprecated (docs/language.md, "Types from a bundler"): the struct classes the program
-    /// declared (a class that implemented the SDK's `Struct`, which the engine no longer has), by
-    /// where each one's `Class` node starts: its instance fields in their order, each with its
-    /// declared number type (`None`: neither `f64` nor `i32`). Each is compiled as a class whose
-    /// fields of a number type are typed fields (as `field_types` makes them), given `= 0` where
-    /// the tree defines one with no initialiser or none at all, as a struct's field started at 0.
-    pub structs: HashMap<BytePos, Vec<(String, Option<NumType>)>>,
-    /// Deprecated: a variable or a parameter declared with a struct class (or with a union that
-    /// has one among its members), by where its name starts: the class, by where its node starts.
-    /// The prediction a `Hint::Class` of it makes (`hints`).
-    pub predictions: HashMap<BytePos, BytePos>,
-    /// Deprecated: a function's result declared with a struct class, by where the function's node
-    /// starts (`result_hints`' `Hint::Class`).
-    pub result_predictions: HashMap<BytePos, BytePos>,
-    /// A variable or a parameter declared with another hint (`Hint`), by where its name starts.
+    /// A variable or a parameter declared with a hint (`Hint`), by where its name starts.
     pub hints: HashMap<BytePos, Hint>,
     /// A function's result declared with one, by where the function's node starts.
     pub result_hints: HashMap<BytePos, Hint>,
@@ -220,14 +200,12 @@ pub enum TargetKind {
 }
 
 impl TypeTable {
-    /// Whether the table gives the compile nothing to take: no number type, gate, struct class or
-    /// hint (a prediction names a struct class, so it comes with one). A tree with an empty table
-    /// is compiled as it is.
+    /// Whether the table gives the compile nothing to take: no number type, gate, typed field or
+    /// hint. A tree with an empty table is compiled as it is.
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
             && self.results.is_empty()
             && self.gates.is_empty()
-            && self.structs.is_empty()
             && self.hints.is_empty()
             && self.result_hints.is_empty()
             && self.field_hints.is_empty()
@@ -258,12 +236,6 @@ pub struct TableReport {
     /// The entries left out, each with the first error that blamed it (`<file>:<line>:<column>:
     /// <what>`, at its place in the tree).
     pub dropped: Vec<(BytePos, String)>,
-    /// The struct classes (deprecated: `TypeTable::structs`) the tree has, each compiled as a
-    /// class with typed fields.
-    pub structs: usize,
-    /// The predictions (deprecated: `TypeTable::predictions`, `result_predictions`) taken: their
-    /// node is in the tree and their class's instances are predicted.
-    pub predictions: usize,
     /// The field reads compiled as guarded slot instructions.
     pub field_reads: usize,
     /// The field writes compiled as guarded slot instructions.
@@ -308,8 +280,6 @@ pub(super) enum Mode {
 /// What a compile made of its classes and predictions (`structs`, `TableReport`).
 #[derive(Default)]
 pub(super) struct Made {
-    pub(super) structs: usize,
-    pub(super) predicted: usize,
     pub(super) reads: usize,
     pub(super) writes: usize,
     pub(super) folded: usize,

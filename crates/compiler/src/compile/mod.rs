@@ -400,12 +400,10 @@ pub fn compile_tree(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals:
         {
             let made = &t.made;
             let mut out = TableReport {
-                // The number types (a struct class taken is an entry of `used` as well).
-                kept: t.used.iter().filter(|at| !types.structs.contains_key(at)).count(),
+                // The number types the compile took.
+                kept: t.used.len(),
                 gates: t.gates_used,
                 dropped: dropped.into_iter().collect(),
-                structs: made.structs,
-                predictions: made.predicted,
                 field_reads: made.reads,
                 field_writes: made.writes,
                 folded_reads: made.folded,
@@ -593,8 +591,6 @@ impl Compiler {
         c.body(&stmts)?;
         let s = &c.structs;
         c.table.made = table::Made {
-            structs: s.compiled,
-            predicted: s.taken.len(),
             reads: s.reads,
             writes: s.writes,
             folded: s.folded,

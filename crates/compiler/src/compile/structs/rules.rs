@@ -16,8 +16,7 @@ impl Compiler {
     /// `f64` / `i32` (by its annotation or the table's `field_types`) has an initialiser and is not
     /// optional. A strict or checking compile reports each field that breaks one at its place; a
     /// lenient one (a bundler's tree) leaves such a field a hint, as `typed_contracts` does, and
-    /// reports nothing. (A bundler's struct class's listed fields have initialisers:
-    /// `zero_fields`.)
+    /// reports nothing.
     pub(in crate::compile) fn typed_field_rules(&mut self, c: &Class) -> R<()> {
         if self.table.mode == Mode::Lenient {
             return Ok(());

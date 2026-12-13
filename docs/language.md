@@ -269,9 +269,9 @@ erases); what a struct class was, and what replaces each part:
   extended, and has fields of any type.
 - **Its reference fields** (`pos: Vec3`, `m: f64[]`) are fields declared with hints, which predict
   what they hold as before; `Vec3[]` predicts its elements a `Vec3`'s instances.
-- **What a bundler names a struct class** (`TypeTable::structs`, deprecated: "Types from a
-  bundler") is compiled as such a class, its listed fields typed and given `= 0` where the tree
-  defines them without an initialiser.
+- **A bundler's struct entries** (`TypeTable::structs`, `predictions`, `result_predictions`,
+  `Hint::Struct`, `Hint::StructArray`) are gone: a bundler hands such a class over as any class
+  with typed fields ("Types from a bundler"), with its initialisers in its tree.
 
 ## Dense arrays
 
@@ -521,18 +521,9 @@ reports every error at its place.
 where the tree defines it with an initialiser, and is a hint where it does not ("Typed fields":
 the rules), with no error and nothing dropped. The check reports such a field at its place.
 
-**Struct classes (deprecated).** A bundler that still hands over struct classes
-(`TypeTable::structs`: a class by its place, its fields with their number types;
-`TypeTable::predictions` / `result_predictions`: a binding or a result declared with one;
-`Hint::Struct`, `Hint::StructArray`) gets what the same class declared with `f64` / `i32`
-fields gets, with no error and nothing dropped: each listed field of a number type is a typed
-field of the class, and one the tree defines with no initialiser (or not at all) is given `= 0`
-(defined first, in the table's order, where the tree does not define it), as a struct's field
-started at 0; a field the table types as neither is an ordinary one. A prediction is
-`Hint::Class`'s, `Hint::StructArray` `Hint::ClassArray`'s (an array of the class's instances).
-These entries go once the bundler sends `field_types`, `field_hints` and the class hints instead;
-the report counts them as before (`TableReport::structs`: the struct classes the tree has,
-`predictions`: those taken).
+A binding or a result declared with such a class is its `Hint::Class` (`TypeTable::hints`,
+`result_hints`), an array of its instances its `Hint::ClassArray`: the class's instances are
+predicted there, whether or not its fields have hints of their own.
 
 **An object type's typed properties.** A bundler hands a property of an object type declared
 `f64` / `i32` and not optional over as `Hint::Typed` in the type's `Hint::Object` (a `number` one,

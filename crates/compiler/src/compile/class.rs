@@ -50,9 +50,7 @@
 //! hold once defined (`Proto::layout_values`): a `new` of it may store its constructor's arguments
 //! into them with no call (`fresh`, `Direct`), and its constructor defines them all at once where
 //! the instance is that layout (`InitFields`, before the definitions it skips). A class that says
-//! `implements Struct` is one like any other (`Struct` is an interface's name); a bundler's struct
-//! class (`TypeTable::structs`, deprecated) is compiled with its listed fields given zero
-//! initialisers (`structs::zero_fields`).
+//! `implements Struct` is one like any other (`Struct` is an interface's name).
 //!
 //! Not supported (a compile error): decorators, parameter properties, `accessor` fields.
 
@@ -195,9 +193,6 @@ impl Compiler {
         if let Some(d) = c.decorators.first() {
             return Err(self.err(d.span, "decorators are not supported yet"));
         }
-        // A bundler's struct class: its listed fields start at zero (`structs::zero_fields`).
-        let zeroed = self.structs.zero_fields.get(&c.span.lo).map(|f| super::structs::zero_fields(c, f));
-        let c = zeroed.as_ref().unwrap_or(c);
         let m = self.mark();
         self.f().scopes.push(Vec::new());
         let this_pred = self.this_pred(c);

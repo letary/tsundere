@@ -2,7 +2,6 @@
 //! annotations (a script's own: a bundler's tree brings a table) and of the table, the helpers.
 
 use super::*;
-use swc_common::DUMMY_SP;
 
 /// A class of the module, at any depth: what the predictions need of it.
 pub(super) struct Found {
@@ -32,15 +31,12 @@ pub(super) struct Found {
     members: Vec<String>,
 }
 
-pub(super) struct Classes<'z>(Vec<Found>, &'z HashMap<BytePos, Vec<(String, Ty)>>);
+pub(super) struct Classes(Vec<Found>);
 
-impl Classes<'_> {
-    /// A class as the compile sees it (`zero_fields`).
+impl Classes {
+    /// A class as the compile sees it.
     fn visit(&mut self, c: &Class, name: Option<String>) {
-        match self.1.get(&c.span.lo) {
-            Some(f) => self.found(&zero_fields(c, f), name),
-            None => self.found(c, name),
-        }
+        self.found(c, name)
     }
 
     fn found(&mut self, c: &Class, name: Option<String>) {
@@ -269,7 +265,7 @@ impl Visit for Declared {
     }
 }
 
-impl Visit for Classes<'_> {
+impl Visit for Classes {
     fn visit_class_decl(&mut self, d: &ClassDecl) {
         self.visit(&d.class, Some(d.ident.sym.to_string()));
         d.class.visit_children_with(self);
@@ -278,49 +274,6 @@ impl Visit for Classes<'_> {
         self.visit(&e.class, None);
         e.class.visit_children_with(self);
     }
-}
-
-/// The class `c` of a bundler's table's struct classes (`TypeTable::structs`, deprecated: their
-/// fields `fields`, each with its number kind) as it is compiled: an ordinary class whose listed
-/// fields are typed fields that start as a zero of their kind, as a struct class's did. A listed field
-/// the tree defines with no initialiser is given `= 0`; one the tree does not define is defined
-/// first, `= 0`, in the table's order.
-pub(in crate::compile) fn zero_fields(c: &Class, fields: &[(String, Ty)]) -> Class {
-    let zero = |span: Span| Some(Box::new(Expr::Lit(Lit::Num(Number { span, value: 0.0, raw: None }))));
-    let listed = |p: &ClassProp| !p.is_static && !p.declare && !p.is_abstract && matches!(&p.key, PropName::Ident(id) if fields.iter().any(|(n, _)| id.sym == *n));
-    let mut c = c.clone();
-    for m in &mut c.body {
-        if let ClassMember::ClassProp(p) = m
-            && listed(p)
-            && p.value.is_none()
-        {
-            p.value = zero(p.span);
-        }
-    }
-    let defined = |n: &str| c.body.iter().any(|m| matches!(m, ClassMember::ClassProp(p) if listed(p) && matches!(&p.key, PropName::Ident(id) if id.sym == n)));
-    let missing: Vec<ClassMember> = fields
-        .iter()
-        .filter(|(n, _)| !defined(n))
-        .map(|(n, _)| {
-            ClassMember::ClassProp(ClassProp {
-                span: DUMMY_SP,
-                key: PropName::Ident(IdentName::new(n.as_str().into(), DUMMY_SP)),
-                value: zero(DUMMY_SP),
-                type_ann: None,
-                is_static: false,
-                decorators: Vec::new(),
-                accessibility: None,
-                is_abstract: false,
-                is_optional: false,
-                is_override: false,
-                readonly: false,
-                declare: false,
-                definite: false,
-            })
-        })
-        .collect();
-    c.body.splice(0..0, missing);
-    c
 }
 
 /// The field a helper's body reads of its parameter `p`: `p.x ?? e` or `p.x`.
@@ -531,7 +484,7 @@ impl Annotations {
 /// type's), else its one member of any other hint (`Vec3Like = Vec3 | readonly [number, number,
 /// number] | number[]` is a `Vec3`).
 pub(in crate::compile) fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
-    let (inst, other): (Vec<Hint>, Vec<Hint>) = hints.into_iter().partition(|h| matches!(h, Hint::Struct(_) | Hint::Class(_) | Hint::Object(_)));
+    let (inst, other): (Vec<Hint>, Vec<Hint>) = hints.into_iter().partition(|h| matches!(h, Hint::Class(_) | Hint::Object(_)));
     // An object type that says only which properties are numbers (`{ x: number; m: number }`)
     // yields to a class beside it: `P | { x: number; m: number }` is a `P`, as it was before
     // numbers were hints.
@@ -883,20 +836,11 @@ impl Compiler {
     pub(in crate::compile) fn prepare_structs(&mut self, stmts: &[Stmt]) {
         let mut s = Structs::default();
         let table = self.table.types().clone();
-        // A bundler's struct classes (`TypeTable::structs`, deprecated): ordinary classes whose
-        // listed fields of a number kind are typed fields that start at zero (`zero_fields`).
-        let mut zero: HashMap<BytePos, Vec<(String, Ty)>> = HashMap::new();
-        for (pos, fields) in &table.structs {
-            if !pos.is_dummy() && !self.table.is_dropped(*pos) {
-                zero.insert(*pos, fields.iter().filter_map(|(n, t)| Some((n.clone(), t.as_ref()?.ty()))).filter(|(n, _)| n != "__proto__").collect());
-            }
-        }
         let mut found = {
-            let mut v = Classes(Vec::new(), &zero);
+            let mut v = Classes(Vec::new());
             stmts.visit_with(&mut v);
             v.0
         };
-        s.zero_fields = zero;
         let mut aliases = Aliases(HashMap::new(), HashMap::new());
         stmts.visit_with(&mut aliases);
         // The annotations of a script read by name (a bundler's tree has none left).
@@ -917,14 +861,7 @@ impl Compiler {
                 c.contracts.clear();
                 continue;
             }
-            if let Some(f) = s.zero_fields.get(&c.pos) {
-                // Each listed field is defined with an initialiser (`zero_fields`).
-                c.contracts = if c.whole { f.iter().filter(|(n, _)| c.values.iter().any(|(m, v)| m == n && *v)).cloned().collect() } else { Vec::new() };
-                s.compiled += 1;
-                if self.table.mode == Mode::Lenient {
-                    self.table.used.insert(c.pos);
-                }
-            } else if let Some(f) = table.field_types.get(&c.pos) {
+            if let Some(f) = table.field_types.get(&c.pos) {
                 c.contracts = table_contracts(&c.values, c.whole, f);
                 if self.table.mode == Mode::Lenient {
                     s.hinted.insert(c.pos);
@@ -1034,20 +971,7 @@ impl Compiler {
                 s.hinted.insert(h.pos);
             }
         }
-        // The table's predictions (deprecated: a class's instance, as `Hint::Class` predicts it),
-        // and its hints.
-        for (at, class) in &table.predictions {
-            if let Some(i) = s.class_obj.get(class).filter(|_| !at.is_dummy()) {
-                s.bindings.insert(*at, Pred::Obj(*i));
-                s.from_predictions.insert(*at);
-            }
-        }
-        for (at, class) in &table.result_predictions {
-            if let Some(i) = s.class_obj.get(class).filter(|_| !at.is_dummy()) {
-                s.results.insert(*at, Pred::Obj(*i));
-                s.from_predictions.insert(*at);
-            }
-        }
+        // The table's hints.
         for (at, h) in &table.hints {
             let p = s.pred_of_hint(h);
             if p != Pred::None && !at.is_dummy() && !self.table.is_dropped(*at) {

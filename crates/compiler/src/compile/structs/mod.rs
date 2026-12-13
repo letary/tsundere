@@ -15,9 +15,8 @@
 //!   the module's own annotations (`x: f64 = 0`, `pos: Vec3`), with its typed fields and those of
 //!   the classes it extends that the module declares (`ObjInfo::typed`, `Structs::field_kinds`:
 //!   the kinds `class.rs` gives its layout, `Proto::layout_fields`) and its instance methods (for
-//!   the predictions of their results). A bundler's struct class (`TypeTable::structs`, deprecated)
-//!   is such a class whose listed fields are typed fields that start at zero (`zero_fields`). A
-//!   class that says `implements Struct` is an ordinary class: `Struct` is an interface's name.
+//!   the predictions of their results). A class that says `implements Struct` is an ordinary
+//!   class: `Struct` is an interface's name.
 //! - **The predictions** (`Pred`): where the program says a value is probably an instance of such
 //!   a class: a variable or a parameter declared with the class, or with a union that has it as a
 //!   member, a `let` / `const` initialised with such a value, `new C(...)`, `this` in the class's
@@ -95,7 +94,6 @@ mod rules;
 mod stores;
 
 use self::prepare::*;
-pub(super) use self::prepare::zero_fields;
 
 /// What a binding or an expression is predicted to hold (see the module comment).
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -207,10 +205,7 @@ pub(super) struct Structs {
     /// hoisting (`stmt::declarations`).
     pub(super) top: Option<(usize, bool)>,
     /// What the compile made (`TableReport`).
-    pub(super) taken: HashSet<BytePos>,
     pub(super) hinted: HashSet<BytePos>,
-    /// A bundler's struct classes the tree has (`zero_fields`).
-    pub(super) compiled: usize,
     pub(super) reads: usize,
     pub(super) writes: usize,
     pub(super) folded: usize,
@@ -239,12 +234,6 @@ pub(super) struct Structs {
     /// The module-level bindings the module's code writes (`infer::module_writes`): a `let` not
     /// among them is a constant (a minifier makes a module's `const` a `let`).
     pub(super) module_written: Option<HashSet<String>>,
-    /// A bundler's struct classes (`TypeTable::structs`, deprecated), by where each one's node
-    /// starts: their fields of a number kind, which start at zero (`prepare::zero_fields`).
-    pub(super) zero_fields: HashMap<BytePos, Vec<(String, Ty)>>,
-    /// The bindings and results predicted by a bundler's `TypeTable::predictions` /
-    /// `result_predictions` (deprecated): taken, they count as `taken`.
-    from_predictions: HashSet<BytePos>,
     /// The module's type aliases and interfaces, and the results it declares with an object type
     /// by where their functions start (a module as written): what the rules of an object literal
     /// made in a typed layout read of its type (`rules::literal_rules`).
@@ -277,7 +266,7 @@ impl Structs {
     /// type with nothing predicted, predict nothing).
     fn pred_of_hint(&mut self, h: &Hint) -> Pred {
         match h {
-            Hint::Struct(p) | Hint::Class(p) => self.class_obj.get(p).map_or(Pred::None, |i| Pred::Obj(*i)),
+            Hint::Class(p) => self.class_obj.get(p).map_or(Pred::None, |i| Pred::Obj(*i)),
             Hint::Object(props) => {
                 let nums: HashSet<String> = props.iter().filter(|(_, h)| matches!(h, Hint::Number | Hint::Typed(_))).map(|(n, _)| n.clone()).collect();
                 let fields: Vec<(String, Pred)> = props.iter().map(|(n, h)| (n.clone(), self.pred_of_hint(h))).filter(|(_, p)| !matches!(p, Pred::None | Pred::Num)).collect();
@@ -300,7 +289,7 @@ impl Structs {
                 Pred::Obj(self.objs.len() - 1)
             }
             Hint::DenseArray(k) => Pred::Dense(k.ty(), false),
-            Hint::StructArray(p) | Hint::ClassArray(p) => self.class_obj.get(p).map_or(Pred::Array, |i| Pred::ObjElems(*i)),
+            Hint::ClassArray(p) => self.class_obj.get(p).map_or(Pred::Array, |i| Pred::ObjElems(*i)),
             Hint::TypedArray(t) => Pred::Typed(*t),
             Hint::Array => Pred::Array,
             Hint::String => Pred::Str,
@@ -369,8 +358,6 @@ impl Compiler {
         let Some(p) = map.get(&at).copied() else { return Pred::None };
         if self.structs.from_hints.contains(&at) {
             self.structs.hinted.insert(at);
-        } else if self.structs.from_predictions.contains(&at) {
-            self.structs.taken.insert(at);
         }
         p
     }
@@ -378,12 +365,8 @@ impl Compiler {
     /// Notes that the tree has the function whose result is predicted at `at` (a method, a function
     /// expression: `pred_of` reads theirs).
     pub(super) fn note_result(&mut self, at: BytePos) {
-        if self.structs.results.contains_key(&at) {
-            if self.structs.from_hints.contains(&at) {
-                self.structs.hinted.insert(at);
-            } else {
-                self.structs.taken.insert(at);
-            }
+        if self.structs.results.contains_key(&at) && self.structs.from_hints.contains(&at) {
+            self.structs.hinted.insert(at);
         }
     }
 
