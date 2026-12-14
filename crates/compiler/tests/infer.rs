@@ -101,6 +101,16 @@ fn counters_and_their_ranges() {
 }
 
 #[test]
+fn masked_integer_loops_avoid_conversion_chains() {
+    let src = include_str!("../../../bench/intloop.js");
+    typed(src, "mix", &["Shr", "BitXor", "AddWrap", "BitAndW"], &["ToI32", "WToF", "AddF"]);
+    typed(src, "sumArray", &["GetElem", "BitAnd"], &["ToI32", "WToF"]);
+    typed("function f(x) { const a = x | 0; return a }", "f", &["ToI32"], &[]);
+    typed("function f(x: i32, y: i32) { return (x + y) & 255 }", "f", &["AddWrap", "BitAndW"], &["AddF", "WToF", "ToI32"]);
+    typed("function f(x: f64, y: i32) { return (x + y) & 255 }", "f", &["AddF", "ToI32"], &["AddWrap"]);
+}
+
+#[test]
 fn functions_called_as_values_gate_their_parameters() {
     let src = format!("{TYPED}class Q {{ scale(k: f64): f64 {{ return k * 2 }} }}\nconst g = (a: i32) => a | 1;");
     typed(&src, "scale", &["ToF64", "MulKF"], &[]);

@@ -584,6 +584,14 @@ impl Compiler {
             // An f64, or a dynamic operand of a bitwise operator in a converting tree (`bin_type`).
             ETy::F64 | ETy::Dyn => {
                 debug_assert!(t == ETy::F64 || self.conv_view, "a dynamic operand in typed code");
+                // A bitwise operand has the same ToInt32 boundary as an explicit i32 gate.
+                if t == ETy::F64 && let Some((b, op)) = self.wrapping(e) {
+                    let dst = self.alloc(1, e.span())?;
+                    let m = self.mark();
+                    self.emit_wrapping(b, op, dst)?;
+                    self.release(m);
+                    return Ok(dst);
+                }
                 let x = match then {
                     Some(then) => self.operand(e, then)?,
                     None => self.expr_any(e)?,
@@ -636,6 +644,15 @@ impl Compiler {
         if b.op == BitOr && const_num(right) == Some(0.0) && lt != ETy::I32 {
             let l = self.i32_reg(left, lt, None)?;
             self.mov(dst, l);
+            self.release(m);
+            return Ok(());
+        }
+        // With one known number the generic bitwise instruction already yields an
+        // int32 (or throws), which the verifier tracks. Let it convert the dynamic
+        // operand in place, after evaluating both sides. >>> needs a double result.
+        if bits && b.op != ZeroFillRShift && (lt == ETy::Dyn || rt == ETy::Dyn) {
+            let l = self.operand(left, right)?;
+            self.binary(b.op, l, right, dst, b.span)?;
             self.release(m);
             return Ok(());
         }
@@ -729,6 +746,13 @@ impl Compiler {
         }
     }
 
+    fn emit_wrapping(&mut self, b: &BinExpr, op: Op, dst: usize) -> R<()> {
+        let l = self.i32_reg(&b.left, self.ety(&b.left), Some(&b.right))?;
+        let r = self.i32_reg(&b.right, self.ety(&b.right), None)?;
+        self.emit(enc_abc(op, dst as u32, l as u32, r as u32));
+        Ok(())
+    }
+
     /// `dst = f64(x)` / `dst = i32(x)`. A typed operand converts without a check (`f64` of an
     /// i32 widens, `i32` of an f64 is `ToI32`); a dynamic one is checked at run time.
     pub(super) fn gate_call(&mut self, c: &CallExpr, t: Ty, dst: Option<usize>) -> R<()> {
@@ -773,9 +797,7 @@ impl Compiler {
         } else if t == Ty::I32
             && let Some((b, o)) = self.wrapping(x)
         {
-            let l = self.i32_reg(&b.left, self.ety(&b.left), Some(&b.right))?;
-            let r = self.i32_reg(&b.right, self.ety(&b.right), None)?;
-            self.emit(enc_abc(o, d as u32, l as u32, r as u32));
+            self.emit_wrapping(b, o, d)?;
         } else {
             let r = self.expr_any(x)?;
             let o = match (t, xt) {
