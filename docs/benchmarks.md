@@ -199,3 +199,34 @@ read off a primitive, a dictionary); a native's call, a JS call, closures, `new`
 closure captures in one call of many, and `for..of` over an array, a string, a set, a map and a
 generator. `bench/run.ts` is the quick table of the interpreter's own variants. On a phone (arm64 Android):
 `bash bench/phone/push.sh`, then `adb shell sh /data/local/tmp/tsun-dev/run.sh`.
+
+## CPU cycle charts
+
+Both charts show the same nine programs on a common scale. Bars show mean worker-thread
+cycles in `main()` over seven runs. The right column shows the share spent on JIT
+compilation. Chisel runs before measurement.
+
+**Without Chisel**
+
+![CPU cycles by program and execution mode without Chisel](figures/cycles.png)
+
+**With Chisel**
+
+![CPU cycles by program and execution mode after Chisel optimization](figures/chisel.png)
+
+A separate thread samples the engine at randomized intervals of 16–34 µs using
+Windows `QueryThreadCycleTime`. It assigns the cycles since the previous sample
+to whatever was active at the time of sampling, such as a bytecode instruction,
+JIT-generated code, a runtime helper or the JIT compiler. The breakdown is a
+statistical estimate. Profiling adds overhead, so we measure the timings in
+the tables separately with profiling disabled.
+
+Each command runs the benchmarks and writes one PNG in `docs/figures`.
+Use Windows x64, the repository's Rust toolchain and Python 3.10+ with Matplotlib.
+Only the second command needs a Chisel checkout with the release bytecode backend
+built. You can also pass the path to its executable.
+
+```sh
+python bench/figures.py
+python bench/figures.py --chisel ../chisel
+```
