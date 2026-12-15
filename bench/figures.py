@@ -116,7 +116,7 @@ def main():
 
     names = sorted({name for name, _ in rows}, key=lambda n: (ORDER.index(n) if n in ORDER else len(ORDER), n))
     # Keep the same scale for both runs, expanding only for larger workloads.
-    limit = max(1500, math.ceil(max(r.total() for r in rows.values()) / 300) * 300)
+    limit = max(1800, math.ceil(max(r.total() for r in rows.values()) / 300) * 300)
     path = args.output / ("chisel.png" if args.chisel else "cycles.png")
     path.parent.mkdir(parents=True, exist_ok=True)
     render(rows, names, limit, "With Chisel" if args.chisel else "Without Chisel", path)

@@ -1,8 +1,8 @@
 # Benchmarks
 
-Seventeen programs on tsundere, QuickJS, Hermes, V8 and as native Rust; what a call of a host
-function costs; start-up. Measured 2026-12-11 on a desktop x64 (AMD Ryzen 9 9900X, Windows 11),
-tsundere 56d6816, node v24.15.0, QuickJS 2026-06-04, Hermes hermes-v260318099.0.9 (the one React
+Eighteen programs on tsundere, QuickJS, Hermes, V8 and as native Rust; what a call of a host
+function costs; start-up. Measured 2026-12-15 on a desktop x64 (AMD Ryzen 9 9900X, Windows 11),
+tsundere 79eeabd, node v24.15.0, QuickJS 2026-06-04, Hermes hermes-v260318099.0.9 (the one React
 Native 0.89 ships).
 
 ## Who is who
@@ -19,75 +19,82 @@ Native 0.89 ships).
 
 ## The programs
 
-Milliseconds, the best of 7 rounds, timed inside the program. The first nine programs have a
+Milliseconds, the best of 7 rounds, timed inside the program. The first ten programs have a
 source with declared types (`bench/typed/*.ts`: classes of `f64` fields, `f64` / `i32`), which is what
 both tsundere columns run; the other engines run the plain JavaScript (`bench/*.js`). The last
 eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has nothing to say.
 
 | | tsun | tsun-dere | qjs | hermes | v8-jitless | v8 | native |
 |---|---|---|---|---|---|---|---|
-| mandelbrot | 84.3 | 14.9 | 360 | 87 | 251 | 13.5 | 12.6 |
-| intloop | 114 | 18.6 | 244 | 122 | 152 | 13.8 | 2.70 |
-| fib | 207 | 84.9 | 536 | 311 | 379 | 52.0 | 14.1 |
-| particles | 151 | 26.5 | 421 | 154 | 364 | 16.1 | 9.83 |
-| mat4 | 97.5 | 29.4 | 319 | 123 | 280 | 8.42 | 3.77 |
-| mat4struct | 161 | 56.7 | 571 | 173 | 382 | 16.0 | 3.02 |
-| vecmath | 143 | 96.4 | 779 | 225 | 333 | 17.1 | 2.12 |
-| nbody | 194 | 103 | 692 | 219 | 347 | 29.7 | 3.12 |
-| raysphere | 67.7 | 53.3 | 263 | 81 | 137 | 10.6 | 1.19 |
-| array | 90.5 | | 221 | 105 | 140 | 19.5 | 4.58 |
-| classes | 183 | | 523 | 243 | 233 | 14.6 | 2.69 |
-| collections | 76.1 | | 217 | 167 | 128 | 67.7 | 44.7 |
-| concat | 65.1 | | 203 | 94 | 52.9 | 16.7 | 13.5 |
-| parser | 87.5 | | 316 | 148 | 91.9 | 26.1 | 24.6 |
-| regexp | 92.3 | | 163 | 170 | 48.5 | 18.5 | |
-| strings | 103 | | 237 | 203 | 133 | 82.6 | |
-| table | 96.9 | | 128 | 166 | 156 | 142 | |
+| mandelbrot | 83.8 | 14.8 | 357 | 85 | 247 | 13.4 | 12.6 |
+| intloop | 113 | 18.6 | 244 | 121 | 152 | 13.8 | 2.66 |
+| fib | 205 | 84.6 | 539 | 296 | 375 | 51.6 | 14.1 |
+| particles | 148 | 19.4 | 422 | 154 | 361 | 15.9 | 9.80 |
+| mat4 | 96.7 | 28.5 | 311 | 124 | 282 | 8.41 | 3.75 |
+| mat4struct | 159 | 56.2 | 541 | 171 | 381 | 15.9 | 3.00 |
+| vecmath | 142 | 94.4 | 797 | 222 | 334 | 17.1 | 2.10 |
+| nbody | 194 | 98.7 | 692 | 216 | 349 | 29.7 | 3.09 |
+| raysphere | 68.3 | 52.3 | 269 | 80 | 136 | 10.5 | 1.19 |
+| aspects | 281 | 145 | 716 | 341 | 559 | 32.0 | |
+| array | 88.5 | | 217 | 104 | 139 | 19.6 | 4.30 |
+| classes | 180 | | 523 | 240 | 230 | 14.8 | 2.66 |
+| collections | 75.1 | | 217 | 165 | 127 | 67.1 | 45.0 |
+| concat | 65.3 | | 201 | 92 | 52.9 | 16.7 | 13.1 |
+| parser | 86.3 | | 316 | 149 | 91.6 | 25.7 | 24.7 |
+| regexp | 91.0 | | 165 | 197 | 48.3 | 18.4 | |
+| strings | 101 | | 235 | 202 | 132 | 81.2 | |
+| table | 97.8 | | 128 | 165 | 157 | 141 | |
 
-The first nine without their types: `tsun` on the plain JavaScript, the text Hermes runs.
+The first ten without their types: `tsun` on the plain JavaScript, the text Hermes runs.
 
 | | tsun, plain | tsun, typed | hermes |
 |---|---|---|---|
-| mandelbrot | 153 | 84.3 | 87 |
-| intloop | 116 | 114 | 122 |
-| fib | 248 | 207 | 311 |
-| particles | 207 | 151 | 154 |
-| mat4 | 135 | 97.5 | 123 |
-| mat4struct | 243 | 161 | 173 |
-| vecmath | 212 | 143 | 225 |
-| nbody | 196 | 194 | 219 |
-| raysphere | 92.2 | 67.7 | 81 |
+| mandelbrot | 152 | 83.8 | 85 |
+| intloop | 115 | 113 | 121 |
+| fib | 247 | 205 | 296 |
+| particles | 204 | 148 | 154 |
+| mat4 | 136 | 96.7 | 124 |
+| mat4struct | 240 | 159 | 171 |
+| vecmath | 211 | 142 | 222 |
+| nbody | 195 | 194 | 216 |
+| raysphere | 91.5 | 68.3 | 80 |
+| aspects | 323 | 281 | 341 |
 
 What the numbers say:
 
 - **Against the interpreters, `tsun` wins**, the numeric programs with their types declared. It is
-  1.3 to 5.4 times as fast as QuickJS on every program, 1.02 to 2.2 times as fast as Hermes, and
+  1.3 to 5.6 times as fast as QuickJS on every program, 1.01 to 2.2 times as fast as Hermes, and
   faster than V8's interpreter on all but `concat` and `regexp`.
 - **Hermes comes closest, and on plain arithmetic it is ahead.** Its compiler proves by itself
   where a value is a number and gives those operations instructions of their own (`MulN`,
   `AddN`): on the plain JavaScript it is 1.1 to 1.8 times as fast as `tsun` on `mandelbrot`,
-  `particles`, `mat4`, `mat4struct` and `raysphere`. Declared, they are `tsun`'s again, by 2 %
-  (`particles`) to 26 % (`mat4`). On the other twelve `tsun` is ahead on the same text, by 5 %
-  (`intloop`) to 2.2 times (`collections`); `fib`, whose numbers come in as a call's arguments,
-  gets none of those instructions.
-- **`tsun-dere` is 1.3 to 6.1 times `tsun`** where the types are declared: most on loops of
-  arithmetic (`intloop`, `mandelbrot`) and fields in place (`particles`), least where every
+  `particles`, `mat4`, `mat4struct` and `raysphere`. Declared, they are `tsun`'s again, by 1 %
+  (`mandelbrot`) to 28 % (`mat4`). On the other thirteen `tsun` is ahead on the same text, by 5 %
+  (`intloop`, `vecmath`) to 2.2 times (`collections`); `fib`, whose numbers come in as a call's
+  arguments, gets none of those instructions.
+- **`tsun-dere` is 1.3 to 7.6 times `tsun`** where the types are declared: most on fields in
+  place (`particles`) and loops of arithmetic (`intloop`, `mandelbrot`), least where every
   operation makes a new vector (`vecmath`, `nbody`, `raysphere`: the objects are still
   allocated, the methods still called; "Through a bundler", below, is the same code with them
-  gone). Its column includes the compile: one cold run of `main`. It is 1.5 (`raysphere`) to 6.6
-  (`intloop`) times Hermes.
+  gone). Its column includes the compile: one cold run of `main`. It is 1.5 (`raysphere`) to 7.9
+  (`particles`) times Hermes.
+- **`aspects` is a game's frame as the LeCodes SDK runs it**, its loops written as chisel writes
+  them. The methods a loop calls are not inlined here (no bundler named them); inlined
+  (`TSUN_INLINE_OWN=1`), `tsun-dere` takes 65 ms, under half the cell (docs/jit.md, "A typed
+  field's miss").
 - **Code that declares nothing is interpreted**, with the JIT or without. There V8's JIT is
-  1.1 to 12.5 times as fast as `tsun` (and slower on `table`).
+  1.1 to 12.2 times as fast as `tsun` (and slower on `table`).
 - **V8's JIT is ahead of `tsun-dere`** on every typed program: least on `mandelbrot` (1.1 times),
-  1.6 on `fib` and `particles`, most on `vecmath` (5.6).
+  1.2 on `particles`, 1.6 on `fib`, most on `vecmath` (5.5).
 - **Native code** is 1.2 (`mandelbrot`) to 68 times as fast as tsundere's best.
-- **`regexp` takes one of two times on `tsun` at this commit**: a run takes 92 ms or 142, most of
-  them 142 (the median of the rounds); 0.2.2 took 91 on every run. The cell is the best, as
-  everywhere.
+- **`regexp` takes 91 to 93 ms on `tsun` every round** again. The `dere` build, which interprets
+  it the same way, still takes one of two times, 91 ms or 141, alternately (the median 140).
+  The cell is the best, as everywhere.
 
 What each program stresses: `mandelbrot`, `intloop`, `fib` arithmetic, loops and calls;
 `particles`, `mat4` fields and typed arrays read and written in place; `mat4struct`, `vecmath`,
-`nbody`, `raysphere` small objects made per operation; `array`, `classes`, `collections`,
+`nbody`, `raysphere` small objects made per operation; `aspects` loops over instances of a few
+classes, methods called per instance, a host written twice per instance; `array`, `classes`, `collections`,
 `parser` everyday JavaScript (closures, polymorphic calls, `Map` / `Set`, exceptions); `concat`,
 `strings`, `regexp`, `table` the library (strings, regular expressions, JSON, big objects).
 
@@ -99,32 +106,38 @@ writes a vector class's methods out at their calls and replaces a vector that do
 its three numbers, and [`tsun`](https://github.com/den59k/tsun) runs a project through it. The
 table above is the engine alone. These are the four programs that make an object per operation,
 as written and through chisel (the typed source bundled, then run; V8 runs the JavaScript chisel
-writes for the same bundle). Best of 7, the checksums the same. Measured 2026-12-06 (tsundere
-a11f661), before the table above: its columns as written are that day's.
+writes for the same bundle, its `f64(x)` / `i32(x)` defined as `+x` / `x | 0`). Best of 7, the
+checksums the same. Measured with the table above, whose columns as written are these.
 
 | | tsun | tsun, chisel | tsun-dere | tsun-dere, chisel | v8-jitless, chisel | v8 | v8, chisel | native |
 |---|---|---|---|---|---|---|---|---|
-| vecmath | 167 | 38.9 | 110 | 24.1 | 108 | 16.9 | 5.9 | 2.09 |
-| nbody | 224 | 78.3 | 128 | 41.1 | 171 | 30.5 | 6.9 | 3.09 |
-| raysphere | 72.7 | 22.2 | 60.2 | 15.2 | 56.4 | 10.7 | 8.6 | 1.18 |
-| mat4struct | 172 | 135 | 82.7 | 58.9 | 295 | 15.9 | 14.0 | 2.99 |
+| vecmath | 142 | 39.2 | 94.4 | 11.5 | 109 | 17.1 | 5.07 | 2.10 |
+| nbody | 194 | 78.5 | 98.7 | 13.4 | 174 | 29.7 | 6.72 | 3.09 |
+| raysphere | 68.3 | 21.8 | 52.3 | 5.97 | 59.9 | 10.5 | 7.93 | 1.19 |
+| mat4struct | 159 | 130 | 56.2 | 17.7 | 335 | 15.9 | 14.2 | 3.00 |
 
-- With the objects gone, `tsun` alone is faster than `tsun-dere` was with them: 39 ms against
-  110 on `vecmath`. What was slow was the allocation and the calls, not the arithmetic.
-- V8 gains from the same bundle (it removes most of those objects itself, not all), so it stays
-  ahead of `tsun-dere` on a first run: by 1.8 to 6 times here. Against V8's interpreter `tsun` is 2 to 2.8 times
-  as fast on the same code.
-- `mat4struct` gains least: a matrix of sixteen fields returned from every multiply mostly
-  escapes.
-- **`tsun-dere`'s column pays for its compile**, and here that is much of it: `raysphere`'s
-  `render` alone takes 7 ms to compile, in a program that then runs 4. `main` run a second time,
-  with nothing left to compile: `vecmath` 12.9 ms, `nbody` 26.3, `raysphere` 3.9, `mat4struct`
-  34.4 (`tsun`: 39.6, 79.5, 22.2, 135). That is what a program that runs for longer than a blink
-  gets: 2 to 4 times V8's time on the bundle, and on `raysphere` under half of it.
-- `native` is where this ends: in Rust a vector is a value that is never allocated, which is what
-  the bundler makes of it here. It is 2 to 7 times as fast as V8 on the bundle, 11 to 20 times
-  `tsun-dere`.
-- chisel here is its main branch of this date, ahead of its last release.
+- Through chisel `tsun` is 1.2 (`mat4struct`) to 3.6 times (`vecmath`) as fast as on the source
+  as written, `tsun-dere` 3.2 (`mat4struct`) to 8.8 times (`raysphere`). What was slow was the
+  allocation and the calls, not the arithmetic.
+- chisel writes each method out at its call and keeps the intermediate vectors as numbers. `Vec3`
+  says `implements Struct`, so a field declared `Vec3` is three numbers of the object that has it,
+  and storing a vector into it (`a.vel = ...`) makes none: the loops of `vecmath` and `nbody`
+  allocate nothing. Without the word such a field is a reference, and each store an object.
+- V8 gains from the same bundle too, 3.4 times on `vecmath` and 4.4 on `nbody`, and on a first run
+  it is ahead of `tsun-dere` by 1.2 (`mat4struct`) to 2.3 times (`vecmath`); on `raysphere`
+  `tsun-dere` is ahead. Against V8's interpreter `tsun` is 2.2 to 2.8 times as fast on the same
+  code.
+- `mat4struct` gains least on `tsun`: a matrix of sixteen fields returned from every multiply
+  mostly escapes. Compiled, its methods inlined, it gains 3.2 times.
+- **`tsun-dere`'s column pays for its compile**, and here that is much of it: `raysphere` takes
+  6.0 ms on its first run and 1.7 on its second. `main` run a second time, with nothing left to
+  compile: `vecmath` 3.17 ms, `nbody` 7.23, `raysphere` 1.72, `mat4struct` 9.45 (`tsun`: 39.6,
+  77.8, 21.9, 130). That is what a program that runs for longer than a blink gets: against V8's
+  first run on the bundle, 1.1 times its time on `nbody`, and under it on `mat4struct` (0.7),
+  `vecmath` (0.6) and `raysphere` (a fifth).
+- `native` is where this ends: in Rust a vector is a value that is never allocated. It is 2 to 7
+  times as fast as V8 on the bundle, 4 to 6 times `tsun-dere`.
+- chisel here is its working tree of this date (past d6954ea), ahead of its last release.
 
 ## Calls of host functions
 
@@ -134,10 +147,10 @@ stores three floats (the typed source; the loop itself is the first row).
 | | tsun | tsun-dere | native |
 |---|---|---|---|
 | the loop alone | 2.57 | 0.26 | |
-| `api.set4(...)`, a property of a global object | 11.1 | 10.3 | |
-| through a local (`const set4 = api.set4`) | 8.50 | 5.31 | |
-| imported from `host:bench` with a declared signature | 7.82 | 1.70 | |
-| the same Rust function called directly | | | 0.92 |
+| `api.set4(...)`, a property of a global object | 11.0 | 10.2 | |
+| through a local (`const set4 = api.set4`) | 8.43 | 5.22 | |
+| imported from `host:bench` with a declared signature | 7.76 | 1.68 | |
+| the same Rust function called directly | | | 0.91 |
 
 An imported function with a declared signature gets its numbers in machine registers from
 compiled code: 1.4 ns above the loop ([host-imports.md](host-imports.md)). The other engines'
@@ -145,9 +158,9 @@ host functions were not measured in this run (Hermes's command line has none to 
 
 ## Start-up
 
-An empty program's whole process, best of 7: `tsun` and `tsun-dere` 6.0 to 6.6 ms, QuickJS 4.0,
-Hermes 10.5 (compiling the source included; React Native loads bytecode), a Rust program 4.3,
-node 29 to 33.
+An empty program's whole process, best of 7: `tsun` and `tsun-dere` 4.9 to 5.8 ms, QuickJS 3.4,
+Hermes 9.4 (compiling the source included; React Native loads bytecode), a Rust program 3.4,
+node 28 to 32.
 
 ## How it is measured
 
@@ -177,6 +190,7 @@ bash bench/build-qjs.sh [path to lecodes-next]   # bench/engines/qjs.exe
 bash bench/build-hermes.sh [tag]                 # bench/engines/hermes.exe, from source
 bash bench/build-napi.sh                         # node's host functions
 bun bench/compare.ts [filter] [--rounds N] [--save f.json] [--load f.json]
+bun bench/bundled.ts <chisel checkout> [rounds]   # "Through a bundler"
 ```
 
 `bench/compare.ts` prints every table it measures (the medians, the plain sources on tsundere,
@@ -202,7 +216,7 @@ generator. `bench/run.ts` is the quick table of the interpreter's own variants. 
 
 ## CPU cycle charts
 
-Both charts show the same nine programs on a common scale. Bars show mean worker-thread
+Both charts show the same ten programs on a common scale. Bars show mean worker-thread
 cycles in `main()` over seven runs. The right column shows the share spent on JIT
 compilation. Chisel runs before measurement.
 

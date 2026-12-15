@@ -41,7 +41,7 @@ numbers itself, and `mandelbrot` without its types runs in 153 ms here and 87 on
 Against V8's JIT it mostly is not, and it does not pretend otherwise: `dere` compiles only code
 that declares its types. Nor does the engine inline a method or remove an object: that is the
 bundler's work, and through [chisel](https://github.com/letary/chisel) `vecmath` runs in 39 ms
-interpreted and 24 with `dere`.
+interpreted and 12 with `dere`.
 
 ## Run a project
 

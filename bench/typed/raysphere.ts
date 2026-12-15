@@ -1,6 +1,8 @@
 // bench/raysphere.js with declared types: Vec3 and Sphere are classes with typed fields, the methods and
 // functions declare their parameters and results. Every operation still makes a new vector.
-class Vec3 {
+// `implements Struct` says nothing to the engine: through chisel (bench/bundled.ts) it makes a field
+// declared `Vec3` a value its object holds, as the LeCodes SDK's own Vec3 says it.
+class Vec3 implements Struct {
   x: f64 = 0;
   y: f64 = 0;
   z: f64 = 0;

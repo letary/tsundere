@@ -1,7 +1,9 @@
 // bench/nbody.js with declared types: the vectors are classes of f64 fields and the bodies a
 // class with two vector fields (docs/language.md, "Typed fields"). The force
 // loop still makes a vector per operation, as the untyped program does.
-class Vec3 {
+// `implements Struct` says nothing to the engine: through chisel (bench/bundled.ts) it makes a field
+// declared `Vec3` a value its object holds, as the LeCodes SDK's own Vec3 says it.
+class Vec3 implements Struct {
   x: f64 = 0;
   y: f64 = 0;
   z: f64 = 0;

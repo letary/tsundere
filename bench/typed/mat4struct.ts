@@ -1,7 +1,9 @@
 // bench/mat4struct.js with declared types: Mat4 and Vec3 are classes of f64 fields, the
 // methods and functions declare their parameters and results. `mul` and `transform` still return
 // new instances, as the untyped program does.
-class Vec3 {
+// `implements Struct` says nothing to the engine: through chisel (bench/bundled.ts) it makes a field
+// declared `Vec3` a value its object holds, as the LeCodes SDK's own Vec3 says it.
+class Vec3 implements Struct {
   x: f64 = 0;
   y: f64 = 0;
   z: f64 = 0;
