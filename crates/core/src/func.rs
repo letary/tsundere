@@ -48,8 +48,11 @@ pub const GENERATOR: u8 = 32;
 /// constructor; an async function has no `prototype`.
 pub const ASYNC: u8 = 64;
 
-/// The bigger an instance's inline capacity may be: past `MAX_SMALL` a cell is a block of its own.
-const MAX_INSTANCE_SLOTS: u32 = 32;
+/// The bigger an instance's inline capacity may be: what `Proto::inst_slots` counts to. Past
+/// `MAX_SMALL` the cell is a block of its own, which costs its `new` more; a class chain of more
+/// fields than this gets no layout at all, and then no typed read of its fields ever hits, which
+/// costs every read. So the limit is the counter's, not a small cell's.
+const MAX_INSTANCE_SLOTS: u32 = 255;
 
 /// The flags of a closure's function.
 #[inline(always)]

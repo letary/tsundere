@@ -118,28 +118,33 @@ fn a_table_type_is_an_annotation() {
 #[test]
 fn what_the_tree_does_not_bear_out_is_dropped() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // (the tree, how many entries are dropped, what the first drop says)
-    for (src, dropped, why) in [
-        ("function f(x: number): f64 { return x; } print(f(1));", 1, "/app.ts:1:37: the result is f64, but this value is dynamic"),
+    // (the tree, how many entries are dropped, what the first drop says, whether the source's
+    // check calls it an error: a flow a typed place converts is none, the check hands the
+    // bundler its gate, and the tree that reaches this compile has it written)
+    for (src, dropped, why, error) in [
+        ("function f(x: number): f64 { return x; } print(f(1));", 1, "/app.ts:1:37: the result is f64, but this value is dynamic", false),
         // A typed function passed on as a value: its signature goes, then the flows that needed it.
-        ("function f(x: f64): f64 { return x; } const h = f; let y: f64 = f(2); print(h(1), y);", 3, "only be called directly"),
+        ("function f(x: f64): f64 { return x; } const h = f; let y: f64 = f(2); print(h(1), y);", 3, "only be called directly", true),
         // A chain: `b` is dropped after `a`, in the next compile.
-        ("function f(x: number) { const a: f64 = x; const b: f64 = a; return b; } print(f(1));", 2, "this value is dynamic"),
-        ("function f() { var v: f64 = 1; return v; } print(f());", 1, "a `var` cannot be f64 / i32"),
-        ("function f(n: i32) { let i: i32 = 0; i++; return i; } print(f(1));", 1, "this step can overflow"),
-        ("function f(x: f64): f64 { if (x > 0) return x; } print(f(1));", 1, "can reach its end"),
-        ("function f(x: f64): f64 { return x; } print(f());", 2, "takes 1 arguments"),
-        ("function f(x: number): i32 { let n: i32 = 0; n = n + 1; return n; } print(f(1));", 2, "write i32(a + b)"),
+        ("function f(x: number) { const a: f64 = x; const b: f64 = a; return b; } print(f(1));", 2, "this value is dynamic", false),
+        ("function f() { var v: f64 = 1; return v; } print(f());", 1, "a `var` cannot be f64 / i32", true),
+        ("function f(x: f64): f64 { if (x > 0) return x; } print(f(1));", 1, "can reach its end", true),
+        ("function f(x: f64): f64 { return x; } print(f());", 2, "takes 1 arguments", true),
+        ("function f(x: number): i32 { let n: i32 = 0; n = n + 1; return n; } print(f(1));", 2, "write i32(a + b)", false),
     ] {
         let (_, stripped, types, cm) = trees(src);
         let (_, used) = compile(&stripped, &cm, &types).unwrap_or_else(|e| panic!("{src}\n{e}"));
         assert_eq!(used.dropped.len(), dropped, "{src}\n{:?}", used.dropped);
         assert_eq!(used.kept, entries(&types) - dropped, "{src}");
         assert!(used.dropped.iter().any(|(_, w)| w.contains(why)), "{src}\n{:?}", used.dropped);
-        // Strict, the same tree is the error.
-        let e = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
-        assert!(!e.is_empty(), "{src}");
+        let c = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
+        assert_eq!(!c.errors.is_empty(), error, "{src}\n{:?}", c.errors);
+        assert_eq!(c.implied.is_empty(), error, "{src}\n{:?}", c.implied);
     }
+    // An i32's step outside the counter proof is the checked instruction: nothing is dropped.
+    let (_, stripped, types, cm) = trees("function f(n: i32) { let i: i32 = 0; i++; return i; } print(f(1));");
+    let (_, used) = compile(&stripped, &cm, &types).unwrap();
+    assert_eq!(used.dropped.len(), 0);
     // What stays typed: the counter, the sum and the result, not the one fed a dynamic value.
     let src = "function f(n: i32): f64 {
                  let s: f64 = 0;
@@ -277,22 +282,25 @@ fn the_check_reports_what_the_rules_reject() {
     let (_, stripped, types, cm) = trees(src);
     let mut imports = HashMap::new();
     imports.insert("mandel".to_string(), Signature { params: vec![Some(NumType::F64)], result: Some(NumType::F64) });
-    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &imports, &Default::default());
-    assert_eq!(errors.len(), 3, "{errors:#?}");
-    assert!(errors[0].starts_with("/app.ts:3:25: `bad` is f64, but this value is dynamic"), "{errors:#?}");
-    assert!(errors[1].starts_with("/app.ts:5:8: argument 1 of `mandel` is f64"), "{errors:#?}");
-    assert!(errors[2].starts_with("/app.ts:6:11: `mandel` has typed parameters or a typed result"), "{errors:#?}");
-    // Without the import's signature, its result is dynamic.
-    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
-    assert!(errors.iter().any(|e| e.starts_with("/app.ts:4:15: `ok` is f64, but this value is dynamic")), "{errors:#?}");
+    let errors = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &imports, &Default::default()).errors;
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors[0].starts_with("/app.ts:5:8: argument 1 of `mandel` is f64"), "{errors:#?}");
+    assert!(errors[1].starts_with("/app.ts:6:11: `mandel` has typed parameters or a typed result"), "{errors:#?}");
+    // `bad` takes a dynamic value: no error, the conversion its type implies, at the value.
+    let pos = |at: swc_common::BytePos| { let l = cm.lookup_char_pos(at); (l.line, l.col_display + 1) };
+    let implied = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &imports, &Default::default()).implied;
+    assert_eq!(implied.iter().map(|i| (pos(i.lo), pos(i.hi), i.ty, i.compound)).collect::<Vec<_>>(), [((3, 25), (3, 33), NumType::F64, false)], "{implied:#?}");
+    // Without the import's signature, its result is dynamic: `ok`'s value is converted too.
+    let implied = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()).implied;
+    assert!(implied.iter().any(|i| pos(i.lo) == (4, 15)), "{implied:#?}");
     // A module that keeps the rules has no errors; one the compiler cannot compile for another
     // reason reports none of that.
     for src in ["export function f(a: i32): f64 { return a / 2; }\nlet x: f64 = f(3);\n", "label: { break label; }\nexport class A { static { this.x = 1; } }\n"] {
         let (_, stripped, types, cm) = trees(src);
-        assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()), Vec::<String>::new(), "{src}");
+        assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()).errors, Vec::<String>::new(), "{src}");
     }
     let (_, stripped, types, cm) = trees("function dec(c) { return c; }\n@dec class A {}\nlet x: f64 = o;\n");
-    assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()), Vec::<String>::new());
+    assert_eq!(tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()).errors, Vec::<String>::new());
 }
 
 /// What a bundler does with typed classes before it links (chisel's `structs.rs`, for one
@@ -670,10 +678,10 @@ throw out.join(' ');
     assert!(dis.contains("layout {x: F64, y, r}"), "{dis}");
     // `y` holds the string stored into it, `x` converts.
     assert_eq!(run(&stripped, &cm, &types), "6 a number");
-    let check = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
+    let check = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()).errors;
     assert_eq!(check.len(), 1, "{check:#?}");
     assert!(check[0].starts_with("/app.ts:3:3: the field `y` is declared f64: a typed field has an initialiser"), "{check:#?}");
-    let check = tsundere_compiler::check(&annotated, &cm, &globals(), &TypeTable::default(), &HashMap::new(), &Default::default());
+    let check = tsundere_compiler::check(&annotated, &cm, &globals(), &TypeTable::default(), &HashMap::new(), &Default::default()).errors;
     assert_eq!(check.len(), 2, "{check:#?}");
     assert!(check[1].starts_with("/app.ts:4:3: the field `r` is declared i32: a typed field cannot be optional"), "{check:#?}");
     let e = compile(&annotated, &cm, &TypeTable::default()).unwrap_err();
@@ -850,9 +858,9 @@ throw [q.x, typeof q.x, p.y, typeof p.y].join(' ');
     assert!(used.dropped.is_empty(), "{used:?}");
     assert!(!dis.contains("typed {"), "{dis}");
     assert_eq!(run(&stripped, &cm, &types), "3 string 4 string");
-    let check = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default());
+    let check = tsundere_compiler::check(&stripped, &cm, &globals(), &types, &HashMap::new(), &Default::default()).errors;
     assert!(check.is_empty(), "{check:#?}");
-    let check = tsundere_compiler::check(&annotated, &cm, &globals(), &TypeTable::default(), &HashMap::new(), &Default::default());
+    let check = tsundere_compiler::check(&annotated, &cm, &globals(), &TypeTable::default(), &HashMap::new(), &Default::default()).errors;
     assert!(check.is_empty(), "{check:#?}");
     let (dis, _) = compile(&annotated, &cm, &TypeTable::default()).unwrap_or_else(|e| panic!("{e}"));
     assert!(!dis.contains("typed {"), "{dis}");

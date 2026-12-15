@@ -268,6 +268,31 @@ pub struct TableReport {
     pub regions: usize,
 }
 
+/// A conversion a declared type implies where the program wrote none (docs/language.md, "Declared
+/// types"): a value that is no number flowing into a typed place, an `f64` into an `i32` place,
+/// `x op= e` on an `i32` whose result is an `f64`. A compile of the source converts there itself;
+/// the check hands each one to the bundler, which writes the gate into the module before it links
+/// (`i32(e)` around the value; `x = i32(x op e)` for a compound assignment), so the linked tree
+/// holds an explicit gate where the source had none and its lenient compile meets no flow it
+/// would drop a type for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Implied {
+    /// The value's expression, or the whole compound assignment.
+    pub lo: BytePos,
+    pub hi: BytePos,
+    pub ty: NumType,
+    /// `x op= e`: the gate goes around `x op e`.
+    pub compound: bool,
+}
+
+/// What `check` found in a module: the errors of its declared types, and the conversions they
+/// imply (`Implied`).
+#[derive(Default, Debug)]
+pub struct Checked {
+    pub errors: Vec<String>,
+    pub implied: Vec<Implied>,
+}
+
 /// How a compile holds a table's types (see the module comment).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Mode {
@@ -308,6 +333,8 @@ pub(super) struct Table {
     /// The type errors met (Lenient and Checking): the message and the entries it blames. An
     /// error that blames none is an annotation's (a tree that has its own).
     pub(super) errors: Vec<(String, Vec<BytePos>)>,
+    /// The conversions the types implied (Checking: what `check` hands the bundler).
+    pub(super) implied: Vec<Implied>,
     /// What the compile made of the classes and the predictions.
     pub(super) made: Made,
 }
@@ -318,7 +345,27 @@ impl Table {
     }
 
     pub(super) fn new(mode: Mode, types: TypeTable, dropped: HashSet<BytePos>) -> Table {
-        Table { mode, types, dropped, used: HashSet::new(), gates_used: 0, errors: Vec::new(), made: Made::default() }
+        Table { mode, types, dropped, used: HashSet::new(), gates_used: 0, errors: Vec::new(), implied: Vec::new(), made: Made::default() }
+    }
+
+    /// Whether a typed place converts what flows into it with no gate written (`Implied`): the
+    /// source's own compile and its check. The linked tree's lenient compile does not: a flow of
+    /// another kind there is what the minifier made (a variable merged with another), and the
+    /// type is dropped, as ever; the flows the source had came with their gates written.
+    pub(super) fn implies(&self) -> bool {
+        self.mode != Mode::Lenient
+    }
+
+    /// Notes a conversion a type implied, once (a construct may be compiled twice).
+    pub(super) fn imply(&mut self, span: Span, ty: Ty, compound: bool) {
+        if self.mode != Mode::Checking || span.is_dummy() {
+            return;
+        }
+        let ty = if ty == Ty::I32 { NumType::I32 } else { NumType::F64 };
+        let i = Implied { lo: span.lo, hi: span.hi, ty, compound };
+        if !self.implied.contains(&i) {
+            self.implied.push(i);
+        }
     }
 
     /// Errors are noted and the compile goes on where it can (`Compiler::type_error`).

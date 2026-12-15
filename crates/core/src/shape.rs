@@ -594,7 +594,7 @@ pub(crate) fn layout(proto: *mut Obj, cap: u32, fields: &[(u32, Ty)]) -> *mut Sh
 /// `root` is a live root of plain objects with at least as many inline slots as `fields`.
 unsafe fn layout_from(root: *mut Shape, fields: &[(u32, Ty)]) -> *mut Shape {
     debug_assert!(fields.len() <= unsafe { (*root).inline_cap } as usize);
-    debug_assert!(fields.len() <= crate::structs::MAX_FIELDS || fields.iter().all(|f| f.1 == Ty::Dyn));
+    debug_assert!(fields.len() <= crate::func::MAX_LAYOUT_FIELDS || fields.iter().all(|f| f.1 == Ty::Dyn));
     unsafe {
         let mut s = root;
         for (atom, _) in fields {
@@ -604,21 +604,26 @@ unsafe fn layout_from(root: *mut Shape, fields: &[(u32, Ty)]) -> *mut Shape {
             return s;
         }
         // Keyed apart from the adds (an atom), a changed flag and closing (none of which sets the
-        // top bit), and by the kinds, three to a field (at most 3^32 < 2^51): a new prototype at a
-        // dead one's address finds the dead one's tree (`root`), whose class may have had fields
-        // of these names and other kinds. (Bit 62 is never set: it once told a closed layout.)
-        let kinds = fields.iter().rev().fold(0u64, |b, f| {
-            b * 3
-                + match f.1 {
-                    Ty::Dyn => 0,
-                    Ty::F64 => 1,
-                    Ty::I32 => 2,
-                }
+        // top bit), and by the kinds: a new prototype at a dead one's address finds the dead one's
+        // tree (`root`), whose class may have had fields of these names and other kinds. The kinds
+        // are folded into the key's 62 bits, three to a field, which is exact up to 39 fields and
+        // a hash past them: a key that is taken by a layout of other kinds moves on to the next.
+        // (Bit 62 is never set: it once told a closed layout.)
+        let mut kinds = fields.iter().rev().fold(0u64, |b, f| {
+            b.wrapping_mul(3).wrapping_add(match f.1 {
+                Ty::Dyn => 0,
+                Ty::F64 => 1,
+                Ty::I32 => 2,
+            })
         });
-        let key = 1 << 63 | kinds;
-        if let Some(t) = (*s).transitions.get(key) {
-            return t;
-        }
+        let key = loop {
+            let key = 1 << 63 | (kinds & ((1 << 62) - 1));
+            match (*s).transitions.get(key) {
+                Some(t) if (*t).kinds.as_deref().is_some_and(|k| k.iter().eq(fields.iter().map(|f| &f.1))) => return t,
+                Some(_) => kinds = kinds.wrapping_add(1),
+                None => break key,
+            }
+        };
         let t = Shape::new((*s).proto, (*s).inline_cap, (*s).keys.clone(), (*s).flags.clone(), (*s).counted, (*s).root, (*s).kind, (*s).is_proto);
         (*t).kinds = Some(fields.iter().map(|f| f.1).collect());
         (*t).free_list = numbers_free_list(&*t);

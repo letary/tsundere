@@ -66,7 +66,8 @@ enter `lazy_entry`, whose `JIT_LEAVE` would make the caller leave its compiled c
   machine code, which a long function run once a frame runs slower than the interpreter runs
   its handler. The frame's script phase by the share, one run each (the interpreter's 1051 to
   1118 us): every function compiled 2647, a tenth 1293 to 1391, a fifth 1181, 40 % 1119, a half
-  1108, 60 % 1087, 80 % 1091. Typed are `..F` / `..W`, the guarded accesses, the gates;
+  1108, 60 % 1087, 80 % 1091. Typed are `..F` / `..W`, the guarded accesses, the gates,
+  an inlined body's guard (`GuardFn`: a load, a compare and a branch into the body);
   a `NewStruct`, a `GetNumsF` / `GetElems` run count as the reads they stand for; in the
   constructor of a class with typed fields, `Proto::layout_fields`, its stores and its fields'
   definitions, `DefField` / `InitFields`, which are converting stores into a typed layout's
@@ -340,6 +341,25 @@ code on the same frame. `TSUN_DERE_RECOMPILE=0`: nothing is counted or compiled 
 
 **A typed field's miss.** The guard of a `GetField*` tests what the source declares, and its
 miss is the access as written, which compiled code does not hold: it leaves there (`plan::cold`).
+So does a typed store's miss (`SetField*`), the call as written past an inlined body's guard
+(`GuardFn`: it runs for a callee that is not the one the site names) and `Math.f(...)` as written
+past a `MathNF` (a `Math` whose `f` the program replaced): `plan::cold_call`. Each is generic code
+at every such site, some hundreds of bytes, that a program which keeps its declarations never
+runs; with it compiled, a function made of inlined bodies was not worth compiling. The exits
+that stand for them are no instructions of the function's: the typed share is of the others.
+The same for a test of an optional import's presence (`if (getLayer) ... else ...`: a `GetMod` of
+the import's slot and the jump on it): the import is there or not from the link on, so the branch
+this host never takes is left to the interpreter, and a method written for both kinds of host is,
+inlined, only the one this host runs. And a host import's typed call (`CallI`) weighs in the share
+what it saves, 24 typed instructions (the weight it already had against the calls of interpreted
+functions): a loop that writes a node each turn is compiled for that call. A LeCodes host, 10 000
+nodes each moved by its aspect every frame, the late phase per node: 67 ns, and 47 with both
+(the write itself 40 to 20; the engine's own work under it is 9).
+Tried and dropped: leaving the copies, constants and jumps out of the share. It compiled functions
+that lost by it (bench/typed: mat4struct.ts 57.7 to 66.1 ms, particles.ts 19.7 to 22.4,
+raysphere.ts with its calls inlined 42.3 to 57.3).
+bench/typed, compiled, before and after: particles.ts 27.5 and 20.0 ms, nbody.ts 106.7 and 101.7,
+the others within 2 %; aspects.ts with its methods inlined, 163 and 67.
 A declaration of several kinds of value (`Vec3 | number[]`: the compiler's guess is its one
 class) makes that miss a path of the program, so what comes decides. The interpreter marks the
 instruction the first time it takes its miss (`opcode::MISSED`, a bit of the miss word), and a
@@ -613,6 +633,7 @@ instruction cache coherent).
 | `TSUN_DERE_COUNT=1` | count, at each site, the steps, calls, slow paths and exits, and print the busiest sites and functions at exit; `TSUN_DERE_COUNT=<file>` also writes the report there every 5 s (a host a time limit stops prints nothing) |
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
 | `TSUN_DERE_COLD=0` | compile the misses of the guards on declared typed fields too (a comparison) |
+| `TSUN_DERE_COLD_CALLS=0` | compile the call past an inlined body's guard, a replaced `Math` function's call, a typed store's miss and the branch of an import's presence test this host does not take, and count as before (a comparison) |
 | `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call, and one compiled at its first call again at its nth (50 when not set; the tests' executors: 2) |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
 | `TSUN_DERE_POLY=0` | a property read at a site that sees several shapes goes through the VM, not the compiled probe of the shared cache (a comparison) |

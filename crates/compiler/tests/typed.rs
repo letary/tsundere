@@ -22,20 +22,11 @@ fn rejects(src: &str, msg: &str) {
 #[test]
 fn rejects_unproven_flows() {
     // A dynamic value into a typed place.
-    rejects("function f(x: unknown): f64 { return x; }", "dynamic: convert it with f64(x)");
-    rejects("function f(x) { const y: f64 = x; }", "dynamic: convert it with f64(x)");
     // An argument is converted at the call, as a method's parameter is at its entry; a literal
     // of another kind is still a slip.
     rejects("function f(x: f64) {} f('2');", "dynamic: convert it with f64(x)");
     // f64 into i32.
-    rejects("function f(x: f64) { const y: i32 = x; }", "convert it with i32(x)");
     // i32 arithmetic is f64 unless wrapped or a proven loop step.
-    rejects("function f(a: i32, b: i32): i32 { return a + b; }", "write i32(a + b)");
-    rejects("function f(a: i32) { let s: i32 = 0; s += a; }", "write `s = i32(s + x)`");
-    rejects("function f(i: i32) { i++; }", "can overflow");
-    rejects("function f(n: i32) { for (let i: i32 = 0; i < n; i++) { i = 0; } }", "can overflow");
-    rejects("function f(n: f64) { for (let i: i32 = 0; i < n; i++) {} }", "can overflow");
-    rejects("function f(n: i32) { let i: i32 = 0; while (i < n) { if (n > 1) i++; } }", "can overflow");
     // A typed function trusts its arguments: only a direct, complete call.
     rejects("function f(x: f64): f64 { return x; } const g = f;", "only be called directly");
     rejects("function f(x: f64): f64 { return x; } print(f);", "only be called directly");
@@ -69,21 +60,49 @@ fn rejects_typed_targets_of_the_new_forms() {
     rejects("function f(x: f64, y = 1): f64 { return x; }", "takes plain parameters only");
     rejects("function f(x: f64): f64 { return x; } f(...[1]);", "without a spread");
     // A pattern assignment in a loop is a write to every name: the counter step is unproven.
-    rejects("function f(n: i32) { let t = 0; for (let i: i32 = 0; i < n; i++) { [t] = [i]; } }", "can overflow");
     rejects("function f(n: i32, xs) { for (let i: i32 = 0; i < n; i++) { for (i of xs) {} } }", "loop head");
     // do..while runs its body before the test: no counter proof there.
-    rejects("function f(n: i32) { let i: i32 = 0; do { i++; } while (i < n); }", "can overflow");
     // A comma expression's parts are statements: two steps are two writes; a block that binds
     // another name writes the counter, as does a step that runs under a condition.
-    rejects("function f(n: i32) { let i: i32 = 0; while (i < n) { i++, i++; } }", "can overflow");
-    rejects("function f(n: i32) { for (let i: i32 = 0; i < n; i++) { { let j = 0; i++; } } }", "can overflow");
-    rejects("function f(n: i32) { let i: i32 = 0; while (i < n) { n > 1 && (i++, n); } }", "can overflow");
     // `?:` and a comma expression: a branch, or the last part, of another type.
-    rejects("function f(c: i32, a: f64, b: unknown): f64 { return c > 0 ? a : b; }", "dynamic: convert it with f64(x)");
-    rejects("function f(c: i32, a: f64): i32 { return c > 0 ? c : a; }", "convert it with i32(x)");
     rejects("function f(c: i32): i32 { return (c, 1.5); }", "not an int32");
-    rejects("function f(c: i32, o): f64 { return (c, o.x); }", "dynamic: convert it with f64(x)");
-    rejects("function f(c: i32, a: f64): f64 { return c && a; }", "dynamic: convert it with f64(x)");
+}
+
+/// A typed place converts what flows into it where the program wrote no gate (docs/language.md,
+/// "Declared types"): a value that is no number as `f64(x)` / `i32(x)` would, an `f64` into an
+/// `i32` place as `i32(x)`, int32 arithmetic wrapped; an `i32`'s step the counter proof does not
+/// reach is the checked instruction. None of it is an error. A literal that is no number still is.
+#[test]
+fn a_typed_place_converts_what_flows_into_it() {
+    for src in [
+        "function f(x: unknown): f64 { return x; }",
+        "function f(x) { const y: f64 = x; }",
+        "function f(x: f64) { const y: i32 = x; }",
+        "function f(a: i32, b: i32): i32 { return a + b; }",
+        "function f(a: i32) { let s: i32 = 0; s += a; }",
+        "function f(i: i32) { i++; }",
+        "function f(n: i32) { for (let i: i32 = 0; i < n; i++) { i = 0; } }",
+        "function f(n: f64) { for (let i: i32 = 0; i < n; i++) {} }",
+        "function f(n: i32) { let i: i32 = 0; while (i < n) { if (n > 1) i++; } }",
+        "function f(n: i32) { let t = 0; for (let i: i32 = 0; i < n; i++) { [t] = [i]; } }",
+        "function f(n: i32) { let i: i32 = 0; do { i++; } while (i < n); }",
+        "function f(n: i32) { let i: i32 = 0; while (i < n) { i++, i++; } }",
+        "function f(n: i32) { for (let i: i32 = 0; i < n; i++) { { let j = 0; i++; } } }",
+        "function f(n: i32) { let i: i32 = 0; while (i < n) { n > 1 && (i++, n); } }",
+        "function f(c: i32, a: f64, b: unknown): f64 { return c > 0 ? a : b; }",
+        "function f(c: i32, a: f64): i32 { return c > 0 ? c : a; }",
+        "function f(c: i32, o): f64 { return (c, o.x); }",
+        "function f(c: i32, a: f64): f64 { return c && a; }",
+        "function f(o, xs) { const a: f64 = o.x; let n: i32 = xs.length * 2; n += o.k; n *= 3; let s: f64 = 0; s += o.y; return a + n + s; }",
+        "function f(a: f64, b) { const k: i32 = a || b; const h: f64 = b ?? a; return k + h; }",
+    ] {
+        if let Err(e) = compile(src) {
+            panic!("rejected:\n{src}\n{e}");
+        }
+    }
+    rejects("function f() { const y: f64 = 'a'; }", "dynamic: convert it with f64(x)");
+    rejects("function f(): i32 { return {}; }", "dynamic: convert it with i32(x)");
+    rejects("function f() { const y: i32 = 1.5; }", "not an int32");
 }
 
 #[test]

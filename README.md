@@ -19,8 +19,9 @@ let hits: i32 = 0                                   // an int32, always
 ```
 
 To TypeScript `f64` and `i32` are aliases of `number`, so the
-same file type-checks with `tsc` and runs anywhere. Here they are promises the engine holds you
-to: a value it cannot prove is a compile error that names the fix.
+same file type-checks with `tsc` and runs anywhere. Here they are promises the engine keeps for
+you: a value it cannot prove a number is converted where it flows into the typed place (`+x`,
+`x | 0`), never a compile error.
 
 ## How fast
 

@@ -185,7 +185,8 @@ result's representation, is checked at run time (`op_calli`, below). What it get
   `host_fast`): no load or test of the callee's descriptor. A plain call whose callee the block
   read from an import's slot gets the same (`plan::Direct::host`). The one test stays because a
   freed context's closure may still run with its slot undefined. An optional import costs its
-  presence test only where the program tests it. A function with neither a raw nor a fast entry
+  presence test only where the program tests it, and the branch of that test this host does not
+  take is not compiled (docs/jit.md, "A typed field's miss"): compiled code leaves there. A function with neither a raw nor a fast entry
   (an untyped one) is called by the instruction's handler, a step: the interpreter's `CallI` as
   above, its result in R[A] in the mode's representation, which compiled code reads back into its
   typed register.

@@ -508,6 +508,9 @@ impl Class {
                 // read is a site's cache read from the code at run time (docs/jit.md, "Code size").
                 | Class::GetFieldD
                 | Class::SetFieldD
+                // An inlined body's guard: a load, a compare and a branch into the body, where
+                // the call it stands for is a frame built and torn down.
+                | Class::GuardFn
         )
     }
 }
@@ -836,13 +839,36 @@ const SMALL_TYPED: usize = 24;
 /// kinds of value (`Vec3 | number[]`, the compiler's guess its one class) and another one comes,
 /// so the miss is held compiled from the start, where it would leave again and again until the
 /// function was compiled once more without the guess.
+///
+/// A `SetField*`'s miss is the same: the store as written, into an object that is not what the
+/// source declares.
 fn cold(class: Class) -> bool {
-    matches!(class, Class::GetField(_) | Class::NewStruct) && std::env::var_os("TSUN_DERE_COLD").is_none_or(|v| v != "0")
+    (matches!(class, Class::GetField(_) | Class::NewStruct) || (matches!(class, Class::SetField(_)) && cold_call())) && std::env::var_os("TSUN_DERE_COLD").is_none_or(|v| v != "0")
+}
+
+/// Whether the call as written past an inlined body's guard (`GuardFn`) or past a `Math`
+/// function's own instruction (`MathNF`) is left to the interpreter: the site names the function its receiver's class declares, so the call runs only
+/// for another receiver, and compiled it is a generic call's code at every inlined site (some
+/// hundreds of bytes each), which is what keeps a function of inlined bodies from being worth
+/// compiling. `TSUN_DERE_COLD=0` compiles it (to price it), as it does the fields' misses.
+///
+/// `TSUN_DERE_COLD_CALLS=0` alone keeps these (and the stores' misses) compiled and counts a
+/// guard as before: what the rule is priced against.
+fn cold_call() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TSUN_DERE_COLD").is_none_or(|v| v != "0") && std::env::var_os("TSUN_DERE_COLD_CALLS").is_none_or(|v| v != "0"))
 }
 
 pub fn analyze(p: &Proto) -> Result<Plan, String> {
     let code = &p.code;
     let nregs = p.nregs as usize;
+    // The tests of an optional import's presence (`if (getLayer) ...`), by the pc of the jump:
+    // whether the import is there. Found by a first walk (a test is a `GetMod` of an import's slot
+    // and the jump on its register next to it, which no other jump reaches), then the walk again
+    // leaves the branch the host does not take to the interpreter (`cold_call`).
+    let mut tests: HashMap<usize, bool> = HashMap::new();
+    let mut second = false;
+    let (mut found, mut leaders, misses) = loop {
     // Reachable instructions, from pc 0.
     let mut found: HashMap<usize, Ins> = HashMap::new();
     let mut leaders = vec![0usize];
@@ -867,27 +893,70 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
             target = jump_target(code, pc, op)?;
         }
         let ins = Ins { pc, w, class, target, call_ret: None, keeps: false, guess: guessing() && guesses(class, p, pc) && !generic(pc), either: false };
+        // The branch of a presence test the host does not take: where the import is there, the
+        // one for a host without it, and the other way round.
+        let absent_edge = match (class, tests.get(&pc), target) {
+            (Class::Truthy { neg }, Some(&present), Some(t)) => Some(if present == neg { t } else { ins.next() }),
+            _ => None,
+        };
         if let Some(t) = target {
             leaders.push(t);
             // A miss left to the interpreter, unless it is taken: the interpreter saw it
             // (`missed`), or compiled code left at it too often (`generic`: the exit is a guess).
-            if cold(class) && !missed(class, code, pc) && !generic(t) { misses.push(t) } else { work.push(t) }
+            if (cold(class) && !missed(class, code, pc) || absent_edge == Some(t)) && !generic(t) { misses.push(t) } else { work.push(t) }
         }
         if ins.falls() {
             let next = ins.next();
             if target.is_some() {
                 leaders.push(next);
             }
-            work.push(next);
+            // Past an inlined body's guard is the call as written, for a callee that is not the
+            // one the site names: left to the interpreter as a field's miss is (`cold_call`),
+            // unless compiled code left there too often (`generic`: the site meets several
+            // functions, an override's among them).
+            // Past a `MathNF` is `Math.f(...)` as written, for a `Math` whose `f` the program
+            // replaced: left to the interpreter likewise.
+            if (matches!(class, Class::GuardFn | Class::MathN) && cold_call() || absent_edge == Some(next)) && !generic(next) { misses.push(next) } else { work.push(next) }
         }
         found.insert(pc, ins);
     }
+        if second || !cold_call() {
+            break (found, leaders, misses);
+        }
+        second = true;
+        for i in found.values() {
+            if i.class != Class::GetMod {
+                continue;
+            }
+            let Some(present) = tsundere_core::interp::jit::import_present(p, opcode::bx(i.w)) else { continue };
+            let next = i.next();
+            if let Some(t) = found.get(&next)
+                && matches!(t.class, Class::Truthy { .. })
+                && t.a() == i.a()
+                && !leaders.contains(&next)
+            {
+                tests.insert(next, present);
+            }
+        }
+        if tests.is_empty() {
+            break (found, leaders, misses);
+        }
+    };
     // A miss no other path reaches is one block that leaves: every guard of the expression jumps
     // to it, so its registers are stored once.
+    // How many of those there are: each is an exit, no instruction of the function's that is
+    // compiled, so the typed share below is of the others.
+    let mut left = 0;
     for pc in misses {
         let Some(&w) = code.get(pc) else { return Err(format!("control reaches pc {pc}, past the end")) };
         let w = opcode::generic(w);
-        found.entry(pc).or_insert(Ins { pc, w, class: Class::Exit, target: None, call_ret: None, keeps: false, guess: guessing(), either: false });
+        if let std::collections::hash_map::Entry::Vacant(e) = found.entry(pc) {
+            e.insert(Ins { pc, w, class: Class::Exit, target: None, call_ret: None, keeps: false, guess: guessing(), either: false });
+            left += 1;
+        }
+    }
+    if !cold_call() {
+        left = 0;
     }
     let mut ins: Vec<Ins> = found.into_values().collect();
     ins.sort_by_key(|i| i.pc);
@@ -913,7 +982,8 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     let news = ins.iter().filter(|i| i.class == Class::NewStruct).count();
     // A `GetNumsF` or a `GetElems` is the reads it stands for.
     let runs: usize = ins.iter().filter(|i| matches!(i.class, Class::GetNums | Class::GetElems)).map(|i| i.c() >> 4).sum();
-    let typed = ins.iter().filter(|i| i.class.typed()).count() + stores + news + runs;
+    let guards = if cold_call() { 0 } else { ins.iter().filter(|i| i.class == Class::GuardFn).count() };
+    let typed = ins.iter().filter(|i| i.class.typed()).count() + stores + news + runs - guards;
     // A small typed function (`Proto::sig`) is compiled whatever it does: its callers are typed code, which calls it
     // directly when both are compiled (codegen, "Direct calls"), where a call into an
     // interpreted callee is a nested run of the interpreter (`return 1.5` of an `f64` function:
@@ -928,8 +998,18 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
             return Err("no typed opcode".to_string());
         }
         let share = typed_share();
-        if typed * 100 < share * ins.len() {
-            return Err(format!("typed opcodes under {share} % ({typed} of {})", ins.len()));
+        // A host import's typed call weighs what it saves, in typed instructions (`CALLI_WORTH`:
+        // compiled it is the function's fast entry on registers that hold its numbers, 190
+        // instructions less than the interpreter's call where a typed instruction saves 8), as
+        // it does below against the calls of interpreted functions: a loop that moves a node
+        // each turn is worth compiling for that call, whatever else it reads on the way.
+        // (Tried and dropped: leaving the copies, constants and jumps out of the count. It
+        // compiled functions that lost by it: bench/typed's mat4struct.ts 57.7 to 66.1 ms,
+        // particles.ts 19.7 to 22.4, raysphere.ts with its calls inlined 42.3 to 57.3.)
+        let calls = if cold_call() { (CALLI_WORTH - 1) * ins.iter().filter(|i| matches!(i.class, Class::CallI { .. })).count() } else { 0 };
+        let (weighed, counted) = (typed + calls, ins.len() - left + calls);
+        if weighed * 100 < share * counted {
+            return Err(format!("typed opcodes under {share} % ({weighed} of {counted})"));
         }
         // A call of a function that stays interpreted is a nested run of the interpreter from
         // compiled code, about 60 instructions more than the interpreter's own call (x64:

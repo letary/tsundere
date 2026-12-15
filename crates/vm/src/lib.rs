@@ -787,11 +787,10 @@
 //! let again = simulate.call(&ctx, &Value::undefined(), &[ctx.string("1000")?, 0.01.into()])?.as_number().unwrap();
 //! assert!((again - 1.0).abs() < 0.01);
 //!
-//! // A value the compiler cannot prove a number does not flow into a typed place...
-//! let refused = ctx.eval("const n = JSON.parse('2');\nlet x: f64 = n;", "bad.ts").unwrap_err();
-//! assert_eq!(refused.to_string(), "bad.ts:2:14: `x` is f64, but this value is dynamic: convert it with f64(x)");
-//! // ... the gate converts it.
-//! ctx.eval("const n = JSON.parse('2');\nlet x: f64 = f64(n);", "good.ts")?;
+//! // A value the compiler cannot prove a number is converted where it flows into a typed place,
+//! // as the gate written there would convert it: a declared type is never an error.
+//! ctx.eval("const n = JSON.parse('\"2\"');\nlet x: f64 = n;\nglobalThis.same = x === f64(n) && x === 2;", "flows.ts")?;
+//! assert_eq!(ctx.global().get(&ctx, "same")?.as_bool(), Some(true));
 //! # Ok(())
 //! # }
 //! ```
@@ -1043,7 +1042,7 @@ pub mod bundler {
     pub use swc_common;
     pub use swc_ecma_ast;
     #[doc(inline)]
-    pub use tsundere_compiler::{Hint, HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType, NumType, RealNames, Signature, TableReport, Target, TargetKind, TypeTable, TypedArray};
+    pub use tsundere_compiler::{Checked, Hint, HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType, Implied, NumType, RealNames, Signature, TableReport, Target, TargetKind, TypeTable, TypedArray};
 
     /// How [`bytecode_tree`] writes a file.
     #[derive(Clone, Debug)]
@@ -1101,13 +1100,15 @@ pub mod bundler {
     /// place in the source. `types` hold the module's declared types as [`bytecode_tree`]'s do, but
     /// strictly: by the rules the engine compiles typed code by, an error of them is the program's.
     /// `imports` are the typed functions the module imports, by their local names. A module the
-    /// compiler cannot compile for another reason is checked up to that point.
+    /// compiler cannot compile for another reason is checked up to that point. With the errors come
+    /// the conversions the types imply where the module wrote none ([`Implied`]): the bundler writes
+    /// each gate into the module before it links, so the tree it hands [`bytecode_tree`] has it.
     pub fn check(
         module: &swc_ecma_ast::Module,
         cm: &swc_common::sync::Lrc<swc_common::SourceMap>,
         types: &TypeTable,
         imports: &HashMap<String, Signature>,
-    ) -> Vec<String> {
+    ) -> Checked {
         check_with(module, cm, types, imports, &HostImports::default())
     }
 
@@ -1119,7 +1120,7 @@ pub mod bundler {
         types: &TypeTable,
         imports: &HashMap<String, Signature>,
         host: &HostImports,
-    ) -> Vec<String> {
+    ) -> Checked {
         crate::shared_engine::with_runtime(|| {
             let _one = one_compile();
             let globals = crate::shared::globals();

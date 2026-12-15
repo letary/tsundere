@@ -119,9 +119,23 @@ fn functions_called_as_values_gate_their_parameters() {
 
 #[test]
 fn a_lone_field_read_is_one_instruction() {
-    // `+p.x` in one instruction (`GetFieldNF`, an `i32` field `GetFieldNW`): no stub.
-    let src = "class P { x: f64 = 0; n: i32 = 0; constructor(x: number, n: number) { this.x = x; this.n = n } }\nfunction f(a: P) { const x = a.x; const n = a.n; return x * 2 + n }";
+    // `+p.x` in one instruction (`GetFieldNF`; an `i32` field in arithmetic `GetFieldNW`): no stub.
+    let src = "class P { x: f64 = 0; n: i32 = 0; constructor(x: number, n: number) { this.x = x; this.n = n } }\nfunction f(a: P) { const x = a.x; return x * 2 + a.n }";
     typed(src, "f", &["GetFieldNF", "GetFieldNW", "MulKF"], &["GetFieldF", "GetFieldW", "GetProp", "ToF64"]);
+    // An `i32` field read alone starts an `i32` local: the read as written, then `x | 0`; a loop
+    // it bounds is a proved counter's.
+    let src = "class P { n: i32 = 0 }\nfunction f(a: P) { const n = a.n; let s = 0; for (let i = 0; i < n; i++) s += i; return s }";
+    typed(src, "f", &["ToI32", "AddIW", "JLtW"], &["GetFieldNW", "Incr", "JLt "]);
+    // So does an element of a typed array of integers (`GetNumW`); a `Uint32Array`'s or a
+    // `Float64Array`'s is a double.
+    let src = "function f(a: Int32Array, b: Float64Array, c: Uint32Array) { const k = a[0]; const end = a[k]; let s = 0; for (let p = k; p < end; p++) s += b[p] + c[p]; return s }";
+    typed(src, "f", &["GetNumWI", "GetNumW", "AddIW", "JLtW", "AddF"], &["GetElem", "Incr"]);
+    // Compared with a number, or used as a key written, it stays an `i32`; tested against
+    // `undefined` it is the read as written.
+    let src = "function f(a: Int32Array, i: i32) { const j = a[i]; if (j === i) return 0; a[j] = 1; return j * 2 }";
+    typed(src, "f", &["GetNumW"], &["GetElem"]);
+    let src = "function f(a: Int32Array, i: i32) { const j = a[i]; if (j === undefined) return 0; return j * 2 }";
+    typed(src, "f", &["GetElem"], &["GetNumW"]);
     // With a default, the read as written is a stub's.
     let src = format!("{TYPED}function f(a: P) {{ const x = a.x ?? 1; return x * 2 }}");
     typed(&src, "f", &["GetFieldF", "ToF64"], &["GetFieldNF"]);

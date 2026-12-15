@@ -361,16 +361,8 @@ impl Compiler {
         let ty = self.var_ty(name);
         let m = self.mark();
         let loc = self.resolve(name);
-        // On an i32 only a proven loop counter step: any other can overflow.
-        if ty == Ty::I32 && !loc.is_some_and(|l| self.proven(u.span, l)) {
-            let sign = if op == Op::AddI { '+' } else { '-' };
-            let msg = format!(
-                "`{name}` is an i32 and this step can overflow: write `{name} = i32({name} {sign} 1)` \
-                 (only a loop counter tested against an i32 bound is exempt)"
-            );
-            let blame = self.blame_var(name);
-            return Err(self.type_error(u.span, &msg, blame));
-        }
+        // An i32's step is the checked instruction whether the counter proof reached it or not
+        // (`incr_ty`): one that overflows is a RangeError at the step.
         match loc {
             Some(Resolved::Reg(r)) => match old {
                 // `x = x++` leaves `x` as it was, converted.

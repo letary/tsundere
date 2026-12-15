@@ -288,6 +288,13 @@ pub fn import_target(p: &Proto, slot: usize) -> Option<HostTarget> {
     }
 }
 
+/// Whether an import's slot holds its host function now: `None` for a slot that is no import's.
+/// What a test of the slot's value answers from the link on (the function, or undefined for an
+/// optional import the host lacks), until its context is freed.
+pub fn import_present(p: &Proto, slot: usize) -> Option<bool> {
+    matches!(p.slot_type(slot)?, crate::vm::SlotTy::Host(_)).then(|| import_target(p, slot).is_some())
+}
+
 /// The result compiled code got from a `CallI`'s fast entry (owned), as its representation `rep`
 /// says (`calls::calli_result`): the value's bits, or `EXCEPTION` (a TypeError pending) for one of
 /// no number where one is due.

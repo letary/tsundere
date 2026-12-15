@@ -98,7 +98,7 @@ use tries::TryCtx;
 use typed::{Sig, Ty};
 
 pub use host::{HostElem, HostFunction, HostImports, HostParam, HostSignature, HostType};
-pub use table::{Hint, NumType, Signature, TableReport, Target, TargetKind, TypeTable, TypedArray};
+pub use table::{Checked, Hint, Implied, NumType, Signature, TableReport, Target, TargetKind, TypeTable, TypedArray};
 
 type R<T> = Result<T, String>;
 
@@ -453,10 +453,10 @@ pub fn compile_tree(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals:
 /// functions the module imports, by their local names. The module's `import` and `export`
 /// declarations are taken for what they bind; an error that is not one of the types (what the
 /// compiler does not support) ends the check, unreported: compiling the bundle reports it.
-pub fn check(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], types: &TypeTable, imports: &HashMap<String, Signature>, host: &HostImports) -> Vec<String> {
+pub fn check(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], types: &TypeTable, imports: &HashMap<String, Signature>, host: &HostImports) -> Checked {
     let table = Table::new(Mode::Checking, types.clone(), HashSet::new());
     let (_, t) = compile_with(module, cm, globals, None, false, table, Some(imports), true, host);
-    t.errors.into_iter().map(|(msg, _)| msg).collect()
+    Checked { errors: t.errors.into_iter().map(|(msg, _)| msg).collect(), implied: t.implied }
 }
 
 /// Where a place of the source map is: its file, a line and a column. The sources a module's

@@ -190,7 +190,7 @@ fn what_is_not_inlined() {
           priv() { return this.#p; }
           guarded(x) { try { return x.y; } catch (e) { return 'caught'; } }
           one(a) { return a; }
-          long(a) { let s = 0; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; return s; }
+          long(a) { let s = 0; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; s += a; return s; }
         }
         const k = new K();
         throw [k.fact(5), k.args(1, 2), k.closure(1), k.sup(), k.priv(), k.guarded(null), k.one(1, 2), k.long(1)].join(' ');";
@@ -201,7 +201,7 @@ fn what_is_not_inlined() {
     // `fact` is inlined into the module's code once (its own call inside it is not), nothing else.
     assert_eq!(dis.matches("GuardFn").count(), 1, "{dis}");
     assert!(!function(&dis, "fact").contains("Guard"), "{dis}");
-    assert_eq!(run(module), "120 2 2,3 base 7 caught 1 48");
+    assert_eq!(run(module), "120 2 2,3 base 7 caught 1 96");
 }
 
 /// A getter read off a variable: the body's `this` is the variable's own register (no copy of the

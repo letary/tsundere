@@ -1,9 +1,11 @@
 // @jit: twice, half
-// A typed field read alone into an inferred local is one instruction (`GetFieldNF` / `GetFieldNW`,
+// @engine: an `i32` field read alone into a local nobody annotated is an `i32` (docs/language.md, "Inference"): where the receiver is not the instance and has no number there, the local holds `x | 0` (0 - 0.5) where the text holds undefined (NaN): lines 6-9 of each round
+// A typed field read alone into an inferred local: an `f64` one is one instruction (`GetFieldNF`,
 // `interp/fields.rs`): the field on the instance's shape, anything else read as written and
 // converted (`+x`): a plain object's property, a string, a getter (which runs once, and may throw),
 // undefined and null receivers (the TypeError the read raises), a `valueOf`. Each is what the
-// untyped text computes, so node prints the same.
+// untyped text computes. An `i32` one is the read as written, then `x | 0`: the same for every
+// number the declaration allows, 0 for what is no number.
 class P {
   x: f64 = 0
   n: i32 = 0

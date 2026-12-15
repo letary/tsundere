@@ -64,8 +64,12 @@ use super::structs::Pred;
 use super::table::{Mode, Target, TargetKind};
 use super::{Body, Compiler, Depth, FnKind, Patch, R};
 
-/// The most instructions an inlined body is compiled to (`TSUN_INLINE_MAX=n` sets it).
-const MAX_BODY: usize = 40;
+/// The most instructions an inlined body is compiled to (`TSUN_INLINE_MAX=n` sets it). A method
+/// of four statements on its object's typed fields is 36 with its guards' misses, one that
+/// steers a body by two square roots 55: at 40 the first fit and little else did. bench/typed's
+/// programs at 40, 80, 120 and 200, compiled: aspects.ts 150.7, 66.7, 66.4, 66.5 ms; the others
+/// the same within 3 % (raysphere.ts 43.0 at each).
+const MAX_BODY: usize = 80;
 /// How deep inlined bodies nest: a caller, a body inlined into it, one inlined into that.
 const MAX_DEPTH: usize = 2;
 /// The most words the bodies inlined into one function add to it.

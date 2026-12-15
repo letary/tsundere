@@ -100,6 +100,10 @@ impl Lat {
 enum Use {
     Safe,
     Value,
+    /// A key written (`a[x] = v`), or `===` / `!==` with a number: it tells a converted
+    /// `undefined` (NaN) from the read one, but an int32 read's (`int_read`) conversion is its
+    /// declaration's, and such a use leaves an `i32` candidate typed.
+    Key,
     /// It flows into the candidate.
     Copy(usize),
 }
@@ -116,6 +120,8 @@ struct Cand {
     next_conv: bool,
     /// A use this round that could tell a converted value.
     exposed: bool,
+    /// A use as a key written this round (`Use::Key`).
+    keyed: bool,
     /// The candidates its value flows into this round.
     copies: Vec<usize>,
     /// Its writes, the initialiser counted.
@@ -231,7 +237,7 @@ impl Compiler {
             hinted
                 .into_iter()
                 .map(|i| {
-                    w.cands.push(Cand { ty: Lat::Bot, next: Lat::Bot, stepped: false, conv: false, next_conv: false, exposed: false, copies: Vec::new(), writes: 0, ints: true, next_ints: true });
+                    w.cands.push(Cand { ty: Lat::Bot, next: Lat::Bot, stepped: false, conv: false, next_conv: false, exposed: false, keyed: false, copies: Vec::new(), writes: 0, ints: true, next_ints: true });
                     (i, w.cands.len() - 1)
                 })
                 .collect()
@@ -247,6 +253,7 @@ impl Compiler {
                     c.stepped = false;
                     c.next_conv = false;
                     c.exposed = false;
+                    c.keyed = false;
                     c.copies.clear();
                     c.writes = 0;
                     c.next_ints = true;
@@ -356,7 +363,7 @@ impl Compiler {
         loop {
             let mut more = false;
             for i in 0..n {
-                if ty[i] != Lat::Dyn && conv[i] && (w.cands[i].exposed || w.cands[i].copies.iter().any(|&d| ty[d] == Lat::Dyn)) {
+                if ty[i] != Lat::Dyn && conv[i] && (w.cands[i].exposed || (w.cands[i].keyed && ty[i] != Lat::I32) || w.cands[i].copies.iter().any(|&d| ty[d] == Lat::Dyn)) {
                     ty[i] = Lat::Dyn;
                     more = true;
                 }
@@ -487,7 +494,7 @@ impl Compiler {
         if let Some(&c) = w.by_node.get(&at) {
             return c;
         }
-        w.cands.push(Cand { ty: Lat::Bot, next: Lat::Bot, stepped: false, conv: false, next_conv: false, exposed: false, copies: Vec::new(), writes: 0, ints: true, next_ints: true });
+        w.cands.push(Cand { ty: Lat::Bot, next: Lat::Bot, stepped: false, conv: false, next_conv: false, exposed: false, keyed: false, copies: Vec::new(), writes: 0, ints: true, next_ints: true });
         w.by_node.insert(at, w.cands.len() - 1);
         w.cands.len() - 1
     }
@@ -765,6 +772,11 @@ impl Compiler {
         let t = self.ety(e);
         let conv = t != ETy::Dyn && self.converting_read(e);
         self.conv_view = was;
+        // A lone read of a place declared an int32 (`typed::int_read`) is an `i32`: what does not
+        // bear the declaration out is `x | 0`.
+        if conv && self.int_read(e) {
+            return (Lat::I32, true);
+        }
         (Lat::of(t), conv)
     }
 
@@ -806,6 +818,7 @@ impl Compiler {
         match u {
             Use::Safe => {}
             Use::Value => cand.exposed = true,
+            Use::Key => cand.keyed = true,
             Use::Copy(d) => cand.copies.push(d),
         }
     }
@@ -907,8 +920,16 @@ impl Compiler {
             EqEq | NotEq | EqEqEq | NotEqEq => {
                 let exact = |c: &mut Self, e: &Expr| c.numeric(e) && !c.carries_conv(e);
                 let (ln, rn) = (exact(self, &b.left), exact(self, &b.right));
-                self.w_expr(&b.left, if rn { Use::Safe } else { Use::Value });
-                self.w_expr(&b.right, if ln { Use::Safe } else { Use::Value });
+                // With a number that may be a converted one, a name's use is a key's (`Use::Key`):
+                // it tells NaN from `undefined`, not an int32 read's 0.
+                let (lnum, rnum) = (self.numeric(&b.left), self.numeric(&b.right));
+                for (e, exact, num) in [(&b.left, rn, rnum), (&b.right, ln, lnum)] {
+                    match unparen(e) {
+                        _ if exact => self.w_expr(e, Use::Safe),
+                        Expr::Ident(id) if num => self.w_use(id, Use::Key),
+                        _ => self.w_expr(e, Use::Value),
+                    }
+                }
             }
             LogicalOr => {
                 self.w_expr(&b.left, Use::Safe);
@@ -957,7 +978,10 @@ impl Compiler {
                 self.w_expr(&m.obj, Use::Value);
                 // A key written to: a property named `NaN` is not one named `undefined`.
                 if let MemberProp::Computed(k) = &m.prop {
-                    self.w_expr(&k.expr, Use::Value);
+                    match unparen(&k.expr) {
+                        Expr::Ident(id) => self.w_use(id, Use::Key),
+                        k => self.w_expr(k, Use::Value),
+                    }
                 }
             }
             other => self.w_sweep(other),
@@ -1029,7 +1053,10 @@ impl Compiler {
             AssignTarget::Simple(SimpleAssignTarget::Member(m)) => {
                 self.w_expr(&m.obj, Use::Value);
                 if let MemberProp::Computed(k) = &m.prop {
-                    self.w_expr(&k.expr, Use::Value);
+                    match unparen(&k.expr) {
+                        Expr::Ident(id) => self.w_use(id, Use::Key),
+                        k => self.w_expr(k, Use::Value),
+                    }
                 }
                 // A typed array converts what it is given; any other place (a typed field or a
                 // dense array's element of an object that is not one) can be given it as it is.
@@ -1497,6 +1524,10 @@ impl Compiler {
         }
         if self.ety(e) != ETy::Dyn {
             return self.texpr_to(e, dst, want, "an inferred variable", &[]);
+        }
+        // An int32 read alone into an `i32` (`typed::int_read`): the read, then `x | 0`.
+        if want == Ty::I32 && self.int_read(e) {
+            return self.int_read_to(e, dst);
         }
         let was = core::mem::replace(&mut self.conv_view, true);
         let r = if self.ety(e) != ETy::Dyn {

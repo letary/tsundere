@@ -97,24 +97,30 @@ It is a hint ("Number hints", below).
   and a property of an object type ("Typed fields", below). A `.ts` source needs no declaration of the names; a project that
   type-checks with `tsc` declares them (`type f64 = number`, `declare function f64(x: unknown):
   f64`), which the engine accepts and ignores.
-- **Proved, never guarded.** A typed variable, parameter or result holds that representation on
-  every path: a raw double, or an int32. The compiler accepts a flow into a typed place only from
-  a literal that fits, another typed place, arithmetic on typed values, a typed function's result
-  or a gate; anything else is a compile error that names the fix (`` `n` is f64, but this value
-  is dynamic: convert it with f64(x) ``). `i32` widens to `f64` implicitly; nothing narrows.
-  **An argument of a typed function's call is the exception**: a value of no number type (a
-  property, an element, an `any`), or an `f64` for an `i32` parameter, is converted as the
-  parameter's gate converts it, with nothing written. A method's parameter is converted at its
-  entry whatever the caller wrote (below), and a function a library declares typed must take its
-  users' values the same way, not fail their build. A literal of another kind (`f("a")`,
-  `f({})`) is still the error: nobody means it.
-- **The gates** `f64(x)` and `i32(x)` are the only run-time conversions: `+x` and `x | 0`, with
-  JS's ToNumber (a string parsed, an object's `valueOf` run), so they never fail.
-- **Arithmetic.** `+ - * / %` on typed operands is an `f64`, as JS computes in doubles. An `i32`
-  result needs a wrap, `i32(a + b)`, or a proof that it stays in the int32 range: the counter
-  proof below, or `a + b` / `a - b` / `a * b` of int32s whose ranges the compiler bounds. Never a
-  silent wrap. A bitwise operator converts an `f64` operand as JS does (ToInt32), so `x | 0` of an
-  `f64` is an `i32`. `&&` and `||` are dynamic; `c ? a : b` is typed when both branches are.
+- **A typed place converts.** A typed variable, parameter or result holds that representation on
+  every path: a raw double, or an int32. A value of the type, one that widens (`i32` to `f64`), a
+  literal that fits and arithmetic on typed values flow in as they are. Any other value is
+  converted where it flows in, with nothing written: a value of no number type (a property, an
+  element, an `any`, `a || b`) as `+x` into an `f64` place and `x | 0` into an `i32` one; an `f64`
+  into an `i32` place as `x | 0`; int32 arithmetic into an `i32` place wrapped (`a * b` is
+  `(a * b) | 0`); `x op= e` on an `i32` whose result is no int32 is `x = (x op e) | 0`. So an
+  author writes `f64` / `i32` where a number's kind matters and no conversion anywhere. What
+  differs from the untyped text is what the declaration asks for: a string is a number from
+  there on, `undefined` is NaN or 0, an int32 that overflows wraps. Two things stay errors,
+  because nobody means them: a literal that is no number (`const x: f64 = "a"`, `f({})`) and a
+  literal that is no int32 in an `i32` place (`const k: i32 = 1.5`).
+- **The gates** `f64(x)` and `i32(x)` are those conversions written out: `+x` and `x | 0`, with
+  JS's ToNumber (a string parsed, an object's `valueOf` run), so they never fail. A program needs
+  none; one that has them computes the same.
+- **Arithmetic.** `+ - * / %` on typed operands is an `f64`, as JS computes in doubles. It is an
+  `i32` where it flows into an `i32` place (wrapped, above), under a gate, or where the compiler
+  bounds it in the int32 range: the counter proof below, or `a + b` / `a - b` / `a * b` of int32s
+  whose ranges it knows. A bitwise operator converts an `f64` operand as JS does (ToInt32), so
+  `x | 0` of an `f64` is an `i32`. `&&` and `||` give their test's value, which the place they
+  flow into converts; `c ? a : b` is typed when both branches are.
+- **A step.** `i++` / `i--` on an `i32` is a checked instruction: a loop counter's the proof
+  below reaches never overflows, and any other step that would leave the int32 range is a
+  RangeError at the step.
 - **Typed functions.** A function with typed parameters or result is a module-level declaration,
   called directly by name with exactly its parameters (`CallT`), never used as a value, and every
   path of it returns. Its signature is `Proto::sig`.
@@ -328,12 +334,22 @@ cannot type stays dynamic.
   statements. An element is one instruction, `GetNumF` (`+a[i]` whatever `a` is), a field alone
   `GetFieldNF` / `GetFieldNW`; a field with a default and a `length` take a *stub*, the read as
   written placed after the statement.
+- **An int32 read** (`typed::int_read`): a field declared `i32` off a predicted instance, or an
+  element of a predicted typed array of integers that fit an int32 (`Int8Array` to `Int32Array`,
+  not `Uint32Array`), read alone into a local that declares nothing, makes the local an `i32`:
+  `const n = this.n` bounds a proved counter, `const j = order[p]` is an int32 index. The read is
+  `x | 0` of the read as written (an element: `GetNumW`). What does not bear the declaration out
+  (an object that is not the instance, an index past the end, another kind of array) is 0 or a
+  truncated number where the text has `undefined` or the number; a use that asks the question
+  (`=== undefined`, `??`, `typeof`, a call's argument) keeps the local the read as written, a
+  key written (`a[j] = v`) and `===` with a number do not.
 - Integer arithmetic that no range keeps in int32 stays dynamic (the generic instructions keep
   an int32 while it fits), so an index computed from int32s stays an int32 key.
 
-The one accepted deviation: a non-number in a place declared to hold numbers is converted when
+The accepted deviations: a non-number in a place declared to hold numbers is converted when
 it is read into an inferred local, earlier than the text converts it
-(`tests/cases/infer-strict.ts`).
+(`tests/cases/infer-strict.ts`); and an int32 read's `x | 0` above
+(`tests/cases/struct-field-convert.ts`).
 
 **A module's constant read once** (`compile/hoist.rs`). A module-level binding lives in a slot
 of the module, and each read of it in a function is an instruction (`GetMod`). A function that
@@ -513,8 +529,13 @@ beside its tree, as a table keyed by where each node starts (`compile/table.rs`,
 to every rule an annotation is. The compile is *lenient*: an entry the minified tree breaks is
 dropped (compiled untyped) and the tree compiled again, so types never fail a build. Gates under
 the minifier's names are recognised by their declaration (`return +x` / `return x | 0`). The
-author's errors come from `bundler::check`, which compiles each module as written, strictly, and
-reports every error at its place.
+author's errors come from `bundler::check`, which compiles each module as written and reports
+every error at its place. With them it reports the conversions the module's types imply where it
+wrote no gate (`Implied`: a value's place and the type, or a compound assignment's): the bundler
+writes each gate's call into the module before it links, so the tree it hands over has an
+explicit gate wherever the source converted, the text other engines run converts at the same
+places, and the lenient compile is left with one reading of a flow of another kind: the minifier
+made it, and the type is dropped.
 
 **A class's typed fields.** A bundler hands an ordinary class's fields declared `f64` / `i32`
 (not optional) over by the class's place (`TypeTable::field_types`); each keeps its contract
@@ -567,7 +588,7 @@ classes declare (a stress of the guards: the sites that meet the others miss).
   parameters plain names (no default, pattern or rest); its body with no function, arrow, class,
   object literal getter or setter, `super`, `new.target`, private name, `arguments`, `eval`,
   `try`, nor the class's own name (bound inside the class, where the module's binding of it may
-  be assigned); compiled to at most 40 instructions (`TSUN_INLINE_MAX=n`) in a frame of at most
+  be assigned); compiled to at most 80 instructions (`TSUN_INLINE_MAX=n`) in a frame of at most
   48 registers, with no captured variable and no handler. So every name it reads that it does not
   declare is a binding of the module or a global, which the caller reaches the same way. The site:
   a call `x.m(...)` with at most as many arguments as parameters (the missing ones undefined), no

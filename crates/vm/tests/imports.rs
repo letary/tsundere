@@ -275,8 +275,12 @@ fn a_bundler_declares_the_host_functions() {
         // The check of a module as written takes the declarations: a typed result is typed.
         let (module, cm) = tree("import { sum4 } from \"host:gl\";\nlet x: f64 = sum4(1, 2, 3, 4);\n", "/app.ts");
         let strict = |host: &HostImports| bundler::check_with(&module, &cm, &Default::default(), &Default::default(), host);
-        assert!(strict(&host).is_empty());
-        assert_eq!(strict(&HostImports::default()).len(), 1);
+        let declared = strict(&host);
+        assert!(declared.errors.is_empty() && declared.implied.is_empty());
+        // Without them the result is any value, which the typed place converts (an implied gate).
+        let bare = strict(&HostImports::default());
+        assert!(bare.errors.is_empty());
+        assert_eq!(bare.implied.len(), 1);
     }
     balanced();
 }
@@ -315,6 +319,35 @@ globalThis.blow = (n) => blow(i32(n));
         let p = caught.expect_err("the panic comes out of the host's call");
         assert_eq!(p.downcast_ref::<String>().map(String::as_str), Some("boom at 6"));
         assert_eq!(eval(&ctx, "blow(4)").as_number(), Some(6.0));
+    }
+    balanced();
+}
+
+/// A test of an optional import's presence (`if (f) ... else ...`) answers the same in a function
+/// run often (compiled, where the JIT is built in: the branch the host does not take is left to
+/// the interpreter, `plan::cold_call`) as in one run once: for an import the host has and for one
+/// it lacks, tested either way round.
+#[test]
+fn a_presence_test_of_an_optional_import_takes_the_host_s_branch() {
+    let _t = turn();
+    {
+        let engine = Engine::new().unwrap();
+        let ctx = engine.context();
+        let opt = ctx.bridge("opt").level(1);
+        opt.function("twice", |x: f64| x * 2.0);
+        let src = "declare module \"host:opt\" {\n  type Level = 1;\n  const twice: ((x: f64) => f64) | undefined;\n  const thrice: ((x: f64) => f64) | undefined;\n}\n\
+            import { twice, thrice } from \"host:opt\";\n\
+            function a(x: f64): f64 { if (twice) return twice(x); return -1; }\n\
+            function b(x: f64): f64 { if (thrice) return thrice(x); return x + 0.5; }\n\
+            function c(x: f64): f64 { if (!twice) return -2; return twice(x) + 1; }\n\
+            function d(x: f64): f64 { return thrice ? thrice(x) : twice ? twice(x) + 2 : -3; }\n\
+            const once = [a(1), b(1), c(1), d(1)].join();\n\
+            let s: f64 = 0;\nfor (let i: i32 = 0; i < 30000; i++) s = s + a(i) + b(i) + c(i) + d(i);\n\
+            globalThis.r = once + ' ' + s + ' ' + [a(1), b(1), c(1), d(1)].join();\n";
+        ctx.eval(src, "app.ts").unwrap();
+        // a = 2i, b = i + 0.5, c = 2i + 1, d = 2i + 2: 7i + 3.5 each turn.
+        let sum = 7.0 * (29999.0 * 30000.0 / 2.0) + 3.5 * 30000.0;
+        assert_eq!(eval(&ctx, "r").to_string(&ctx).unwrap(), format!("2,1.5,3,4 {sum} 2,1.5,3,4"));
     }
     balanced();
 }

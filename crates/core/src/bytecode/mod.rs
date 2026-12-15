@@ -182,7 +182,8 @@ pub const MAGIC: [u8; 4] = *b"\0tsu";
 
 /// The layout's version: changed with the layout above, or when an opcode keeps its name and
 /// form but not its meaning. A change of the opcode table itself shows in its fingerprint.
-pub const VERSION: u32 = 14;
+/// 15: a class's layout holds up to 255 fields (it was 32), which a reader of 14 calls malformed.
+pub const VERSION: u32 = 15;
 
 /// The most keys and inline slots an object literal's shape has (the compiler's bound).
 const LITERAL_SLOTS: u32 = 60;

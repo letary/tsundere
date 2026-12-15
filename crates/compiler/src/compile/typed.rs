@@ -5,11 +5,15 @@
 //! it), the checked flows into typed places (`texpr_to`), the gates and the code for typed
 //! operands. The rules:
 //!
-//! - A value flows into a typed place only if it has that type, widens (`i32` -> `f64`) or is a
-//!   literal that fits. Anything else goes through a gate, `f64(x)` / `i32(x)`: the only
-//!   instructions that check a type at run time.
+//! - A value flows into a typed place as it is if it has that type, widens (`i32` -> `f64`) or is a
+//!   literal that fits. Anything else is converted there, as its gate would (`f64(x)` / `i32(x)`:
+//!   `+x`, `x | 0`), with none written (`texpr_to`, `table::Implied`): the source's own compile
+//!   and its check convert, and the check hands each conversion to the bundler, which writes the
+//!   gate into the module; the linked tree's lenient compile never converts on its own, so a flow
+//!   of another kind there drops the type. A literal that is no number stays an error (`slip`).
 //! - Arithmetic on typed operands is `f64` (JS computes in doubles); `i32(a + b)`, `i32(a - b)`,
-//!   `i32(a * b)` wrap exactly like `| 0`. An `i32` result is proved without a wrap for the step of
+//!   `i32(a * b)`, and the same into an `i32` place, wrap exactly like `| 0`. An `i32`'s `++` /
+//!   `--` is the checked step whether a loop proves it or not (a RangeError if it overflows). An `i32` result is proved without a wrap for the step of
 //!   a loop counter (`counter`) and for `a + b`, `a - b`, `a * b` of int32 operands whose ranges
 //!   (`range_of`: literals, `length`s, a proved counter in its loop, a constant's initialiser) keep
 //!   the result in the int32 range: it is computed with the wrapping instruction, which no
@@ -123,6 +127,15 @@ impl Sig {
     pub(super) fn to_vm(&self) -> tsundere_core::Sig {
         tsundere_core::Sig { params: self.params.iter().map(|t| t.to_vm()).collect(), ret: self.ret.to_vm() }
     }
+}
+
+/// A literal that is no number (`"a"`, `{}`, `() => 1`) where a number is declared: the author's
+/// slip, an error whatever converts.
+pub(super) fn slip(e: &Expr) -> bool {
+    matches!(
+        unparen(e),
+        Expr::Lit(Lit::Str(_) | Lit::Bool(_) | Lit::Null(_) | Lit::Regex(_) | Lit::BigInt(_)) | Expr::Tpl(_) | Expr::Object(_) | Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_) | Expr::Class(_)
+    )
 }
 
 /// `f64` / `i32` as a type annotation: a reference to that name, no import resolution.
@@ -429,10 +442,7 @@ impl Compiler {
     /// caller of a typed function writes what the caller of a method does: a function a library
     /// declares typed takes its users' values as they are.
     pub(super) fn targ_to(&mut self, e: &Expr, dst: usize, want: Ty, place: &str, blame: &[BytePos]) -> R<()> {
-        // A literal that is no number (`f("a")`, `f({})`, `f(() => 1)`) is the author's slip, and
-        // stays the error it was.
-        let slip = matches!(unparen(e), Expr::Lit(Lit::Str(_) | Lit::Bool(_) | Lit::Null(_) | Lit::Regex(_) | Lit::BigInt(_)) | Expr::Tpl(_) | Expr::Object(_) | Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_) | Expr::Class(_));
-        if !slip && !matches!(unparen(e), Expr::Cond(_) | Expr::Seq(_)) {
+        if !slip(e) && !matches!(unparen(e), Expr::Cond(_) | Expr::Seq(_)) {
             let mut et = self.ety(e);
             if et == ETy::Dyn && self.may_convert() {
                 self.conv_view = true;
@@ -493,6 +503,20 @@ impl Compiler {
                 let r = self.expr_any(e)?;
                 self.emit(enc_abc(Op::WToF, dst as u32, r as u32, 0));
                 self.release(m);
+            }
+            // No gate written: the place's own (`Implied`). An `f64` into an `i32` place is
+            // `i32(x)`, int32 arithmetic the wrapping instruction; any other value is converted
+            // as written (`+x`, `x | 0`).
+            _ if self.table.implies() && !slip(e) => {
+                self.table.imply(e.span(), want, false);
+                match self.wrapping(e).filter(|_| et == ETy::F64) {
+                    Some((b, op)) => {
+                        let m = self.mark();
+                        self.emit_wrapping(b, op, dst)?;
+                        self.release(m);
+                    }
+                    None => self.as_written_then(e, dst, if want == Ty::I32 { Op::ToI32 } else { Op::ToF64 })?,
+                }
             }
             _ => {
                 let msg = match self.wrapping(e) {
@@ -811,6 +835,49 @@ impl Compiler {
         Ok(())
     }
 
+    /// Whether `e` reads a place declared to hold an int32, alone: a field declared `i32` off a
+    /// predicted instance, an element of a predicted typed array of integers that fit an int32
+    /// (not `Uint32Array`). A local nobody annotated that such a read starts is an `i32`
+    /// (`infer`), and the read is `x | 0` of the read as written: an int32 as it is, and for what
+    /// does not bear the declaration out (an object that is not the instance, an index past the
+    /// end, another kind of array) 0 or a truncated number where the text has `undefined` or the
+    /// number. The deviation is the declaration's (docs/language.md, "Inference").
+    pub(super) fn int_read(&self, e: &Expr) -> bool {
+        if self.spec.is_some() {
+            return false;
+        }
+        if self.guard_of(e).is_some_and(|g| g.kind == Ty::I32) {
+            return true;
+        }
+        let Expr::Member(m) = unparen(e) else { return false };
+        use super::TypedArray as T;
+        matches!(&m.prop, MemberProp::Computed(_))
+            && self.elem_of(e).is_some()
+            && matches!(self.pred_of(&m.obj), super::structs::Pred::Typed(T::Int8 | T::Uint8 | T::Uint8Clamped | T::Int16 | T::Uint16 | T::Int32))
+    }
+
+    /// `dst = e | 0` for an int32 read (`int_read`): an element is the gate's one instruction
+    /// (`GetNumW`), a field the read as written and `ToI32`.
+    pub(super) fn int_read_to(&mut self, e: &Expr, dst: usize) -> R<()> {
+        if let Expr::Member(mem) = unparen(e)
+            && let MemberProp::Computed(k) = &mem.prop
+        {
+            let m = self.mark();
+            let obj = self.operand(&mem.obj, &k.expr)?;
+            match const_num(&k.expr).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
+                Some(n) => _ = self.emit(enc_abc(Op::GetNumWI, dst as u32, obj as u32, n as u32)),
+                None => {
+                    let ix = self.key_any(&k.expr)?;
+                    self.emit(enc_abc(Op::GetNumW, dst as u32, obj as u32, ix as u32));
+                }
+            }
+            self.structs.elem_reads += 1;
+            self.release(m);
+            return Ok(());
+        }
+        self.as_written_then(e, dst, Op::ToI32)
+    }
+
     /// Whether `e` is typed where it flows into a typed place: by its type, or as a converting tree
     /// (`convert`).
     fn flows_typed(&mut self, e: &Expr) -> bool {
@@ -923,7 +990,45 @@ impl Compiler {
                     let res = bin_ty(bop, ty.into(), rt);
                     // An i32 result widens into an f64 variable (`x |= 1`).
                     let widen = ty == Ty::F64 && res == ETy::I32;
-                    if res != ty.into() && !widen {
+                    if res != ty.into() && !widen && self.table.implies() {
+                        // `x op= e` whose result is not the variable's type: `x = T(x op e)`
+                        // (`Implied`). Int32 arithmetic wraps; an operand that is no number makes
+                        // it the generic operation, then the conversion.
+                        self.conv_view = was;
+                        self.table.imply(a.span, ty, true);
+                        let rt = self.ety(&a.right);
+                        let wrap = match bop {
+                            BinaryOp::Add => Some(Op::AddWrap),
+                            BinaryOp::Sub => Some(Op::SubWrap),
+                            BinaryOp::Mul => Some(Op::MulWrap),
+                            _ => None,
+                        }
+                        .filter(|_| ty == Ty::I32 && (rt == ETy::I32 || matches!(rt, ETy::Lit(n) if int_lit(n).is_some())));
+                        let gate = if ty == Ty::I32 { Op::ToI32 } else { Op::ToF64 };
+                        let l = if in_reg && assigns_to(&a.right, name) {
+                            let t = self.alloc(1, a.span)?;
+                            self.mov(t, r);
+                            t
+                        } else {
+                            r
+                        };
+                        match wrap {
+                            Some(o) => {
+                                let x = self.i32_reg(&a.right, rt, None)?;
+                                self.emit(enc_abc(o, r as u32, l as u32, x as u32));
+                            }
+                            None if rt != ETy::Dyn && bin_ty(bop, ty.into(), rt) == ETy::F64 => {
+                                let t = self.alloc(1, a.span)?;
+                                self.typed_op(bop, l, ty.into(), &a.right, rt, t, a.span)?;
+                                self.emit(enc_abc(gate, r as u32, t as u32, 0));
+                            }
+                            None => {
+                                let t = self.alloc(1, a.span)?;
+                                self.binary(bop, l, &a.right, t, a.span)?;
+                                self.emit(enc_abc(gate, r as u32, t as u32, 0));
+                            }
+                        }
+                    } else if res != ty.into() && !widen {
                         self.conv_view = was;
                         let o = bop.as_str();
                         let msg = match (ty, rt) {
@@ -936,20 +1041,21 @@ impl Compiler {
                         };
                         let blame = self.blame_var(name);
                         return Err(self.type_error(a.span, &msg, blame));
-                    }
-                    let l = if in_reg && assigns_to(&a.right, name) {
-                        let t = self.alloc(1, a.span)?;
-                        self.mov(t, r);
-                        t
                     } else {
-                        r
-                    };
-                    let out = if widen { self.alloc(1, a.span)? } else { r };
-                    let done = self.typed_op(bop, l, ty.into(), &a.right, rt, out, a.span);
-                    self.conv_view = was;
-                    done?;
-                    if widen {
-                        self.emit(enc_abc(Op::WToF, r as u32, out as u32, 0));
+                        let l = if in_reg && assigns_to(&a.right, name) {
+                            let t = self.alloc(1, a.span)?;
+                            self.mov(t, r);
+                            t
+                        } else {
+                            r
+                        };
+                        let out = if widen { self.alloc(1, a.span)? } else { r };
+                        let done = self.typed_op(bop, l, ty.into(), &a.right, rt, out, a.span);
+                        self.conv_view = was;
+                        done?;
+                        if widen {
+                            self.emit(enc_abc(Op::WToF, r as u32, out as u32, 0));
+                        }
                     }
                 }
             }
