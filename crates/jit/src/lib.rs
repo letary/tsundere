@@ -258,11 +258,9 @@ unsafe fn compile_in(p: *mut Proto, record: bool) -> Report {
         let mut j = j.borrow_mut();
         let jit = j.get_or_insert_with(|| {
             Jit::new()
-                .map_err(|e| {
-                    if env("TSUN_DERE_LOG") || env("TSUN_DERE_CLIF") {
-                        eprintln!("tsundere-jit: cranelift: {e}: everything runs interpreted");
-                    }
-                })
+                // Said once whatever the switches: a JIT that was meant to run and does not is a
+                // host's build or signing to fix, and nothing else shows it.
+                .map_err(|e| eprintln!("tsundere-jit: {e}: everything runs interpreted"))
                 .ok()
         });
         match jit.as_mut() {

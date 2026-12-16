@@ -1131,6 +1131,7 @@ dependencies = [
  "cranelift-frontend",
  "cranelift-jit",
  "cranelift-module",
+ "libc",
  "libm",
  "region",
  "stacker",

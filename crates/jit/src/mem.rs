@@ -16,9 +16,9 @@
 //! data Cranelift asks for (constant pools go in the code; this is for objects of the module,
 //! which this crate does not define) stay writable in chunks of their own.
 //!
-//! macOS on Apple silicon has a pool of its own ([`apple`]): a process signed with the hardened
-//! runtime may only execute pages mapped with `MAP_JIT`, whose writability is a switch of the
-//! thread, not a protection of the pages.
+//! macOS has a pool of its own ([`apple`]): a process signed with the hardened runtime may only
+//! execute pages mapped with `MAP_JIT`. On Apple silicon their writability is a switch of the
+//! thread, not a protection of the pages; on Intel they stay writable and executable.
 
 use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider};
 use cranelift_module::{ModuleError, ModuleResult};
@@ -33,9 +33,9 @@ fn align_up(n: usize, align: usize) -> usize {
     n.div_ceil(align) * align
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(target_os = "macos"))]
 type Code = Pool;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 type Code = apple::Pool;
 
 /// Whether [`Packed`] serves this processor and system: elsewhere new code needs the instruction
@@ -43,7 +43,7 @@ type Code = apple::Pool;
 pub(crate) const PACKED: bool = cfg!(any(target_arch = "x86_64", target_arch = "x86", all(target_os = "macos", target_arch = "aarch64")));
 
 /// Chunks filled from their start, the last one the current one.
-#[cfg_attr(all(target_os = "macos", target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 struct Pool {
     chunks: Vec<Allocation>,
     /// The first free byte of the current chunk.
@@ -104,7 +104,7 @@ unsafe impl Send for Packed {}
 impl Packed {
     /// An error: this process may not have executable memory, and everything stays interpreted.
     pub(crate) fn new() -> Result<Packed, String> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(target_os = "macos")]
         apple::available()?;
         Ok(Packed { code: Code::new(true), data: Pool::new(false) })
     }
@@ -131,20 +131,24 @@ impl JITMemoryProvider for Packed {
 /// Compiled code can run on this thread again, whatever became of the compile under way: for the
 /// paths that give a function up between `define_function` and `finalize_definitions`.
 pub(crate) fn seal() {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     apple::writable(false);
 }
 
-/// Apple silicon under macOS. The whole process has one `MAP_JIT` mapping (Apple documents one
-/// as the most a hardened process with the `allow-jit` entitlement may make), reserved at the
-/// first compile and committed page by page as it is written; every thread's pool takes chunks
-/// of it. Its pages are writable or executable per thread: the compiling thread switches to
-/// writing when Cranelift asks for a function's memory and back when the function is finalised,
-/// and runs no compiled code in between. Other threads keep running theirs.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// macOS. The whole process has one `MAP_JIT` mapping (Apple documents one as the most a hardened
+/// process with the `allow-jit` entitlement may make), reserved at the first compile and committed
+/// page by page as it is written; every thread's pool takes chunks of it. A page of any other
+/// mapping made executable is refused under the hardened runtime: on Apple silicon the process is
+/// killed at its first call, on Intel `mprotect` fails and nothing gets compiled. Without the
+/// entitlement the mapping itself is refused, and the JIT is off before its first compile.
+///
+/// On Apple silicon the pages are writable or executable per thread: the compiling thread switches
+/// to writing when Cranelift asks for a function's memory and back when the function is finalised,
+/// and runs no compiled code in between. Other threads keep running theirs. On Intel they are both
+/// at once, and the instruction cache follows what is written.
+#[cfg(target_os = "macos")]
 mod apple {
-    use super::{Allocation, Protection, align_up};
-    use std::ffi::{c_int, c_void};
+    use super::align_up;
     use std::sync::{Mutex, OnceLock};
 
     /// What a direct branch reaches either way, so any function can call any other.
@@ -152,13 +156,15 @@ mod apple {
     /// A thread's share at a time: about 200 functions.
     const CHUNK: usize = 1 << 20;
 
+    #[cfg(target_arch = "aarch64")]
     unsafe extern "C" {
-        fn pthread_jit_write_protect_np(enabled: c_int);
-        fn sys_icache_invalidate(start: *mut c_void, len: usize);
+        fn pthread_jit_write_protect_np(enabled: std::ffi::c_int);
+        fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
     }
 
     struct Region {
-        map: Allocation,
+        /// The mapping's start; it is never unmapped.
+        base: *mut u8,
         /// The chunks no pool holds, by index, the lowest last.
         free: Mutex<Vec<usize>>,
     }
@@ -171,9 +177,14 @@ mod apple {
         static REGION_: OnceLock<Result<Region, String>> = OnceLock::new();
         REGION_
             .get_or_init(|| {
-                // `region` adds MAP_JIT to a mapping asked for writable and executable.
-                let map = region::alloc(REGION, Protection::READ_WRITE_EXECUTE).map_err(|e| format!("no executable memory: {e}"))?;
-                Ok(Region { map, free: Mutex::new((0..REGION / CHUNK).rev().collect()) })
+                // `MAP_JIT` asked for here: `region` adds it on Apple silicon only.
+                let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+                let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
+                let map = unsafe { libc::mmap(core::ptr::null_mut(), REGION, prot, flags, -1, 0) };
+                if map == libc::MAP_FAILED {
+                    return Err(format!("no executable memory (a MAP_JIT mapping: {})", std::io::Error::last_os_error()));
+                }
+                Ok(Region { base: map.cast(), free: Mutex::new((0..REGION / CHUNK).rev().collect()) })
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -183,9 +194,15 @@ mod apple {
         region().map(|_| ())
     }
 
-    /// This thread writes the region's pages (and can run none of them), or runs them.
+    /// This thread writes the region's pages (and can run none of them), or runs them. Intel has
+    /// no such switch.
     pub(super) fn writable(on: bool) {
-        unsafe { pthread_jit_write_protect_np(c_int::from(!on)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            pthread_jit_write_protect_np(std::ffi::c_int::from(!on))
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = on;
     }
 
     pub(super) struct Pool {
@@ -214,7 +231,7 @@ mod apple {
             }
             self.at = at + size;
             let chunk = self.chunks[self.chunks.len() - 1];
-            let ptr = unsafe { (region.map.as_ptr::<u8>() as *mut u8).add(chunk * CHUNK + at) };
+            let ptr = unsafe { region.base.add(chunk * CHUNK + at) };
             self.fresh.push((ptr, size));
             writable(true);
             Ok(ptr)
@@ -222,9 +239,12 @@ mod apple {
 
         pub(super) fn close(&mut self) -> Result<(), region::Error> {
             writable(false);
+            #[cfg(target_arch = "aarch64")]
             for (ptr, size) in self.fresh.drain(..) {
                 unsafe { sys_icache_invalidate(ptr.cast(), size) };
             }
+            #[cfg(not(target_arch = "aarch64"))]
+            self.fresh.clear();
             Ok(())
         }
     }
@@ -242,8 +262,8 @@ mod apple {
     mod tests {
         use super::Pool;
 
-        /// `mov w0, #n; ret`, written and run while the other threads write and run theirs, past
-        /// the end of a chunk; the chunks come back.
+        /// A function returning `n`, written and run while the other threads write and run theirs,
+        /// past the end of a chunk; the chunks come back.
         #[test]
         fn threads_write_and_run_code_at_once() {
             let threads: Vec<_> = (0..8u32)
@@ -253,13 +273,23 @@ mod apple {
                         let mut made: Vec<(extern "C" fn() -> u32, u32)> = Vec::new();
                         for i in 0..600u32 {
                             let n = (t * 600 + i) & 0xffff;
-                            let at = pool.allocate(4096, 64).unwrap() as *mut u32;
+                            let at = pool.allocate(4096, 64).unwrap();
+                            // `mov w0, #n; ret`
+                            #[cfg(target_arch = "aarch64")]
                             unsafe {
+                                let at = at as *mut u32;
                                 at.write(0x5280_0000 | n << 5);
                                 at.add(1).write(0xd65f_03c0);
                             }
+                            // `mov eax, n; ret`
+                            #[cfg(target_arch = "x86_64")]
+                            unsafe {
+                                at.write(0xb8);
+                                (at.add(1) as *mut u32).write_unaligned(n);
+                                at.add(5).write(0xc3);
+                            }
                             pool.close().unwrap();
-                            made.push((unsafe { core::mem::transmute::<*mut u32, extern "C" fn() -> u32>(at) }, n));
+                            made.push((unsafe { core::mem::transmute::<*mut u8, extern "C" fn() -> u32>(at) }, n));
                             assert_eq!(made[i as usize / 2].0(), made[i as usize / 2].1);
                         }
                         assert!(pool.chunks.len() > 1);

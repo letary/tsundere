@@ -30,3 +30,7 @@ libm = "0.2.16"
 # Cranelift's compile on a stack of its own when the caller's has too little left (lib.rs,
 # `COMPILE_STACK`): the crate the compiler's parser (SWC) grows its stack with.
 stacker = "0.1.25"
+
+# The `MAP_JIT` mapping compiled code lives in on macOS (mem.rs, `apple`).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
