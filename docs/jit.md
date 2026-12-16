@@ -611,13 +611,23 @@ and starts every function on a 64-byte boundary.
 
 Nothing in the generated code is x64's: the VM's functions are called as symbols of the module
 with the platform's C calling convention, loads of the code's cache words assume no alignment
-(a pointer in the code is at a 4-byte boundary), and executable memory is Cranelift's (`cranelift-jit` maps it writable, then read-execute, and keeps the
+(a pointer in the code is at a 4-byte boundary), and executable memory is `src/mem.rs`'s on x86 and on
+Apple silicon, Cranelift's elsewhere (`cranelift-jit` maps it writable, then read-execute, and keeps the
 instruction cache coherent).
+
+**macOS on Apple silicon.** A release is signed with the hardened runtime, and the `allow-jit`
+entitlement covers only pages mapped with `MAP_JIT`: code on any other page kills the process at its
+first call. So the process has one `MAP_JIT` mapping of 128 MB of addresses, which the threads' JITs
+take 1 MB chunks of; `pthread_jit_write_protect_np` makes it writable for the compiling thread only,
+from the moment Cranelift asks for a function's memory until the function is finalised. Without the
+entitlement the mapping is refused and everything runs interpreted. The functions lie one after
+another there too: 600 small functions called in turn take 57 ms, against 225 in a mapping each
+(`TSUN_DERE_SPREAD=1`) and 70 interpreted (M4).
 
 | Platform | |
 |---|---|
 | Windows x64, Linux x64 | works |
-| macOS arm64 | works |
+| macOS arm64 | works, under the hardened runtime with `com.apple.security.cs.allow-jit` |
 | Android arm64 | not done for apps: a command-line binary runs it (`bench/phone`), but an app's process may be refused executable anonymous memory, and then every function stays interpreted; the way around it (one region mapped twice, written through one view and executed through the other) is not built |
 | iOS | never: the platform does not allow it |
 
