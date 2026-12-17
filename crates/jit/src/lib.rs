@@ -162,7 +162,7 @@ pub unsafe fn left(p: *mut Proto, pc: u32) {
             let op = unsafe { (&(*p).code).get(pc as usize) }.and_then(|w| tsundere_core::opcode::decode(*w & 0xff));
             eprintln!("tsundere-jit: {} left too often before pc {pc} ({op:?}, declared {:?}): compiled again", unsafe { &(*p).name }, unsafe { (*p).hint(pc as usize) });
         }
-        if let Some(entry) = unsafe { compile_in(p, true) }.entry {
+        if let Some(entry) = unsafe { compile_again(p) } {
             unsafe { interp::jit::replace_compiled(p, entry) };
         }
     }
@@ -220,13 +220,29 @@ extern "C" fn tier(p: *mut Proto) -> usize {
     if env("TSUN_DERE_LOG") {
         eprintln!("tsundere-jit: {} was called {} times: compiled again from what its sites saw", unsafe { &(*p).name }, calls());
     }
-    match unsafe { compile_in(p, true) }.entry {
+    match unsafe { compile_again(p) } {
         Some(entry) => {
             unsafe { interp::jit::replace_compiled(p, entry) };
             entry as usize
         }
         None => 0,
     }
+}
+
+/// `p`, compiled before, compiled again (`tier`, `left`), whatever its typed share is now: its
+/// code stays in use when no new code replaces it, and that code is the one made for what had not
+/// happened, which leaves at each guess its sites now fail (a field read that meets ordinary
+/// objects: compiled again, it is its slow path, `GetPropN` once the site turned into one). A
+/// function refused for another reason keeps its code.
+///
+/// # Safety
+///
+/// As `compile`.
+unsafe fn compile_again(p: *mut Proto) -> Option<JitEntry> {
+    let before = plan::FORCED.replace(p);
+    let entry = unsafe { compile_in(p, true) }.entry;
+    plan::FORCED.set(before);
+    entry
 }
 
 fn calls() -> u32 {

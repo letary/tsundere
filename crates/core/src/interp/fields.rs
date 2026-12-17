@@ -27,13 +27,22 @@
 //! the property as `GetProp` would (a getter runs nested, a primitive's prototype is asked, undefined
 //! and null raise) and converts it with ToNumber, which may run the program's `valueOf`. So it
 //! computes what the read as written and a `ToF64` after it compute, with no miss to jump to.
+//! A receiver that is an ordinary object (a plain literal, JSON's, one that left its layout) whose
+//! property is an own data property in an inline slot holding a number turns the site into a
+//! `GetPropN` in place, its cache that shape (`quicken`): what such a site meets again is then a
+//! hit, where the guard would miss every time. `GetPropN` reads a typed layout's slot too (a
+//! number in it), so nothing the site computes changes; its cache words are the same, and every
+//! reader of a converting read's cache tests the slot's value once the site may have changed
+//! (crates/jit: a lone `GetFieldNF` is compiled as `GetPropN` is; its step runs the handler of
+//! the opcode the site has now, `interp/jit`).
 //!
 //!   GetPropN   [op A B C] [atom] [shape: 2 words]
 //!
 //! The same read of a property no struct holds: one declared `number` (docs/language.md, "Number
-//! hints"). The cached shape says which inline slot the property is in (C, written with the shape)
-//! and nothing of what it holds, so the hit tests the value: a number is the answer, anything else
-//! is the slow path, which reads and converts as above.
+//! hints"). The cached shape says which slot the property is in (C, written with the shape: below
+//! `NUM_EXTRA` an inline slot, else slot `C - NUM_EXTRA` of the overflow array, where an object JSON
+//! made keeps its properties) and nothing of what it holds, so the hit tests the value: a number is
+//! the answer, anything else is the slow path, which reads and converts as above.
 //!
 //!   GetFieldD / SetFieldD   [op A B C] [atom] [shape: 2 words]
 //!
@@ -55,8 +64,8 @@
 
 use super::props::{cached_shape, write_shape};
 use super::{Ctl, St, reg, set};
-use crate::object::{KIND_OBJECT, Obj, Object, incref_if_heap, inline_slots};
-use crate::opcode::{Op as O, a, b, c, len};
+use crate::object::{Array, Header, KIND_OBJECT, Obj, Object, incref_if_heap, inline_slots, is_holeless_array};
+use crate::opcode::{Op as O, a, b, c, len, sc};
 use crate::value::Value;
 use crate::vm::Ty;
 
@@ -202,6 +211,38 @@ pub(super) unsafe fn op_getfieldw(s: &mut St, i: u32) -> Ctl {
     }
 }
 
+/// `GetPropN`'s C at and past this: a slot of the overflow array (`num_slot`).
+pub const NUM_EXTRA: usize = 0x80;
+
+/// `GetPropN`'s C for the own data property `atom` of an object of `shape` (a plain object's tree
+/// shape): its inline slot, or `NUM_EXTRA` and its index in the overflow array; `None` past what C
+/// holds, or for an accessor.
+unsafe fn num_slot(shape: *const crate::shape::Shape, atom: u32) -> Option<usize> {
+    unsafe {
+        if (*shape).dict {
+            return None;
+        }
+        let slot = (*shape).find(atom)?;
+        if (*shape).is_accessor(slot) {
+            return None;
+        }
+        let cap = (*shape).inline_cap as usize;
+        if slot < cap {
+            (slot < NUM_EXTRA).then_some(slot)
+        } else {
+            (slot - cap < NUM_EXTRA).then_some(NUM_EXTRA | (slot - cap))
+        }
+    }
+}
+
+/// The value in `GetPropN`'s slot C of the object `x` (`num_slot`).
+#[inline(always)]
+unsafe fn num_at(x: Value, c: usize) -> Value {
+    unsafe {
+        if c < NUM_EXTRA { *inline_slots(x.ptr::<Object>()).add(c) } else { *(*x.ptr::<Object>()).extra.add(c - NUM_EXTRA) }
+    }
+}
+
 /// The words of a converting field read.
 const FIELDN_LEN: usize = len(O::GetFieldNF);
 const _: () = assert!(len(O::GetFieldNW) == FIELDN_LEN && len(O::GetPropN) == FIELDN_LEN);
@@ -214,7 +255,7 @@ pub(super) unsafe fn op_getfieldnf(s: &mut St, i: u32) -> Ctl {
         let v = if let Some(slot) = guard(s.pc, i, x, Ty::F64) {
             *inline_slots(x.ptr::<Object>()).add(slot)
         } else {
-            check!(s, read_number(s.vm, s.base, x, *s.pc.add(1)))
+            check!(s, quicken(s.vm, s.base, s.pc as *mut u32, x))
         };
         set(reg(s, a(i)), v);
         s.pc = s.pc.add(FIELDN_LEN);
@@ -231,11 +272,32 @@ pub(super) unsafe fn op_getfieldnw(s: &mut St, i: u32) -> Ctl {
         let v = if let Some(slot) = guard(s.pc, i, x, Ty::I32) {
             Value::number((*inline_slots(x.ptr::<Object>()).add(slot)).as_int() as f64)
         } else {
-            check!(s, read_number(s.vm, s.base, x, *s.pc.add(1)))
+            check!(s, quicken(s.vm, s.base, s.pc as *mut u32, x))
         };
         set(reg(s, a(i)), v);
         s.pc = s.pc.add(FIELDN_LEN);
         Ctl::Next
+    }
+}
+
+/// The slow path of `GetFieldNF` / `GetFieldNW` (the receiver is no typed layout with the field
+/// of the instruction's kind): when `x` is an ordinary object whose property is an own data
+/// property in an inline slot holding a number, the site becomes `GetPropN` with `x`'s shape and
+/// that slot cached (see the module comment) and the number is the answer; else `+x[name]`.
+#[inline(never)]
+unsafe fn quicken(vm: *mut crate::vm::Vm, base: *mut Value, pc: *mut u32, x: Value) -> Value {
+    unsafe {
+        if !cfg!(feature = "no-ic") && x.is_object() && (*x.ptr::<Obj>()).hdr.kind == KIND_OBJECT {
+            let shape = (*x.ptr::<Obj>()).shape;
+            if let Some(c) = num_slot(shape, *pc.add(1))
+                && let Some(n) = num_at(x, c).to_f64()
+            {
+                write_shape(pc.add(2), shape);
+                *pc = (*pc & 0x00ff_ff00) | (c as u32) << 24 | O::GetPropN as u32;
+                return Value::double(n);
+            }
+        }
+        read_number(vm, base, x, *pc.add(1))
     }
 }
 
@@ -280,7 +342,7 @@ pub(super) unsafe fn op_getpropn(s: &mut St, i: u32) -> Ctl {
     unsafe {
         let x = *reg(s, b(i));
         let v = if x.is_object() && (*x.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
-            *inline_slots(x.ptr::<Object>()).add(c(i))
+            num_at(x, c(i))
         } else {
             Value::UNDEFINED
         };
@@ -298,16 +360,22 @@ pub(super) unsafe fn op_getpropn(s: &mut St, i: u32) -> Ctl {
 }
 
 /// `GetPropN`'s slow path: `+x[name]` (`read_number`), after the site caches `x`'s shape when the
-/// property is an own data property in an inline slot of a plain object (`prove_slot`). One shape
-/// at a time: a site that meets several is looked up at each change.
+/// property is an own data property of a plain object in a slot C can name (`num_slot`). One
+/// shape at a time: a site that meets several is looked up at each change.
 #[inline(never)]
 unsafe fn prop_number(vm: *mut crate::vm::Vm, base: *mut Value, pc: *mut u32, x: Value) -> Value {
     unsafe {
-        if x.is_object()
-            && let Some(slot) = prove_slot(pc, x)
-            && let Some(f) = (*inline_slots(x.ptr::<Object>()).add(slot)).to_f64()
-        {
-            return Value::double(f);
+        if x.is_object() && (*x.ptr::<Obj>()).hdr.kind == KIND_OBJECT {
+            let shape = (*x.ptr::<Obj>()).shape;
+            if let Some(c) = num_slot(shape, *pc.add(1)) {
+                if !cfg!(feature = "no-ic") {
+                    *pc = (*pc & 0x00ff_ffff) | (c as u32) << 24;
+                    write_shape(pc.add(2), shape);
+                }
+                if let Some(f) = num_at(x, c).to_f64() {
+                    return Value::double(f);
+                }
+            }
         }
         read_number(vm, base, x, *pc.add(1))
     }
@@ -337,6 +405,130 @@ pub(super) unsafe fn op_setfieldw(s: &mut St, i: u32) -> Ctl {
             *inline_slots(x.ptr::<Object>()).add(slot) = *reg(s, b(i));
         }
         go(s, slot.is_some())
+    }
+}
+
+/// The kinds of an element's field read (`GetElemFN`), in its last word above the slot (its low
+/// byte, the one the cache was proved for, as `GetPropN`'s C: below `NUM_EXTRA` an inline slot,
+/// else one of the overflow array): an `F64` field (0), an `I32` one (`ELEM_FIELD_I32`), a
+/// property declared `number` (`ELEM_FIELD_PROP`: `GetPropN`'s read, which no layout proves). A
+/// typed field's read that meets an ordinary object with a number in the property becomes the
+/// last kind in place, as `GetFieldNF` becomes `GetPropN` (`quicken`).
+pub const ELEM_FIELD_I32: u32 = 1 << 8;
+pub const ELEM_FIELD_PROP: u32 = 1 << 9;
+
+/// The words of an element's field read.
+const ELEMN_LEN: usize = len(O::GetElemFN);
+const _: () = assert!(len(O::GetElemFNI) == ELEMN_LEN);
+
+/// `GetElemFN A B C` + field: R[A] = `+R[B][R[C]].name`, a double: `GetElem` and then
+/// `GetFieldNF`, `GetFieldNW` or `GetPropN` (the kind) in one instruction, the element in no
+/// register.
+#[inline(always)]
+pub(super) unsafe fn op_getelemfn(s: &mut St, i: u32) -> Ctl {
+    unsafe { elem_field(s, i, *reg(s, c(i))) }
+}
+
+/// `GetElemFNI A B C` + field: the same with C the index itself (`a[0].x`).
+#[inline(always)]
+pub(super) unsafe fn op_getelemfni(s: &mut St, i: u32) -> Ctl {
+    unsafe { elem_field(s, i, Value::int(sc(i))) }
+}
+
+/// `GetElemFN`'s body: when R[B] is an array without holes, the index an int32 inside it, the
+/// element an object of the cached shape and the slot a number (a typed field's always is), that
+/// number as a double; anything else `elem_field_slow`, which reads the element and then its
+/// field as the two instructions would. The hit is the same for every kind.
+#[inline(always)]
+unsafe fn elem_field(s: &mut St, i: u32, ix: Value) -> Ctl {
+    unsafe {
+        let x = *reg(s, b(i));
+        let mut v = Value::UNDEFINED;
+        if x.is_object() && ix.is_int() && is_holeless_array(x.ptr::<Header>()) {
+            let arr = x.ptr::<Array>();
+            let n = ix.as_int() as u32;
+            if n < (*arr).len {
+                let e = *(*arr).elems.add(n as usize);
+                if e.is_object() && (*e.ptr::<Obj>()).shape == cached_shape(s.pc.add(2)) {
+                    v = num_at(e, *s.pc.add(4) as u8 as usize);
+                }
+            }
+        }
+        let v = if v.is_double() {
+            v
+        } else if v.is_int() {
+            Value::double(v.as_int() as f64)
+        } else {
+            check!(s, elem_field_slow(s.vm, s.base, s.pc as *mut u32, x, ix))
+        };
+        set(reg(s, a(i)), v);
+        s.pc = s.pc.add(ELEMN_LEN);
+        Ctl::Next
+    }
+}
+
+/// `+x[ix].name` of the frame at `base`, for the instruction at `pc`: the element read as `GetElem`
+/// reads it, then its field as `GetFieldNF` / `GetFieldNW` / `GetPropN` read it (the slot proved
+/// and cached with the element's shape, else the property read and converted). A double, or
+/// `EXCEPTION`. The element is held through the read: a getter or a conversion that takes it
+/// out of the array does not free it.
+#[inline(never)]
+pub(crate) unsafe fn elem_field_slow(vm: *mut crate::vm::Vm, base: *mut Value, pc: *mut u32, x: Value, ix: Value) -> Value {
+    unsafe {
+        let e = super::elems::get_elem_op(vm, base, x, ix);
+        if e == Value::EXCEPTION {
+            return e;
+        }
+        let slot = if !e.is_object() {
+            None
+        } else if (*e.ptr::<Obj>()).shape == cached_shape(pc.add(2)) {
+            Some(*pc.add(4) as u8 as usize)
+        } else {
+            prove_elem(pc, e)
+        };
+        let v = match slot.and_then(|slot| num_at(e, slot).to_f64()) {
+            Some(f) => Value::double(f),
+            None => read_number(vm, base, e, *pc.add(1)),
+        };
+        crate::object::decref_if_heap(e);
+        v
+    }
+}
+
+/// The slot of an element's field read's field in `e`'s shape (as `GetPropN`'s C names one),
+/// which the instruction then caches (the slot in its last word's low byte, the shape the
+/// guard): a typed layout's field of the kind (`prove`'s), or for a property declared `number` an
+/// own data property of a plain object (`num_slot`). A typed field's read whose element is an
+/// ordinary object with a number in the property becomes a `number` property's read, that shape
+/// cached (`quicken`'s rule): a site that meets such objects then hits.
+unsafe fn prove_elem(pc: *mut u32, e: Value) -> Option<usize> {
+    unsafe {
+        let o = e.ptr::<Obj>();
+        let shape = (*o).shape;
+        if (*o).hdr.kind != KIND_OBJECT {
+            return None;
+        }
+        let (atom, w) = (*pc.add(1), *pc.add(4));
+        let mut kind = w & !0xff;
+        let slot = if kind == ELEM_FIELD_PROP {
+            num_slot(shape, atom)?
+        } else if let Some(slot) = crate::structs::slot_of(shape, atom, if kind == ELEM_FIELD_I32 { Ty::I32 } else { Ty::F64 }) {
+            // A layout's slot past what the word names: the read as written, uncached.
+            if slot >= NUM_EXTRA {
+                return None;
+            }
+            slot
+        } else {
+            let c = num_slot(shape, atom)?;
+            num_at(e, c).to_f64()?;
+            kind = ELEM_FIELD_PROP;
+            c
+        };
+        if !cfg!(feature = "no-ic") {
+            *pc.add(4) = kind | slot as u32;
+            write_shape(pc.add(2), shape);
+        }
+        Some(slot)
     }
 }
 

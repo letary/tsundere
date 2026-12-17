@@ -3,8 +3,7 @@
 Nineteen programs on tsundere, QuickJS, Hermes, V8 and as native Rust; what a call of a host
 function costs; start-up. Measured 2026-12-15 on a desktop x64 (AMD Ryzen 9 9900X, Windows 11),
 tsundere 79eeabd, node v24.15.0, QuickJS 2026-06-04, Hermes hermes-v260318099.0.9 (the one React
-Native 0.89 ships); the `events` rows 2026-12-17, on 8eb60e3 and the commit that has
-its host call a function per event.
+Native 0.89 ships); the `events` rows 2026-12-18, on dd9f525.
 
 ## Who is who
 
@@ -37,7 +36,7 @@ eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has not
 | nbody | 194 | 98.7 | 692 | 216 | 349 | 29.7 | 3.09 |
 | raysphere | 68.3 | 52.3 | 269 | 80 | 136 | 10.5 | 1.19 |
 | aspects | 281 | 145 | 716 | 341 | 559 | 32.0 | |
-| events | 60.0 | 65.1 | 239 | 71.0 | 91.9 | 22.3 | |
+| events | 56.8 | 59.7 | 229 | 70.0 | 91.6 | 21.9 | |
 | array | 88.5 | | 217 | 104 | 139 | 19.6 | 4.30 |
 | classes | 180 | | 523 | 240 | 230 | 14.8 | 2.66 |
 | collections | 75.1 | | 217 | 165 | 127 | 67.1 | 45.0 |
@@ -61,7 +60,7 @@ The first eleven without their types: `tsun` on the plain JavaScript, the text H
 | nbody | 195 | 194 | 216 |
 | raysphere | 91.5 | 68.3 | 80 |
 | aspects | 323 | 281 | 341 |
-| events | 68.7 | 60.0 | 71.0 |
+| events | 67.6 | 56.8 | 70.0 |
 
 What the numbers say:
 
@@ -72,7 +71,7 @@ What the numbers say:
   where a value is a number and gives those operations instructions of their own (`MulN`,
   `AddN`): on the plain JavaScript it is 1.1 to 1.8 times as fast as `tsun` on `mandelbrot`,
   `particles`, `mat4`, `mat4struct` and `raysphere`. Declared, they are `tsun`'s again, by 1 %
-  (`mandelbrot`) to 28 % (`mat4`). On the other fourteen `tsun` is ahead on the same text, by 3 %
+  (`mandelbrot`) to 28 % (`mat4`). On the other fourteen `tsun` is ahead on the same text, by 4 %
   (`events`) to 2.2 times (`collections`); `fib`, whose numbers come in as a call's
   arguments, gets none of those instructions.
 - **`tsun-dere` is 1.3 to 7.6 times `tsun`** where the types are declared (but on `events`, below): most on fields in
@@ -87,8 +86,8 @@ What the numbers say:
   field's miss").
 - **`events` is an app's touch events as the LeCodes SDK delivers them**: handlers subscribed in
   chains, an event made per call, listeners found in a `Map` and called from arrays, gestures
-  tracked by closures. Little of it is arithmetic, so the types give 13 % and the JIT nothing
-  (8 % slower than `tsun`, its compiling included): what it measures is calls, closures, `Map` and allocation.
+  tracked by closures. Little of it is arithmetic, so the types give 16 % and the JIT nothing
+  (5 % slower than `tsun`, its compiling included): what it measures is calls, closures, `Map` and allocation.
 - **Code that declares nothing is interpreted**, with the JIT or without. There V8's JIT is
   1.1 to 12.2 times as fast as `tsun` (and slower on `table`).
 - **V8's JIT is ahead of `tsun-dere`** on every typed program: least on `mandelbrot` (1.1 times),

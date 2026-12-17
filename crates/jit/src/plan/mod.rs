@@ -399,6 +399,12 @@ pub enum Class {
     LenW,
     /// `GetFieldNF` / `GetFieldNW` (`int`): the guard inline, the slow path a step, a double after.
     GetFieldNum { int: bool },
+    /// `GetElemFN` / `GetElemFNI` (`imm`): an element's field read and converted. A typed field's
+    /// in a group of its own (`fields.rs`): the array's test and the group's proof of the element
+    /// inline, an exit where either fails. Else (a property declared `number`, a guess given up)
+    /// the array, the index, the element's cached shape and a number in the slot inline, the
+    /// handler as a step for anything else; a double after.
+    GetElemField { imm: bool },
     /// `MathF`: a function compiled code computes itself (`intrinsics`) is not computed there: it
     /// goes on to the call as written, whose callee it knows by its function, so the jump is
     /// never taken. Any other is the VM's `math_f` on the arguments as values: a number in R[A]
@@ -499,6 +505,7 @@ impl Class {
                 | Class::GetNum { .. }
                 | Class::GetNums
                 | Class::GetFieldNum { .. }
+                | Class::GetElemField { .. }
                 | Class::GetPropNum
                 | Class::SetNum { .. }
                 | Class::CallI { .. }
@@ -1456,6 +1463,13 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             load(st, i.b())?;
             write(st, i.a(), Rep::Float)?;
         }
+        Class::GetElemField { imm } => {
+            load(st, i.b())?;
+            if !imm {
+                load(st, i.c())?;
+            }
+            write(st, i.a(), Rep::Float)?;
+        }
         // The value is held uncounted in a group (the object holds it), else written through
         // with its count; a lead whose proof fails leaves before it, with the state as it was.
         Class::GetFieldD => {
@@ -1737,7 +1751,7 @@ fn keeps(class: Class, pooled: bool) -> bool {
         | Class::Exit => true,
         // Their slow paths are the VM's (a step, `vmj::get_prop`, `vmj::set_prop`), their stores
         // release through `release_if_heap`.
-        Class::GetField(_) | Class::SetField(_) | Class::GetFieldNum { .. } | Class::GetPropNum | Class::GetProp | Class::SetProp => true,
+        Class::GetField(_) | Class::SetField(_) | Class::GetFieldNum { .. } | Class::GetElemField { .. } | Class::GetPropNum | Class::GetProp | Class::SetProp => true,
         // Elements: the guards inline, the slow path a step; a store's release as above.
         Class::GetElem { .. }
         | Class::SetElem

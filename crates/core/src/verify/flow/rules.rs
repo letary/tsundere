@@ -576,6 +576,16 @@ impl Walker<'_> {
                 out.raise = Self::raise(st, handler);
                 st.regs[a] = Kind::F64;
             }
+            // An element's field read and converted (`GetElemFN`: C the key's register,
+            // `GetElemFNI`: the index itself): the element's read and the field's can raise.
+            GetElemFN | GetElemFNI => {
+                self.val(st, b)?;
+                if op == GetElemFN {
+                    self.val(st, c)?;
+                }
+                out.raise = Self::raise(st, handler);
+                st.regs[a] = Kind::F64;
+            }
             SetFieldF | SetFieldW => {
                 self.val(st, a)?;
                 if op == SetFieldF {

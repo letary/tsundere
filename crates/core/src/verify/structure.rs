@@ -362,6 +362,18 @@ fn aux(m: &ModuleInfo, p: &Proto, op: Op, w: &[u32]) -> Result<(), String> {
             atom(w[1], "the field's name")?;
             zero(&w[2..4], "the cache")
         }
+        // An element's field read: the slot word is the compiler's guess in its low byte, as a
+        // field instruction's C is, and the field's kind.
+        Aux::ElemField => {
+            atom(w[1], "the field's name")?;
+            zero(&w[2..4], "the cache")?;
+            let kind = w[4] & !0xff;
+            if kind == 0 || kind == crate::interp::ELEM_FIELD_I32 || kind == crate::interp::ELEM_FIELD_PROP {
+                Ok(())
+            } else {
+                Err(format!("the slot word {:#x} has bits that mean nothing", w[4]))
+            }
+        }
         // The miss is a jump (`jump_target`).
         Aux::Field => {
             atom(w[1], "the field's name")?;

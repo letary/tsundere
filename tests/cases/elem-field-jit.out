@@ -1,0 +1,16 @@
+instances 171000 -460000 423.6067977499801
+subclass 83050 -159000 2205.3503271427257
+other shapes 85500 -230000 211.80339887498926
+getter 17030 -36200 404.9691346263318
+getter calls 440
+proxy array 1180 -5680 42.36067977499788
+proxy element 1180 -5680 42.36067977499788
+typed array NaN NaN NaN
+hole Cannot read properties of undefined (reading 'x') Cannot read properties of undefined (reading 'x')
+null Cannot read properties of null (reading 'x') Cannot read properties of undefined (reading 'x')
+deleted NaN NaN
+instances again 171000 -460000 423.6067977499801
+fingers 5174.0000000000055
+a string 2.7899999999999996
+a literal 3.384128395909352 Cannot read properties of undefined (reading 'x')
+fingers again 6836.951066628471

@@ -1523,6 +1523,7 @@ impl<'a> Gen<'a> {
             Class::GetNums => self.get_nums(i),
             Class::GetElems => self.get_elems(i),
             Class::GetFieldNum { int } => self.get_field_num(i, int),
+            Class::GetElemField { imm } => self.get_elem_field(i, imm),
             Class::GetPropNum => self.get_prop_num(i),
             Class::GetFieldD => self.get_field_decl(i),
             Class::SetFieldD => self.set_field_decl(i),

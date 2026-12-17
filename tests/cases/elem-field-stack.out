@@ -1,0 +1,20 @@
+round 1 1100
+Cannot read properties of undefined (reading 'x') | at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:44:11
+Cannot read properties of undefined (reading 'x') | at second (elem-field-stack.ts:29:3) at elem-field-stack.ts:45:11
+Cannot read properties of null (reading 'x') | at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:44:11
+Cannot read properties of null (reading 'x') | at second (elem-field-stack.ts:29:3) at elem-field-stack.ts:45:11
+from the getter | at get x (elem-field-stack.ts:36:20) at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:44:11
+from the getter | at get x (elem-field-stack.ts:36:20) at second (elem-field-stack.ts:29:3) at elem-field-stack.ts:45:11
+from valueOf | at valueOf (elem-field-stack.ts:37:27) at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:44:11
+from valueOf | at valueOf (elem-field-stack.ts:37:27) at second (elem-field-stack.ts:29:3) at elem-field-stack.ts:45:11
+Cannot read properties of undefined (reading 'x') | at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:47:9
+round 2 1100
+Cannot read properties of undefined (reading 'x') | at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:44:11
+Cannot read properties of undefined (reading 'x') | at second (elem-field-stack.ts:29:3) at elem-field-stack.ts:45:11
+Cannot read properties of null (reading 'x') | at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:44:11
+Cannot read properties of null (reading 'x') | at second (elem-field-stack.ts:29:3) at elem-field-stack.ts:45:11
+from the getter | at get x (elem-field-stack.ts:36:20) at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:44:11
+from the getter | at get x (elem-field-stack.ts:36:20) at second (elem-field-stack.ts:29:3) at elem-field-stack.ts:45:11
+from valueOf | at valueOf (elem-field-stack.ts:37:27) at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:44:11
+from valueOf | at valueOf (elem-field-stack.ts:37:27) at second (elem-field-stack.ts:29:3) at elem-field-stack.ts:45:11
+Cannot read properties of undefined (reading 'x') | at at (elem-field-stack.ts:24:3) at elem-field-stack.ts:47:9

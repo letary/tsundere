@@ -283,6 +283,10 @@ impl Compiler {
                     return self.as_written_then(e, dst, Op::ToF64);
                 }
                 let mark = self.mark();
+                if self.elem_field(&m.obj, 0, f.sym.as_str(), tsundere_core::interp::ELEM_FIELD_PROP, dst)? {
+                    self.release(mark);
+                    return Ok(());
+                }
                 let r = self.conv_recv(&m.obj)?;
                 self.emit(enc_abc(Op::GetPropN, dst as u32, r as u32, 0));
                 self.emit(intern(f.sym.as_str()));
@@ -331,6 +335,11 @@ impl Compiler {
     fn conv_field(&mut self, e: &Expr, recv: &Expr, slot: usize, field: &str, kind: Ty, dst: usize) -> R<()> {
         let span = e.span();
         let m = self.mark();
+        let bits = if kind == Ty::I32 { tsundere_core::interp::ELEM_FIELD_I32 } else { 0 };
+        if matches!(unparen(e), Expr::Member(_)) && self.elem_field(recv, slot, field, bits, dst)? {
+            self.release(m);
+            return Ok(());
+        }
         let r = self.conv_recv(recv)?;
         if matches!(unparen(e), Expr::Member(_)) {
             let op = if kind == Ty::I32 { Op::GetFieldNW } else { Op::GetFieldNF };
@@ -379,6 +388,40 @@ impl Compiler {
         self.f().stubs.push(Stub { code, miss: Patch::Field(pos), back });
         self.release(m);
         Ok(())
+    }
+
+    /// `a[i].x` with the receiver `a[i]` an element: the element's read and the field's in one
+    /// instruction (`GetElemFN`, `GetElemFNI` for an index up to 127), whose slow path is
+    /// `GetElem` and then `GetFieldNF` / `GetFieldNW` / `GetPropN`, by the kind `bits` (0,
+    /// `ELEM_FIELD_I32`, `ELEM_FIELD_PROP`). The array, then the key, as `a[i]` reads them.
+    /// `false` (nothing emitted) for any other receiver, and for a key that is a string literal or
+    /// another constant.
+    fn elem_field(&mut self, recv: &Expr, slot: usize, field: &str, bits: u32, dst: usize) -> R<bool> {
+        let Expr::Member(mem) = unparen(recv) else { return Ok(false) };
+        let MemberProp::Computed(c) = &mem.prop else { return Ok(false) };
+        let key = unparen(&c.expr);
+        let imm = match self.num_of(key) {
+            _ if matches!(key, Expr::Lit(Lit::Str(_))) => return Ok(false),
+            Some(n) if (0.0..=127.0).contains(&n) && n.fract() == 0.0 => Some(n as u32),
+            Some(_) => return Ok(false),
+            None => None,
+        };
+        let was = core::mem::replace(&mut self.conv_view, false);
+        let read = (|| -> R<(Op, usize, u32)> {
+            let arr = self.stable(&mem.obj, &[key])?;
+            Ok(match imm {
+                Some(n) => (Op::GetElemFNI, arr, n),
+                None => (Op::GetElemFN, arr, self.key_any(key)? as u32),
+            })
+        })();
+        self.conv_view = was;
+        let (op, arr, c) = read?;
+        self.emit(enc_abc(op, dst as u32, arr as u32, c));
+        self.emit(intern(field));
+        self.emit(0);
+        self.emit(0);
+        self.emit(slot as u32 & 0xff | bits);
+        Ok(true)
     }
 
     /// An element's converting read (`GetNumF`), or a `length`'s (`GetLenW` and a stub).

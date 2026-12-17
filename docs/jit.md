@@ -253,6 +253,18 @@ an index, an inlined getter's guard).
   written. They count as typed for the compile policy. Outside a group (`TSUN_DERE_GROUPS=0`)
   each tests the instruction's cache inline and calls the handler's slow path (`vmj::decl_get`,
   `decl_set`).
+- **An element's field read** (`GetElemFN`, `GetElemFNI`: `+a[i].x` in one instruction) of a
+  typed field is a lead of a group of its own: its receiver, the element, is in no register for
+  another access to share. Inline: the array's kind word and length (`GetElem`'s test), the
+  element's load, the group's compare and a load at a constant offset; an array, an index or an
+  element that fails leaves compiled code there, and the interpreter's handler reads the element
+  and its field as written. A field declared `number` (no layout to prove) tests the site's
+  cached shape and the slot's value, the handler a step; so does a typed field's read whose site
+  met an ordinary object (a `map`'s, JSON's: the site becomes a `number` property's read in place,
+  as `GetFieldNF` becomes `GetPropN`). The element is never counted, released
+  or stored in the frame, and the access counts as typed for the compile policy (`GetElem` did
+  not). A site of `s += a[k].x`, with its exit, was 913 bytes of machine code as two instructions
+  and is 523 (a `number` field's: 1212 and 725).
 - **A typed value written to a typed field** with nothing guarded in the value (`p.x = v`) is a
   property's write in the bytecode (`SetProp`: to the interpreter its cache, `SetPropNum`, is as
   fast as a guarded write, and one instruction where that is two). Compiled, it tested the
@@ -391,8 +403,15 @@ the others within 2 %; aspects.ts with its methods inlined, 163 and 67.
 A declaration of several kinds of value (`Vec3 | number[]`: the compiler's guess is its one
 class) makes that miss a path of the program, so what comes decides. The interpreter marks the
 instruction the first time it takes its miss (`opcode::MISSED`, a bit of the miss word), and a
-function compiled after that holds the miss compiled from the start; a miss compiled code meets
-later is an exit the JIT counts like any guess, and the function is compiled again with it. A
+function compiled after that holds the miss compiled from the start, outside any field group (a
+group's lead would leave at each such value), its test inline: a shape that is no typed layout
+(`Shape::typed`) misses with no call of the handler, which could prove nothing of it (an array of
+an interface's objects that holds ordinary literals). A miss compiled code meets later is an exit
+the JIT counts like any guess, and the function is compiled again with it. A function compiled
+again (at its 50th call, or after its exits) is compiled whatever its typed share has become: the
+code it had, made for what had not happened, stays in use otherwise, and leaves at every such
+guess. A lone `GetFieldNF` / `GetFieldNW` is compiled as `GetPropN` (the slot's value tested), since
+its site turns into one when it meets ordinary objects (`interp/fields.rs`, `quicken`). A
 method storing three fields of a parameter declared a class or an array, called with arrays:
 59.1 ns when it left at every call, 43.6 compiled with the miss, the interpreter's 51.4.
 

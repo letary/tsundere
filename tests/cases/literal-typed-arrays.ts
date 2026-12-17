@@ -1,4 +1,4 @@
-// @jit: spread, at
+// @jit: spread, at, sumP, swing
 // Arrays of an object type whose properties are declared `f64` / `i32` (docs/language.md, "Object
 // literals"): `Finger[]` of an interface or of an alias predicts its elements as a place of the
 // type, so `a[i].x`, `const p = a[i]` and `a[i].x op= e` read and write through guards, and an
@@ -124,3 +124,50 @@ print("long", sumAlias(many), sumAlias(long), long.length, JSON.stringify(long[6
 // A literal with a spread is an ordinary array.
 const spreadLit: Pt[] = [...square(1), { x: 9, y: 9 }]
 print("spread", sumAlias(spreadLit))
+
+// Arrays filled other ways: `push` and `a[i] = ` of literals (in the layout), `map` and JSON
+// (ordinary objects: the reads miss, then their sites read any object), and one array that holds
+// both. A site that first meets the layout and then the others, and the other way round.
+interface P { x: f64; y: f64 }
+function sumP(ps: P[]): f64 {
+  let s = 0
+  for (let i = 0; i < ps.length; i++) {
+    const p = ps[i]
+    p.x = p.x + p.y * 0.5
+    s += p.x * p.y
+  }
+  return s
+}
+const pushed: P[] = []
+for (let i = 0; i < 50; i++) pushed.push({ x: i, y: i * 0.25 })
+pushed[3] = { x: -1, y: 2 }
+const mapped: P[] = pushed.map((p) => ({ x: p.x, y: p.y + 1 }))
+const parsed: P[] = JSON.parse(JSON.stringify(pushed))
+const mixed: P[] = []
+for (let i = 0; i < 50; i++) mixed.push(i % 2 ? { x: i, y: 1 } : JSON.parse(`{"x":${i},"y":2}`))
+let sp = 0
+for (let k = 0; k < 40; k++) sp += sumP(pushed) + sumP(mapped) + sumP(parsed) + sumP(mixed)
+print("filled", sp, pushed[3].x, mapped[1].x, parsed[1].x, mixed[2].x)
+
+// One site: typed objects first, then ordinary ones, then typed again; and a getter and an
+// integer in the field (a string there: literal-typed-stores.ts, by the engine's own output).
+function swing(ps: P[]): number {
+  let s = 0
+  for (let i = 0; i < ps.length; i++) s += ps[i].x + ps[i].y
+  return s
+}
+const typedFirst: P[] = []
+for (let i = 0; i < 30; i++) typedFirst.push({ x: i, y: 1 })
+let sw = 0
+for (let k = 0; k < 30; k++) sw += swing(typedFirst)
+const odd: P[] = [
+  { x: 1, y: 2 },
+  { get x() { return 10 }, y: 1 } as any,
+  { x: 3, y: 4 } as any as P,
+  JSON.parse('{"x":5,"y":6}'),
+  { x: 2 ** 31, y: -0 },
+]
+for (let k = 0; k < 30; k++) sw += swing(odd) + swing(typedFirst)
+print("swing", sw, swing(odd), JSON.stringify(odd))
+const missing: P[] = [JSON.parse('{"y":9}'), { y: 1 } as any]
+print("missing", swing(missing), swing(typedFirst))

@@ -997,7 +997,18 @@ impl Vm {
                     // the guard was proved for, is read only with it).
                     if matches!(
                         op,
-                        Op::GetFieldF | Op::GetFieldW | Op::SetFieldF | Op::SetFieldW | Op::GetFieldV | Op::GetFieldNF | Op::GetFieldNW | Op::GetPropN | Op::GetFieldD | Op::SetFieldD
+                        Op::GetFieldF
+                            | Op::GetFieldW
+                            | Op::SetFieldF
+                            | Op::SetFieldW
+                            | Op::GetFieldV
+                            | Op::GetFieldNF
+                            | Op::GetFieldNW
+                            | Op::GetPropN
+                            | Op::GetFieldD
+                            | Op::SetFieldD
+                            | Op::GetElemFN
+                            | Op::GetElemFNI
                     ) {
                         p.code[pc + 2] = 0;
                         p.code[pc + 3] = 0;

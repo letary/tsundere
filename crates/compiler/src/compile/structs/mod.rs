@@ -584,6 +584,18 @@ impl Compiler {
         self.literal_place(e, pred, ty.as_ref())
     }
 
+    /// The typed place `e`, an object literal, is the value of as an element of `arr`, an array
+    /// predicted to hold objects of a type with typed properties (`Finger[]`): `arr.push(e)`'s
+    /// argument (whatever `push` is at run time: its object is made in the layout), `arr[i] = e`'s
+    /// value. The array's declared element type makes it a place declared with the type.
+    pub(in crate::compile) fn element_literal<'e>(&self, arr: &Expr, e: &'e Expr) -> Option<(Placed<'e>, LiteralPlace)> {
+        let Pred::ObjElems(i) = self.pred_of(arr) else { return None };
+        if !matches!(unparen(e), Expr::Object(_)) {
+            return None;
+        }
+        self.literal_place(e, Pred::Obj(i), None)
+    }
+
     /// The typed place `e` is the value of as the property `name` of a literal made for `place` (a
     /// literal in a literal).
     pub(in crate::compile) fn member_literal<'e>(&self, place: &LiteralPlace, name: &str, e: &'e Expr) -> Option<(Placed<'e>, LiteralPlace)> {

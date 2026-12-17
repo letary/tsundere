@@ -159,6 +159,11 @@ pub enum Aux {
     /// A typed field read and converted (`GetFieldNF`, `GetFieldNW`): its name's atom, the cache
     /// (shape: 2); no miss: the slow path reads the property itself.
     FieldNum,
+    /// An element's field read and converted (`GetElemFN`, `GetElemFNI`): the field's name's atom,
+    /// the cache (shape: 2), then the slot the cache was proved for (the low byte) and the field's
+    /// kind (0 `F64`, `interp::ELEM_FIELD_I32`, `interp::ELEM_FIELD_PROP`: a property declared
+    /// `number`).
+    ElemField,
     /// `NewStruct`: the constructor's function, the arguments its fields take (two words, four
     /// bits a field from the low bits of the first, 0xF none), the fields an array is made dense
     /// for (two bits a field: 0 none, 1 `F64`, 2 `I32`), then the offset of the miss (signed,
@@ -182,7 +187,7 @@ impl Aux {
             Aux::Jump | Aux::Atom | Aux::Key | Aux::Mode | Aux::ClassInfo => 1,
             Aux::Shape | Aux::FnGuard => 2,
             Aux::FieldNum => 3,
-            Aux::PrivCache | Aux::PrivCheck | Aux::Field => 4,
+            Aux::PrivCache | Aux::PrivCheck | Aux::Field | Aux::ElemField => 4,
             Aux::Struct => 5,
             Aux::PropCache => 6,
             Aux::GetterGuard => 8,

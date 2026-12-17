@@ -143,6 +143,15 @@ fn proto(out: &mut String, index: usize, p: &Proto, m: &Module) {
                 Aux::PrivCheck => write!(out, " {}", atom(w[4])),
                 Aux::Field => write!(out, " .{} miss -> {}", atom(w[1]), pc as isize + len as isize + crate::opcode::miss_offset(w[4])),
                 Aux::FieldNum => write!(out, " .{}", atom(w[1])),
+                Aux::ElemField => {
+                    let kind = match w[4] & !0xff {
+                        0 => "",
+                        crate::interp::ELEM_FIELD_I32 => " i32",
+                        crate::interp::ELEM_FIELD_PROP => " number",
+                        _ => " ?",
+                    };
+                    write!(out, " .{} m{}{kind}", atom(w[1]), w[4] & 0xff)
+                }
                 Aux::Struct => write!(out, " fn#{} args {:#x} dense {:#x} miss -> {}", w[1], w[2] as u64 | (w[3] as u64) << 32, w[4], pc as isize + len as isize + w[5] as i32 as isize),
                 Aux::FnGuard => write!(out, " fn#{} body -> {}", w[1], pc as isize + len as isize + w[2] as i32 as isize),
                 Aux::GetterGuard => write!(out, " .{} fn#{} body -> {}", atom(w[1]), w[7], pc as isize + len as isize + w[8] as i32 as isize),

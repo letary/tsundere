@@ -68,8 +68,19 @@ const off2: V = { x: 1, n: 2, s: "o" }
 print("off", (off as any).x = "3", typeof off.x, off2.x, typeof off2.x)
 
 // The object literals of an array literal that is the value of a place declared `V[]` are made in
-// the layout: their values convert; an element pushed as an ordinary literal converts nothing.
+// the layout, and so are those `push` and `a[i] = ` give it: their values convert. An object made
+// elsewhere (JSON) converts nothing; read in arithmetic through the array's type, its string adds
+// where the text would join (the hints' deviation, docs/language.md "How typed code is compiled").
 const vs: V[] = [{ x: "1.5" as any, n: 2.9 as any, s: "a" }, { x: 3, n: "-4.5" as any, s: "b" }]
 vs.push({ x: "5" as any, n: 6.5, s: "c" })
+vs[1] = { x: 0, n: "9.5" as any, s: "d" }
 ;(vs[0] as any).n = "8.8"
 print("array", vs[0].x, typeof vs[0].x, vs[0].n, vs[1].n, vs[2].x, typeof vs[2].x, vs[2].n)
+const json: V[] = [JSON.parse('{"x":"7","n":1,"s":"j"}')]
+function plus(a: V[]): number {
+  return a[0].x + a[0].n
+}
+print("json", typeof json[0].x, plus(json), plus(vs))
+// A receiver declared `V[]` that is no array: its `push` gets an object made in the layout.
+const fake: V[] = { push(o: any) { print("fake", typeof o.x, o.n); return 0 } } as any
+fake.push({ x: "2" as any, n: 3.7, s: "f" })

@@ -285,6 +285,8 @@ fn writes_a(op: Op) -> bool {
             | GetElemI
             | GetFieldNF
             | GetFieldNW
+            | GetElemFN
+            | GetElemFNI
             | GetPropN
             | GetFieldD
             | GetNumF
@@ -968,7 +970,7 @@ impl Template {
                 Layout::J => (Field::No, Field::No, Field::No),
             };
             let reads_a = matches!(op, Ret | GuardGetter | SetProp | SetFieldD);
-            let reads_b = matches!(op, Move | GetProp | GetFieldD | GetFieldNF | GetFieldNW | GetPropN | GetElem | GetElemI);
+            let reads_b = matches!(op, Move | GetProp | GetFieldD | GetFieldNF | GetFieldNW | GetPropN | GetElem | GetElemI | GetElemFN | GetElemFNI);
             if fa == Field::Reg && opcode::a(i) == 0 && !reads_a
                 || fb == Field::Reg && opcode::b(i) == 0 && !reads_b
                 || fc == Field::Reg && opcode::c(i) == 0

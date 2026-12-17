@@ -15,6 +15,13 @@ impl<'a> Gen<'a> {
         self.b.ins().icmp(IntCC::Equal, shape, cached)
     }
 
+    /// Whether the shape of the object at `xp` is a typed layout (`Shape::typed`).
+    pub(super) fn typed_shape(&mut self, xp: ir::Value) -> ir::Value {
+        let shape = self.b.ins().load(I64, mem(), xp, layout::SHAPE);
+        let typed = self.b.ins().uload8(I32, mem(), shape, layout::SHAPE_TYPED);
+        self.b.ins().icmp_imm_u(IntCC::NotEqual, typed, 0)
+    }
+
     /// The opcode byte of the instruction at `pcp` (as it is now: a site rewrites itself) and its
     /// word.
     pub(super) fn word_at(&mut self, pcp: ir::Value) -> (ir::Value, ir::Value) {
@@ -675,10 +682,19 @@ impl<'a> Gen<'a> {
                 let x = self.bits(r);
                 return Some((self.ptr(x), at));
             }
-            Pooled::Lead(g, _) => self.groups[g],
+            Pooled::Lead(g, _) => g,
         };
         let x = self.bits(r);
-        let (objb, proveb, out, hitb) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let out = self.b.create_block();
+        Some((self.lead_test(i, g, x, out), at))
+    }
+
+    /// A group's lead's test of the value `x` (`pooled`): its cell, in the block where the test
+    /// passed. Compiled code leaves before the instruction from `out` (a new block, which this
+    /// fills; the caller's other tests may jump to it first) when `x` is not such an object.
+    fn lead_test(&mut self, i: &Ins, group: usize, x: ir::Value, out: Block) -> ir::Value {
+        let g = self.groups[group];
+        let (objb, proveb, hitb) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(proveb);
         self.b.set_cold_block(out);
         let obj = self.is_object(x);
@@ -698,16 +714,12 @@ impl<'a> Gen<'a> {
         self.b.ins().brif(ok, hitb, &[], out, &[]);
         self.b.switch_to_block(out);
         // A value that is not such an object: the group's guess, given up as one.
-        let group = match pooled {
-            Pooled::Lead(g, _) => g,
-            Pooled::Follow(g, _) => g,
-        };
         let with: Vec<u32> = self.plan.pooled.iter().filter(|(_, q)| matches!(q, Pooled::Lead(g, _) | Pooled::Follow(g, _) if *g == group)).map(|(pc, _)| *pc as u32).collect();
         let saved = self.reps.clone();
         self.guess_failed(i.pc, with);
         self.reps = saved;
         self.b.switch_to_block(hitb);
-        Some((xp, at))
+        xp
     }
 
     /// `GetFieldF` / `W` / `V`: the cached shape inline, else the handler (which proves a new
@@ -732,12 +744,22 @@ impl<'a> Gen<'a> {
         let other = self.b.create_block();
         self.b.ins().brif(same, hitb, &[], other, &[]);
         // Another shape of a plain object may be one the handler proves; anything else (an
-        // array, a function) misses (`fields.rs`, `prove`).
+        // array, a function) misses (`fields.rs`, `prove`), and so does a plain object whose shape
+        // is no typed layout (an ordinary literal in an array of an interface's objects), which
+        // the handler proves nothing of: no call at each one. `GetFieldV` proves any data slot.
         self.b.switch_to_block(other);
         let kind_byte = self.b.ins().uload8(I32, mem(), xp, layout::KIND);
         let plain = self.b.ins().icmp_imm_u(IntCC::Equal, kind_byte, kinds::OBJECT as i64);
         let missb = self.b.create_block();
-        self.b.ins().brif(plain, slow, &[], missb, &[]);
+        if kind == Kind::V {
+            self.b.ins().brif(plain, slow, &[], missb, &[]);
+        } else {
+            let typedb = self.b.create_block();
+            self.b.ins().brif(plain, typedb, &[], missb, &[]);
+            self.b.switch_to_block(typedb);
+            let typed = self.typed_shape(xp);
+            self.b.ins().brif(typed, slow, &[], missb, &[]);
+        }
         self.b.switch_to_block(missb);
         let before = self.reps.clone();
         self.miss(i, edges);
@@ -856,9 +878,11 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(done);
     }
 
-    /// `GetFieldNF` / `GetFieldNW`: the cached shape inline (the slot a double, or an int32 widened),
-    /// else the handler (which proves a new shape, or reads and converts the property), whose
-    /// double R[A] then holds.
+    /// `GetFieldNF` / `GetFieldNW`: in a field group, the slot its proof fixed (a double, or an
+    /// int32 widened); alone, as `GetPropN` (the cached shape inline and the slot's number tested),
+    /// since the site's slow path may turn it into one and cache an ordinary object's shape, whose
+    /// slot holds any value (`interp/fields.rs`, `quicken`); a typed layout's slot holds a number
+    /// of its kind, which the test takes. Its step runs the handler of the opcode the site has now.
     pub(super) fn get_field_num(&mut self, i: &Ins, int: bool) {
         if let Some((xp, at)) = self.pooled(i, i.b()) {
             let f = if int {
@@ -870,28 +894,88 @@ impl<'a> Gen<'a> {
             self.set(i.a(), Rep::Float, f);
             return;
         }
+        self.get_prop_num(i);
+    }
+
+    /// `GetElemFN` / `GetElemFNI`: an array without holes with the index inside it (`array_guard`,
+    /// `GetElem`'s test), its element of the cached shape and a number in the slot (the site's
+    /// last word's low byte as it is now, an inline or an overflow slot as `GetPropN`'s C) inline,
+    /// as a double; anything else the handler, which
+    /// reads the element and its field as `GetElem` and `GetFieldNF` / `GetPropN` would, and whose
+    /// double R[A] then holds. The element is never counted or put in a register.
+    ///
+    /// A typed field's (`F64`, `I32`) in a group of its own (`plan/fields.rs`: unless its guess
+    /// was given up): the element's test is the group's proof, the slot fixed when compiled and of
+    /// its kind, and compiled code leaves before the instruction where the array, the index or
+    /// the element is another.
+    pub(super) fn get_elem_field(&mut self, i: &Ins, imm: bool) {
         let x = self.bits(i.b());
+        let ix = if imm { self.k32(opcode::sc(i.w) as i64) } else { self.int_index(i.c()) };
+        if let Some(&Pooled::Lead(g, slot)) = self.plan.pooled.get(&i.pc) {
+            let int = self.p.code[i.pc + 4] & tsundere_core::interp::ELEM_FIELD_I32 != 0;
+            let (then, out) = (self.b.create_block(), self.b.create_block());
+            let (xp, _) = self.array_guard(x, ix, Self::kind_word(0xff, kinds::HOLEY), Self::kind_word(kinds::ARRAY, 0), then, out);
+            self.b.switch_to_block(then);
+            let at = self.elem_addr(xp, ix);
+            let e = self.b.ins().load(I64, mem(), at, 0);
+            let ep = self.lead_test(i, g, e, out);
+            let at = layout::INLINE + 8 * slot as i32;
+            let f = if int {
+                let n = self.b.ins().load(I32, mem(), ep, at);
+                self.b.ins().fcvt_from_sint(F64, n)
+            } else {
+                self.b.ins().load(F64, mem(), ep, at)
+            };
+            self.set(i.a(), Rep::Float, f);
+            return;
+        }
         let pcp = self.code_at(i.pc);
-        let (objb, hitb, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (then, objb, hitb, other, intb, dbl, slow, join) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
         self.b.set_cold_block(slow);
         let v = self.b.append_block_param(join, F64);
-        let obj = self.is_object(x);
+        let (xp, _) = self.array_guard(x, ix, Self::kind_word(0xff, kinds::HOLEY), Self::kind_word(kinds::ARRAY, 0), then, slow);
+        self.b.switch_to_block(then);
+        let at = self.elem_addr(xp, ix);
+        let e = self.b.ins().load(I64, mem(), at, 0);
+        let obj = self.is_object(e);
         self.b.ins().brif(obj, objb, &[], slow, &[]);
         self.b.switch_to_block(objb);
-        let xp = self.ptr(x);
-        let same = self.same_shape(xp, pcp, 2);
+        let ep = self.ptr(e);
+        let same = self.same_shape(ep, pcp, 2);
         let same = self.guard(same);
         self.b.ins().brif(same, hitb, &[], slow, &[]);
         self.b.switch_to_block(hitb);
-        // C is the slot the site proved last.
-        let (w, _) = self.word_at(pcp);
-        let at = self.slot_c(xp, w, layout::INLINE);
-        let f = if int {
-            let n = self.b.ins().load(I32, mem(), at, 0);
-            self.b.ins().fcvt_from_sint(F64, n)
-        } else {
-            self.b.ins().load(F64, mem(), at, 0)
-        };
+        // The low byte of the last word as `GetPropN`'s C: below `NUM_EXTRA` an inline slot, else
+        // one of the overflow array.
+        let c = self.b.ins().uload8(I64, raw(), pcp, 16);
+        let extra = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, c, layout::NUM_EXTRA);
+        let ext = self.b.ins().load(I64, mem(), ep, layout::EXTRA);
+        let inl = self.b.ins().iadd_imm_s(ep, layout::INLINE as i64);
+        let base = self.b.ins().select(extra, ext, inl);
+        let k = self.b.ins().band_imm_u(c, layout::NUM_EXTRA - 1);
+        let off = self.b.ins().ishl_imm_u(k, 3);
+        let at = self.b.ins().iadd(base, off);
+        let n = self.b.ins().load(I64, mem(), at, 0);
+        let is_double = self.is_double(n);
+        self.b.ins().brif(is_double, dbl, &[], other, &[]);
+        self.b.switch_to_block(dbl);
+        let f = self.b.ins().bitcast(F64, MemFlagsData::new(), n);
+        self.b.ins().jump(join, &[f.into()]);
+        self.b.switch_to_block(other);
+        let is_int = self.is_int(n);
+        self.b.ins().brif(is_int, intb, &[], slow, &[]);
+        self.b.switch_to_block(intb);
+        let k = self.b.ins().ireduce(I32, n);
+        let f = self.b.ins().fcvt_from_sint(F64, k);
         self.b.ins().jump(join, &[f.into()]);
         self.b.switch_to_block(slow);
         let before = self.reps.clone();
@@ -922,7 +1006,16 @@ impl<'a> Gen<'a> {
         self.b.ins().brif(same, hitb, &[], slow, &[]);
         self.b.switch_to_block(hitb);
         let (w, _) = self.word_at(pcp);
-        let at = self.slot_c(xp, w, layout::INLINE);
+        // C below `NUM_EXTRA` an inline slot, else one of the overflow array (`interp/fields.rs`).
+        let c = self.b.ins().ushr_imm_u(w, 24);
+        let c = self.b.ins().uextend(I64, c);
+        let extra = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, c, layout::NUM_EXTRA);
+        let ext = self.b.ins().load(I64, mem(), xp, layout::EXTRA);
+        let inl = self.b.ins().iadd_imm_s(xp, layout::INLINE as i64);
+        let base = self.b.ins().select(extra, ext, inl);
+        let k = self.b.ins().band_imm_u(c, layout::NUM_EXTRA - 1);
+        let off = self.b.ins().ishl_imm_u(k, 3);
+        let at = self.b.ins().iadd(base, off);
         let n = self.b.ins().load(I64, mem(), at, 0);
         let dbl = self.b.create_block();
         let is_double = self.is_double(n);
@@ -967,6 +1060,7 @@ impl<'a> Gen<'a> {
             return;
         }
         let pcp = self.code_at(i.pc);
+        let edges = (State { rep: self.reps.clone(), init: self.init.clone(), some: self.some.clone() }, None);
         let (objb, hitb, slow) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         let obj = self.is_object(x);
         self.b.ins().brif(obj, objb, &[], slow, &[]);
@@ -974,7 +1068,17 @@ impl<'a> Gen<'a> {
         let xp = self.ptr(x);
         let same = self.same_shape(xp, pcp, 2);
         let same = self.guard(same);
-        self.b.ins().brif(same, hitb, &[], slow, &[]);
+        // Another shape that is no typed layout misses with no call (`get_field`): the handler
+        // proves nothing of it.
+        let other = self.b.create_block();
+        self.b.ins().brif(same, hitb, &[], other, &[]);
+        self.b.switch_to_block(other);
+        let typed = self.typed_shape(xp);
+        let missb = self.b.create_block();
+        self.b.ins().brif(typed, slow, &[], missb, &[]);
+        self.b.switch_to_block(missb);
+        let (_, miss) = self.succs();
+        self.goto_as(miss, &edges.0);
 
         self.b.switch_to_block(hitb);
         // Nothing is released or counted: both are numbers. C is the slot the site proved last.
@@ -985,7 +1089,6 @@ impl<'a> Gen<'a> {
         self.goto(fall);
 
         self.b.switch_to_block(slow);
-        let edges = (State { rep: self.reps.clone(), init: self.init.clone(), some: self.some.clone() }, None);
         self.guarded_step(i, None, &edges);
     }
 }

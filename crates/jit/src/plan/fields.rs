@@ -65,8 +65,11 @@ pub struct Field {
 /// The register a field access reads its receiver from, and the field, when `i` is one.
 fn site(i: &Ins, p: &Proto) -> Option<(usize, Field)> {
     use tsundere_core::interp::jit::{FIELD_F64, FIELD_I32, FIELD_READ, FIELD_WRITE};
-    // A guess given up (`generic`): the access is its own, with its own cache and slow path.
-    if generic(i.pc) || i.either {
+    // A guess given up (`generic`), or a guarded read the interpreter saw miss (`missed`: its
+    // values are not all of the layout, an array of an interface's objects filled with ordinary
+    // literals): the access is its own, with its own cache and slow path, where a group's lead
+    // would leave compiled code at every such value.
+    if generic(i.pc) || i.either || missed(i.class, &p.code, i.pc) {
         return None;
     }
     let (r, kind) = match i.class {
@@ -116,6 +119,25 @@ pub fn num_store(i: &Ins, p: &Proto) -> Option<bool> {
         return None;
     }
     Some(*p.code.get(i.pc + opcode::len(Op::SetProp) - 1)? != 0)
+}
+
+/// The field an element's typed field read (`GetElemFN` of an `F64` or `I32` field) reads, when it
+/// leads a group of its own: its receiver is in no register, so it is alone in it, and it is a
+/// lead (its handler may run the program's code: a getter, a proxy's trap, a conversion), whose
+/// proof is of the element and whose exit is also where the array or the index is another. Its
+/// slot is its last word's low byte (the cache's, else the compiler's guess), its kind the
+/// word's. A property declared `number` (`ELEM_FIELD_PROP`) is no layout's field: none.
+fn elem_site(i: &Ins, p: &Proto) -> Option<Field> {
+    use tsundere_core::interp::jit::{FIELD_F64, FIELD_I32};
+    if !matches!(i.class, Class::GetElemField { .. }) || generic(i.pc) || i.either {
+        return None;
+    }
+    let (atom, w) = (*p.code.get(i.pc + 1)?, *p.code.get(i.pc + 4)?);
+    if w & tsundere_core::interp::ELEM_FIELD_PROP != 0 {
+        return None;
+    }
+    let kind = if w & tsundere_core::interp::ELEM_FIELD_I32 != 0 { FIELD_I32 } else { FIELD_F64 };
+    Some(Field { slot: w & 0xff, atom, kind })
 }
 
 /// Whether an access is a lead of its group even when it is alone in it: one whose handler may run
@@ -189,7 +211,7 @@ fn join(a: &Last, b: &Last) -> Last {
 fn transfer(st: &mut Last, n: usize, i: &Ins, p: &Proto, found: &mut Option<Option<usize>>) -> Last {
     let nregs = st.len();
     // A property's access in a group (`site`) is a proof or an exit: quiet as a declared field's.
-    if !quiet(i.class) && site(i, p).is_none() {
+    if !quiet(i.class) && site(i, p).is_none() && elem_site(i, p).is_none() {
         st.fill(None);
         return st.clone();
     }
@@ -224,7 +246,7 @@ fn transfer(st: &mut Last, n: usize, i: &Ins, p: &Proto, found: &mut Option<Opti
 /// group's fields.
 pub(super) fn field_groups(plan: &Plan, p: &Proto) -> (HashMap<usize, Pooled>, Vec<Vec<Field>>) {
     let none = (HashMap::new(), Vec::new());
-    if std::env::var_os("TSUN_DERE_GROUPS").is_some_and(|v| v == "0") || !plan.ins.iter().any(|i| site(i, p).is_some()) {
+    if std::env::var_os("TSUN_DERE_GROUPS").is_some_and(|v| v == "0") || !plan.ins.iter().any(|i| site(i, p).is_some() || elem_site(i, p).is_some()) {
         return none;
     }
     let nregs = p.nregs as usize;
@@ -314,6 +336,12 @@ pub(super) fn field_groups(plan: &Plan, p: &Proto) -> (HashMap<usize, Pooled>, V
             pooled.insert(at, if n == l { Pooled::Lead(groups.len(), slot(n)) } else { Pooled::Follow(groups.len(), slot(n)) });
         }
         groups.push(fs);
+    }
+    for i in &plan.ins {
+        if let Some(f) = elem_site(i, p) {
+            pooled.insert(i.pc, Pooled::Lead(groups.len(), f.slot));
+            groups.push(vec![f]);
+        }
     }
     (pooled, groups)
 }

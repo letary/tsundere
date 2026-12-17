@@ -74,7 +74,7 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         Class::SetField(_) => both(&[a, b], &[]),
         Class::GetDense(_) | Class::GetTyped(_) => fall_only(&[b, c], &[a]),
         Class::SetDense(_) | Class::SetTyped(_) | Class::SetElem | Class::SetNum { .. } => both(&[a, b, c], &[]),
-        Class::GetNum { imm, .. } | Class::GetElem { imm } => both(&if imm { vec![b] } else { vec![b, c] }, &[a]),
+        Class::GetNum { imm, .. } | Class::GetElem { imm } | Class::GetElemField { imm } => both(&if imm { vec![b] } else { vec![b, c] }, &[a]),
         Class::GetFieldNum { .. } | Class::GetPropNum | Class::GetFieldD => both(&[b], &[a]),
         Class::SetFieldD => both(&[a, b], &[]),
         Class::GetNums | Class::GetElems => both(&[b], &(a..a + (c >> 4) + 1).collect::<Vec<_>>()),

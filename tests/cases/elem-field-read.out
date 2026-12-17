@@ -1,0 +1,36 @@
+instances 1.5 4.5 1.5 4.5 2 1
+loop 2100
+subclass 5 8 -1
+swap 12.5
+other shape 7 8 2.5 -3
+converted 8 NaN NaN 0 5
+valueOf 11 RangeError: from valueOf TypeError
+log valueOf
+null TypeError: Cannot read properties of null (reading 'x') TypeError: Cannot read properties of null (reading 'x') TypeError: Cannot read properties of null (reading 'n')
+undefined TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'n')
+hole TypeError: Cannot read properties of undefined (reading 'x') 3 TypeError: Cannot read properties of undefined (reading 'x')
+out of range TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'x')
+negative TypeError: Cannot read properties of undefined (reading 'x') 1.5
+negative key -7 fractional 0.5 TypeError: Cannot read properties of undefined (reading 'x') double 3.5 4.5
+string key 3.5 TypeError: Cannot read properties of undefined (reading 'x') 99 NaN
+object key 99 toString
+nullish key TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'x')
+receiver null TypeError: Cannot read properties of null (reading '0') TypeError: Cannot read properties of undefined (reading '0')
+element getter 21 22 get x,get n
+prototype getter 55 56 TypeError: Cannot read properties of undefined (reading 'x') proto 5,proto 5
+prototype getter in a hole 55 6 proto 5
+proxy array 2.5 1.5 trap 1,trap 0
+proxy element 41 42 trap x,trap n
+typed array NaN NaN TypeError: Cannot read properties of undefined (reading 'x')
+string NaN NaN TypeError: Cannot read properties of undefined (reading 'x')
+primitive elements NaN NaN NaN NaN
+freed by its getter 41 1 null freed
+array changed by the getter 61 51 50
+field deleted NaN 71
+field made an accessor 82 83 n read
+number hint 1.25 2 1275
+number hint, other values 4 NaN 0 6 TypeError 7 valueOf
+number hint, missing TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of undefined (reading 'x') TypeError: Cannot read properties of null (reading 'x')
+number hint, getter 9 9 get,get
+number hint, deleted NaN 3.5
+again 1.5 1.5 3 7 TypeError: Cannot read properties of null (reading 'x') 3 2 2

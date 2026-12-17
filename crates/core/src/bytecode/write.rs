@@ -357,6 +357,11 @@ pub(super) fn instruction(c: &mut Code, t: &mut Tables, op: Op, w: &[u32], func:
             empty(&w[2..4])?;
             o.n(t.atom(w[1]) as u64);
         }
+        Aux::ElemField => {
+            empty(&w[2..4])?;
+            o.n(t.atom(w[1]) as u64);
+            o.n(w[4] as u64);
+        }
         // The constructor as a function index is (from this one, as `Closure`'s), the fields'
         // arguments (one number of their two words), the dense fields, the miss.
         Aux::Struct => {

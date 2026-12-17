@@ -209,7 +209,20 @@ impl Compiler {
         if let Some((obj, key)) = self.assign_place(&a.left, &[&a.right])? {
             let val = match op {
                 None => {
-                    let val = self.expr_any(&a.right)?;
+                    // `a[i] = { ... }` of an array of the type: an element's literal
+                    // (`element_literal`), made in the type's layout.
+                    let lit = match &a.left {
+                        AssignTarget::Simple(SimpleAssignTarget::Member(m)) if matches!(m.prop, MemberProp::Computed(_)) => self.element_literal(&m.obj, &a.right),
+                        _ => None,
+                    };
+                    let val = match lit {
+                        Some((o, place)) => {
+                            let t = self.alloc(1, o.span())?;
+                            self.placed_lit_in(o, t, place)?;
+                            t
+                        }
+                        None => self.expr_any(&a.right)?,
+                    };
                     // A class's field declared `f64[]` / `i32[]` makes the array stored dense.
                     if let AssignTarget::Simple(SimpleAssignTarget::Member(m)) = &a.left
                         && let MemberProp::Ident(f) = &m.prop

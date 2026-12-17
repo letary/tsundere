@@ -94,7 +94,8 @@
 //! finished right before its maker) and a jump's 24 bits a `z` (the third); then its AUX
 //! words (the third stream): a jump's offset `z`, a name its text index, a key `n` (a text index
 //! << 1, or a register << 1 | 1), a mode or a class's word `n`, a literal's shape its index, a
-//! typed field's name its text index and its miss offset `z`, `NewStruct`'s constructor as a
+//! typed field's name its text index and its miss offset `z`, an element's field read's
+//! (`GetElemFN`) its name's text index and its last word (the slot and the kind) an `n`, `NewStruct`'s constructor as a
 //! function (a `z`, as a closure's), its fields' arguments (an `n` of its two words, the second's
 //! bits the high ones), its dense fields `n` and its miss offset `z`; an inlined method's guard
 //! (`GuardFn`) its function (a `z`, as `NewStruct`'s) and its miss offset `z`, an inlined getter's
@@ -183,7 +184,9 @@ pub const MAGIC: [u8; 4] = *b"\0tsu";
 /// The layout's version: changed with the layout above, or when an opcode keeps its name and
 /// form but not its meaning. A change of the opcode table itself shows in its fingerprint.
 /// 15: a class's layout holds up to 255 fields (it was 32), which a reader of 14 calls malformed.
-pub const VERSION: u32 = 15;
+/// 16: `GetElemFN` / `GetElemFNI`, an element's field read and converted in one instruction
+/// (`a[i].x`), whose last AUX word, the slot and the field's kind, is written as a number.
+pub const VERSION: u32 = 16;
 
 /// The most keys and inline slots an object literal's shape has (the compiler's bound).
 const LITERAL_SLOTS: u32 = 60;

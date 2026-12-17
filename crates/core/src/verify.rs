@@ -188,8 +188,8 @@
 //!   base class's fields defined at once, `classes::init_fields`) is only in such a class's
 //!   constructor, and writes the values only into an object of the constructor's cached instance
 //!   shape that is the layout of exactly its fields (`Proto::inst_whole`).
-//! - A typed field instruction's slot (`GetFieldF` ... `GetFieldNW`: C, any byte): the cache, not
-//!   the bytecode, says it. Only the proof of a receiver's shape writes C, with the shape
+//! - A typed field instruction's slot (`GetFieldF` ... `GetFieldNW`: C, any byte; `GetElemFN`,
+//!   `GetElemFNI`: the low byte of the last word): the cache, not the bytecode, says it. Only the proof of a receiver's shape writes C, with the shape
 //!   (`interp/fields.rs`, `structs::slot_of`: an inline slot of that name and kind), and a hit
 //!   reads C only for the shape it was written with: a file's caches are empty (`structure.rs`),
 //!   and freed shapes empty them (`Vm::forget_shapes`). Compiled code's field groups read the C
@@ -333,7 +333,7 @@ fn typed_code(p: &Proto) -> bool {
             op,
             AddF | AddKF | SubF | SubKF | MulF | MulKF | DivF | DivKF | ModF | ModKF | DivW | AddIW | SubIW | BitAndW | BitOrW | BitXorW | ShlW | ShrW
                 | UShrW | WToF | ToF64 | ToI32 | AddWrap | SubWrap | MulWrap | GetFieldF | GetFieldW | GetFieldNF | GetFieldNW | GetPropN | GetElemF
-                | GetElemW | GetTypedF | GetTypedW | GetNumF | GetNumFI | GetNumW | GetNumWI | GetLenW | GetNumsF | MathNF
+                | GetElemW | GetTypedF | GetTypedW | GetNumF | GetNumFI | GetNumW | GetNumWI | GetLenW | GetNumsF | MathNF | GetElemFN | GetElemFNI
         ) {
             return true;
         }

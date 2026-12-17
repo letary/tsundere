@@ -21,7 +21,7 @@ pub(super) fn invariant_receivers(plan: &Plan, p: &Proto) -> Vec<usize> {
             Class::Exit | Class::Ret | Class::RetUndef => continue,
             Class::Call | Class::New | Class::NewStruct | Class::CallI { .. } => (i.a()..nregs).for_each(|r| written.add(r)),
             Class::Step if effects(i.w).all => return Vec::new(),
-            Class::GetTyped(_) | Class::GetNum { .. } | Class::GetElem { .. } => recv.add(i.b()),
+            Class::GetTyped(_) | Class::GetNum { .. } | Class::GetElem { .. } | Class::GetElemField { .. } => recv.add(i.b()),
             Class::SetTyped(_) | Class::SetNum { .. } | Class::SetElem => recv.add(i.a()),
             _ => {}
         }

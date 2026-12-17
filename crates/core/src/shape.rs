@@ -235,6 +235,9 @@ pub struct Shape {
     /// A typed layout's slot kinds, one for each of its fields ("Typed layouts"); `None` for every
     /// other shape.
     pub(crate) kinds: Option<Box<[Ty]>>,
+    /// `kinds` is some: what compiled code reads to tell a typed layout from every other shape
+    /// without a call (crates/jit: a typed field's read or write on another shape misses).
+    pub(crate) typed: bool,
     /// The free list of its objects' size class when freeing one of them is giving the cell back
     /// and nothing else (a typed layout of numbers alone: `numbers_free_list`); null for every
     /// other shape.
@@ -303,6 +306,7 @@ impl Shape {
             holes: 0,
             stamp: 0,
             kinds: None,
+            typed: false,
             free_list: core::ptr::null_mut(),
         }));
         if root.is_null() {
@@ -380,6 +384,7 @@ impl Shape {
             // add leaves it an ordinary object.
             if crate::rt::is_internal_key(atom) {
                 (*s).kinds = (*this).kinds.clone();
+                (*s).typed = (*s).kinds.is_some();
             }
             (*this).transitions.insert(key, s);
             s
@@ -626,6 +631,7 @@ unsafe fn layout_from(root: *mut Shape, fields: &[(u32, Ty)]) -> *mut Shape {
         };
         let t = Shape::new((*s).proto, (*s).inline_cap, (*s).keys.clone(), (*s).flags.clone(), (*s).counted, (*s).root, (*s).kind, (*s).is_proto);
         (*t).kinds = Some(fields.iter().map(|f| f.1).collect());
+        (*t).typed = true;
         (*t).free_list = numbers_free_list(&*t);
         (*s).transitions.insert(key, t);
         t

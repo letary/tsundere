@@ -33,6 +33,7 @@ Conventions of the names, which the table keeps:
 | `AddWrap`, `SubWrap`, `MulWrap` | `i32(a op b)`: wraps as `| 0` does |
 | `ToF64`, `ToI32` | the gates `f64(x)`, `i32(x)` |
 | `GetFieldNF`, `GetFieldNW`, `GetPropN` | a read and `+x` of it in one instruction: a typed field (a class's, an object type's), a property declared `number` ([language.md](language.md), "Number hints") |
+| `GetElemFN`, `GetElemFNI` | `+a[i].x`: an element's read and its field's in one instruction, the element in no register; the field's kind (`f64`, `i32`, a property declared `number`) and the slot its cache proved in the last AUX word |
 | `GetProp*`, `SetProp*` | a property access with its 7-word cache; the generic form rewrites itself |
 | `GetFieldD`, `SetFieldD` | a declared field's read or write, of any kind, off a receiver predicted its class's instance: the cached read or write of one shape, the generic one its slow path ([language.md](language.md), "Declared fields") |
 | `MathF` | `Math.f(x)` computed in place, with the offset of the code after the call as written ("Math calls", below) |
@@ -212,7 +213,7 @@ and its AUX word) and the path of its handler. The table generates:
 - the file's encoding of each instruction, field by field;
 - the fingerprint the file carries (below).
 
-There are about 240 opcodes. **Adding one** is its body in the submodule of its topic, one line
+There are 245 opcodes of the 256 a byte names. **Adding one** is its body in the submodule of its topic, one line
 in `for_each_op!`, and its rules in the verifier (`verify/flow/rules.rs`), an exhaustive match: a
 new opcode without rules does not compile. An opcode the JIT does not know runs through its
 handler or is an exit ([jit.md](jit.md)), so the JIT never blocks one. Any change of the table

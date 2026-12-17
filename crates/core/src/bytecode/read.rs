@@ -789,6 +789,11 @@ pub(super) fn read_module(bytes: &[u8], globals: &[&str], verify: bool) -> R<Mod
                     let t = nums.index(names.texts.len(), "a text index past the texts")?;
                     words[0] = names.atom(t)?;
                 }
+                Aux::ElemField => {
+                    let t = nums.index(names.texts.len(), "a text index past the texts")?;
+                    words[0] = names.atom(t)?;
+                    words[3] = nums.n32()?;
+                }
                 Aux::FnGuard => {
                     words[0] = function_word(&mut nums, protos.len())?;
                     words[1] = nums.z(i32::MIN as i64, i32::MAX as i64)? as i32 as u32;

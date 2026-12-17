@@ -1,0 +1,11 @@
+literal 8100 30 -3
+pushed 142350 475 -0.5
+mapped 113700 380 -1
+spread 142350 475 -0.5
+parsed 142350 475 -0.5
+parsed, more keys 12900 34 9
+instances 3300 14 -3
+mixed 28800 96 0
+not numbers NaN 4
+literal again 8100 30 -3
+parsed again 142350 475 -0.5

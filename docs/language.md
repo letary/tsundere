@@ -221,7 +221,11 @@ expression body), an instance field (`at: Vec2 = { x: 0, y: 0 }`), a parameter o
 function the literal is passed to (`dist({ x: 1, y: 2 })`: a function declared once and never
 assigned, called by its name), a property of such a literal whose own type is one, an element of an
 array literal (without a spread) that is the value of such a place declared an array of the type
-(`const fingers: Finger[] = [{ id: 1, x: 0, y: 0 }]`, a result `P[]`, a field, a property). The literal is
+(`const fingers: Finger[] = [{ id: 1, x: 0, y: 0 }]`, a result `P[]`, a field, a property), and
+a literal given to such an array: `a.push({ ... })` (each literal argument, no spread) and `a[i] = {
+... }` where `a` is predicted `T[]`. The array's declared element type makes the literal a value
+of a place declared `T`, as `f64[]`'s `push` converts what it is given; a receiver that is no
+array at run time gets from its `push` an object of that layout. The literal is
 made in its type's layout ([objects.md](objects.md), "Literal layouts"), its keys in its own
 order; two literals of one type in two orders are two layouts, which the typed reads tell apart by
 name.
@@ -250,11 +254,17 @@ name.
   made any other way (an ordinary literal, `JSON.parse`, a spread's copy, a literal passed to a
   method or a constructor, one that left its layout) misses every guard and takes the generic
   paths, which are slower than a `number` hint's (below).
-- **Not yet:** a literal passed to a method, to a constructor or to a function the module does not
-  declare, an assignment `p = { ... }` (`a[i] = { ... }` too), a static field: each is an ordinary
-  literal. `a.push({ ... })` is a method's call: `push` may be any function, so its literal is an
-  ordinary one, which the typed reads of `a`'s elements miss (declare it first: `const p: P = {
-  ... }; a.push(p)`).
+- **Not yet:** a literal passed to a method (but `push` of an array of the type), to a constructor
+  or to a function the module does not declare, an assignment `p = { ... }`, a static field, the
+  literals given to an array's `splice`, `unshift`, `concat` or made by a `map` callback: each is
+  an ordinary literal.
+- **Ordinary objects where the type is declared** (`xs.map(x => ({ x, y }))`, JSON, a spread's
+  copy in a `P[]`): a converting read (`GetFieldNF` / `NW`) that meets one whose property is a
+  number in a plain slot becomes the converting read of a property declared `number` in place
+  (`GetPropN`, which caches any object's shape and tests the slot's value), so such an array is
+  read as a `number` hint's would be; a guarded read with a miss (`GetFieldF` / `W` in a region)
+  takes its miss without a call in compiled code, and is compiled with its miss once the
+  interpreter saw it taken.
 - **What differs from JS** (`tests/cases/literal-typed-stores.ts` prints each): a store converts
   where JS keeps the value.
 - **What it costs:** a typed literal runs the code a class's typed fields run. x64, ns a call of a
@@ -340,8 +350,9 @@ cannot type stays dynamic.
 - **Converting reads** (`compile/convert.rs`): a guarded read whose value flows into a typed
   local converts on a miss, as a gate would, and goes on in typed code, so typed code spans
   statements. An element is one instruction, `GetNumF` (`+a[i]` whatever `a` is), a field alone
-  `GetFieldNF` / `GetFieldNW`; a field with a default and a `length` take a *stub*, the read as
-  written placed after the statement.
+  `GetFieldNF` / `GetFieldNW`, a field of an element (`a[i].x`, `a[0].x`; one declared `number`
+  too) `GetElemFN` / `GetElemFNI`; a field with a default and a `length` take a *stub*, the read as written placed
+  after the statement.
 - **An int32 read** (`typed::int_read`): a field declared `i32` off a predicted instance, or an
   element of a predicted typed array of integers that fit an int32 (`Int8Array` to `Int32Array`,
   not `Uint32Array`), read alone into a local that declares nothing, makes the local an `i32`:

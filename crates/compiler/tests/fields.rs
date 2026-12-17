@@ -457,8 +457,8 @@ fn literals(f: &str) -> Vec<bool> {
 /// predicts its elements as a class array does: `a[i].x`, `const p = a[i]`, `a[i].x op= e` and a
 /// nested array's element are typed reads and writes; a plain store stays the write as written, as
 /// a class's. An array literal of a place declared so makes its object literals in the type's
-/// layout (a binding's, a result's, a field's, a literal's property's), not one with a spread nor
-/// one pushed. What they compute is the untyped program's.
+/// layout (a binding's, a result's, a field's, a literal's property's), not one with a spread; so
+/// do `a.push({ ... })` and `a[i] = { ... }`. What they compute is the untyped program's.
 #[test]
 fn an_array_of_an_object_type_predicts_its_elements() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -486,8 +486,9 @@ throw out.join(' ')
 ";
     let (m, dis) = build(src);
     let read = function(&dis, "read");
-    expect(read, "x", &["GetFieldNF"]);
-    expect(read, "y", &["GetFieldNF"]);
+    // An element's field in one instruction (`GetElemFN`, tests/elem_fields.rs).
+    assert_eq!(all_ops_of(read, "x"), ["GetElemFN"], "{read}");
+    assert_eq!(all_ops_of(read, "y"), ["GetElemFN"], "{read}");
     assert!(read.contains("SubF"), "{read}");
     let bind = function(&dis, "bind");
     expect(bind, "x", &["GetFieldNF"]);
@@ -495,10 +496,12 @@ throw out.join(' ')
     expect(store, "x", &["SetProp"]);
     assert_eq!(all_ops_of(store, "y"), ["GetFieldF", "SetFieldF", "GetProp", "SetProp"], "{store}");
     assert_eq!(all_ops_of(store, "id"), ["GetFieldW", "SetFieldW", "GetProp", "SetProp"], "{store}");
-    expect(function(&dis, "nested"), "x", &["GetFieldNF"]);
+    assert_eq!(all_ops_of(function(&dis, "nested"), "x"), ["GetElemFN"], "{dis}");
     // A `number` property stays a hint: a converting read, no layout.
     expect(function(&dis, "plain"), "x", &["GetPropN"]);
-    assert_eq!(literals(function(&dis, "<main>")), [true, true, false, false, false, false, false]);
+    // The array literal's two, the pushed one, the shape's (no typed property: neither it nor its
+    // array's element), the element assigned (`fs[1] = { ... }`), `plain`'s argument.
+    assert_eq!(literals(function(&dis, "<main>")), [true, true, true, false, false, true, false]);
     assert_eq!(literals(function(&dis, "made")), [true, true]);
     assert_eq!(literals(function(&dis, "spread")), [false]);
     assert_eq!(literals(function(&dis, "Hand")), [true]);

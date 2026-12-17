@@ -57,6 +57,10 @@ pub mod layout {
     pub const KIND: i32 = offset_of!(Header, kind) as i32;
     pub const HDR_A: i32 = offset_of!(Header, a) as i32;
     pub const SHAPE: i32 = offset_of!(Obj, shape) as i32;
+    /// `Shape::typed` (a `bool`): the shape is a typed layout.
+    pub const SHAPE_TYPED: i32 = offset_of!(crate::shape::Shape, typed) as i32;
+    /// `GetPropN`'s C at and past this names a slot of the overflow array (`interp/fields.rs`).
+    pub const NUM_EXTRA: i64 = crate::interp::fields::NUM_EXTRA as i64;
     /// A plain object's first inline slot.
     pub const INLINE: i32 = OBJECT_HEAD as i32;
     /// The overflow array of every kind that has own properties.
@@ -345,6 +349,20 @@ unsafe fn step(pc: *const u32, base: *mut Value, vm: *mut Vm, f: impl FnOnce(&mu
     }
 }
 
+/// The step of a converting field read (`GetFieldNF` / `GetFieldNW`): the handler of the opcode
+/// the site has now, which a slow path may have turned into `GetPropN` (`interp/fields.rs`,
+/// `quicken`) while code compiled for the field read still steps it. Its cache then holds a shape
+/// whose slot may hold any value, which only `GetPropN` reads.
+unsafe extern "C" fn field_num_step(pc: *const u32, base: *mut Value, vm: *mut Vm) -> u32 {
+    unsafe {
+        step(pc, base, vm, |s, i| match crate::opcode::op_of(i) {
+            Op::GetFieldNF => super::fields::op_getfieldnf(s, i),
+            Op::GetFieldNW => super::fields::op_getfieldnw(s, i),
+            _ => super::fields::op_getpropn(s, i),
+        })
+    }
+}
+
 macro_rules! steps {
     ($($name:ident($len:literal, $form:expr) => $($path:ident)::+,)*) => {
         $(
@@ -358,6 +376,8 @@ macro_rules! steps {
         pub static STEPS: [Option<StepFn>; 256] = {
             let mut t: [Option<StepFn>; 256] = [None; 256];
             $( if steppable(Op::$name) { t[Op::$name as usize] = Some($name as StepFn); } )*
+            t[Op::GetFieldNF as usize] = Some(field_num_step as StepFn);
+            t[Op::GetFieldNW as usize] = Some(field_num_step as StepFn);
             t
         };
     };

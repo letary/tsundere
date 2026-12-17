@@ -231,6 +231,7 @@ pub(crate) use base::{boxed, truthy};
 pub use base::{CELL_DYN, CELL_F64, CELL_I32};
 pub use calls::{CALL_POLY, CALLH_M, NEW_STRUCT_FIELDS, NEW_STRUCT_NONE};
 pub(crate) use elems::{get_elem_slow, set_elem_slow};
+pub use fields::{ELEM_FIELD_I32, ELEM_FIELD_PROP};
 pub use classes::SUPER_KEY_REG;
 pub use define::{DEF_GETTER, DEF_HIDDEN, DEF_NAME, DEF_PROTO, DEF_SETTER};
 pub use private::{PRIV_BRAND, PRIV_FIELD, PRIV_STATIC, PRIV_WRITE};
@@ -499,6 +500,8 @@ macro_rules! for_each_op {
             GuardGetter(9, abc(Reg, No, No).aux(Aux::GetterGuard)) => guards::op_guardgetter,
             GetFieldD(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_getfieldd,
             SetFieldD(4, abc(Reg, Reg, Mode).aux(Aux::FieldNum)) => fields::op_setfieldd,
+            GetElemFN(5, abc(Reg, Reg, Reg).aux(Aux::ElemField)) => fields::op_getelemfn,
+            GetElemFNI(5, abc(Reg, Reg, Imm).aux(Aux::ElemField)) => fields::op_getelemfni,
         }
     };
 }

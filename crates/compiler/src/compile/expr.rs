@@ -1013,8 +1013,13 @@ impl Compiler {
             match params.as_ref().map_or((Ty::Dyn, None), |(tys, keys)| (tys[i], keys[i])) {
                 (Ty::Dyn, _) => {
                     // A literal of the type the parameter is declared with, in that type's layout.
-                    match (method, self.arg_literal(callee, i, &arg.expr)) {
-                        (false, Some((o, place))) => self.placed_lit_in(o, w + 4 + i, place)?,
+                    // `a.push({ ... })` of an array of the type: an element's literal (`element_literal`).
+                    let push = match unparen(callee) {
+                        Expr::Member(m) if method && matches!(&m.prop, MemberProp::Ident(f) if f.sym == "push") => self.element_literal(&m.obj, &arg.expr),
+                        _ => None,
+                    };
+                    match (method, self.arg_literal(callee, i, &arg.expr), push) {
+                        (false, Some((o, place)), _) | (true, _, Some((o, place))) => self.placed_lit_in(o, w + 4 + i, place)?,
                         _ => self.expr_to(&arg.expr, w + 4 + i)?,
                     }
                     self.dense_arg(&dense, i, w + 4 + i)?;
