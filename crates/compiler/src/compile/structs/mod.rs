@@ -43,7 +43,8 @@
 //!   proxy, a hole), so a region still runs no code before its last guard, and a getter on the
 //!   path runs in the code as written, once.
 //! - **Regions** (`region`): a tree of typed operations whose leaves are guarded reads, literals
-//!   and typed variables (`spec_walk`), compiled once typed (the unchecked instructions of the
+//!   and typed variables (`spec_walk`; a pure `Math` call is an operation, `spec_math`: `MathNF`,
+//!   its miss a guard's), compiled once typed (the unchecked instructions of the
 //!   declared types) and once as written; every guard's miss jumps to the start of the second
 //!   copy. A region has no effect before its last guard (it reads variables and fields, computes),
 //!   so starting it again from the top computes exactly what the code as written does. Its value
@@ -62,7 +63,8 @@
 //! - **Literal layouts** (`LiteralPlace`, `rules::literal_layout`): an object literal that is the
 //!   value of a place predicted an object of a type whose properties are declared `f64` / `i32`
 //!   (`ObjInfo::kinds`: a binding, a function's result, an instance field, a parameter of the
-//!   module's function it is passed to, a property of such a literal) is made in the type's typed
+//!   module's function it is passed to, a property of such a literal, an element of an array literal
+//!   of a place declared an array of the type: `Placed::Array`) is made in the type's typed
 //!   layout (`objects::object_lit_in`; docs/objects.md, "Literal layouts"), and the type's typed
 //!   properties are read and written as a class's typed fields wherever the type predicts them.
 //!
@@ -105,7 +107,8 @@ pub(super) enum Pred {
     /// A dense array of numbers of the kind (`F64` / `I32`); `true`: a variable declared so,
     /// whose stores make the array dense (`dense_store`).
     Dense(Ty, bool),
-    /// An array whose elements are `Obj(i)`: instances of a class (`Vec3[]`).
+    /// An array whose elements are `Obj(i)`: instances of a class (`Vec3[]`), objects of an object
+    /// type (`Finger[]`).
     ObjElems(usize),
     /// A typed array of the element type.
     Typed(TypedArray),
@@ -159,10 +162,30 @@ pub(super) struct ObjInfo {
 /// The place an object literal is the value of, when the place is declared with an object type
 /// whose properties declared `f64` / `i32` make a typed layout (docs/objects.md, "Literal
 /// layouts"): the place's predicted object (`ObjInfo::kinds`), and its type as written (a module as
-/// written; none in a bundler's tree), which the rules read (`rules::literal_layout`).
+/// written; none in a bundler's tree), which the rules read (`rules::literal_layout`). Also the
+/// place of the elements of an array literal that is the value of a place declared `T[]` (`Placed::Array`).
+#[derive(Clone)]
 pub(super) struct LiteralPlace {
     pub(super) obj: usize,
     pub(super) ty: Option<TsType>,
+}
+
+/// A literal that is the value of a typed place (`literal_place`): an object literal made in the
+/// place's type's layout, or an array literal of a place declared `T[]` whose elements that are
+/// object literals are made in `T`'s (the place is the elements').
+#[derive(Clone, Copy)]
+pub(in crate::compile) enum Placed<'e> {
+    Object(&'e ObjectLit),
+    Array(&'e ArrayLit),
+}
+
+impl Placed<'_> {
+    pub(in crate::compile) fn span(&self) -> Span {
+        match self {
+            Placed::Object(o) => o.span,
+            Placed::Array(a) => a.span,
+        }
+    }
 }
 
 /// A module-level helper that reads one field of what it is given: `(p) => p.x ?? e`.
@@ -290,6 +313,10 @@ impl Structs {
             }
             Hint::DenseArray(k) => Pred::Dense(k.ty(), false),
             Hint::ClassArray(p) => self.class_obj.get(p).map_or(Pred::Array, |i| Pred::ObjElems(*i)),
+            Hint::ObjectArray(props) => match self.pred_of_hint(&Hint::Object(props.clone())) {
+                Pred::Obj(i) => Pred::ObjElems(i),
+                _ => Pred::Array,
+            },
             Hint::TypedArray(t) => Pred::Typed(*t),
             Hint::Array => Pred::Array,
             Hint::String => Pred::Str,
@@ -507,22 +534,29 @@ impl Compiler {
 
     /// The typed place `e` is the value of (see `LiteralPlace`), given the place's prediction and
     /// its type as written: when `e` is an object literal (in parentheses, `as` and the like) and
-    /// the place's object type declares a property `f64` / `i32`.
-    pub(super) fn literal_place<'e>(&self, e: &'e Expr, pred: Pred, ty: Option<&TsType>) -> Option<(&'e ObjectLit, LiteralPlace)> {
-        let (Expr::Object(o), Pred::Obj(i)) = (unparen(e), pred) else { return None };
-        (!self.structs.objs[i].kinds.is_empty()).then(|| (o, LiteralPlace { obj: i, ty: ty.cloned() }))
+    /// the place's object type declares a property `f64` / `i32`; or an array literal without a
+    /// spread and the place is declared an array of such a type (`Finger[]`), whose elements are
+    /// then the places of its object literals.
+    pub(super) fn literal_place<'e>(&self, e: &'e Expr, pred: Pred, ty: Option<&TsType>) -> Option<(Placed<'e>, LiteralPlace)> {
+        match (unparen(e), pred) {
+            (Expr::Object(o), Pred::Obj(i)) if !self.structs.objs[i].kinds.is_empty() => Some((Placed::Object(o), LiteralPlace { obj: i, ty: ty.cloned() })),
+            (Expr::Array(a), Pred::ObjElems(i)) if !self.structs.objs[i].kinds.is_empty() && a.elems.iter().flatten().all(|el| el.spread.is_none()) => {
+                Some((Placed::Array(a), LiteralPlace { obj: i, ty: ty.and_then(|t| self.structs.types.element(t, 0)) }))
+            }
+            _ => None,
+        }
     }
 
     /// The typed place `e` is the value of as the initialiser of the binding `name` just declared
     /// (`const p: P = { ... }`), whose annotation is `ann`.
-    pub(in crate::compile) fn binding_literal<'e>(&self, name: &str, e: &'e Expr, ann: Option<&TsTypeAnn>) -> Option<(&'e ObjectLit, LiteralPlace)> {
+    pub(in crate::compile) fn binding_literal<'e>(&self, name: &str, e: &'e Expr, ann: Option<&TsTypeAnn>) -> Option<(Placed<'e>, LiteralPlace)> {
         let pred = self.find(name).map_or(Pred::None, |(l, _)| l.pred);
         self.literal_place(e, pred, ann.map(|t| &*t.type_ann))
     }
 
     /// The typed place `e` is the value of as what the function being compiled returns (`return {
     /// ... }` in a function declared to return `P`).
-    pub(in crate::compile) fn result_literal<'e>(&self, e: &'e Expr) -> Option<(&'e ObjectLit, LiteralPlace)> {
+    pub(in crate::compile) fn result_literal<'e>(&self, e: &'e Expr) -> Option<(Placed<'e>, LiteralPlace)> {
         let at = self.fns.last()?.span.lo;
         let pred = self.structs.results.get(&at).copied()?;
         self.literal_place(e, pred, self.structs.result_types.get(&at))
@@ -530,7 +564,7 @@ impl Compiler {
 
     /// The typed place `e` is the value of as the initialiser of the instance field `name` (`p: P
     /// = { ... }`), declared `ann`, of the class whose fields are being defined.
-    pub(in crate::compile) fn field_literal<'e>(&self, name: &str, e: &'e Expr, ann: Option<&TsTypeAnn>) -> Option<(&'e ObjectLit, LiteralPlace)> {
+    pub(in crate::compile) fn field_literal<'e>(&self, name: &str, e: &'e Expr, ann: Option<&TsTypeAnn>) -> Option<(Placed<'e>, LiteralPlace)> {
         let Pred::Obj(c) = self.pred_of(&Expr::This(ThisExpr { span: Span::default() })) else { return None };
         self.literal_place(e, self.obj_field(c, name), ann.map(|t| &*t.type_ann))
     }
@@ -538,7 +572,7 @@ impl Compiler {
     /// The typed place `e` is the value of as the argument `i` of a call of `callee`: a parameter
     /// declared with the type, of a function of the module known at the call (`prepare::arg_places`:
     /// a name only the module's declaration binds, which it never assigns).
-    pub(in crate::compile) fn arg_literal<'e>(&self, callee: &Expr, i: usize, e: &'e Expr) -> Option<(&'e ObjectLit, LiteralPlace)> {
+    pub(in crate::compile) fn arg_literal<'e>(&self, callee: &Expr, i: usize, e: &'e Expr) -> Option<(Placed<'e>, LiteralPlace)> {
         let Expr::Ident(id) = unparen(callee) else { return None };
         let name = id.sym.as_str();
         let (l, _) = self.find(name)?;
@@ -552,7 +586,7 @@ impl Compiler {
 
     /// The typed place `e` is the value of as the property `name` of a literal made for `place` (a
     /// literal in a literal).
-    pub(in crate::compile) fn member_literal<'e>(&self, place: &LiteralPlace, name: &str, e: &'e Expr) -> Option<(&'e ObjectLit, LiteralPlace)> {
+    pub(in crate::compile) fn member_literal<'e>(&self, place: &LiteralPlace, name: &str, e: &'e Expr) -> Option<(Placed<'e>, LiteralPlace)> {
         let pred = self.obj_field(place.obj, name);
         let ty = place.ty.as_ref().and_then(|t| self.structs.types.members(t, 0)).and_then(|ms| ms.into_iter().find(|m| m.name == name)).map(|m| m.ty);
         self.literal_place(e, pred, ty.as_ref())

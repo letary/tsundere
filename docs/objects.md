@@ -286,8 +286,9 @@ object type literal, an interface) whose properties are declared `f64` / `i32` i
 layout too ([language.md](language.md), "Typed fields"): the places are a `const` / `let`
 declared with the type, a function's result (`return { ... }`, an arrow's expression body), an
 instance field (`at: Vec2 = { ... }`), a parameter of the module's function the literal is passed
-to (by the function's name, which only its declaration binds and the module never assigns) and a
-property of such a literal whose own type is one.
+to (by the function's name, which only its declaration binds and the module never assigns), a
+property of such a literal whose own type is one, and an element of an array literal that is the
+value of a place declared an array of the type (`Finger[]`).
 
 - **The shape** (`shape::literal_shape`, the function a class's layout comes from:
   `shape::layout`): the literal's keys in its own order, each with the kind its type gives it (a

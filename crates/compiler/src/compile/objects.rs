@@ -41,7 +41,7 @@ use super::class::FnClass;
 use super::expr::unparen;
 use super::scope::{Binding, Captures, Kind, Local, Resolved};
 use super::strings::{literal_key, str_atom};
-use super::structs::LiteralPlace;
+use super::structs::{LiteralPlace, Placed};
 use super::typed::Ty;
 use super::{Body, Compiler, FnKind, R};
 
@@ -347,6 +347,15 @@ impl Compiler {
         self.object_lit_in(o, dst, None)
     }
 
+    /// A literal of a typed place (`structs::literal_place`) into `dst`: an object literal in its
+    /// type's layout, an array literal whose object literals are in its elements' type's.
+    pub(super) fn placed_lit_in(&mut self, lit: Placed, dst: usize, place: LiteralPlace) -> R<()> {
+        match lit {
+            Placed::Object(o) => self.object_lit_in(o, dst, Some(place)),
+            Placed::Array(a) => self.array_lit_in(a, dst, Some(&place)),
+        }
+    }
+
     /// `object_lit` of the value of a typed place (`place`, see the module comment): made in the
     /// layout of the place's type when it qualifies (`literal_layout`), and a property that is a
     /// literal of a typed place of its own made in that one's.
@@ -447,7 +456,7 @@ impl Compiler {
             Prop::KeyValue(kv) => {
                 let name = static_key(&kv.key).map(|(_, t)| t).unwrap_or_default();
                 if let Some((o, inner)) = place.and_then(|p| self.member_literal(p, &name, &kv.value)) {
-                    return self.object_lit_in(o, dst, Some(inner));
+                    return self.placed_lit_in(o, dst, inner);
                 }
                 self.expr_to_named(&kv.value, dst, &name)
             }
@@ -501,7 +510,7 @@ impl Compiler {
                 match &**p {
                     Prop::KeyValue(kv) => {
                         match text.as_ref().and_then(|t| place.and_then(|p| self.member_literal(p, t, &kv.value))) {
-                            Some((o, inner)) => self.object_lit_in(o, v, Some(inner))?,
+                            Some((o, inner)) => self.placed_lit_in(o, v, inner)?,
                             None => self.expr_to_named(&kv.value, v, &name)?,
                         }
                         named &= anonymous_fn(&kv.value);

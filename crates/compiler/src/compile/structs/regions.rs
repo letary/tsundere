@@ -54,6 +54,7 @@ impl Compiler {
                 (ETy::I32, g, _) => Some((ETy::I32, g, true)),
                 _ => None,
             },
+            Expr::Call(_) if let Some(g) = self.spec_math(e) => Some((ETy::F64, g, true)),
             Expr::Call(c) => {
                 let t = self.gate(c)?;
                 let (_, g, f) = self.spec_walk(&c.args[0].expr)?;
@@ -116,8 +117,48 @@ impl Compiler {
                 (n + 1, f)
             }
             Expr::Call(c) if self.gate(c).is_some() => self.region_ops(&c.args[0].expr),
+            Expr::Call(c) if self.spec_math(e).is_some() => c.args.iter().map(|a| self.region_ops(&a.expr)).fold((1, false), |(n, f), (m, g)| (n + m, f || g)),
             _ => (0, false),
         }
+    }
+
+    /// The guards of `e` when it is a call of a function of the realm's `Math` that `MathNF`
+    /// computes (`expr::math_call`: each a pure function of numbers) whose arguments are regions:
+    /// an operation of a region. Its typed code is `MathNF`, whose miss (`Math` or the function
+    /// replaced) is a guard's: the region as written, which calls what the program put there, once.
+    pub(in crate::compile) fn spec_math(&self, e: &Expr) -> Option<usize> {
+        let Expr::Call(c) = unparen(e) else { return None };
+        let Callee::Expr(callee) = &c.callee else { return None };
+        if c.args.iter().any(|a| a.spread.is_some()) || self.numeric_call(e) != Some(Ty::F64) {
+            return None;
+        }
+        self.math_call(callee, c.args.len())?;
+        c.args.iter().try_fold(0, |g, a| match self.spec_walk(&a.expr)? {
+            (ETy::Dyn, _, _) => None,
+            (_, n, _) => Some(g + n),
+        })
+    }
+
+    /// `dst = e` in a region's typed code, `e` a `spec_math` call: its arguments typed into a call
+    /// window, then `MathNF`, whose miss jumps to the code as written.
+    pub(in crate::compile) fn spec_math_to(&mut self, e: &Expr, dst: usize) -> R<()> {
+        let Expr::Call(c) = unparen(e) else { unreachable!("a Math call") };
+        let Callee::Expr(callee) = &c.callee else { unreachable!("a Math call") };
+        let n = c.args.len();
+        let (f, _) = self.math_call(callee, n).expect("a Math call");
+        let m = self.mark();
+        let w = self.window(n, None, c.span)?;
+        for (i, arg) in c.args.iter().enumerate() {
+            self.expr_to(&arg.expr, w + 4 + i)?;
+        }
+        let hit = self.emit(enc_abc(Op::MathNF, dst as u32, (w + 4) as u32, f as u32));
+        self.emit(0);
+        let miss = self.jmp();
+        self.spec.as_mut().expect("a region's typed code").push(miss);
+        let here = self.here();
+        self.patch(Patch::Aux(hit), here)?;
+        self.release(m);
+        Ok(())
     }
 
     /// `dst = e`, a region of type `t` (`region_ty`): its typed code, every guard's miss to the

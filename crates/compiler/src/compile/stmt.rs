@@ -235,8 +235,8 @@ impl Compiler {
     fn result_any(&mut self, e: &Expr) -> R<usize> {
         match self.result_literal(e) {
             Some((o, place)) => {
-                let t = self.alloc(1, o.span)?;
-                self.object_lit_in(o, t, Some(place))?;
+                let t = self.alloc(1, o.span())?;
+                self.placed_lit_in(o, t, place)?;
                 Ok(t)
             }
             None => self.expr_any(e),
@@ -582,7 +582,7 @@ impl Compiler {
                         if ret != Ty::Dyn {
                             self.texpr_to(e, t, ret, "the result", &blame)?
                         } else if let Some((o, place)) = self.result_literal(e) {
-                            self.object_lit_in(o, t, Some(place))?
+                            self.placed_lit_in(o, t, place)?
                         } else {
                             self.expr_to(e, t)?
                         }
@@ -768,7 +768,7 @@ impl Compiler {
                     Some(e) => {
                         // A literal of the type the binding is declared with, in that type's layout.
                         match self.binding_literal(name, e, id.type_ann.as_deref()) {
-                            Some((o, place)) => self.object_lit_in(o, r, Some(place))?,
+                            Some((o, place)) => self.placed_lit_in(o, r, place)?,
                             None => self.expr_to_named(e, r, name)?,
                         }
                         self.dense_store(r, dense);
@@ -787,8 +787,8 @@ impl Compiler {
                         } else if ty != Ty::Dyn {
                             self.texpr_any(e, ty, &place, &blame)?
                         } else if let Some((o, at)) = self.binding_literal(name, e, id.type_ann.as_deref()) {
-                            let t = self.alloc(1, o.span)?;
-                            self.object_lit_in(o, t, Some(at))?;
+                            let t = self.alloc(1, o.span())?;
+                            self.placed_lit_in(o, t, at)?;
                             t
                         } else {
                             self.expr_any_named(e, name)?

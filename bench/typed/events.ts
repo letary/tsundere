@@ -216,10 +216,12 @@ function dragged(totals: Totals): Button {
   });
 }
 
+interface Finger { id: i32; x: f64; y: f64 }
+
 function pinched(totals: Totals): Button {
-  const fingers: { id: number; x: number; y: number }[] = [];
+  const fingers: Finger[] = [];
   return new Button().onTouchStart((ev: TouchStartEvent<Button>) => {
-    const finger = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
+    const finger: Finger = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
     fingers.push(finger);
     ev.track({
       onMove: (pos: TouchMoveEvent) => {

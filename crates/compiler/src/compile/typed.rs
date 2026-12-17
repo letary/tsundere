@@ -245,6 +245,9 @@ impl Compiler {
             if let Some(g) = self.elem_of(e) {
                 return g.kind.into();
             }
+            if self.spec_math(e).is_some() {
+                return ETy::F64;
+            }
         } else if self.conv_view {
             if let Some(t) = self.conv_read_ty(e) {
                 return t.into();

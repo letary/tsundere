@@ -67,6 +67,8 @@ function useResults(v: V, w: V): number {
 const v = new V(3, 4), w = new V(-1, 2)
 const acct = new Account()
 acct.deposit(10.5)
+// `scaled` is called twice too: it has no loop (its `new`'s miss stub jumps back, which is none).
+v.scaled(2)
 print(v.lengthSq(), v.scaled(0.5).x, v.dot(w), v.index(7, 3), acct.deposit(2.25), acct.double)
 // `mix` and `lerp` are called twice: compiled at the second call (a function with no loop waits for
 // one: docs/jit.md).

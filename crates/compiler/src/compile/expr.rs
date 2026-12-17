@@ -45,6 +45,7 @@ use swc_ecma_ast::*;
 use super::operators::assigns_to_more;
 use super::params::NO_ARGUMENTS;
 use super::scope::Resolved;
+use super::structs::LiteralPlace;
 use super::spread::has_spread;
 use super::strings::literal_key;
 use super::structs::Pred;
@@ -424,6 +425,9 @@ impl Compiler {
             if let Some(g) = self.elem_of(e) {
                 return self.elem_read(g, dst);
             }
+            if self.spec_math(e).is_some() {
+                return self.spec_math_to(e, dst);
+            }
         } else if self.conv_view {
             if self.conv_expr(e, dst)? {
                 return Ok(());
@@ -644,61 +648,7 @@ impl Compiler {
             Expr::TaggedTpl(t) => self.tagged(t, dst)?,
             Expr::Object(o) => self.object_lit(o, dst)?,
             Expr::Array(arr) if arr.elems.iter().flatten().any(|el| el.spread.is_some()) => self.spread_literal(arr, dst)?,
-            Expr::Array(arr) => {
-                // Constants only: one instruction that copies the values (`NewArrK`).
-                if let Some(values) = self.constant_elements(arr) {
-                    let t = self.array_template(values)?;
-                    self.emit(enc_abx(Op::NewArrK, dst as u32, t));
-                    return Ok(());
-                }
-                let m = self.mark();
-                // A short literal is made from its elements in consecutive registers. A long one
-                // (a table of data) would take a register per element, of the 250 a function
-                // has: its first elements make the array and the rest are appended one by one.
-                const AT_ONCE: usize = 32;
-                let n = arr.elems.len();
-                let head = if n > 2 * AT_ONCE { AT_ONCE } else { n };
-                // A local is written only once the literal is whole.
-                let whole = head == n && arr.elems.iter().all(Option::is_some);
-                let t = if self.is_local_reg(dst) && !whole { self.alloc(1, arr.span)? } else { dst };
-                let h = self.mark();
-                let first = self.alloc(head.max(1), arr.span)?;
-                for (i, el) in arr.elems[..head].iter().enumerate() {
-                    match el {
-                        Some(el) => self.expr_to(&el.expr, first + i)?,
-                        // A hole (`[a, , b]`): a place in the new array that is then deleted.
-                        None => {
-                            self.emit(enc_abc(Op::LoadPrim, (first + i) as u32, 0, 0));
-                        }
-                    }
-                }
-                self.emit(enc_abc(Op::NewArr, t as u32, first as u32, head as u32));
-                self.release(h);
-                for el in &arr.elems[head..] {
-                    let h = self.mark();
-                    let r = match el {
-                        Some(el) => self.expr_any(&el.expr)?,
-                        None => {
-                            let r = self.alloc(1, arr.span)?;
-                            self.emit(enc_abc(Op::LoadPrim, r as u32, 0, 0));
-                            r
-                        }
-                    };
-                    self.emit(enc_abc(Op::ArrPush, t as u32, r as u32, 0));
-                    self.release(h);
-                }
-                for (i, el) in arr.elems.iter().enumerate() {
-                    if el.is_none() {
-                        let h = self.mark();
-                        let ix = self.alloc(2, arr.span)?;
-                        self.load_num(ix, i as f64)?;
-                        self.emit(enc_abc(Op::DelElem, (ix + 1) as u32, t as u32, ix as u32));
-                        self.release(h);
-                    }
-                }
-                self.mov(dst, t);
-                self.release(m);
-            }
+            Expr::Array(arr) => self.array_lit_in(arr, dst, None)?,
             // `#x` is valid only before `in` (`in_op`) and after `.` (a member).
             Expr::PrivateName(n) => return Err(self.bare_private(n)),
             other => return Err(self.err(other.span(), "expression is not supported yet")),
@@ -723,6 +673,79 @@ impl Compiler {
             _ => false,
         }
     }
+    /// An array literal without a spread into `dst`; `place`: the typed place of its elements (the
+    /// literal is the value of a place declared `T[]`, `T` an object type with typed properties),
+    /// where each element that is an object literal is made in `T`'s layout (`object_lit_in`).
+    pub(super) fn array_lit_in(&mut self, arr: &ArrayLit, dst: usize, place: Option<&LiteralPlace>) -> R<()> {
+        // Constants only: one instruction that copies the values (`NewArrK`).
+        if let Some(values) = self.constant_elements(arr) {
+            let t = self.array_template(values)?;
+            self.emit(enc_abx(Op::NewArrK, dst as u32, t));
+            return Ok(());
+        }
+        let m = self.mark();
+        // A short literal is made from its elements in consecutive registers. A long one
+        // (a table of data) would take a register per element, of the 250 a function
+        // has: its first elements make the array and the rest are appended one by one.
+        const AT_ONCE: usize = 32;
+        let n = arr.elems.len();
+        let head = if n > 2 * AT_ONCE { AT_ONCE } else { n };
+        // A local is written only once the literal is whole.
+        let whole = head == n && arr.elems.iter().all(Option::is_some);
+        let t = if self.is_local_reg(dst) && !whole { self.alloc(1, arr.span)? } else { dst };
+        let h = self.mark();
+        let first = self.alloc(head.max(1), arr.span)?;
+        for (i, el) in arr.elems[..head].iter().enumerate() {
+            match el {
+                Some(el) => self.element_to(&el.expr, first + i, place)?,
+                // A hole (`[a, , b]`): a place in the new array that is then deleted.
+                None => {
+                    self.emit(enc_abc(Op::LoadPrim, (first + i) as u32, 0, 0));
+                }
+            }
+        }
+        self.emit(enc_abc(Op::NewArr, t as u32, first as u32, head as u32));
+        self.release(h);
+        for el in &arr.elems[head..] {
+            let h = self.mark();
+            let r = match el {
+                Some(el) if place.is_some() && matches!(unparen(&el.expr), Expr::Object(_)) => {
+                    let r = self.alloc(1, arr.span)?;
+                    self.element_to(&el.expr, r, place)?;
+                    r
+                }
+                Some(el) => self.expr_any(&el.expr)?,
+                None => {
+                    let r = self.alloc(1, arr.span)?;
+                    self.emit(enc_abc(Op::LoadPrim, r as u32, 0, 0));
+                    r
+                }
+            };
+            self.emit(enc_abc(Op::ArrPush, t as u32, r as u32, 0));
+            self.release(h);
+        }
+        for (i, el) in arr.elems.iter().enumerate() {
+            if el.is_none() {
+                let h = self.mark();
+                let ix = self.alloc(2, arr.span)?;
+                self.load_num(ix, i as f64)?;
+                self.emit(enc_abc(Op::DelElem, (ix + 1) as u32, t as u32, ix as u32));
+                self.release(h);
+            }
+        }
+        self.mov(dst, t);
+        self.release(m);
+        Ok(())
+    }
+
+    /// An element of an array literal into `dst` (`array_lit_in`).
+    fn element_to(&mut self, e: &Expr, dst: usize, place: Option<&LiteralPlace>) -> R<()> {
+        match (place, unparen(e)) {
+            (Some(p), Expr::Object(o)) => self.object_lit_in(o, dst, Some(p.clone())),
+            _ => self.expr_to(e, dst),
+        }
+    }
+
 
     /// The values of an array literal whose elements are all constants no heap value holds
     /// (numbers, booleans, null, undefined, and a minifier's `!0`, `!1`, `void 0`), with no hole
@@ -991,7 +1014,7 @@ impl Compiler {
                 (Ty::Dyn, _) => {
                     // A literal of the type the parameter is declared with, in that type's layout.
                     match (method, self.arg_literal(callee, i, &arg.expr)) {
-                        (false, Some((o, place))) => self.object_lit_in(o, w + 4 + i, Some(place))?,
+                        (false, Some((o, place))) => self.placed_lit_in(o, w + 4 + i, place)?,
                         _ => self.expr_to(&arg.expr, w + 4 + i)?,
                     }
                     self.dense_arg(&dense, i, w + 4 + i)?;
@@ -1136,7 +1159,7 @@ impl Compiler {
 
     /// The function of `MathF` and its name's atom, when `callee` is `Math.f` of the realm's
     /// `Math` and `MathF` has `f` of `n` arguments (`interp/math.rs`).
-    fn math_call(&self, callee: &Expr, n: usize) -> Option<(usize, u32)> {
+    pub(super) fn math_call(&self, callee: &Expr, n: usize) -> Option<(usize, u32)> {
         let Expr::Member(m) = unparen(callee) else { return None };
         let MemberProp::Ident(f) = &m.prop else { return None };
         let Expr::Ident(o) = unparen(&m.obj) else { return None };

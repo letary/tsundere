@@ -16,3 +16,4 @@ values 1.5 12 NaN 0 n,s,a
 BigInt TypeError b
 typed 100.5 42 number
 off 3 string 11 string
+array 1.5 number 8 -4 5 string 6.5

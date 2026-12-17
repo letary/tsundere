@@ -219,7 +219,9 @@ type literal, generic or not, an `interface` without type parameters) is the sam
 place declared with the type: a `const` / `let`, a function's result (`return { ... }`, an arrow's
 expression body), an instance field (`at: Vec2 = { x: 0, y: 0 }`), a parameter of the module's
 function the literal is passed to (`dist({ x: 1, y: 2 })`: a function declared once and never
-assigned, called by its name), a property of such a literal whose own type is one. The literal is
+assigned, called by its name), a property of such a literal whose own type is one, an element of an
+array literal (without a spread) that is the value of such a place declared an array of the type
+(`const fingers: Finger[] = [{ id: 1, x: 0, y: 0 }]`, a result `P[]`, a field, a property). The literal is
 made in its type's layout ([objects.md](objects.md), "Literal layouts"), its keys in its own
 order; two literals of one type in two orders are two layouts, which the typed reads tell apart by
 name.
@@ -242,14 +244,17 @@ name.
 - **No name is left out.** A literal defines its properties: a name `Object.prototype` has (its
   `constructor`, a setter the program put there) is the literal's own from the start, in JS as
   here, so its layout is the same whatever the chain holds.
-- **Reads and writes:** a place declared with the type (a parameter, a binding, a result) reads
-  and writes its typed properties as a class's typed fields, through guards. An object of the type
+- **Reads and writes:** a place declared with the type (a parameter, a binding, a result, an
+  element of an array declared `T[]`: `a[i].x`, `const p = a[i]`, `a[i].x += d`) reads and writes
+  its typed properties as a class's typed fields, through guards. An object of the type
   made any other way (an ordinary literal, `JSON.parse`, a spread's copy, a literal passed to a
   method or a constructor, one that left its layout) misses every guard and takes the generic
   paths, which are slower than a `number` hint's (below).
 - **Not yet:** a literal passed to a method, to a constructor or to a function the module does not
-  declare, an array's element, an assignment `p = { ... }`, a static field: each is an ordinary
-  literal.
+  declare, an assignment `p = { ... }` (`a[i] = { ... }` too), a static field: each is an ordinary
+  literal. `a.push({ ... })` is a method's call: `push` may be any function, so its literal is an
+  ordinary one, which the typed reads of `a`'s elements miss (declare it first: `const p: P = {
+  ... }; a.push(p)`).
 - **What differs from JS** (`tests/cases/literal-typed-stores.ts` prints each): a store converts
   where JS keeps the value.
 - **What it costs:** a typed literal runs the code a class's typed fields run. x64, ns a call of a
@@ -276,7 +281,8 @@ erases); what a struct class was, and what replaces each part:
   no assignment to `C.prototype.m`) are gone with it: a class with typed fields extends and is
   extended, and has fields of any type.
 - **Its reference fields** (`pos: Vec3`, `m: f64[]`) are fields declared with hints, which predict
-  what they hold as before; `Vec3[]` predicts its elements a `Vec3`'s instances.
+  what they hold as before; `Vec3[]` predicts its elements a `Vec3`'s instances (and `P[]` of an
+  object type its elements objects of the type: "Object literals").
 - **A bundler's struct entries** (`TypeTable::structs`, `predictions`, `result_predictions`,
   `Hint::Struct`, `Hint::StructArray`) are gone: a bundler hands such a class over as any class
   with typed fields ("Types from a bundler"), with its initialisers in its tree.
@@ -492,7 +498,8 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
 
 - **Predictions** (`compile/structs`): a variable, parameter or result declared with a dense
   array, a typed array, an object type, a class whose fields carry hints or types or an array of
-  its instances (`Vec3[]`; a field declared with such a class too) (a number's among them: "Number hints"; the typed fields of the classes it
+  its instances (`Vec3[]`; a field declared with such a class too), an array of an object type's
+  objects (`Finger[]`) (a number's among them: "Number hints"; the typed fields of the classes it
   extends that the module declares, or a variable it never assigns holds, too, and an object type's properties
   declared `f64` / `i32`: "Typed fields"); `new
   C(...)`; `this` in the class's methods. A prediction is a hint, never a type. A class named with
@@ -520,7 +527,11 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
 - **Regions:** a tree of typed operations whose leaves are guarded reads, literals and typed
   variables is compiled twice, typed and as written; every miss jumps to the start of the second
   copy. Nothing before the last guard has an effect, so a program whose annotations lied computes
-  exactly what its untyped text computes.
+  exactly what its untyped text computes. A call of the realm's `Math` function that `MathF` has
+  (every one but `random`: each a pure function of numbers) on such trees is an operation of one
+  (`p.total += Math.sqrt(dx * dx + dy * dy) * 0.001`): `MathNF`, whose miss (the function or
+  `Math` replaced) is a guard's, so what the program put there is called once, by the copy as
+  written.
 - **Arithmetic on typed fields is no region.** `+ - * / %` and unary `-` whose value goes
   to no typed place (`new Mat4(b.m0 * a.m0 + b.m1 * a.m4, ...)`) is a converting tree, as
   arithmetic on hinted properties is ("Number hints"): each field is read by `GetFieldNF` /
@@ -578,7 +589,8 @@ predicted there, whether or not its fields have hints of their own.
 **An object type's typed properties.** A bundler hands a property of an object type declared
 `f64` / `i32` and not optional over as `Hint::Typed` in the type's `Hint::Object` (a `number` one,
 or an optional one, as `Hint::Number`), wherever the type is a place's hint (`TypeTable::hints`,
-`result_hints`, `field_hints`, a property's in another). A literal of such a place is made in the
+`result_hints`, `field_hints`, a property's in another), and an array of such objects as
+`Hint::ObjectArray`. A literal of such a place is made in the
 type's layout where the tree's literal holds the rules ("Typed fields", "Object literals"), and is
 an ordinary one where it does not, with no error and nothing dropped. The check reports a literal
 that lacks such a property at its place.

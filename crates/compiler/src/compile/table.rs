@@ -109,6 +109,9 @@ pub enum Hint {
     /// An array of instances of the class (`Vec3[]`, `Enemy[]`): its elements are predicted as a
     /// place declared `Class` of it is.
     ClassArray(BytePos),
+    /// An array of objects of an annotated type (`Finger[]` of an interface or an alias of an
+    /// object type literal): its elements are predicted as a place declared with the type is.
+    ObjectArray(Vec<(String, Hint)>),
     /// A typed array of the element type: `Float32Array`.
     TypedArray(TypedArray),
     /// An array of any other elements, or a tuple (`number[]`, `Enemy[]`, `[number, string]`):

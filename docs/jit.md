@@ -26,7 +26,9 @@ is `vmj::lazy_entry`, which counts the call and does nothing (`JIT_LEAVE`: the i
 the frame). At the count it asks `JIT_COMPILE`, and the call that compiles the function runs its
 compiled code; closures made before take the code at their next call.
 
-- A function with a loop (an instruction that jumps back) is compiled at its first call. Compiled
+- A function with a loop (a cycle of its instructions: a jump back that the code after its target
+  leads to again; a guard's miss stub, which jumps back to the instruction after its guard, is
+  none) is compiled at its first call. Compiled
   code is entered only at a function's start (there is no entry into compiled code in the middle
   of a function), so the loop of a function compiled later would run interpreted to its end.
 - Any other function at its 50th call (`TSUN_DERE_WAIT=n`: its nth). A function called a few

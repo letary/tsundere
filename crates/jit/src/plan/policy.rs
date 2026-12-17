@@ -43,20 +43,80 @@ pub fn typed_class(p: &Proto) -> bool {
     p.flags & tsundere_core::func::CLASS != 0 && p.layout_fields.iter().any(|f| f.1 != tsundere_core::Ty::Dyn)
 }
 
-/// Whether some instruction of `p` jumps back to itself or before it: a loop, which compiled code
-/// can only run when it is entered at the function's start (there is no entry into compiled code
-/// in the middle of a function).
+/// Whether `p` has a loop: a cycle of its instructions' edges (fall through, jump, miss, a `try`'s
+/// handler), which compiled code can only run when it is entered at the function's start (there
+/// is no entry into compiled code in the middle of a function). A jump back is not one by itself:
+/// a miss's stub after its statement (a `NewStruct`'s `new` as written, a converting read's call)
+/// jumps back to the instruction after the guard, which does not lead to the stub again. Every
+/// cycle has a jump back, so a function without one is answered at once.
 pub fn has_loop(p: &Proto) -> bool {
+    let code = &p.code;
+    let mut pcs = Vec::new();
+    let mut back = false;
     let mut pc = 0;
-    while pc < p.code.len() {
-        let w = opcode::generic(p.code[pc]);
-        let op = opcode::op_of(w);
-        if let Ok(Some(t)) = jump_target(&p.code, pc, op)
-            && t <= pc
-        {
-            return true;
-        }
+    while pc < code.len() {
+        let op = opcode::op_of(opcode::generic(code[pc]));
+        pcs.push(pc);
+        back |= matches!(jump_target(code, pc, op), Ok(Some(t)) if t <= pc);
         pc += opcode::len(op);
+    }
+    if !back {
+        return false;
+    }
+    // The successors of the instruction at `pcs[n]`, by index; a target that is no instruction's
+    // start (a wrong one: the verifier refuses it) counts as a loop, as before.
+    let index = |pc: usize| pcs.binary_search(&pc).ok();
+    let succ = |n: usize, out: &mut Vec<Option<usize>>| {
+        out.clear();
+        let pc = pcs[n];
+        let w = opcode::generic(code[pc]);
+        let op = opcode::op_of(w);
+        let ends = matches!(classify(w, p), Class::Jmp | Class::Ret | Class::RetUndef) || matches!(op, Op::Throw | Op::Halt);
+        if !ends && n + 1 < pcs.len() {
+            out.push(Some(n + 1));
+        }
+        match jump_target(code, pc, op) {
+            Ok(Some(t)) => out.push(index(t)),
+            Ok(None) => {}
+            Err(_) => out.push(None),
+        }
+        for h in p.handlers.iter().filter(|h| (h.start as usize) <= pc && pc < h.end as usize) {
+            out.push(index(h.target as usize));
+        }
+    };
+    // A depth-first walk from every instruction: an edge to one on the walk's path closes a cycle.
+    const NEW: u8 = 0;
+    const ON_PATH: u8 = 1;
+    const DONE: u8 = 2;
+    let mut state = vec![NEW; pcs.len()];
+    let mut stack: Vec<(usize, Vec<Option<usize>>, usize)> = Vec::new();
+    for root in 0..pcs.len() {
+        if state[root] != NEW {
+            continue;
+        }
+        let mut s = Vec::new();
+        succ(root, &mut s);
+        state[root] = ON_PATH;
+        stack.push((root, s, 0));
+        while let Some((n, s, k)) = stack.last_mut() {
+            let Some(&next) = s.get(*k) else {
+                state[*n] = DONE;
+                stack.pop();
+                continue;
+            };
+            *k += 1;
+            let Some(m) = next else { return true };
+            match state[m] {
+                ON_PATH => return true,
+                NEW => {
+                    let mut s = Vec::new();
+                    succ(m, &mut s);
+                    state[m] = ON_PATH;
+                    stack.push((m, s, 0));
+                }
+                _ => {}
+            }
+        }
     }
     false
 }
@@ -74,14 +134,15 @@ pub(super) const NESTED_COST: usize = 8;
 /// is compiled, a closure of a function the JIT does not compile (`may_compile` false, or refused
 /// already). Only the calls before the function's first branch, which every call of it makes: one
 /// on a path of a branch may be the path a program never takes (a setter's `typeof v ===
-/// "number"` with the helpers' calls in its other branch). None in a function with a loop: a loop
+/// "number"` with the helpers' calls in its other branch). None in a function with a loop
+/// (`has_loop`: a miss's stub's jump back is none): a loop
 /// compiled saves more of the interpreter's work than its typed instructions say (its moves,
 /// reads and jumps inline), and it ran faster compiled with a call of an interpreted function in
 /// it (an empty one: 287 instructions an iteration, 324 interpreted). Only a hint for the
 /// planner, as `natives` is: the slot may hold another later.
 pub(super) fn interpreted_calls(ins: &[Ins], p: &Proto) -> usize {
     let nregs = p.nregs as usize;
-    if ins.iter().any(|i| i.target.is_some_and(|t| t <= i.pc)) {
+    if has_loop(p) {
         return 0;
     }
     let branch = |i: &Ins| {

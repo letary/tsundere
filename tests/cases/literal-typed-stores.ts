@@ -66,3 +66,10 @@ const off2: V = { x: 1, n: 2, s: "o" }
 ;(off2 as any).extra = 1
 ;(off2 as any).x = "11"
 print("off", (off as any).x = "3", typeof off.x, off2.x, typeof off2.x)
+
+// The object literals of an array literal that is the value of a place declared `V[]` are made in
+// the layout: their values convert; an element pushed as an ordinary literal converts nothing.
+const vs: V[] = [{ x: "1.5" as any, n: 2.9 as any, s: "a" }, { x: 3, n: "-4.5" as any, s: "b" }]
+vs.push({ x: "5" as any, n: 6.5, s: "c" })
+;(vs[0] as any).n = "8.8"
+print("array", vs[0].x, typeof vs[0].x, vs[0].n, vs[1].n, vs[2].x, typeof vs[2].x, vs[2].n)

@@ -440,3 +440,94 @@ throw String(f(new Holder()))
     expect(f, "y", &["GetPropN"]);
     assert_eq!(run(module), "3");
 }
+
+/// The instructions of a function's disassembly that read or write the field `field`, a guard's
+/// with its miss too, by opcode.
+fn all_ops_of(f: &str, field: &str) -> Vec<String> {
+    let name = format!(".{field}");
+    f.lines().filter(|l| l.split_whitespace().any(|w| w == name)).filter_map(|l| l.split_whitespace().nth(1).map(String::from)).collect()
+}
+
+/// The object literals a function makes, by whether each is in a typed layout (`typed {...}`).
+fn literals(f: &str) -> Vec<bool> {
+    f.lines().filter(|l| l.split_whitespace().nth(1) == Some("NewObj")).map(|l| l.contains(" typed {")).collect()
+}
+
+/// An array of an object type with typed properties (an interface's, an alias's: `Finger[]`)
+/// predicts its elements as a class array does: `a[i].x`, `const p = a[i]`, `a[i].x op= e` and a
+/// nested array's element are typed reads and writes; a plain store stays the write as written, as
+/// a class's. An array literal of a place declared so makes its object literals in the type's
+/// layout (a binding's, a result's, a field's, a literal's property's), not one with a spread nor
+/// one pushed. What they compute is the untyped program's.
+#[test]
+fn an_array_of_an_object_type_predicts_its_elements() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "
+interface Finger { id: i32; x: f64; y: f64 }
+type Pt = { x: f64; y: f64 }
+interface Shape { name: string; pts: Pt[] }
+class Hand { pts: Pt[] = [{ x: 1, y: 2 }] }
+const fs: Finger[] = [{ id: 1, x: 2, y: 3 }, { id: 2, x: 5, y: 7 }]
+fs.push({ id: 3, x: 1, y: 1 })
+function read(a: Finger[], i: i32): f64 { return a[i].x - a[i].y }
+function bind(a: Pt[], i: i32): f64 { const p = a[i]; return p.x * p.y }
+function store(a: Finger[], i: i32, v: f64): void { a[i].x = v; a[i].y += v; a[i].id = a[i].id + 1 }
+function nested(s: Shape, i: i32): f64 { return s.pts[i].x + s.pts[i].y }
+function made(k: f64): Pt[] { return [{ x: k, y: 0 }, { x: 0, y: k }] }
+function spread(k: f64): Pt[] { return [...made(k), { x: k, y: k }] }
+function plain(a: { x: number; y: number }[], i: i32): number { const p = a[i]; return p.x - p.y }
+const shape: Shape = { name: 's', pts: [{ x: 4, y: 5 }] }
+store(fs, 0, 0.5)
+const out: unknown[] = [read(fs, 0), read(fs, 2), bind(made(3), 0), bind(new Hand().pts, 0), nested(shape, 0), fs[0].id, spread(2).length]
+try { read(fs, 9) } catch (e) { out.push((e as Error).constructor.name) }
+fs[1] = { x: 1, y: 2, id: 0, z: 1 } as any
+out.push(read(fs, 1), plain([{ x: 3, y: 1 }], 0))
+throw out.join(' ')
+";
+    let (m, dis) = build(src);
+    let read = function(&dis, "read");
+    expect(read, "x", &["GetFieldNF"]);
+    expect(read, "y", &["GetFieldNF"]);
+    assert!(read.contains("SubF"), "{read}");
+    let bind = function(&dis, "bind");
+    expect(bind, "x", &["GetFieldNF"]);
+    let store = function(&dis, "store");
+    expect(store, "x", &["SetProp"]);
+    assert_eq!(all_ops_of(store, "y"), ["GetFieldF", "SetFieldF", "GetProp", "SetProp"], "{store}");
+    assert_eq!(all_ops_of(store, "id"), ["GetFieldW", "SetFieldW", "GetProp", "SetProp"], "{store}");
+    expect(function(&dis, "nested"), "x", &["GetFieldNF"]);
+    // A `number` property stays a hint: a converting read, no layout.
+    expect(function(&dis, "plain"), "x", &["GetPropN"]);
+    assert_eq!(literals(function(&dis, "<main>")), [true, true, false, false, false, false, false]);
+    assert_eq!(literals(function(&dis, "made")), [true, true]);
+    assert_eq!(literals(function(&dis, "spread")), [false]);
+    assert_eq!(literals(function(&dis, "Hand")), [true]);
+    assert_eq!(run(m), "-3 0 0 2 9 2 3 TypeError -1 2");
+}
+
+/// A call of a pure `Math` function of the realm in a region (`p.x op= ...`): `MathNF`, whose miss
+/// restarts the region as written; `Math.random` (no kernel, and not pure) keeps the region out.
+#[test]
+fn a_math_call_is_an_operation_of_a_region() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "
+class Totals { spread: f64 = 0; n: i32 = 0 }
+function add(t: Totals, dx: f64, dy: f64): void { t.spread += Math.sqrt(dx * dx + dy * dy) * 0.001 }
+function set(t: Totals, x: f64): void { t.spread = Math.max(x, t.spread) * 2 }
+function rnd(t: Totals): void { t.spread += Math.random() * 0 }
+const t = new Totals()
+add(t, 3, 4)
+set(t, 1)
+rnd(t)
+throw String(t.spread)
+";
+    let (m, dis) = build(src);
+    let add = function(&dis, "add");
+    assert_eq!(all_ops_of(add, "spread"), ["GetFieldF", "SetFieldF", "GetProp", "SetProp"], "{add}");
+    assert!(add.contains("MathNF") && add.contains("MulKF") && add.contains("AddF"), "{add}");
+    let set = function(&dis, "set");
+    assert_eq!(all_ops_of(set, "spread"), ["GetFieldF", "SetFieldF", "GetFieldD", "SetProp"], "{set}");
+    assert!(set.contains("MathNF"), "{set}");
+    assert!(!function(&dis, "rnd").contains("MathNF"), "{}", function(&dis, "rnd"));
+    assert_eq!(run(m), "2");
+}

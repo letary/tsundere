@@ -762,7 +762,7 @@ impl Compiler {
             // An instance field's literal of the type the field is declared with, in that type's
             // layout (`objects::object_lit_in`).
             (Some(e), Some(text)) => match instance.then(|| self.field_literal(text, e, p.type_ann.as_deref())).flatten() {
-                Some((o, place)) => self.object_lit_in(o, v, Some(place))?,
+                Some((o, place)) => self.placed_lit_in(o, v, place)?,
                 None => self.expr_to_named(e, v, text)?,
             },
             (Some(e), None) => {

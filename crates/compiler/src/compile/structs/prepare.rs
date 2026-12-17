@@ -461,6 +461,28 @@ impl TypeNames {
         }
     }
 
+    /// The element type of the array type `t` (`T[]`, `Array<T>`, `ReadonlyArray<T>`, through the
+    /// aliases, parentheses and `readonly`), as `Annotations::hint` reads an array's hint.
+    pub(super) fn element(&self, t: &TsType, depth: usize) -> Option<TsType> {
+        if depth > 8 {
+            return None;
+        }
+        match t {
+            TsType::TsArrayType(a) => Some((*a.elem_type).clone()),
+            TsType::TsTypeRef(r) => {
+                let TsEntityName::Ident(id) = &r.type_name else { return None };
+                let name = id.sym.as_str();
+                match (name, r.type_params.as_deref().map(|p| &p.params[..])) {
+                    ("Array" | "ReadonlyArray", Some([e])) => Some((**e).clone()),
+                    _ => self.aliases.get(name).and_then(|a| self.element(a, depth + 1)),
+                }
+            }
+            TsType::TsParenthesizedType(p) => self.element(&p.type_ann, depth + 1),
+            TsType::TsTypeOperator(o) if o.op == TsTypeOperatorOp::ReadOnly => self.element(&o.type_ann, depth + 1),
+            _ => None,
+        }
+    }
+
     /// The properties of the object type `t` (an object type literal or an interface, through the
     /// aliases, parentheses, `readonly` and a union's one member that is an object type), as
     /// `Annotations::hint` reads an object's hint.
@@ -542,12 +564,14 @@ impl Annotations {
     }
 
     /// The hint of an array whose elements are `e`: `f64` / `i32` (a dense array), a class whose
-    /// instances are predicted (its instances), or anything else (an array: its `length`).
+    /// instances are predicted (its instances), an object type (its objects), or anything else (an
+    /// array: its `length`).
     fn array(&self, e: &TsType, depth: usize) -> Option<Hint> {
         match self.num(e, depth) {
             Some(k) => Some(Hint::DenseArray(k)),
             None => match self.hint(e, depth) {
                 Some(Hint::Class(p)) => Some(Hint::ClassArray(p)),
+                Some(Hint::Object(props)) => Some(Hint::ObjectArray(props)),
                 _ => Some(Hint::Array),
             },
         }
