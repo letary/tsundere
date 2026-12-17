@@ -376,7 +376,8 @@ const _: () = assert!(crate::opcode::len(crate::opcode::Op::InitFields) == super
 /// layout of exactly the class's fields (`Proto::inst_whole`), each of its slots takes its field's
 /// value (`Proto::layout_values`) and the jump skips the field definitions; else nothing happens
 /// and they run. The compiler puts it before the definitions of a base class whose initialisers
-/// are all constants, and nothing else. It does what they would: each field is a plain data
+/// are all constants of no heap value (not a string's, whose layout value is a placeholder:
+/// `Proto::layout_values`), and nothing else. It does what they would: each field is a plain data
 /// property of the object already, which a definition writes (a typed one's value a number of
 /// its kind, as the definition converts it); a name the constructor only assigns has undefined in
 /// its slot, as the object `new` just made has (no code saw it yet). No code runs, nothing raises.

@@ -49,7 +49,10 @@
 //! instances get nothing but those fields, each initialiser a constant, also has the values they
 //! hold once defined (`Proto::layout_values`): a `new` of it may store its constructor's arguments
 //! into them with no call (`fresh`, `Direct`), and its constructor defines them all at once where
-//! the instance is that layout (`InitFields`, before the definitions it skips). A class that says
+//! the instance is that layout (`InitFields`, before the definitions it skips). A field whose
+//! initialiser is a string literal holds undefined there, a placeholder (a layout value is no heap
+//! value): each such `new` loads the string as an argument of its own, and the constructor of
+//! such a class has no `InitFields`. A class that says
 //! `implements Struct` is one like any other (`Struct` is an interface's name).
 //!
 //! Not supported (a compile error): decorators, parameter properties, `accessor` fields.
@@ -98,8 +101,9 @@ pub(super) struct InlineInit {
     members: Vec<ClassMember>,
     /// The class whose brand the instances get first.
     brand: Option<usize>,
-    /// The fields are its layout's with the values its proto holds (`Proto::layout_values`): one
-    /// `InitFields` defines them at once where the instance is that layout.
+    /// The fields are its layout's with the values its proto holds (`Proto::layout_values`), none
+    /// a string's placeholder (`fresh::Direct::strings`): one `InitFields` defines them at once
+    /// where the instance is that layout.
     direct: bool,
 }
 
@@ -233,9 +237,18 @@ impl Compiler {
         // fields absent until they are defined). With the values its fields hold once defined, for
         // one that extends nothing whose instances get nothing but these fields, each initialiser
         // a constant (`fresh::Direct`): a `new` of it may store its constructor's arguments into
-        // them with no call (`fresh`), and its constructor defines them at once (`InitFields`).
+        // them with no call (`fresh`), and its constructor defines them at once (`InitFields`). An
+        // initialiser `undefined` by name is the global's only where no binding of that name is
+        // in scope here (`Direct::names_undefined`); where one is, the class is no `Direct`, and a
+        // `new` of it compiled later is the `new` as written (`new_struct_site`).
         let layout = (self.infer_on && layout_names(c).0.len() <= tsundere_core::func::MAX_LAYOUT_FIELDS).then(|| layout_names(c).0);
+        if self.structs.dense_callees.direct.get(&c.span.lo).is_some_and(|d| d.names_undefined) && self.find("undefined").is_some() {
+            self.structs.dense_callees.direct.remove(&c.span.lo);
+        }
         let direct = layout.is_some() && !derived && self.structs.dense_callees.direct.contains_key(&c.span.lo);
+        // `InitFields` writes the layout's values, which hold a placeholder for a string field
+        // (`Direct::strings`): such a class's constructor defines its fields as written.
+        let init_fields = direct && self.structs.dense_callees.direct[&c.span.lo].strings.is_empty();
         let heritage = self.alloc(1, c.span)?;
         if let Some(h) = &c.super_class {
             self.expr_to(h, heritage)?;
@@ -254,7 +267,7 @@ impl Compiler {
                     Field::Private(p) => ClassMember::PrivateProp(p.clone()),
                 })
                 .collect();
-            Rc::new(InlineInit { members, brand: brand.then_some(id), direct })
+            Rc::new(InlineInit { members, brand: brand.then_some(id), direct: init_fields })
         });
         let proto = self.constructor(ctor, name, info, this_pred, init, c.span)?;
         // The layout's fields, each with its kind: a typed field's that keeps its contract

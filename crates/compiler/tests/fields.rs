@@ -128,6 +128,85 @@ throw [reads(new Ent(), new Derived()), writes(new Ent())].join(' ')
     assert_eq!(run(m), "10 ");
 }
 
+/// A class a variable names (a bundler writes every class so) is a base class as a declared one is:
+/// its fields are its subclasses' too. One whose variable the module assigns says nothing.
+#[test]
+fn a_class_expression_s_fields_are_inherited() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "
+const Ev = class Event { time: f64 = 0; label: string = 'e'; constructor(t: f64) { this.time = t } };
+let Ev2 = class extends Ev { wx: f64 = 0.5; sum() { return this.time * this.wx } tag() { return this.label } };
+let Other = class { time: f64 = 0 };
+let Ev3 = class extends Other { wx: f64 = 0.5; mul() { return this.time * this.wx } };
+Other = class { time = '6' } as any;
+function inner(Ev: number) { const Ev2 = Ev + 1; return Ev2 }
+function hidden(Ev: any) { const K = class extends Ev { wx: f64 = 2; far() { return this.time * this.wx } }; return new K(3).far() }
+throw [new Ev2(8).sum(), new Ev2(8).tag(), new Ev3().mul(), inner(1), hidden(class { time = '4' })].join(' ');
+";
+    let (m, dis) = build(src);
+    expect(function(&dis, "sum"), "time", &["GetFieldNF"]);
+    expect(function(&dis, "tag"), "label", &["GetFieldD"]);
+    expect(function(&dis, "mul"), "time", &["GetProp"]);
+    // Another scope's `Ev` hides nothing of the module's, and is none of it where it is extended.
+    expect(function(&dis, "far"), "time", &["GetProp"]);
+    let out = run(m);
+    assert!(out.ends_with("4 e 0 2 8"), "{out}");
+}
+
+/// A class named with type arguments is that class, one layout whatever they are (`Ev<Button>` is
+/// an `Ev`), and so is a generic alias of it, its own parameters anything. A type parameter is
+/// never the module's type of its name (a class's, a method's, a function's, an arrow's, an
+/// alias's), and a field declared with one is an ordinary slot.
+#[test]
+fn type_arguments_do_not_hide_a_class() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "
+class T { x: f64 = 1 }
+class Ev<T = any, H = any> {
+  time: f64 = 0; target!: T; h?: H
+  constructor(t: f64) { this.time = t }
+  own(p: T): number { return p.x * 2 }
+  each<H>(p: H): number { return p.x * 2 }
+}
+class Ev2D<T = any> extends Ev<T> { wx: f64 = 0.5 }
+class Holder { t: T = new T() }
+type Alias<T> = Ev<T>;
+type Maybe<T> = Ev<T> | null;
+type Itself<T> = T;
+type Pt<T> = { x: f64; tag: T };
+function plain(ev: Ev): f64 { return ev.time * 2 }
+function generic(ev: Ev<string, number>): f64 { return ev.time * 2 }
+function alias(ev: Alias<string>): f64 { return ev.time * 2 }
+function maybe(ev: Maybe<Date>): f64 { return ev!.time * 2 }
+function sub(ev: Ev2D<T>): f64 { return ev.time * ev.wx }
+function itself(p: Itself<Date>): number { return p.x * 2 }
+function param<T>(p: T): number { return p.x * 2 }
+const arrow = <T>(p: T): number => p.x * 2;
+function target(ev: Ev<T>): number { return ev.target.x * 2 }
+function held(h: Holder): number { return h.t.x * 2 }
+function pt(p: Pt<string>): f64 { return p.x * 2 }
+const t = new T();
+const e = new Ev<T>(3);
+e.target = t;
+throw [plain(e), generic(new Ev(4)), alias(e), maybe(e), sub(new Ev2D<T>(2)), itself(t), param(t), arrow(t), target(e), held(new Holder()), e.own(t), e.each(t), pt({ x: 4, tag: 'p' })].join(' ');
+";
+    let (m, dis) = build(src);
+    for f in ["plain", "generic", "alias", "maybe", "sub"] {
+        expect(function(&dis, f), "time", &["GetFieldNF"]);
+    }
+    expect(function(&dis, "sub"), "wx", &["GetFieldNF"]);
+    for f in ["itself", "param", "arrow", "own", "each"] {
+        expect(function(&dis, f), "x", &["GetProp"]);
+    }
+    expect(function(&dis, "target"), "target", &["GetFieldD"]);
+    expect(function(&dis, "target"), "x", &["GetProp"]);
+    // Where `T` is no parameter it is the class.
+    expect(function(&dis, "held"), "x", &["GetFieldNF"]);
+    // A generic alias of an object type is that type: its `f64` property is typed.
+    expect(function(&dis, "pt"), "x", &["GetFieldNF"]);
+    assert_eq!(run(m), "6 8 6 6 1 2 2 2 2 2 2 2 8");
+}
+
 /// What stays the generic instruction: an object type's property (its literals have their keys in
 /// their own orders), a class whose fields declare nothing, `TSUN_GUARDED`'s comparison aside.
 #[test]
@@ -188,6 +267,84 @@ fn declared_fields_round_trip_through_a_bytecode_file() {
     };
     assert_eq!(tsundere_core::dis::module(&back), dis);
     assert_eq!(run(back), "b");
+}
+
+/// A field initialised with `undefined` by name is a constant where it is the global's
+/// (`fresh::constant`): the class's `new` is `NewStruct`, its constructor `InitFields`, its
+/// layout's value undefined. Where a binding of that name is in the class's scope (a parameter,
+/// a block's `const`, the class's own name) the class keeps its `new` and its definitions as
+/// written. Verified, run and round-tripped through a bytecode file.
+#[test]
+fn an_undefined_initialiser_is_a_constant_where_it_is_the_global() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "
+class G { h: object | undefined = undefined; x: f64 = 0; constructor(x: number) { this.x = x } }
+function g(x: number): G { return new G(x) }
+function param(undefined: number) { class P { u = undefined; again(): P { return new P() } } return new P().again().u }
+function block() { const undefined = 'b'; class B { u = undefined; again(): B { return new B() } } return new B().again().u }
+const N = class undefined { u = undefined; again() { return new N() } }
+throw [g(1).h, g(2).x, param(3), block(), new N().again().u === N].join(' ')
+";
+    let (m, dis) = build(src);
+    let has = |f: &str, op: &str| function(&dis, f).lines().any(|l| l.split_whitespace().nth(1) == Some(op));
+    assert!(has("g", "NewStruct") && has("G", "InitFields"), "{dis}");
+    assert!(function(&dis, "G").lines().next().unwrap().contains("layout {h, x: F64} = [undefined, 0.0]"), "{dis}");
+    // G's only: none in the shadowed classes' `again`.
+    let count = |op: &str| dis.lines().filter(|l| l.split_whitespace().nth(1) == Some(op)).count();
+    assert_eq!((count("NewStruct"), count("InitFields")), (1, 1), "{dis}");
+    let back = {
+        let _vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
+        let bytes = tsundere_core::bytecode::write(&m, globals().len(), true).unwrap_or_else(|e| panic!("{e}"));
+        tsundere_core::bytecode::read(&bytes, &globals()).unwrap_or_else(|e| panic!("{e}"))
+    };
+    assert_eq!(tsundere_core::dis::module(&back), dis);
+    assert_eq!(run(back), " 2 3 b true");
+}
+
+/// A field initialised with a string literal (`fresh::Direct::strings`): its layout's value is a
+/// placeholder, undefined; each `NewStruct` of the class loads the string into a register of its
+/// own after the call's arguments (one for each field, the same text twice too) and names it as
+/// that field's argument, unless the constructor's path stores a parameter there; the class's
+/// constructor has no `InitFields`. A string on a number field, a template literal: the `new` as
+/// written. Verified, run and round-tripped through a bytecode file.
+#[test]
+fn a_string_initialiser_is_an_argument_of_new_struct() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "
+class S { a = 's'; x: f64 = 0; b = 's'; n = null; u = undefined; k = 2; constructor(x: number) { this.x = x } }
+function s(x: number): S { return new S(x) }
+class O { t = 'o'; constructor(t: string) { this.t = t } }
+function o(t: string): O { return new O(t) }
+class Z { t = 'z' }
+function z(): Z { return new Z() }
+class F { x: f64 = 'f' as any }
+function f(): F { return new F() }
+class T { t = `t` }
+function t(): T { return new T() }
+const v = s(4)
+throw [v.a, v.x, v.b, v.n, v.u, v.k, Object.keys(v).join(), o('p').t, z().t, f().x, t().t].join(' ')
+";
+    let (m, dis) = build(src);
+    let ops = |f: &str| function(&dis, f).lines().filter_map(|l| l.split_whitespace().nth(1).map(String::from)).collect::<Vec<_>>();
+    let has = |f: &str, op: &str| ops(f).iter().any(|o| o == op);
+    // S: the two strings in two registers after the one argument, fields 0 and 2.
+    let site = function(&dis, "s").lines().find(|l| l.contains("NewStruct")).unwrap_or_else(|| panic!("{dis}"));
+    assert!(site.contains(" x3 ") && site.contains("args 0x201"), "{site}");
+    assert_eq!(function(&dis, "s").matches("LoadK").count(), 2, "{dis}");
+    assert!(function(&dis, "S").lines().next().unwrap().contains("= [undefined, 0.0, undefined, null, undefined, 2]"), "{dis}");
+    assert!(!has("S", "InitFields"), "{dis}");
+    // O: the constructor stores its parameter into the string field: no string loaded.
+    assert!(has("o", "NewStruct") && !has("o", "LoadK"), "{dis}");
+    assert!(has("z", "NewStruct") && has("z", "LoadK"), "{dis}");
+    assert!(!has("f", "NewStruct") && !has("t", "NewStruct"), "{dis}");
+    let back = {
+        let _vm = tsundere_core::Vm::new(&tsundere_builtins::REALM);
+        let bytes = tsundere_core::bytecode::write(&m, globals().len(), true).unwrap_or_else(|e| panic!("{e}"));
+        tsundere_core::bytecode::read(&bytes, &globals()).unwrap_or_else(|e| panic!("{e}"))
+    };
+    assert_eq!(tsundere_core::dis::module(&back), dis);
+    // (A number field converts what it is given: docs/language.md, "Typed fields".)
+    assert_eq!(run(back), "s 4 s   2 a,x,b,n,u,k p z NaN t");
 }
 
 /// Where a tree's members start, for a table: each class by its name, each getter's function by

@@ -1,9 +1,10 @@
 # Benchmarks
 
-Eighteen programs on tsundere, QuickJS, Hermes, V8 and as native Rust; what a call of a host
+Nineteen programs on tsundere, QuickJS, Hermes, V8 and as native Rust; what a call of a host
 function costs; start-up. Measured 2026-12-15 on a desktop x64 (AMD Ryzen 9 9900X, Windows 11),
 tsundere 79eeabd, node v24.15.0, QuickJS 2026-06-04, Hermes hermes-v260318099.0.9 (the one React
-Native 0.89 ships).
+Native 0.89 ships); the `events` rows 2026-12-17, on ce7605c and the commit that makes
+its events generic.
 
 ## Who is who
 
@@ -19,7 +20,7 @@ Native 0.89 ships).
 
 ## The programs
 
-Milliseconds, the best of 7 rounds, timed inside the program. The first ten programs have a
+Milliseconds, the best of 7 rounds, timed inside the program. The first eleven programs have a
 source with declared types (`bench/typed/*.ts`: classes of `f64` fields, `f64` / `i32`), which is what
 both tsundere columns run; the other engines run the plain JavaScript (`bench/*.js`). The last
 eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has nothing to say.
@@ -36,6 +37,7 @@ eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has not
 | nbody | 194 | 98.7 | 692 | 216 | 349 | 29.7 | 3.09 |
 | raysphere | 68.3 | 52.3 | 269 | 80 | 136 | 10.5 | 1.19 |
 | aspects | 281 | 145 | 716 | 341 | 559 | 32.0 | |
+| events | 63.7 | 67.2 | 243 | 77.0 | 102 | 23.6 | |
 | array | 88.5 | | 217 | 104 | 139 | 19.6 | 4.30 |
 | classes | 180 | | 523 | 240 | 230 | 14.8 | 2.66 |
 | collections | 75.1 | | 217 | 165 | 127 | 67.1 | 45.0 |
@@ -45,7 +47,7 @@ eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has not
 | strings | 101 | | 235 | 202 | 132 | 81.2 | |
 | table | 97.8 | | 128 | 165 | 157 | 141 | |
 
-The first ten without their types: `tsun` on the plain JavaScript, the text Hermes runs.
+The first eleven without their types: `tsun` on the plain JavaScript, the text Hermes runs.
 
 | | tsun, plain | tsun, typed | hermes |
 |---|---|---|---|
@@ -59,6 +61,7 @@ The first ten without their types: `tsun` on the plain JavaScript, the text Herm
 | nbody | 195 | 194 | 216 |
 | raysphere | 91.5 | 68.3 | 80 |
 | aspects | 323 | 281 | 341 |
+| events | 73.9 | 63.7 | 77.0 |
 
 What the numbers say:
 
@@ -69,10 +72,10 @@ What the numbers say:
   where a value is a number and gives those operations instructions of their own (`MulN`,
   `AddN`): on the plain JavaScript it is 1.1 to 1.8 times as fast as `tsun` on `mandelbrot`,
   `particles`, `mat4`, `mat4struct` and `raysphere`. Declared, they are `tsun`'s again, by 1 %
-  (`mandelbrot`) to 28 % (`mat4`). On the other thirteen `tsun` is ahead on the same text, by 5 %
-  (`intloop`, `vecmath`) to 2.2 times (`collections`); `fib`, whose numbers come in as a call's
+  (`mandelbrot`) to 28 % (`mat4`). On the other fourteen `tsun` is ahead on the same text, by 4 %
+  (`events`) to 2.2 times (`collections`); `fib`, whose numbers come in as a call's
   arguments, gets none of those instructions.
-- **`tsun-dere` is 1.3 to 7.6 times `tsun`** where the types are declared: most on fields in
+- **`tsun-dere` is 1.3 to 7.6 times `tsun`** where the types are declared (but on `events`, below): most on fields in
   place (`particles`) and loops of arithmetic (`intloop`, `mandelbrot`), least where every
   operation makes a new vector (`vecmath`, `nbody`, `raysphere`: the objects are still
   allocated, the methods still called; "Through a bundler", below, is the same code with them
@@ -82,6 +85,10 @@ What the numbers say:
   them. The methods a loop calls are not inlined here (no bundler named them); inlined
   (`TSUN_INLINE_OWN=1`), `tsun-dere` takes 65 ms, under half the cell (docs/jit.md, "A typed
   field's miss").
+- **`events` is an app's touch events as the LeCodes SDK delivers them**: handlers subscribed in
+  chains, an event made per call, listeners found in a `Map` and called from arrays, gestures
+  tracked by closures. Little of it is arithmetic, so the types give 14 % and the JIT nothing
+  (5 % slower than `tsun`): what it measures is calls, closures, `Map` and allocation.
 - **Code that declares nothing is interpreted**, with the JIT or without. There V8's JIT is
   1.1 to 12.2 times as fast as `tsun` (and slower on `table`).
 - **V8's JIT is ahead of `tsun-dere`** on every typed program: least on `mandelbrot` (1.1 times),
@@ -94,7 +101,8 @@ What the numbers say:
 What each program stresses: `mandelbrot`, `intloop`, `fib` arithmetic, loops and calls;
 `particles`, `mat4` fields and typed arrays read and written in place; `mat4struct`, `vecmath`,
 `nbody`, `raysphere` small objects made per operation; `aspects` loops over instances of a few
-classes, methods called per instance, a host written twice per instance; `array`, `classes`, `collections`,
+classes, methods called per instance, a host written twice per instance; `events` handlers called
+through listeners, an object per event; `array`, `classes`, `collections`,
 `parser` everyday JavaScript (closures, polymorphic calls, `Map` / `Set`, exceptions); `concat`,
 `strings`, `regexp`, `table` the library (strings, regular expressions, JSON, big objects).
 

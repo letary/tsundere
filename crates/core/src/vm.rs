@@ -145,8 +145,11 @@ pub struct Proto {
     /// `false`, `null`, undefined: no heap value), a number's field as its kind holds it (a
     /// double for `F64`, an int32 for `I32`), undefined for a field without an initialiser or one
     /// only the constructor assigns. What `NewStruct` gives a field its constructor's path stores
-    /// nothing into, and what `InitFields` defines the fields with at once. Empty for any other
-    /// function.
+    /// nothing into, and what `InitFields` defines the fields with at once. The compiler's rule,
+    /// which no verifier can see: a field whose initialiser is a string literal holds undefined
+    /// here, a placeholder (a heap value is none of these), every `NewStruct` of the class gives
+    /// it an argument (the string, loaded into the window after the call's arguments), and the
+    /// class's constructor has no `InitFields`. Empty for any other function.
     pub layout_values: Box<[Value]>,
     /// Measuring build: its calls since the profiler last read them (`profile.rs`).
     #[cfg(feature = "profile")]
@@ -305,8 +308,8 @@ impl Proto {
     }
 
     /// Gives a base class's constructor with a layout the values of its fields once its
-    /// initialisers ran (`Proto::layout_values`), which the verifier checks: one for each layout
-    /// field, no heap value, a number's field's of its kind.
+    /// initialisers ran (`Proto::layout_values`, a placeholder for a string's), which the verifier
+    /// checks: one for each layout field, no heap value, a number's field's of its kind.
     pub fn with_layout_values(mut self, values: Vec<Value>) -> Proto {
         self.layout_values = values.into_boxed_slice();
         self

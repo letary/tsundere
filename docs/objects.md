@@ -258,7 +258,9 @@ there once it is defined.
   slot ([language.md](language.md), "Typed fields").
 - **`new` without its call** (`NewStruct`: [language.md](language.md), "Typed fields"). The compiler gives a class that extends nothing, whose instances get nothing
   but its layout's fields, each initialiser a constant, the values they hold once defined
-  (`Proto::layout_values`: no heap value, a number's of its kind, which the verifier checks).
+  (`Proto::layout_values`: no heap value, a number's of its kind, which the verifier checks; a
+  string literal's field holds a placeholder there, and each `NewStruct` gives it the string as
+  one more argument, loaded into the window after the call's).
   Writing a field by its place in the class's list is right only when the instance's shape is the
   layout of exactly those fields: when `new` caches its instance shape on the constructor's
   `Proto` it notes whether it is (`Proto::inst_whole`, `structs::is_layout_of`: every name there,
@@ -267,7 +269,8 @@ there once it is defined.
   `prototype`, still a prototype, the epoch), and misses when the shape is no such layout (a name
   left out); compiled code tests the same words. The constructor of such a class, called,
   defines its fields at once by the same proof (`InitFields`: the instance's shape the cached
-  one, and `inst_whole`): each slot its value, the definitions skipped; else they run.
+  one, and `inst_whole`): each slot its value, the definitions skipped; else they run. Not a class
+  with a string field: its constructor defines its fields as written.
 - **What differs from JS**, all of it before the constructors are done or in the order of the
   keys (`tests/cases/class-fields-differs.js` has each as JS has it; `class-layout.ts` what stays
   the same): a field of a derived class is there, undefined, while its parent's constructor runs

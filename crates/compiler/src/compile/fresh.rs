@@ -44,7 +44,8 @@
 //! p`, in statements, blocks and comma expressions) up to its end or a `return;` (`StorePath`). At
 //! such a `new` of a class known at the call (as above), every argument still made, the instance
 //! is made with each field given its argument, its other fields their initialisers' constants
-//! (`Proto::layout_values`): `NewStruct` names the constructor's function and which argument each
+//! (`Proto::layout_values`; a string literal, no constant there, loaded into the window after the
+//! arguments and given as one more: `Direct::strings`): `NewStruct` names the constructor's function and which argument each
 //! field takes (by the layout's place of the field), and misses (to the `new` as written, placed
 //! after the statement as a converting read's stub is) when the callee is no closure of that
 //! function, a number field's argument is no number or the instance's shape is not the layout of
@@ -53,7 +54,8 @@
 //! `Proto::inst_whole`). Why it is the same program: the constructor would run nothing but those
 //! stores (a number given to a number field stored as its kind, a reference as it is, an array
 //! given to an `f64[]` / `i32[]` field made dense first, as its store makes it) after its
-//! initialisers (each a constant into its own slot, which a definition there writes), and an
+//! initialisers (each a constant or a string into its own slot, which a definition there
+//! writes; a string's count the slot's, moved out of its register), and an
 //! instance no code saw yet cannot tell when it was made. A hoisted function compiled before the
 //! class names its constructor once it is compiled (`fix_new_structs`).
 
@@ -105,19 +107,33 @@ pub(super) struct DenseCallees {
 /// comment): one that extends nothing, compiled with its layout (`Proto::layout_fields`: a
 /// TypeScript source's, a bundler's tree's), whose instances get nothing at their `new` but the
 /// fields its layout lists (`class::layout_names`: no field under a computed name, no private
-/// member, no `accessor`), each initialiser a constant of no heap value (`constant`). Its
-/// layout's names in order with their kinds (`Structs::field_kinds`: `F64` / `I32` a typed
-/// field's, `Dyn` any other), and the value each holds once the initialisers ran
-/// (`Proto::layout_values`, which `class.rs` gives the constructor's proto).
+/// member, no `accessor`), each initialiser a constant of no heap value (`constant`) or, on a
+/// field of no number kind, a string literal (`strings`). Its layout's names in order with their
+/// kinds (`Structs::field_kinds`: `F64` / `I32` a typed field's, `Dyn` any other), and the value
+/// each holds once the initialisers ran, undefined for a string's (`Proto::layout_values`, which
+/// `class.rs` gives the constructor's proto).
 pub(super) struct Direct {
     pub(super) fields: Vec<(String, Option<Ty>)>,
     pub(super) values: Vec<Value>,
+    /// The fields whose initialiser is a string literal, by their place, with the literal. Their
+    /// `values` hold undefined, a placeholder: a layout value is no heap value (nothing counts
+    /// it, and a bytecode file writes numbers and primitives there). So each `NewStruct` of the
+    /// class gives such a field an argument (the string loaded into the window after the call's
+    /// own, `new_struct`, unless the constructor's path stores a parameter there), and its
+    /// constructor has no `InitFields` (which would write the placeholder): it defines its fields
+    /// as written.
+    pub(super) strings: Vec<(usize, Str)>,
+    /// An initialiser is `undefined` by name: the global's value only where no binding of that
+    /// name is in the class's scope, which this walk does not see; the class's compile decides
+    /// (`class.rs`, as `Compiler::const_prim` does), and the class is no `Direct` where one is.
+    pub(super) names_undefined: bool,
 }
 
 /// The value of a field's initialiser that is a constant of no heap value, as the field holds it
 /// once defined: a number literal (signed or in parentheses: `const_num`) as the compiler makes
-/// it (`Value::literal`: -0 a double), `true`, `false`, `null`, `void` of a literal; for a field
-/// of kind `F64` / `I32`, only a number, converted as `DefField` converts it (`+x`, `x | 0`).
+/// it (`Value::literal`: -0 a double), `true`, `false`, `null`, `void` of a literal, `undefined`
+/// by name (`Direct::names_undefined`: the global's, which the class's compile checks); for a
+/// field of kind `F64` / `I32`, only a number, converted as `DefField` converts it (`+x`, `x | 0`).
 fn constant(e: &Expr, kind: Ty) -> Option<Value> {
     if let Some(n) = super::expr::const_num(e) {
         return Some(match kind {
@@ -133,6 +149,7 @@ fn constant(e: &Expr, kind: Ty) -> Option<Value> {
         Expr::Lit(Lit::Bool(b)) => Some(if b.value { Value::TRUE } else { Value::FALSE }),
         Expr::Lit(Lit::Null(_)) => Some(Value::NULL),
         Expr::Unary(u) if u.op == UnaryOp::Void && matches!(unparen(&u.arg), Expr::Lit(Lit::Num(_) | Lit::Bool(_) | Lit::Null(_))) => Some(Value::UNDEFINED),
+        Expr::Ident(id) if id.sym == "undefined" => Some(Value::UNDEFINED),
         _ => None,
     }
 }
@@ -150,6 +167,8 @@ fn direct_class(c: &Class, s: &Structs) -> Option<Direct> {
     let kinds = s.field_kinds.get(&c.span.lo);
     let kind = |n: &str| kinds.and_then(|k| k.iter().find(|(m, _)| m == n)).map_or(Ty::Dyn, |(_, t)| *t);
     let mut values: Vec<Value> = vec![Value::UNDEFINED; names.len()];
+    let mut names_undefined = false;
+    let mut strings: Vec<(usize, Str)> = Vec::new();
     for m in &c.body {
         match m {
             ClassMember::ClassProp(p) if p.is_static || p.declare || p.is_abstract => {}
@@ -162,8 +181,18 @@ fn direct_class(c: &Class, s: &Structs) -> Option<Direct> {
                     _ => return None,
                 };
                 let j = names.iter().position(|n| *n == name)?;
+                strings.retain(|(k, _)| *k != j);
                 values[j] = match &p.value {
-                    Some(e) => constant(e, kind(&name))?,
+                    // A string on a field of no number kind (a placeholder: `Direct::strings`).
+                    Some(e) if kind(&name) == Ty::Dyn && matches!(unparen(e), Expr::Lit(Lit::Str(_))) => {
+                        let Expr::Lit(Lit::Str(lit)) = unparen(e) else { unreachable!() };
+                        strings.push((j, lit.clone()));
+                        Value::UNDEFINED
+                    }
+                    Some(e) => {
+                        names_undefined |= matches!(unparen(e), Expr::Ident(id) if id.sym == "undefined");
+                        constant(e, kind(&name))?
+                    }
                     None if kind(&name) == Ty::Dyn => Value::UNDEFINED,
                     None => return None,
                 };
@@ -174,8 +203,22 @@ fn direct_class(c: &Class, s: &Structs) -> Option<Direct> {
             _ => {}
         }
     }
-    Some(Direct { fields: names.iter().map(|n| (n.clone(), Some(kind(n)))).collect(), values })
+    Some(Direct { fields: names.iter().map(|n| (n.clone(), Some(kind(n)))).collect(), values, names_undefined, strings })
 }
+
+/// A `NewStruct` the compiler makes (`new_struct_site`): the class, each field's argument (four
+/// bits a field), the dense word (two bits a field), and the string literals loaded after the
+/// call's arguments, in order: the arguments `n`, `n + 1`, ... of the `NewStruct`, which the map
+/// gives their fields (`Direct::strings`).
+pub(super) struct StructSite {
+    class: BytePos,
+    map: u64,
+    bits: u32,
+    strings: Vec<Str>,
+}
+
+/// The registers a function may have (`Compiler::alloc`'s bound).
+const MAX_REGS: usize = 250;
 
 /// A path through a class's constructor, from its entry to its end, on which it does nothing but
 /// store its parameters into its fields (`NewStruct`, `calls::new_struct` in the VM):
@@ -784,11 +827,12 @@ impl Compiler {
     /// function, its fields' arguments (four bits a field, in two words) and its dense fields, when
     /// the callee is a class (`Direct`) of at most `NEW_STRUCT_FIELDS` fields known at the call (as
     /// `dense_args` knows one) whose constructor's path, given the arguments' constant tests, only
-    /// stores arguments the call gives into fields. `dense`: the arguments
+    /// stores arguments the call gives into fields, and each string field it stores nothing into
+    /// takes one of at most `NEW_STRUCT_FIELDS` arguments (`StructSite::strings`). `dense`: the arguments
     /// made dense where made already (their fields need not make them so again). Not in a
     /// generator or an async function, where the miss's code placed after the statement could
     /// hold a `yield` (`convert`), nor in a stub's own code.
-    pub(super) fn new_struct_site(&self, callee: &Expr, args: &[ExprOrSpread], dense: &[(usize, Ty)]) -> Option<(BytePos, u64, u32)> {
+    pub(super) fn new_struct_site(&self, callee: &Expr, args: &[ExprOrSpread], dense: &[(usize, Ty)]) -> Option<StructSite> {
         let f = self.fns.last()?;
         if f.generator || f.asynk || self.no_spec || self.conv_view {
             return None;
@@ -804,7 +848,8 @@ impl Compiler {
             _ => return None,
         };
         // The class's layout (`Direct`).
-        let fields: &[(String, Option<Ty>)] = &d.direct.get(&pos)?.fields;
+        let direct = d.direct.get(&pos)?;
+        let fields: &[(String, Option<Ty>)] = &direct.fields;
         let truthy = |j: usize| match args.get(j) {
             Some(a) => self.const_truthy(&a.expr),
             None => Some(false),
@@ -831,15 +876,46 @@ impl Compiler {
                 _ => {}
             }
         }
-        Some((pos, map, bits))
+        // Each string field the path stores nothing into: its literal, an argument after the
+        // call's own (`Direct::strings`), one for each field (an argument moves into one field).
+        let mut strings = Vec::new();
+        for (field, lit) in &direct.strings {
+            if path.stores.iter().any(|(f, _)| f == field) {
+                continue;
+            }
+            let at = args.len() + strings.len();
+            if at >= tsundere_core::interp::NEW_STRUCT_FIELDS {
+                return None;
+            }
+            map |= (at as u64) << (4 * field);
+            bits &= !(3 << (2 * field));
+            strings.push(lit.clone());
+        }
+        Some(StructSite { class: pos, map, bits, strings })
     }
 
     /// `NewStruct` of the window `w` with `n` arguments, the object in `save` (`new_struct_site`'s
     /// `site`); its miss is the `new` as written (`NewSelf`, `NewEnd`), placed after the statement
-    /// as a converting read's stub is (`convert::flush_stubs`).
-    pub(super) fn new_struct(&mut self, w: usize, n: usize, save: usize, site: (BytePos, u64, u32)) -> R<()> {
-        let (class, map, bits) = site;
-        let pos = self.emit(enc_abc(Op::NewStruct, w as u32, n as u32, save as u32));
+    /// as a converting read's stub is (`convert::flush_stubs`). The site's strings are loaded into
+    /// registers of their own right after the arguments (the top of the temporaries, which the
+    /// caller's mark frees with the window) and are arguments of the `NewStruct` only: the miss
+    /// is the `new` of the `n` arguments, above which they are dead registers, as any temporary
+    /// is once released (a frame built there overwrites them through `set`, a return releases
+    /// them). Where they would not be at the window's top or past the registers a function has,
+    /// the `new` as written.
+    pub(super) fn new_struct(&mut self, w: usize, n: usize, save: usize, site: StructSite) -> R<()> {
+        let StructSite { class, map, bits, strings } = site;
+        if !strings.is_empty() {
+            if self.mark() != w + 4 + n || w + 4 + n + strings.len() > MAX_REGS {
+                self.construct_self(w, n, save);
+                return Ok(());
+            }
+            let r = self.alloc(strings.len(), strings[0].span)?;
+            for (k, lit) in strings.iter().enumerate() {
+                self.expr_to(&Expr::Lit(Lit::Str(lit.clone())), r + k)?;
+            }
+        }
+        let pos = self.emit(enc_abc(Op::NewStruct, w as u32, (n + strings.len()) as u32, save as u32));
         // A constructor compiled after this function (a hoisted declaration's `new`) is named once
         // it is (`fix_new_structs`).
         match self.struct_ctors.get(&class) {

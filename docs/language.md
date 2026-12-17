@@ -181,11 +181,13 @@ the type ("Object literals", below). `number` stays a hint ("Number hints").
   heritage that is a call): each typed instruction proves its slot at run time, from the
   receiver's shape, and keeps it with the shape it caches.
 - **`new` without its call** ("How typed code is compiled"): a class that
-  extends nothing, whose field initialisers are constants (a number; `true`, `false`, `null` for
-  a field of no number kind), with no private member, whose constructor on the path the call's
+  extends nothing, whose field initialisers are constants (a number; `true`, `false`, `null`,
+  `void 0`, `undefined` where no binding of that name is in scope, a string literal, for a field
+  of no number kind), with no private member, whose constructor on the path the call's
   constant arguments choose only stores its parameters into its fields (`this.x = x`), is made at
   `new C(...)` (by its name, the module's binding or its own inside it) with no frame: each field
-  its argument or its initialiser's value (`Proto::layout_values`). It is made so only while the
+  its argument or its initialiser's value (`Proto::layout_values`; a string, which is no such
+  value, loaded at the `new` as one more argument). It is made so only while the
   instance's shape is the layout of exactly the class's fields, proved with the shape `new` caches
   under the prototype epoch ([objects.md](objects.md), "Class layouts"): a name left out for a
   property up the chain (a setter the constructor's assignment calls), a number field given no
@@ -193,7 +195,7 @@ the type ("Object literals", below). `number` stays a hint ("Number hints").
   first two take the `new` as written. A host makes instances of such a class from numbers
   ([native-calls.md](native-calls.md), "Results").
 - **Its fields defined at once:** such a class's constructor (one that extends nothing, its
-  initialisers constants), when it is called, defines its fields with one instruction
+  initialisers constants, none a string), when it is called, defines its fields with one instruction
   (`InitFields`) where the instance is the layout of exactly its fields, which writes each field's
   value into its slot; else (a name left out for a property up the chain) the definitions run one
   by one. The same as the definitions: each field is a data property of the instance already.
@@ -213,7 +215,7 @@ the type ("Object literals", below). `number` stays a hint ("Number hints").
   fields are defined at once (`InitFields`; 29.3 and 37.0 before, a `check-fast` build).
 
 **Object literals.** `f64` / `i32` on a property of an object type (a `type` alias of an object
-type literal, an `interface`) is the same contract for an object literal that is the value of a
+type literal, generic or not, an `interface` without type parameters) is the same contract for an object literal that is the value of a
 place declared with the type: a `const` / `let`, a function's result (`return { ... }`, an arrow's
 expression body), an instance field (`at: Vec2 = { x: 0, y: 0 }`), a parameter of the module's
 function the literal is passed to (`dist({ x: 1, y: 2 })`: a function declared once and never
@@ -474,9 +476,13 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
 - **Predictions** (`compile/structs`): a variable, parameter or result declared with a dense
   array, a typed array, an object type, a class whose fields carry hints or types or an array of
   its instances (`Vec3[]`; a field declared with such a class too) (a number's among them: "Number hints"; the typed fields of the classes it
-  extends that the module declares under a name of their own too, and an object type's properties
+  extends that the module declares, or a variable it never assigns holds, too, and an object type's properties
   declared `f64` / `i32`: "Typed fields"); `new
-  C(...)`; `this` in the class's methods. A prediction is a hint, never a type.
+  C(...)`; `this` in the class's methods. A prediction is a hint, never a type. A class named with
+  type arguments is that class, one layout whatever they are (`TouchStartEvent<Button>` is a
+  `TouchStartEvent`); a generic `type` alias is what it is for any arguments, its parameters
+  anything (`type Maybe<T> = Ev<T> | null` is an `Ev`); a type parameter is never the module's type
+  of its name, and a field declared with one (`target!: T`) is an ordinary one.
 - **Guarded reads:** `p.x` of a predicted instance's typed field is
   `GetFieldF` / `GetFieldW`: the receiver's shape compared with the one the instruction caches,
   the slot it was proved for read raw, a jump on a miss.

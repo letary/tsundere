@@ -426,7 +426,8 @@ impl<'a> Gen<'a> {
     /// prototype the one that shape was made for, a cell off its free list, under the epoch it was
     /// proved under, and the layout of its own fields: `Proto::inst_whole`) and its fields stored:
     /// R[C] holds it, a reference's count moved out of the window, a field given no argument its
-    /// initialiser's constant (`Proto::layout_values`). Any other callee, a number field given no number, miss
+    /// initialiser's constant (`Proto::layout_values`; a string field always takes an argument, the
+    /// string the compiler loaded, counted in the frame before this as any argument). Any other callee, a number field given no number, miss
     /// before anything is done (the `new` as written); an empty or stale cache, an empty free
     /// list, go to the VM's `new_struct`, which makes it or misses, and so does every third pass in
     /// the fuel mode.

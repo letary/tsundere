@@ -303,7 +303,8 @@ What it proves, in short:
   functions, captured variables, templates, atoms that exist), jumps and handlers on instruction
   boundaries, caches empty, no VM-only opcode (`Halt`, `GetterEnd`, `SetterEnd`), constants a
   literal could be (a NaN only the canonical one), a header the call rules can use; a class's
-  layout values constants of their fields' kinds, no heap value, which `NewStruct` names only for
+  layout values constants of their fields' kinds, no heap value (a string field's a placeholder,
+  which the compiler's `NewStruct`s give the string as an argument), which `NewStruct` names only for
   a base class of at most 16 fields that has them and `InitFields` appears only in such a
   class's constructor; an inlined body's guard names a function of the module and its miss an
   instruction.

@@ -181,7 +181,8 @@
 //!   misses. Its words are proved (`structure.rs`): the constructor a base class's of a layout
 //!   of at most sixteen fields with the values of its fields
 //!   (`Proto::layout_values`: one for each, no heap value, a number's field's a number of its
-//!   kind: `header`), each field's argument inside the window and no argument taken twice (a
+//!   kind: `header`; a placeholder for a field the compiler gives a string as an argument, which
+//!   only the program's result depends on), each field's argument inside the window and no argument taken twice (a
 //!   reference's count moves into its field), only a reference field making an array dense; its
 //!   window like `NewSelf`'s, and spent after it as after a call (`flow.rs`). `InitFields` (a
 //!   base class's fields defined at once, `classes::init_fields`) is only in such a class's

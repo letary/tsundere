@@ -6,8 +6,8 @@
 //! kind, then the constructors run), `NewStruct`, a `new` made without its call
 //! (`interp::calls::new_struct`: each number field given its argument, which must already be a
 //! number, as its kind holds it; a class whose instance shape is the layout of exactly its own
-//! fields, `is_layout_of`, any other field its initialiser's constant, `Proto::layout_values`,
-//! which the verifier proves of its kind), a host's value of a class (`host::new_struct`: the
+//! fields, `is_layout_of`, any other field its argument or its initialiser's constant,
+//! `Proto::layout_values`, which the verifier proves of its kind), a host's value of a class (`host::new_struct`: the
 //! host's numbers as their slots hold them, the other fields zeros), and `NewObj` of an object
 //! literal made in a typed layout (docs/objects.md, "Literal layouts": `shape::literal_shape`
 //! with kinds; each value it moves into a number's slot a double or an int32 as the slot's kind
@@ -31,7 +31,8 @@
 //! - a class's field definition (`DefField`, `interp/define.rs`): a number converted in place, any
 //!   other value with ToNumber first, then the definition with the number; a base class's fields
 //!   defined at once (`InitFields`, `interp/classes.rs`): its initialisers' constants, each of its
-//!   field's kind (`Proto::layout_values`, which the verifier proves);
+//!   field's kind (`Proto::layout_values`, which the verifier proves; a string's field is never a
+//!   number's);
 //! - the typed instructions (`SetFieldF` / `SetFieldW`): a value of the slot's kind already.
 //!
 //! What cannot keep it moves the object to an ordinary shape, whose slots are still what they

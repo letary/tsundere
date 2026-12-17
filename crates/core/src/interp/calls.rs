@@ -661,7 +661,9 @@ pub const NEW_STRUCT_FIELDS: usize = 16;
 /// dense fields, the miss: `new R[A](...)` with the B arguments of the window at R[A] (as
 /// `NewSelf`), where the compiler proved that F's constructor, given the arguments' constant
 /// tests, only stores its parameters into its fields and returns (and that its field initialisers
-/// are the constants `Proto::layout_values` holds): when R[A] is a closure
+/// are the constants `Proto::layout_values` holds, a string's given as an argument instead, which
+/// the compiler loads into the window after the call's own: B counts it, the miss's `NewSelf`
+/// does not, and leaves it in a dead register): when R[A] is a closure
 /// of F, R[C] = the instance `new` makes (`func::new_this`), each field given the argument its
 /// four bits name, unless its two bits of the dense word say it takes none (`NEW_STRUCT_NONE`)
 /// (a reference's count moves out of the window; a number's field takes a number,

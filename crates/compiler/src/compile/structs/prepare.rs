@@ -1,6 +1,10 @@
 //! What a compile knows before it compiles: the module's classes, the hints of its
 //! annotations (a script's own: a bundler's tree brings a table) and of the table, the helpers.
 
+use std::borrow::Cow;
+
+use swc_ecma_visit::{VisitMut, VisitMutWith};
+
 use super::*;
 
 /// A class of the module, at any depth: what the predictions need of it.
@@ -8,6 +12,9 @@ pub(super) struct Found {
     pos: BytePos,
     /// Its declaration's name (a type name the annotations can use).
     name: Option<String>,
+    /// The name its value has in the module, which an `extends` names it by: its declaration's, or
+    /// the variable it initialises (`let B = class extends A {}`, as a bundler writes a class).
+    bound: Option<String>,
     /// Its instance fields with a plain name and a type annotation (for their hints).
     typed: Vec<(String, TsType)>,
     methods: HashMap<String, BytePos>,
@@ -31,15 +38,15 @@ pub(super) struct Found {
     members: Vec<String>,
 }
 
-pub(super) struct Classes(Vec<Found>);
+/// The classes of a module, and the type parameters in scope where the visit is.
+pub(super) struct Classes(Vec<Found>, TypeScope);
 
 impl Classes {
     /// A class as the compile sees it.
-    fn visit(&mut self, c: &Class, name: Option<String>) {
-        self.found(c, name)
-    }
-
-    fn found(&mut self, c: &Class, name: Option<String>) {
+    fn found(&mut self, c: &Class, name: Option<String>, bound: Option<String>) {
+        // A field declared with a type parameter (its class's, or an enclosing function's) is
+        // anything: an ordinary slot, with no hint.
+        let params: Vec<String> = self.1.0.iter().cloned().chain(param_names(c.type_params.as_deref())).collect();
         let (layout, whole) = crate::compile::class::layout_names(c);
         let contracts = typed_contracts(c, whole);
         let values = c
@@ -74,7 +81,7 @@ impl Classes {
             .iter()
             .filter_map(|m| match m {
                 ClassMember::ClassProp(p) if !p.is_static && !p.is_abstract => match (&p.key, &p.type_ann) {
-                    (PropName::Ident(id), Some(t)) => Some((id.sym.to_string(), (*t.type_ann).clone())),
+                    (PropName::Ident(id), Some(t)) => Some((id.sym.to_string(), erase(&t.type_ann, &params).into_owned())),
                     _ => None,
                 },
                 _ => None,
@@ -128,6 +135,7 @@ impl Classes {
         self.0.push(Found {
             pos: c.span.lo,
             name,
+            bound,
             typed,
             methods,
             getters,
@@ -186,7 +194,7 @@ const OBJECT_NAMES: &[&str] = &[
 /// the kind the furthest class gives it. A name up the prototype chain (a method's,
 /// `Object.prototype`'s) is left out, as it is at run time. Where the chain
 /// leaves the module the guess is the classes the module has.
-fn chain_of(classes: &[Found], at: usize, by_name: &HashMap<&str, usize>) -> Vec<(String, Ty)> {
+fn chain_of(classes: &[Found], at: usize, by_name: &Bases) -> Vec<(String, Ty)> {
     let chain = chain(classes, at, by_name);
     let mut layout: Vec<(String, Ty)> = Vec::new();
     for &k in chain.iter().rev() {
@@ -203,12 +211,49 @@ fn chain_of(classes: &[Found], at: usize, by_name: &HashMap<&str, usize>) -> Vec
     layout
 }
 
+/// The classes an `extends` may name, by their index.
+struct Bases<'a> {
+    /// The module's own (a statement of its top level), with where each one's node starts: the
+    /// `extends` of one of them names another whatever an inner scope calls so (a minifier gives a
+    /// name again in every scope that does not see it).
+    top: HashMap<&'a str, usize>,
+    top_at: HashSet<BytePos>,
+    /// Those of any depth whose name nothing else of the module has.
+    once: HashMap<&'a str, usize>,
+}
+
+impl Bases<'_> {
+    /// The class `name` is in the `extends` of the class at `pos`.
+    fn of(&self, pos: BytePos, name: &str) -> Option<usize> {
+        let by = if self.top_at.contains(&pos) { &self.top } else { &self.once };
+        by.get(name).copied()
+    }
+}
+
+/// The classes the module's own statements declare or store in a variable, by where each starts.
+fn top_classes(stmts: &[Stmt]) -> HashSet<BytePos> {
+    let mut out = HashSet::new();
+    for s in stmts {
+        match s {
+            Stmt::Decl(Decl::Class(d)) => _ = out.insert(d.class.span.lo),
+            Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => {
+                out.extend(v.decls.iter().filter_map(|d| match d.init.as_deref().map(unparen) {
+                    Some(Expr::Class(e)) if matches!(d.name, Pat::Ident(_)) => Some(e.class.span.lo),
+                    _ => None,
+                }));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The class at `at` and the classes it extends that the module declares by name (`by_name`), the
 /// nearest first.
-fn chain(classes: &[Found], at: usize, by_name: &HashMap<&str, usize>) -> Vec<usize> {
+fn chain(classes: &[Found], at: usize, by_name: &Bases) -> Vec<usize> {
     let mut chain = vec![at];
     while chain.len() < 32 {
-        let Some(&up) = classes[*chain.last().unwrap()].heritage.as_deref().and_then(|h| by_name.get(h)) else { break };
+        let Some(up) = classes[*chain.last().unwrap()].heritage.as_deref().and_then(|h| by_name.of(classes[*chain.last().unwrap()].pos, h)) else { break };
         if chain.contains(&up) {
             break;
         }
@@ -267,13 +312,82 @@ impl Visit for Declared {
 
 impl Visit for Classes {
     fn visit_class_decl(&mut self, d: &ClassDecl) {
-        self.visit(&d.class, Some(d.ident.sym.to_string()));
-        d.class.visit_children_with(self);
+        let name = Some(d.ident.sym.to_string());
+        self.found(&d.class, name.clone(), name);
+        d.class.visit_with(self);
     }
     fn visit_class_expr(&mut self, e: &ClassExpr) {
-        self.visit(&e.class, None);
-        e.class.visit_children_with(self);
+        self.found(&e.class, None, None);
+        e.class.visit_with(self);
     }
+    fn visit_var_declarator(&mut self, d: &VarDeclarator) {
+        match (&d.name, d.init.as_deref().map(unparen)) {
+            (Pat::Ident(b), Some(Expr::Class(e))) => {
+                self.found(&e.class, None, Some(b.id.sym.to_string()));
+                e.class.visit_with(self);
+            }
+            _ => d.visit_children_with(self),
+        }
+    }
+    fn visit_class(&mut self, c: &Class) {
+        let n = self.1.enter(c.type_params.as_deref());
+        c.visit_children_with(self);
+        self.1.0.truncate(n);
+    }
+    fn visit_function(&mut self, f: &Function) {
+        let n = self.1.enter(f.type_params.as_deref());
+        f.visit_children_with(self);
+        self.1.0.truncate(n);
+    }
+    fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+        let n = self.1.enter(a.type_params.as_deref());
+        a.visit_children_with(self);
+        self.1.0.truncate(n);
+    }
+}
+
+/// The type parameters in scope where a visit of the module is: those of the classes, functions
+/// and arrows around it. Such a name is no type of the module (`erase`).
+#[derive(Default)]
+pub(super) struct TypeScope(Vec<String>);
+
+impl TypeScope {
+    /// Adds the parameters `d` declares; what to truncate to when its scope ends.
+    fn enter(&mut self, d: Option<&TsTypeParamDecl>) -> usize {
+        let n = self.0.len();
+        self.0.extend(param_names(d));
+        n
+    }
+}
+
+/// The names of the type parameters `d` declares (`class Ev<T, H>`: `T` and `H`).
+fn param_names(d: Option<&TsTypeParamDecl>) -> impl Iterator<Item = String> + '_ {
+    d.into_iter().flat_map(|d| &d.params).map(|p| p.name.sym.to_string())
+}
+
+/// `t` with the type parameters `names` taken for anything (`any`): a parameter is never the
+/// type of the module that has its name (`class T {}` beside `type Itself<T> = T`), and says
+/// nothing of a value whatever its argument is.
+pub(super) fn erase<'t>(t: &'t TsType, names: &[String]) -> Cow<'t, TsType> {
+    struct Erase<'n>(&'n [String]);
+    impl VisitMut for Erase<'_> {
+        fn visit_mut_ts_type(&mut self, t: &mut TsType) {
+            let param = match t {
+                TsType::TsTypeRef(r) => matches!(&r.type_name, TsEntityName::Ident(id) if self.0.iter().any(|n| id.sym.as_str() == n)).then_some(r.span),
+                _ => None,
+            };
+            match param {
+                Some(span) => *t = TsType::TsKeywordType(TsKeywordType { span, kind: TsKeywordTypeKind::TsAnyKeyword }),
+                None => t.visit_mut_children_with(self),
+            }
+        }
+    }
+    if names.is_empty() {
+        return Cow::Borrowed(t);
+    }
+    let mut t = t.clone();
+    t.visit_mut_with(&mut Erase(names));
+    Cow::Owned(t)
 }
 
 /// The field a helper's body reads of its parameter `p`: `p.x ?? e` or `p.x`.
@@ -311,6 +425,8 @@ pub(super) struct Annotations {
     /// The results declared with an object type, as written, by where their functions start:
     /// what the rules of a literal one returns read (`object_rules`).
     result_types: Vec<(BytePos, TsType)>,
+    /// The type parameters in scope where the visit is.
+    scope: TypeScope,
 }
 
 /// A property of an object type or an interface with a plain name and a type: its name, its type,
@@ -354,12 +470,14 @@ impl TypeNames {
         }
         match t {
             TsType::TsTypeLit(l) => Some(l.members.iter().filter_map(prop_signature).collect()),
-            TsType::TsTypeRef(r) if r.type_params.is_none() => {
+            // (An alias with type parameters is the same for any arguments: `Aliases`.)
+            TsType::TsTypeRef(r) => {
                 let TsEntityName::Ident(id) = &r.type_name else { return None };
                 let name = id.sym.as_str();
                 match self.aliases.get(name) {
                     Some(a) => self.members(a, depth + 1),
-                    None => self.interfaces.get(name).cloned(),
+                    None if r.type_params.is_none() => self.interfaces.get(name).cloned(),
+                    None => None,
                 }
             }
             TsType::TsParenthesizedType(p) => self.members(&p.type_ann, depth + 1),
@@ -384,17 +502,22 @@ impl Annotations {
             TsType::TsTypeRef(r) => {
                 let TsEntityName::Ident(id) = &r.type_name else { return None };
                 let name = id.sym.as_str();
-                if let Some(params) = &r.type_params {
-                    return match (name, &params.params[..]) {
-                        ("Array" | "ReadonlyArray", [e]) => self.array(e, depth + 1),
-                        _ => None,
-                    };
+                let args = r.type_params.as_deref().map(|p| &p.params[..]);
+                if let ("Array" | "ReadonlyArray", Some([e])) = (name, args) {
+                    return self.array(e, depth + 1);
                 }
+                // A class with type arguments is that class: one class has one layout whatever
+                // its arguments are (`Ev<Button>` is an `Ev`). An alias with them is what it is
+                // for any arguments (`Aliases`).
                 if let Some(p) = self.classes.get(name).filter(|p| self.hinted_classes.contains(p)) {
                     return Some(Hint::Class(*p));
                 }
                 if let Some(a) = self.types.aliases.get(name) {
                     return self.hint(a, depth + 1);
+                }
+                // Another generic (`Map<K, V>`, a generic interface) predicts nothing.
+                if args.is_some() {
+                    return None;
                 }
                 if let Some(fields) = self.types.interfaces.get(name) {
                     return self.object(fields, depth + 1);
@@ -467,8 +590,10 @@ impl Annotations {
         match t {
             TsType::TsKeywordType(k) => k.kind == TsKeywordTypeKind::TsNumberKeyword,
             TsType::TsParenthesizedType(p) => self.number(&p.type_ann, depth + 1),
-            TsType::TsTypeRef(r) if r.type_params.is_none() => match &r.type_name {
-                TsEntityName::Ident(id) => matches!(id.sym.as_str(), "f64" | "i32") || self.types.aliases.get(id.sym.as_str()).is_some_and(|a| self.number(a, depth + 1)),
+            TsType::TsTypeRef(r) => match &r.type_name {
+                TsEntityName::Ident(id) => {
+                    (r.type_params.is_none() && matches!(id.sym.as_str(), "f64" | "i32")) || self.types.aliases.get(id.sym.as_str()).is_some_and(|a| self.number(a, depth + 1))
+                }
                 _ => false,
             },
             TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) => {
@@ -509,51 +634,81 @@ pub(super) fn prop_signature(m: &TsTypeElement) -> Option<Member> {
     Some(Member { name: id.sym.to_string(), ty: (*p.type_ann.as_ref()?.type_ann).clone(), optional: p.optional })
 }
 
+impl Annotations {
+    /// The hint of a function's declared result `t`, at `at` where the function starts.
+    fn result(&mut self, at: BytePos, t: Option<&TsTypeAnn>) {
+        let Some(t) = t else { return };
+        let t = erase(&t.type_ann, &self.scope.0);
+        if let Some(h) = self.field_hint(&t, 0) {
+            if matches!(h, Hint::Object(_)) {
+                self.result_types.push((at, t.into_owned()));
+            }
+            self.results.push((at, h));
+        }
+    }
+}
+
 impl Visit for Annotations {
     fn visit_binding_ident(&mut self, b: &BindingIdent) {
         if let Some(t) = &b.type_ann
-            && let Some(h) = self.field_hint(&t.type_ann, 0)
+            && let Some(h) = self.field_hint(&erase(&t.type_ann, &self.scope.0), 0)
         {
             self.bindings.push((b.id.span.lo, h));
         }
     }
+    fn visit_class(&mut self, c: &Class) {
+        let n = self.scope.enter(c.type_params.as_deref());
+        c.visit_children_with(self);
+        self.scope.0.truncate(n);
+    }
     fn visit_function(&mut self, f: &Function) {
-        if let Some(t) = &f.return_type
-            && let Some(h) = self.field_hint(&t.type_ann, 0)
-        {
-            if matches!(h, Hint::Object(_)) {
-                self.result_types.push((f.span.lo, (*t.type_ann).clone()));
-            }
-            self.results.push((f.span.lo, h));
-        }
+        let n = self.scope.enter(f.type_params.as_deref());
+        self.result(f.span.lo, f.return_type.as_deref());
         f.visit_children_with(self);
+        self.scope.0.truncate(n);
     }
     fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
-        if let Some(t) = &a.return_type
-            && let Some(h) = self.field_hint(&t.type_ann, 0)
-        {
-            if matches!(h, Hint::Object(_)) {
-                self.result_types.push((a.span.lo, (*t.type_ann).clone()));
-            }
-            self.results.push((a.span.lo, h));
-        }
+        let n = self.scope.enter(a.type_params.as_deref());
+        self.result(a.span.lo, a.return_type.as_deref());
         a.visit_children_with(self);
+        self.scope.0.truncate(n);
     }
 }
 
-/// The type aliases and the interfaces a module declares, by name.
-pub(super) struct Aliases(HashMap<String, TsType>, HashMap<String, Vec<Member>>);
+/// The type aliases and the interfaces a module declares, by name (and the type parameters in
+/// scope where the visit is, which are none of them: `erase`).
+pub(super) struct Aliases(HashMap<String, TsType>, HashMap<String, Vec<Member>>, TypeScope);
 
 impl Visit for Aliases {
+    /// An alias with type parameters is what it is for any arguments, its parameters anything:
+    /// `Surface<T> = Ev<T>` is an `Ev`, `Itself<T> = T` nothing.
     fn visit_ts_type_alias_decl(&mut self, d: &TsTypeAliasDecl) {
-        if d.type_params.is_none() {
-            self.0.insert(d.id.sym.to_string(), (*d.type_ann).clone());
-        }
+        let n = self.2.enter(d.type_params.as_deref());
+        self.0.insert(d.id.sym.to_string(), erase(&d.type_ann, &self.2.0).into_owned());
+        self.2.0.truncate(n);
     }
+    /// (An interface with type parameters is left out: what its members are depends on them.)
     fn visit_ts_interface_decl(&mut self, d: &TsInterfaceDecl) {
         if d.type_params.is_none() && d.extends.is_empty() {
-            self.1.insert(d.id.sym.to_string(), d.body.body.iter().filter_map(prop_signature).collect());
+            let scope = &self.2.0;
+            let members = d.body.body.iter().filter_map(prop_signature).map(|m| Member { ty: erase(&m.ty, scope).into_owned(), ..m }).collect();
+            self.1.insert(d.id.sym.to_string(), members);
         }
+    }
+    fn visit_class(&mut self, c: &Class) {
+        let n = self.2.enter(c.type_params.as_deref());
+        c.visit_children_with(self);
+        self.2.0.truncate(n);
+    }
+    fn visit_function(&mut self, f: &Function) {
+        let n = self.2.enter(f.type_params.as_deref());
+        f.visit_children_with(self);
+        self.2.0.truncate(n);
+    }
+    fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+        let n = self.2.enter(a.type_params.as_deref());
+        a.visit_children_with(self);
+        self.2.0.truncate(n);
     }
 }
 
@@ -837,11 +992,11 @@ impl Compiler {
         let mut s = Structs::default();
         let table = self.table.types().clone();
         let mut found = {
-            let mut v = Classes(Vec::new());
+            let mut v = Classes(Vec::new(), TypeScope::default());
             stmts.visit_with(&mut v);
             v.0
         };
-        let mut aliases = Aliases(HashMap::new(), HashMap::new());
+        let mut aliases = Aliases(HashMap::new(), HashMap::new(), TypeScope::default());
         stmts.visit_with(&mut aliases);
         // The annotations of a script read by name (a bundler's tree has none left).
         let class_names: HashMap<String, BytePos> = found.iter().filter_map(|c| Some((c.name.clone()?, c.pos))).collect();
@@ -852,6 +1007,7 @@ impl Compiler {
             bindings: Vec::new(),
             results: Vec::new(),
             result_types: Vec::new(),
+            scope: TypeScope::default(),
         };
         // The fields of a class declared `f64` / `i32` that keep that contract (docs/language.md,
         // "Typed fields"): a bundler's struct class's listed ones, the table's (a bundler's tree
@@ -874,18 +1030,21 @@ impl Compiler {
         // What a class's instance is predicted to have: its fields' hints (the table's, else the
         // annotations'), and its typed fields and those of the classes it extends that the module
         // declares, with their slots where the compile guesses them (`chain_of`; each read proves
-        // its slot at run time). A heritage is the class of that name only where the module
-        // declares nothing else of the name. A field declared with a class is predicted its
+        // its slot at run time). A heritage is the class of that name where the module never
+        // assigns it (`Bases`). A field declared with a class is predicted its
         // instance where that class's instances are predicted something: found again until no
         // class is added.
         let mut declared = Declared(HashMap::new());
         stmts.visit_with(&mut declared);
-        let by_name: HashMap<&str, usize> = found
-            .iter()
-            .enumerate()
-            .filter_map(|(k, c)| Some((c.name.as_deref()?, k)))
-            .filter(|(n, _)| declared.0.get(*n) == Some(&1))
-            .collect();
+        let written = crate::compile::infer::module_writes(stmts);
+        let named = || found.iter().enumerate().filter_map(|(k, c)| Some((c.bound.as_deref()?, k))).filter(|(n, _)| !written.contains(*n));
+        let mut top_at = top_classes(stmts);
+        top_at.retain(|at| !at.is_dummy());
+        let by_name = Bases {
+            top: named().filter(|(_, k)| top_at.contains(&found[*k].pos)).collect(),
+            once: named().filter(|(n, _)| declared.0.get(*n) == Some(&1)).collect(),
+            top_at,
+        };
         // Each class's own field hints (the table's, else its annotations'), for the chains below.
         let own_hints = |c: &Found, read: &Annotations| -> Vec<(String, Hint)> {
             match table.field_hints.get(&c.pos) {
