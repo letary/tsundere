@@ -433,10 +433,7 @@ pub(crate) unsafe fn release_window(nb: *mut Value, nparams: usize, nregs: usize
 #[inline(always)]
 pub(crate) unsafe fn release_window_inline(nb: *mut Value, nparams: usize, nregs: usize, nargs: usize, caller: *mut Value) {
     unsafe {
-        let caller_end = caller.add((*(*caller.sub(3)).ptr::<Closure>()).obj.hdr.b as usize);
-        let own = (caller_end as usize).saturating_sub(nb as usize) / size_of::<Value>();
-        let end = own.min(nregs).max(1 + nargs.min(nregs.saturating_sub(1)));
-        for j in 1 + nparams..end {
+        for j in 1 + nparams..window_end(nb, nregs, nargs, caller) {
             let p = nb.add(j);
             let x = *p;
             if x.is_heap() {
@@ -444,6 +441,17 @@ pub(crate) unsafe fn release_window_inline(nb: *mut Value, nparams: usize, nregs
                 decref(x);
             }
         }
+    }
+}
+
+/// Where `release_window` stops (its slots from `1 + nparams` up to this): the callee's slots
+/// that are the caller's registers, or its arguments, whichever reach further.
+#[inline(always)]
+pub(crate) unsafe fn window_end(nb: *mut Value, nregs: usize, nargs: usize, caller: *mut Value) -> usize {
+    unsafe {
+        let caller_end = caller.add((*(*caller.sub(3)).ptr::<Closure>()).obj.hdr.b as usize);
+        let own = (caller_end as usize).saturating_sub(nb as usize) / size_of::<Value>();
+        own.min(nregs).max(1 + nargs.min(nregs.saturating_sub(1)))
     }
 }
 

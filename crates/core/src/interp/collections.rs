@@ -48,6 +48,13 @@ const UNDEFINED: &Value = &Value::UNDEFINED;
 /// `next`, is always the call).
 #[inline(never)]
 pub(super) unsafe fn call(vm: *mut Vm, n: *const Native, this: *mut Value, nargs: usize) -> Value {
+    unsafe { call_inline(vm, n, this, nargs) }
+}
+
+/// `call`, inline: in compiled code's call of such a builtin (`jit::calls::call`), which reaches
+/// it with no call of its own in between.
+#[inline(always)]
+pub(super) unsafe fn call_inline(vm: *mut Vm, n: *const Native, this: *mut Value, nargs: usize) -> Value {
     unsafe {
         let key = if nargs > 0 { this.add(1) as *const Value } else { UNDEFINED as *const Value };
         let r = match (*n).obj.hdr.c {

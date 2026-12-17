@@ -43,6 +43,16 @@ compiled code; closures made before take the code at their next call.
   inline form of a cache the site does not have. On a game's run the
   functions made again came to 9 % less code (16.1 MB for 17.8), for half as much compiling again
   (7.4 s for 5.0 in all): the reads are a seventh of the code, its calls and exits half.
+  Such a read is counted once its site has run and holds a form of its cache
+  (`vmj::get_prop_unrun`), as an exit at a guess is ("Guesses and exits": the same limit, the
+  same bound on compiling again), and the function is compiled again with that form inline: a
+  path the first calls never took is not the VM's for good. bench/typed/events.ts with every
+  function compiled: `emit`, compiled again in its cards phase, read its listeners in the drag
+  through the VM at every move; it is compiled again twice more (the drag's reads, the board's),
+  `trackAnswer` once. Best of 12 runs, ms a phase: drag 13.1 to 11.7, pinch 8.8 to 8.1, board
+  30.1 to 26.3; but cards, which runs after them from the second round on, 10.1 to 10.7: its
+  calls of the two enter their first code, which goes on to the newest ("Guesses and exits").
+  The site's code is the same call as before, to another function.
 - A function with no instruction the plan counts as typed (`plan::may_compile`: below) is never
   asked about, and its closures have no code.
 - **A small function the JIT left interpreted, when compiled code calls it**
@@ -176,6 +186,18 @@ What it gives, on the developer's machine (x64, ns an iteration, each loop's own
 | `p.o.w.w.v` | 4.3 | 2.3 |
 | two objects read, a number field of each | 3.7 | 2.2 |
 | a getter and the method it calls, both inlined: fields, a module's object, a typed array's element | 17.9 | 11.0 |
+
+**Keeping them** (`vmj::keep_regs`) took 11 to 14 % of each phase of bench/typed/events.ts with
+every function compiled, mostly at the calls of its `emit` (its call of `eventTime` keeps nine
+registers: the method and the object it calls next, a class, four copies of its arguments for the
+event it makes, the callee and its argument; none is dead after the call, none known to be a
+number). Tried and dropped, each slower in the profile than the list of pairs, ms of a drag's
+phase in the same runs: the registers as bytes after the values, shorter at the site (`emit`
+14.8 KB of machine code for 15.9), 1.8 to 2.1; the values at their registers' indices and a mask
+of the registers in the call, 1.7–2.0 to 2.2–2.4; the values in order and the mask, 1.7 to 2.5;
+the stores' releases left to a second pass, which most calls needed (a keep mostly replaces a heap
+value, what the register held before), 1.8 to 2.1; the counts taken with no branch, every count
+not taken added to one word (a chain through memory), the board's 3.7 to 5.2.
 
 **A property read whose site has not run**, in code made at the function's first call (a function
 with a loop's), is compiled for what it may become: `length` an array's or a typed array's, read from the cell;
@@ -420,6 +442,26 @@ functions continues interpreted.
 A closure with compiled code is entered by that call itself (`vmj::enter`: its code runs on the
 window, and its return is the call's), and a host function with a fast entry by its fast entry
 on the window's arguments (as the interpreter's `CallH`).
+
+**The usual call is short.** `vmj::call` tells a `Call` or `CallM` of a closure whose compiled
+code takes the call's arguments, and of a native, from everything else, which is out of line
+(`call_rest`, `enter_slow`, `left`): with the interpreter's nested run inline, the call saved every
+register it may at each call, ten of them vector registers, and now it saves five. The window's
+links are not written for such a callee (nothing reads them while compiled code runs, as for a
+direct call); they are written before the interpreter takes the frame. The release of the
+window after the return is a loop that calls nothing (`done`; a cell to free goes to
+`done_free`), and a `Map`'s `get` or `has` reads the table there as the interpreter's `CallH`
+does (`quick`, with `collections::call` inline). `done` and `quick` are called, not jumped to: a
+jump made compiled code slower after the return (the board phase below: `emit`'s own time 7.0 to
+7.3 ms against 5.6 to 5.7). bench/typed/events.ts with every function compiled (`TSUN_DERE_ALL=1`),
+ms a phase, best of 16 runs, builds with functions aligned to 64 bytes:
+
+| | cards | drag | pinch | board |
+|---|---|---|---|---|
+| before | 10.2 | 13.7 | 9.3 | 30.2 |
+| after | 10.1 | 13.1 | 8.9 | 30.1 |
+
+In the profile of a drag, `call`, `enter` and the `Map`'s read took 4.1 ms of a phase, now 3.5.
 
 **Which calls are made how.** A call whose callee is known only where it runs (a method, a value
 called) is the VM's call and nothing else. It used to be a direct call made at the site (below)

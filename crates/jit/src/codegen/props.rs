@@ -170,7 +170,15 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(slow);
         let (vm, base) = (self.vm, self.base);
         self.count("property read through the VM", i.pc);
-        let r = self.call_fn(vmj::get_prop as *const () as usize, &[I64, I64, I64, I64], Some(I64), &[vm, base, pcp, x]).unwrap();
+        // A site that had not run: counted where it runs now with a form of its cache, and given
+        // it inline when the function is compiled again (`vmj::get_prop_unrun`, the JIT's `left`).
+        let read = if unrun {
+            self.spec.push((i.pc as u32, Vec::new()));
+            vmj::get_prop_unrun as *const () as usize
+        } else {
+            vmj::get_prop as *const () as usize
+        };
+        let r = self.call_fn(read, &[I64, I64, I64, I64], Some(I64), &[vm, base, pcp, x]).unwrap();
         self.throw_if_exception(r, i.pc);
         self.leave_if(r, i.pc);
         if i.keeps {

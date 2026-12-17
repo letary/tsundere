@@ -25,11 +25,72 @@ pub(super) fn native_stack_low() -> bool {
 /// or a `CallM`), the window at R[A] stored by compiled code (but `CallT`'s callee, which this
 /// reads from its slot): the result lands in R[A] (`CALL_DONE`), or the exception is pending
 /// (`CALL_THREW`), or nothing happened (`CALL_LEAVE`).
+///
+/// The usual calls, a `Call` or a `CallM` of a closure (`enter`) or of a native (`quick`,
+/// `native`), are told apart here, in a function that makes no call but the callee's and so saves
+/// few registers; anything else is `call_rest`'s, out of line, as is every path of `enter` but its
+/// usual one. `done` and `quick` are called, not jumped to (`black_box`): with a jump, the
+/// function returned to compiled code from another function than the one compiled code called,
+/// and compiled code ran slower after it (`emit` of bench/typed/events.ts, its own time in the
+/// board phase after the other three: 7.0 to 7.3 ms with the jump, 5.6 to 5.7 before; called, 6.1
+/// in a run where it was 6.1 before).
 pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
     unsafe {
         if native_stack_low() {
             return CALL_LEAVE;
         }
+        let i = *pc;
+        let op = (i & 0xff) as u8;
+        if op == Op::CallM as u8 || op == Op::Call as u8 {
+            let fp = base.add(a(i));
+            // `Call`'s `this`: a heap value there (a dead register) is `call_rest`'s to release,
+            // so that the only call made here is the callee's.
+            if op == Op::Call as u8 {
+                if (*fp.add(3)).is_heap() {
+                    return call_rest(vm, base, pc);
+                }
+                *fp.add(3) = Value::UNDEFINED;
+            }
+            let f = *fp;
+            if f.is_object() {
+                let h = f.ptr::<Header>();
+                if (*h).kind == KIND_CLOSURE {
+                    return enter(vm, base, fp, b(i));
+                }
+                if (*h).kind == KIND_NATIVE {
+                    // A builtin the realm marked (`map.get(k)`): a read of the receiver's table.
+                    if (*h).c != 0 && (*(h as *const Native)).host.is_null() {
+                        return core::hint::black_box(quick(vm, fp, h as *const Native, b(i)));
+                    }
+                    return native(vm, fp, h as *const Native, b(i));
+                }
+            }
+        }
+        call_rest(vm, base, pc)
+    }
+}
+
+/// The call of a builtin the realm marked (`Native`'s `hdr.c`: `Map.prototype.get` and `has`,
+/// `Set.prototype.has`) in the window at `fp`, as the interpreter's `CallH` makes it
+/// (`collections::call`): a read of the receiver's table when the receiver is what the builtin
+/// reads, else the builtin's call. Reached from `call` with no other function in between.
+#[inline(never)]
+unsafe fn quick(vm: *mut Vm, fp: *mut Value, n: *const Native, nargs: usize) -> u32 {
+    unsafe {
+        let r = crate::interp::collections::call_inline(vm, n, fp.add(3), nargs);
+        if r == Value::EXCEPTION {
+            return CALL_THREW;
+        }
+        set(fp, r);
+        CALL_DONE
+    }
+}
+
+/// `call` of what is not a closure or a native a `Call` or a `CallM` calls: a `CallT`'s window, a
+/// `CallH`'s, a callee that is not callable, a bound function, a proxy.
+#[inline(never)]
+unsafe fn call_rest(vm: *mut Vm, base: *mut Value, pc: *const u32) -> u32 {
+    unsafe {
         let i = *pc;
         let fp = base.add(a(i));
         let op = (i & 0xff) as u8;
@@ -49,37 +110,50 @@ pub unsafe extern "C" fn call(vm: *mut Vm, base: *mut Value, pc: *const u32) -> 
             return CALL_THREW;
         }
         let h = f.ptr::<Header>();
-        let r = match (*h).kind {
-            KIND_CLOSURE => return enter(vm, base, fp, nargs),
-            KIND_NATIVE => {
-                // A host function with a fast entry: that entry is the call, on the window's
-                // arguments as they are (`op_callh`).
-                let n = h as *const Native;
-                let host = (*n).host;
-                if !host.is_null()
-                    && let Some(fast) = (*host).fast
-                {
-                    #[cfg(feature = "profile")]
-                    crate::profile::count(&crate::profile::NATIVE);
-                    #[cfg(feature = "stats")]
-                    crate::gc::stress(vm);
-                    #[cfg(feature = "profile")]
-                    let saved = crate::profile::native_begin(crate::profile::T_FAST | n as u64);
-                    let r = Value(fast((*host).data, fp.add(4) as *const u64, nargs));
-                    #[cfg(feature = "profile")]
-                    crate::profile::native_end(vm, crate::profile::T_FAST | n as u64, saved);
-                    if r == Value::EXCEPTION {
-                        return CALL_THREW;
-                    }
-                    // R[A] still holds the function: an object, whose count goes with no test.
-                    *fp = r;
-                    crate::object::decref(f);
-                    return CALL_DONE;
+        match (*h).kind {
+            KIND_CLOSURE => enter(vm, base, fp, nargs),
+            KIND_NATIVE => native(vm, fp, h as *const Native, nargs),
+            _ => {
+                let r = crate::interp::calls::call_other(vm, fp, nargs);
+                if r == Value::EXCEPTION {
+                    return CALL_THREW;
                 }
-                crate::interp::calls::call_builtin(vm, n, fp, nargs)
+                set(fp, r);
+                CALL_DONE
             }
-            _ => crate::interp::calls::call_other(vm, fp, nargs),
-        };
+        }
+    }
+}
+
+/// The call of the native `n` in the window at `fp` (R[A], which holds it; `this` written) with
+/// `nargs` arguments: a host function's fast entry on the window's arguments as they are
+/// (`op_callh`), else `call_builtin`'s (a builtin the realm marked: a read of its receiver,
+/// `collections::call`). The result replaces the callee in R[A].
+#[inline(never)]
+unsafe fn native(vm: *mut Vm, fp: *mut Value, n: *const Native, nargs: usize) -> u32 {
+    unsafe {
+        let host = (*n).host;
+        if !host.is_null()
+            && let Some(fast) = (*host).fast
+        {
+            #[cfg(feature = "profile")]
+            crate::profile::count(&crate::profile::NATIVE);
+            #[cfg(feature = "stats")]
+            crate::gc::stress(vm);
+            #[cfg(feature = "profile")]
+            let saved = crate::profile::native_begin(crate::profile::T_FAST | n as u64);
+            let r = Value(fast((*host).data, fp.add(4) as *const u64, nargs));
+            #[cfg(feature = "profile")]
+            crate::profile::native_end(vm, crate::profile::T_FAST | n as u64, saved);
+            if r == Value::EXCEPTION {
+                return CALL_THREW;
+            }
+            // R[A] still holds the function: an object, whose count goes with no test.
+            *fp = r;
+            crate::object::decref(Value::object(n as *const Header));
+            return CALL_DONE;
+        }
+        let r = crate::interp::calls::call_builtin(vm, n, fp, nargs);
         if r == Value::EXCEPTION {
             return CALL_THREW;
         }
@@ -152,7 +226,103 @@ pub unsafe extern "C" fn enter_new(vm: *mut Vm, base: *mut Value, pc: *const u32
 
 /// Enters the closure in the window at `fp` (of the frame at `base`) as `calls::enter` does, with
 /// `JIT_RET` as its return address, and runs it to its end.
+///
+/// The usual call is here: a closure with compiled code that takes the call's arguments, room for
+/// its frame, and a return its code makes itself (`JIT_DONE`). Its links are not written: nothing
+/// reads them while compiled code runs (a call it makes through the VM returns to that call's
+/// `JIT_RET`, where unwinding stops), and they are written before the interpreter takes the frame
+/// (`left`). Every other path is `enter_slow`'s, out of line: with the interpreter's nested run
+/// inline, this function saved every register it may (ten of them vector registers) at each call.
+#[inline(always)]
 pub(super) unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> u32 {
+    unsafe {
+        let cl = (*fp).ptr::<Closure>();
+        let nb = fp.add(3);
+        if let Some(entry) = (*cl).direct
+            && nargs == (*cl).obj.hdr.a as usize
+            && nb as usize + (*cl).obj.hdr.b as usize * size_of::<Value>() <= (*vm).stack_end as usize
+        {
+            #[cfg(feature = "profile")]
+            {
+                crate::profile::count(&crate::profile::JS);
+                crate::profile::count(&crate::profile::COMPILED);
+                // The profiler's walk of the stack reads them.
+                set(fp.add(1), Value::raw_ptr(&raw const crate::interp::base::JIT_RET[0]));
+                set(fp.add(2), Value::raw_ptr(base));
+            }
+            #[cfg(feature = "profile")]
+            let jit_was = crate::profile::jit_get();
+            let r = entry(nb, vm);
+            #[cfg(feature = "profile")]
+            crate::profile::jit_put(jit_was);
+            if r & JIT_DONE != 0 && r != crate::object::JIT_LEAVE {
+                return core::hint::black_box(done(base, fp, cl, nargs));
+            }
+            return left(vm, base, fp, r);
+        }
+        enter_slow(vm, base, fp, nargs)
+    }
+}
+
+/// `enter`'s usual call, whose compiled code made its return (`JIT_DONE`): the rest of the window,
+/// and the slot's count on the callee `cl`, are the caller's to release (`release_window`). Out of
+/// line, so that `enter`'s callers make no call but the callee's and keep few registers across
+/// it; and itself a loop that calls nothing, so that it saves none: a count that would reach 0 (a
+/// cell to free) is left to `done_free` from where it is, untouched.
+#[inline(never)]
+unsafe fn done(base: *mut Value, fp: *mut Value, cl: *mut Closure, nargs: usize) -> u32 {
+    unsafe {
+        let nb = fp.add(3);
+        let (nparams, nregs) = ((*cl).obj.hdr.a as usize, (*cl).obj.hdr.b as usize);
+        for j in 1 + nparams..crate::interp::calls::window_end(nb, nregs, nargs, base) {
+            let p = nb.add(j);
+            let x = *p;
+            if x.is_heap() {
+                let h = x.ptr::<Header>();
+                if (*h).rc == 1 {
+                    return done_free(base, fp, cl, nargs);
+                }
+                (*h).rc -= 1;
+                *p = Value::UNDEFINED;
+            }
+        }
+        let h = cl as *mut Header;
+        if (*h).rc == 1 {
+            return done_free(base, fp, cl, nargs);
+        }
+        (*h).rc -= 1;
+        CALL_DONE
+    }
+}
+
+/// `done` of a call that frees a cell: the window's release again (what `done` released by then
+/// is undefined), then the callee's count.
+#[cold]
+#[inline(never)]
+unsafe fn done_free(base: *mut Value, fp: *mut Value, cl: *mut Closure, nargs: usize) -> u32 {
+    unsafe {
+        let (nparams, nregs) = ((*cl).obj.hdr.a as usize, (*cl).obj.hdr.b as usize);
+        crate::interp::calls::release_window_inline(fp.add(3), nparams, nregs, nargs, base);
+        crate::object::decref(Value::object(cl as *const Header));
+        CALL_DONE
+    }
+}
+
+/// `enter`'s usual call whose compiled code did not make its return (it returned `r`): the links
+/// written, then as `entered`.
+#[inline(never)]
+unsafe fn left(vm: *mut Vm, base: *mut Value, fp: *mut Value, r: u32) -> u32 {
+    unsafe {
+        set(fp.add(1), Value::raw_ptr(&raw const crate::interp::base::JIT_RET[0]));
+        set(fp.add(2), Value::raw_ptr(base));
+        entered(vm, fp, r)
+    }
+}
+
+/// `enter` of all but its usual call: a frame past the register stack's end, a call with other
+/// arguments than the parameters, a closure with no compiled code (yet: `callee_compile`).
+#[inline(never)]
+unsafe fn enter_slow(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs: usize) -> u32 {
     unsafe {
         #[cfg(feature = "profile")]
         {
@@ -181,8 +351,6 @@ pub(super) unsafe fn enter(vm: *mut Vm, base: *mut Value, fp: *mut Value, nargs:
             let r = entry(nb, vm);
             #[cfg(feature = "profile")]
             crate::profile::jit_put(jit_was);
-            // It returned itself: the rest of the window, and the slot's count on the callee, are
-            // the caller's to release.
             if r & JIT_DONE != 0 && r != crate::object::JIT_LEAVE {
                 crate::interp::calls::release_window_inline(nb, nparams, nregs, nargs, base);
                 crate::object::decref(Value::object(cl as *const Header));

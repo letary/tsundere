@@ -68,6 +68,32 @@ pub unsafe extern "C" fn get_prop(vm: *mut Vm, base: *mut Value, pc: *mut u32, x
     }
 }
 
+/// `get_prop` at a site that had not run when the function was compiled after it ran
+/// (`plan::warm`: a path seldom taken), which compiled code reads by this call alone, no inline
+/// form of a cache the site did not have. A site that has run by now holds a form of its cache:
+/// each read there tells the JIT (`JIT_LEFT`, as an exit at a guess does), which compiles the
+/// function again once as many came as compiling it is worth, with the site's form inline. A
+/// path a function's first calls never took (the drag of bench/typed/events.ts, after its cards
+/// made `emit` compiled again) is then not the VM's for good.
+///
+/// # Safety
+///
+/// As `get_prop`; `base` is the frame of compiled code (R[-3] its closure).
+pub unsafe extern "C" fn get_prop_unrun(vm: *mut Vm, base: *mut Value, pc: *mut u32, x: u64) -> u64 {
+    unsafe {
+        let r = get_prop(vm, base, pc, x);
+        if (*pc & 0xff) as u8 != Op::GetProp as u8
+            && r != LEAVE
+            && r != Value::EXCEPTION.0
+            && let Some(left) = crate::vm::JIT_LEFT
+        {
+            let cl = (*base.sub(3)).ptr::<Closure>();
+            left((*cl).proto as *mut Proto, pc.offset_from((*cl).code) as u32);
+        }
+        r
+    }
+}
+
 /// `GetFieldD` at `pc` on `x` (borrowed) where its cached shape did not serve: the value (owned),
 /// `EXCEPTION`, or `LEAVE` (the native stack is low: the generic path may run a getter nested), as
 /// the handler's slow path computes it (`fields::decl_read`, which caches the shape it proves).

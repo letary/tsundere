@@ -136,6 +136,11 @@ pub unsafe fn left(p: *mut Proto, pc: u32) {
         let mut w = w.borrow_mut();
         let Some(rec) = w.get_mut(&(p as usize)) else { return false };
         let Ok(k) = rec.spec.binary_search(&pc) else { return false };
+        // Compiled once more with no guess at all: never again (a site counted as one that had
+        // not run, `vmj::get_prop_unrun`, is still in `spec`).
+        if rec.generic.contains(&usize::MAX) {
+            return false;
+        }
         rec.hits[k] = rec.hits[k].saturating_add(1);
         if rec.hits[k] < left_limit(unsafe { &*p }) {
             return false;
