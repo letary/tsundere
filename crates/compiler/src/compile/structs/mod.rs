@@ -88,7 +88,7 @@ use super::table::{Hint, Mode, NumType, TargetKind, TypedArray};
 use super::typed::{ETy, Ty, ann_ty, bin_ty};
 use super::{Compiler, Patch, R};
 
-mod prepare;
+pub(super) mod prepare;
 mod regions;
 mod rules;
 mod stores;
@@ -610,7 +610,7 @@ impl Compiler {
     /// An index a guarded element read takes: a literal, a typed operation (a region's own) or a
     /// variable (read again, no code run).
     fn index_ok(&self, e: &Expr) -> bool {
-        const_num(e).is_some() || self.spec_walk(e).is_some_and(|(t, _, _)| t != ETy::Dyn) || self.pure_recv(e) || (matches!(unparen(e), Expr::Bin(_)) && self.plain_arith(e))
+        self.num_of(e).is_some() || self.spec_walk(e).is_some_and(|(t, _, _)| t != ETy::Dyn) || self.pure_recv(e) || (matches!(unparen(e), Expr::Bin(_)) && self.plain_arith(e))
     }
 
     /// The typed field `field` of what `recv` is predicted to be (docs/language.md, "Typed

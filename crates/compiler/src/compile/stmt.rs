@@ -386,10 +386,14 @@ impl Compiler {
                 _ => {}
             }
         }
-        if module && self.infers() {
+        if module {
             let all: Vec<&Stmt> = stmts.clone().into_iter().collect();
-            self.structs.module_written = Some(super::infer::module_writes(all.iter().copied()));
-            self.infer_module_consts(&all);
+            if self.infers() {
+                self.structs.module_written = Some(super::infer::module_writes(all.iter().copied()));
+                self.infer_module_consts(&all);
+            }
+            // After the inference: a constant's value is as its type holds it.
+            self.note_module_consts(&all);
         }
         for s in stmts {
             if let Stmt::Decl(d @ Decl::Fn(f)) = s

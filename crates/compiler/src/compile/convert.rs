@@ -33,7 +33,7 @@ use swc_ecma_ast::*;
 use tsundere_core::build::intern;
 use tsundere_core::opcode::{Op, enc_abc};
 
-use super::expr::{const_num, unparen};
+use super::expr::unparen;
 use super::scope::Kind;
 use super::structs::Pred;
 use super::typed::Ty;
@@ -398,7 +398,7 @@ impl Compiler {
                 })?;
                 self.f().stubs.push(Stub { code, miss: Patch::Aux(pos), back });
             }
-            Some(i) => match const_num(i).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
+            Some(i) => match self.num_of(i).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
                 Some(n) => self.get_num_imm(dst, r, n as usize),
                 None => {
                     let ix = self.key_any(i)?;

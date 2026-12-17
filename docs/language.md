@@ -74,7 +74,7 @@ Each of these is in `limits.rs` with what to do instead, except where a source f
 | a recursion through native frames (an own accessor, a conversion's `valueOf`, `call` / `apply` / `bind`, a builtin's callback) | a RangeError after about 350 levels with the default native stack budget; plain calls recurse past 100,000 |
 | an accessor or non-default attributes on an array element, a `length` made read-only alone | a TypeError, "... is not supported by this engine" |
 | more than 2^24 holes added at once, an array of 2^31 - 2^16 elements, an `i32` counter stepped past 2^31 - 1, more than 2^31 symbols | a RangeError, "... is not supported by this engine" |
-| a function that reads or writes a `let` / `const` of the module or of an enclosing function before its declaration ran | reads `undefined` and writes the binding, no ReferenceError (a use in the binding's own function throws; `compile/scope.rs`) |
+| a function that reads or writes a `let` / `const` of the module or of an enclosing function before its declaration ran | reads `undefined` (a binding of type `f64` / `i32`, declared or inferred: 0) and writes the binding, no ReferenceError (a use in the binding's own function throws; `compile/scope.rs`) |
 | a `let` / `const` declared directly in a `case` clause that a jump skipped | `undefined` when read, not a ReferenceError (`compile/switch.rs`) |
 | `this` at a script's top level | `undefined` (use `globalThis`) |
 | `new String("ab")[0]` | `undefined`: a `String` wrapper has no index properties |
@@ -362,6 +362,23 @@ and 12.6 interpreted before, 2.3 and 9.0 now (a local array: 2.3). A generator a
 function read the slot each time (the module's code runs between their parts); `TSUN_HOIST=0`
 turns it off.
 
+**A module's constant of a number is the number** (`compile/scope.rs`, "The temporal dead
+zone"). A read of a module-level `const` whose initialiser is a number literal (signed or in
+parentheses too) compiles as the literal where the declaration is known to have run: in the
+module's own code after it, and in every function when no statement before it can run code (a
+function, a type, a class that evaluates nothing when defined, a `let` / `const` of literals,
+names and functions). `case START:` is then one `JEqK`, `i < N` of an `i32` a `JLtKW`, `x * S` of an
+`f64` a `MulKF`, a plain read a `LoadI` / `LoadK`, where each was a `GetMod` and the instruction
+on two registers. A constant of an int32 is typed as its literal is; one declared or inferred
+`f64` stays an `f64` (`const S: f64 = 2` is the double 2), and a dynamic one of another number
+stays dynamic, its value folded only where the value alone counts (a comparison, a constant
+operand). The slot is written as before, and a function that may run before the declaration
+reads it as before (`tests/cases/const-fold-early.ts`). A `let`, a `var` and a constant of
+anything else are read from their slots. x64, interpreted, a 35-case `switch` over module
+constants called a million times: 48.4 ms to reach its 18th case and 76.6 its last before, 22.9
+and 33.7 now; bench/typed/events.ts 63.5 ms before, 61.4 with the typed `case` below (medians of
+12 runs).
+
 ## Number hints
 
 `number` says what TypeScript checked and the engine cannot prove, so it types nothing, but it is
@@ -526,6 +543,12 @@ Inside the loop the counter has a range, so `i * 4 + 1` under `i < 16` is an `i3
   no number or its instances do not get the layout of exactly its fields.
 - **Dense where made** (`compile/fresh.rs`): an array literal passed to a known function or class
   that stores it into a dense place is made dense right after it is made.
+- **`switch` on a typed discriminant** (`compile/switch.rs`): an `i32` against an int32 case (a
+  literal, a module's constant, an `i32`) is `JEqKW` / `JEqW`, an `f64` against a number `JEqKF` /
+  `JEqF`, as the typed `===` is; any other case (0.5, -0 or 2^31 against an `i32`, a string) the
+  generic `JEqK` / `JEq`. The discriminant is a local's own register unless a case expression can
+  assign the local. The 35-case `switch` above with an `i32` discriminant, interpreted: 22.3 ms to
+  its 18th case and 33.0 its last with the generic tests, 16.7 and 22.7 typed.
 
 ## Types from a bundler
 

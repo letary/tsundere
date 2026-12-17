@@ -32,6 +32,16 @@
 //!   where JS would throw, and writes it (a known difference, `exc-tdz.js`; `limits.rs`). A
 //!   module-level function reads a module slot, which starts as `undefined` the same way.
 //!
+//! A module-level `const` of a number (`expr::const_num`'s literal) is read as that number where
+//! its declaration is known to have run (`module_const`), and so has no dead zone to keep there:
+//! in the module's own code after the declaration (the textual order), and in any function when
+//! nothing can run before the declaration, every module statement before it inert (a function or
+//! a type declared, a class whose definition evaluates nothing, a `let` / `const` of literals,
+//! names, functions and such classes: `structs::prepare::inert`, a class's static initialiser
+//! reading no name). A function that runs before the declaration elsewhere reads the slot as it
+//! always did: `undefined`, or a zero of an inferred or declared type. The slot is written as
+//! ever: the module's exports, a debugger and a host read it.
+//!
 //! `check_use` also rejects any use of a function with a typed signature other than a direct call
 //! (see `stmt`). Redeclaring a name in one scope is rejected as JS rejects it (`declare`), and
 //! assigning a `const` is a compile error (`check_assign`) where JS raises a TypeError.
@@ -57,6 +67,68 @@ fn cell_ty(ty: Ty) -> u32 {
 }
 use super::{Body, Compiler, R};
 
+/// A module-level `const` whose initialiser is a number (`expr::const_num`): the number its slot
+/// holds, as its type converts it, and whether no code can run before its declaration (see "The
+/// temporal dead zone").
+#[derive(Clone, Copy)]
+pub(super) struct ModConst {
+    pub(super) n: f64,
+    pub(super) early: bool,
+}
+
+/// The value a slot of type `ty` holds after a declaration stores the number `n` in it (an `i32`
+/// one only an int32: `note_module_consts`).
+pub(super) fn slot_value(n: f64, ty: Ty) -> tsundere_core::Value {
+    use tsundere_core::Value;
+    match ty {
+        Ty::F64 => Value::number(n),
+        Ty::I32 => Value::int(n as i32),
+        Ty::Dyn => Value::literal(n),
+    }
+}
+
+/// Whether a module statement before a constant's declaration lets no code run, so that no function
+/// can run before the declaration: `prepare::inert`, but a class's static initialiser reads no name
+/// (it runs at the class's definition, and could read the constant itself); or a type, an ambient
+/// declaration, a literal's statement (`"use strict"`).
+fn quiet(s: &Stmt) -> bool {
+    struct Reads(bool);
+    impl Visit for Reads {
+        fn visit_class_prop(&mut self, p: &ClassProp) {
+            if p.is_static && let Some(v) = &p.value {
+                self.0 |= names_any(v);
+            }
+            p.visit_children_with(self);
+        }
+        fn visit_private_prop(&mut self, p: &PrivateProp) {
+            if p.is_static && let Some(v) = &p.value {
+                self.0 |= names_any(v);
+            }
+            p.visit_children_with(self);
+        }
+    }
+    fn names_any(e: &Expr) -> bool {
+        struct Names(bool);
+        impl Visit for Names {
+            fn visit_ident(&mut self, _: &Ident) {
+                self.0 = true;
+            }
+        }
+        let mut n = Names(false);
+        e.visit_with(&mut n);
+        n.0
+    }
+    match s {
+        Stmt::Decl(d) if erased(d) => true,
+        Stmt::Expr(e) => matches!(&*e.expr, Expr::Lit(_)),
+        s if super::structs::prepare::inert(s) => {
+            let mut r = Reads(false);
+            s.visit_with(&mut r);
+            !r.0
+        }
+        _ => false,
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Binding {
     Reg(usize),
@@ -618,6 +690,56 @@ impl Compiler {
         if let Some(l) = self.f().scopes.iter_mut().rev().find_map(|s| s.iter_mut().rev().find(|l| l.name == name)) {
             l.inf.range = range;
         }
+    }
+
+    /// Notes the module's constants of a number (`ModConst`), once its declarations are made and
+    /// their types inferred: `stmts` are the module's statements.
+    pub(super) fn note_module_consts(&mut self, stmts: &[&Stmt]) {
+        // Some statement before may run code.
+        let mut ran = false;
+        for s in stmts {
+            if let Stmt::Decl(Decl::Var(v)) = s
+                && v.kind == VarDeclKind::Const
+                && !v.declare
+            {
+                let mut ran_here = ran;
+                for d in &v.decls {
+                    if let (Pat::Ident(id), Some(init)) = (&d.name, &d.init)
+                        && let Some(n) = super::expr::const_num(init)
+                        && let Some((l, true)) = self.find(id.id.sym.as_str())
+                        && let Binding::Slot(slot) = l.b
+                        && l.kind == Kind::Const
+                    {
+                        // An `i32` slot holds an int32: a declaration of another number is an
+                        // error, or converted, and is not folded.
+                        let n = match l.ty {
+                            Ty::I32 => super::typed::int_lit(n).map(f64::from),
+                            _ => Some(n),
+                        };
+                        if let Some(n) = n {
+                            self.mod_consts.insert(slot, ModConst { n, early: !ran_here });
+                        }
+                    }
+                    ran_here |= !(matches!(d.name, Pat::Ident(_)) && d.init.as_deref().is_none_or(super::structs::prepare::inert_expr));
+                }
+            }
+            ran |= !quiet(s);
+        }
+    }
+
+    /// The number a read of `e` gives when `e` names a module constant of a number (`ModConst`)
+    /// whose declaration has run where the read can run (see "The temporal dead zone"), and the
+    /// constant's type (its slot holds `slot_value(n, ty)`).
+    pub(super) fn module_const(&self, e: &Expr) -> Option<(f64, Ty)> {
+        let Expr::Ident(id) = super::expr::unparen(e) else { return None };
+        let (l, own) = self.find(id.sym.as_str())?;
+        let Binding::Slot(slot) = l.b else { return None };
+        if l.kind != Kind::Const {
+            return None;
+        }
+        let c = self.mod_consts.get(&slot)?;
+        // The module's own code by the textual order; a function also where nothing runs first.
+        (l.ready || (c.early && !own)).then_some((c.n, l.ty))
     }
 
     /// The declaration of `name` has run.

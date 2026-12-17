@@ -274,7 +274,11 @@ an index, an inlined getter's guard).
   read once there (`Plan::invariant`): typed arrays never move, shrink or detach, so each access
   then tests the index alone.
 - **Generic arithmetic and comparisons** on numbers are inline; `typeof x === "..."` (`JTypeOf`)
-  is a tag test.
+  is a tag test. `===` against a number of the constant table (`JEqK`, a `case 5:`) on a dynamic
+  value is inline as `===` of two values is, the VM's function only for a value that is neither a
+  number nor an object: a 35-case `switch` on a dynamic discriminant, every function compiled
+  (`TSUN_DERE_ALL=1`), 1 million calls reaching the 18th case took 21 ms with a call per case, 12.7
+  inline.
 - **Named properties** (`get_prop`, `set_prop`): the forms a site caches that a shape proves are
   inline (an own slot, a slot up the chain under the prototype epoch, a typed field's store, a
   property added to a free inline slot: `SetPropAdd`); anything else calls `vmj::get_prop` /

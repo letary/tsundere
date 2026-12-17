@@ -1,0 +1,24 @@
+1 9 0 one[]
+7 7 0 j[]
+5 9 0 five[c5]
+6 9 6 x[c5]
+0 9 0 x[c5]
+2147483647 9 0 max[c5]
+-2147483648 9 0 min[c5]
+3 9 0 d[c5]
+4 9 0.5 default[c5]
+2 0 two
+0.5 0 half
+0 1 zero
+-0 1 zero
+9 9 i[]
+7.25 0 seven[f7.25]
+2147483648 0 past
+3 0 d
+NaN 0 default[f7.25]
+1.5 0 default[f7.25]
+bcd;d;a; 4 c0,c1,c0,c1,c2,c0,c1,c2,c3,c0
+one 2 | k 2 | default 2
+a 0.5 | b 0.5 | c 0.5
+z-.2.x.t2.x.o-.
+wrapped zero other

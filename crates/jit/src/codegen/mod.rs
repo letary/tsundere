@@ -1873,6 +1873,12 @@ impl<'a> Gen<'a> {
             }
             let x = self.bits(a);
             let y = self.k64(kv.bits());
+            // A number against any value: inline as two values are (an int32's bits, a double's
+            // compare), the VM's function only for what is neither a number nor an object (a
+            // `case 5:` on a dynamic discriminant).
+            if kv.to_f64().is_some() {
+                return self.strict_eq_values(x, y);
+            }
             let r = self.call_fn(vmj::strict_eq as *const () as usize, &[I64, I64], Some(I32), &[x, y]).unwrap();
             return self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
         }

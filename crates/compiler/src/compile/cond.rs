@@ -155,10 +155,11 @@ impl Compiler {
                 return Ok(vec![Patch::Aux(pos)]);
             }
         }
-        // A constant on either side: one instruction against the constant table.
-        let konst = if let Some(n) = self.num_of(&b.right) {
+        // A constant on either side (a module's constant too, `num_value`): one instruction against
+        // the constant table.
+        let konst = if let Some(n) = self.num_value(&b.right) {
             Some((&b.left, n, b.op))
-        } else if let Some(n) = self.num_of(&b.left) {
+        } else if let Some(n) = self.num_value(&b.left) {
             let flipped = match b.op {
                 Lt => Gt,
                 LtEq => GtEq,
@@ -170,9 +171,9 @@ impl Compiler {
         } else {
             None
         };
-        if let Some((x, n, op)) = konst
+        if let Some((x, (n, v), op)) = konst
             && let Some(k) = match float {
-                None => self.kidx8(n),
+                None => self.kidx8v(v),
                 Some(true) => self.kidx8v(Value::number(n)),
                 Some(false) => self.kidx8v(Value::int(n as i32)),
             }

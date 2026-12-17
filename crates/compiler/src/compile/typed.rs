@@ -330,7 +330,7 @@ impl Compiler {
     /// limit for arrays, typed arrays and strings), and `+`, `-`, `*`, `-x`, `&` with a non-negative
     /// mask, `>>` by a literal, `| 0`, a gate `i32(x)` of them.
     pub(super) fn range_of(&self, e: &Expr) -> Option<(i64, i64)> {
-        if let Some(n) = const_num(e) {
+        if let Some(n) = self.num_of(e) {
             return int_lit(n).map(|k| (k as i64, k as i64));
         }
         match unparen(e) {
@@ -390,8 +390,8 @@ impl Compiler {
                     _ => Some(I32_RANGE),
                 }
             }
-            BitOr if const_num(&b.right) == Some(0.0) => Some(self.range_of(&b.left).filter(|r| fits_i32(*r)).unwrap_or(I32_RANGE)),
-            RShift => match (self.range_of(&b.left).filter(|r| fits_i32(*r)), const_num(&b.right)) {
+            BitOr if self.num_of(&b.right) == Some(0.0) => Some(self.range_of(&b.left).filter(|r| fits_i32(*r)).unwrap_or(I32_RANGE)),
+            RShift => match (self.range_of(&b.left).filter(|r| fits_i32(*r)), self.num_of(&b.right)) {
                 (Some((lo, hi)), Some(k)) if (0.0..32.0).contains(&k) && k.fract() == 0.0 => Some((lo >> k as u32, hi >> k as u32)),
                 _ => Some(I32_RANGE),
             },
@@ -665,7 +665,7 @@ impl Compiler {
         }
         let bits = !matches!(b.op, Add | Sub | Mul | Div | Mod);
         // `x | 0`: the operand converted is the value (ToInt32).
-        if b.op == BitOr && const_num(right) == Some(0.0) && lt != ETy::I32 {
+        if b.op == BitOr && self.num_of(right) == Some(0.0) && lt != ETy::I32 {
             let l = self.i32_reg(left, lt, None)?;
             self.mov(dst, l);
             self.release(m);
@@ -737,7 +737,13 @@ impl Compiler {
         } else {
             l
         };
-        if let ETy::Lit(n) = rt
+        // A literal, or a module's `f64` constant (`num_value`: typed as its binding).
+        let konst = match rt {
+            ETy::Lit(n) => Some(n),
+            ETy::F64 => self.num_value(right).map(|(n, _)| n),
+            _ => None,
+        };
+        if let Some(n) = konst
             && let Some(k) = self.kidx8v(Value::number(n))
         {
             self.emit(enc_abc(typed(rk, true).unwrap(), dst as u32, l as u32, k as u32));
@@ -795,7 +801,7 @@ impl Compiler {
         {
             let obj = self.operand(&mem.obj, &k.expr)?;
             let (rr, ri) = if t == Ty::F64 { (Op::GetNumF, Op::GetNumFI) } else { (Op::GetNumW, Op::GetNumWI) };
-            match const_num(&k.expr).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
+            match self.num_of(&k.expr).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
                 Some(n) => _ = self.emit(enc_abc(ri, d as u32, obj as u32, n as u32)),
                 None => {
                     let ix = self.key_any(&k.expr)?;
@@ -864,7 +870,7 @@ impl Compiler {
         {
             let m = self.mark();
             let obj = self.operand(&mem.obj, &k.expr)?;
-            match const_num(&k.expr).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
+            match self.num_of(&k.expr).filter(|n| (0.0..=127.0).contains(n) && n.fract() == 0.0) {
                 Some(n) => _ = self.emit(enc_abc(Op::GetNumWI, dst as u32, obj as u32, n as u32)),
                 None => {
                     let ix = self.key_any(&k.expr)?;

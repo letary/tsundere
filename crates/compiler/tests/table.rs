@@ -97,6 +97,10 @@ fn a_table_type_is_an_annotation() {
            for (let i: i32 = n; i > 0; i--) twice();
            return x;
          }",
+        // A module's constants of numbers, folded as their types hold them (`scope::module_const`).
+        "const A: i32 = 2, D: f64 = 4, H = 0.5, Z: f64 = -0;
+         function f(k: i32, x: f64): f64 { switch (k) { case A: return x * D; case 5: return x + H; } return k === A ? D : Z; }
+         print(f(2, 1.5), f(5, 1), f(3, 0));",
     ] {
         let (annotated, stripped, types, cm) = trees(src);
         assert!(entries(&types) > 0);

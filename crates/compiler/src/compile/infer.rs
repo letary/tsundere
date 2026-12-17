@@ -703,7 +703,7 @@ impl Compiler {
     /// (as read, no conversion), which the generic instructions compute as an int32 while it fits
     /// (a bitwise operator's of two BigInts is a BigInt, which they compute too).
     fn int_valued(&mut self, e: &Expr) -> bool {
-        if let Some(n) = const_num(e) {
+        if let Some(n) = self.num_of(e) {
             return int_lit(n).is_some();
         }
         use BinaryOp::*;

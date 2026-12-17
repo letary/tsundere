@@ -24,7 +24,7 @@ impl Compiler {
             let ix = g.index.and_then(|i| self.spec_walk(i)).map_or(0, |(_, g, _)| g);
             return Some((g.kind.into(), 1 + ix + self.recv_guards(g.recv), false));
         }
-        if let Some(n) = const_num(e) {
+        if let Some(n) = self.num_of(e) {
             return Some((ETy::Lit(n), 0, false));
         }
         use BinaryOp::*;
@@ -203,9 +203,9 @@ impl Compiler {
     /// same number, an int32 where the operands are int32s, which is what an index is. The caller
     /// owns the mark.
     pub(super) fn index_reg(&mut self, i: &Expr) -> R<usize> {
-        if let Some(n) = const_num(i) {
+        if let Some((_, v)) = self.num_value(i) {
             let r = self.alloc(1, i.span())?;
-            self.load_num(r, n)?;
+            self.load_val(r, v)?;
             return Ok(r);
         }
         self.key_any(i)

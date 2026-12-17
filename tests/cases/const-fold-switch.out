@@ -1,0 +1,26 @@
+2 -> start click
+3 -> click
+5 -> move
+6 -> end
+28 -> scene
+-1 -> 
+4 -> default move
+2 -> default move
+2.5 -> default move
+null -> default move
+undefined -> default move
+NaN -> default move
+true -> default move
+5 -> move
+0 -> default move
+5 -> default move
+[object Object] -> default move
+zero zero zero half max min past none big name none none
+nz nz other other
+A a | C a | M am | E ame | D ame
+start 5 | move 5 | default 5
+cmafter5e?9;end
+start move max min nz none
+start half nz nz past big none none
+5 2 -1
+top move

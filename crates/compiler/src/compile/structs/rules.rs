@@ -108,7 +108,7 @@ impl Compiler {
                 if let Expr::Bin(b) = unparen(&c.expr)
                     && b.op == BinaryOp::Add
                     && is_length_of(&b.left, name)
-                    && const_num(&b.right).is_some_and(|k| k >= 1.0)
+                    && self.num_of(&b.right).is_some_and(|k| k >= 1.0)
                 {
                     self.type_note(m.span, "a write past the end of a dense array makes a hole: it has none", Vec::new())?;
                 }

@@ -1,8 +1,6 @@
 // bench/typed/events.ts without its types (what it measures is said there): an app's touch events
 // as the LeCodes SDK delivers them.
 
-const START = 2, CLICK = 3, MOVE = 5, END = 6, SCENE = 28;
-
 class TouchStartEvent {
   type = "touchstart";
   pointerId = 0;
@@ -121,27 +119,32 @@ const trackAnswer = (pointerId, handler) => {
   trackers.set(pointerId, handler);
   return handler.onMove ? 3 : 1;
 };
-const eventTime = (time) => time === undefined ? 0 : time;
-const emit = (id, kind, a, b, c, d, e, f) => {
-  if (kind !== MOVE)
+const acted = (id) => {
+  inputPulse++;
+  return pins.get(id);
+};
+const untrack = (pointerId) => {
+  inputPulse++;
+  const t = trackers.get(pointerId);
+  trackers.delete(pointerId);
+  return t;
+};
+const events = {
+  touchStart(id, pointer, x, y, time) {
+    return trackAnswer(pointer, acted(id)?._emitTouchStart(pointer, x, y, time));
+  },
+  click(id, pointer, x, y, time) {
+    acted(id)?._emitClick(pointer, x, y, time);
+  },
+  touchMove(pointer, x, y, dx, dy, time) {
+    trackers.get(pointer)?.onMove?.(new TouchMoveEvent(x, y, dx, dy, time));
+  },
+  touchEnd(pointer, x, y, dx, dy, time) {
+    untrack(pointer)?.onEnd?.(new TouchMoveEvent(x, y, dx, dy, time));
+  },
+  sceneTouchStart(pointer, x, y, entity, time) {
     inputPulse++;
-  switch (kind) {
-    case START:
-      return trackAnswer(a, pins.get(id)?._emitTouchStart(a, b, c, eventTime(d)));
-    case CLICK:
-      pins.get(id)?._emitClick(a, b, c, eventTime(d));
-      return;
-    case MOVE:
-      trackers.get(a)?.onMove?.(new TouchMoveEvent(b, c, d, e, eventTime(f)));
-      return;
-    case END: {
-      const t = trackers.get(a);
-      trackers.delete(a);
-      t?.onEnd?.(new TouchMoveEvent(b, c, d, e, eventTime(f)));
-      return;
-    }
-    case SCENE:
-      return trackAnswer(a, board?._emitTouchStart(a, b, c, eventTime(d)));
+    return trackAnswer(pointer, board?._emitTouchStart(pointer, x, y, time));
   }
 };
 
@@ -211,44 +214,52 @@ function pinched(totals) {
     });
   });
 }
+let touchStart, click, touchMove, touchEnd, sceneTouchStart;
+function setEvents(events) {
+  touchStart = events.touchStart;
+  click = events.click;
+  touchMove = events.touchMove;
+  touchEnd = events.touchEnd;
+  sceneTouchStart = events.sceneTouchStart;
+}
 let clock = 1000.25;
-function gesture(id, kind, pointer, moves, x, y) {
-  const tracked = emit(id, kind, pointer, x, y, clock);
+function gesture(tracked, pointer, moves, x, y) {
   for (let i = 0;i < moves; i++) {
     const dx = (i & 7) - 2.5, dy = (i & 3) - 1.5;
     x += dx;
     y += dy;
     clock += 4.125;
     if (tracked & 2)
-      emit(0, MOVE, pointer, x, y, dx, dy, clock);
+      touchMove(pointer, x, y, dx, dy, clock);
   }
   clock += 4.125;
   if (tracked)
-    emit(0, END, pointer, x, y, 0, 0, clock);
+    touchEnd(pointer, x, y, 0, 0, clock);
 }
 function main() {
+  setEvents(events);
   const totals = new Totals;
   for (let screen = 0;screen < 60; screen++) {
     cards(120, totals);
     for (let tap = 0;tap < 600; tap++) {
       const id = tap * 7 % 120 + 1;
-      gesture(id, START, 1, 0, 100 + id, 200);
-      emit(id, CLICK, 1, 100 + id, 200, clock);
+      gesture(touchStart(id, 1, 100 + id, 200, clock), 1, 0, 100 + id, 200);
+      click(id, 1, 100 + id, 200, clock);
     }
   }
   pins = new Map([[1, dragged(totals)], [2, pinched(totals)]]);
   for (let k = 0;k < 1200; k++)
-    gesture(1, START, 1, 120, 300, 300);
+    gesture(touchStart(1, 1, 300, 300, clock), 1, 120, 300, 300);
   for (let k = 0;k < 400; k++) {
-    emit(2, START, 1, 200, 300, clock);
-    emit(2, START, 2, 400, 300, clock);
+    touchStart(2, 1, 200, 300, clock);
+    touchStart(2, 2, 400, 300, clock);
     for (let i = 0;i < 120; i++) {
       clock += 4.125;
-      emit(0, MOVE, 1, 200 - i * 0.5, 300, -0.5, 0, clock);
-      emit(0, MOVE, 2, 400 + i * 0.5, 300, 0.5, 0, clock);
+      touchMove(1, 200 - i * 0.5, 300, -0.5, 0, clock);
+      touchMove(2, 400 + i * 0.5, 300, 0.5, 0, clock);
     }
-    emit(0, END, 1, 140, 300, 0, 0, clock);
-    emit(0, END, 2, 460, 300, 0, 0, clock);
+    touchEnd(1, 140, 300, 0, 0, clock);
+    touchEnd(2, 460, 300, 0, 0, clock);
   }
   board = new Board;
   board.addEventListener("touchstart", (ev) => {
@@ -269,7 +280,7 @@ function main() {
       });
     };
     board.addEventListener("touchstart", stroke);
-    gesture(0, SCENE, 1, 4, 300 + (k & 127), 200);
+    gesture(sceneTouchStart(1, 300 + (k & 127), 200, 0, clock), 1, 4, 300 + (k & 127), 200);
     board.removeEventListener("touchstart", stroke);
   }
   return totals.clicks + totals.held + totals.speed + totals.spread + totals.world + inputPulse;

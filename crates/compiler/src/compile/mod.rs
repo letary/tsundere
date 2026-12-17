@@ -312,6 +312,8 @@ pub struct Compiler {
     /// Nothing in the module writes or declares a `Math`: its `Math` is the realm's throughout, so
     /// a constant of it is the number (`expr::math_const`).
     math_fixed: bool,
+    /// The module's constants of a number whose reads are folded (`scope::ModConst`), by slot.
+    mod_consts: HashMap<usize, scope::ModConst>,
     walk: Option<infer::Walk>,
     /// The constructor of each class whose instances get nothing but its layout's fields with
     /// constant initialisers (`fresh::Direct`), by where its node starts: what a `NewStruct` names
@@ -516,7 +518,7 @@ impl Locator {
 #[allow(clippy::too_many_arguments)]
 fn compile_with(module: &swc_ecma_ast::Module, cm: &Lrc<SourceMap>, globals: &[&str], names: Option<&RealNames>, script: bool, table: Table, imports: Option<&HashMap<String, Signature>>, infer: bool, host: &HostImports) -> (R<Option<Module>>, Table) {
     let locator = Locator { cm: cm.clone(), script, sources: Vec::new(), known: HashMap::new(), last: None };
-    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, math_fixed: !expr::binds_math(module), walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new(), imports: Default::default(), host_slots: HashMap::new(), inline: Default::default() };
+    let mut c = Compiler { cm: cm.clone(), locator, fns: Vec::new(), protos: Vec::new(), debug: Vec::new(), slots: Vec::new(), sigs: HashMap::new(), gates: HashMap::new(), table, slot_types: HashMap::new(), pending: None, next_generator: false, next_async: false, next_gated: false, arguments_length: None, privates: Vec::new(), classes: 0, literals: 0, structs: Default::default(), spec: None, no_spec: false, index_arith: false, conv_view: false, infer_on: infer, math_fixed: !expr::binds_math(module), mod_consts: HashMap::new(), walk: None, struct_ctors: HashMap::new(), struct_fixups: Vec::new(), imports: Default::default(), host_slots: HashMap::new(), inline: Default::default() };
     let r = c.module(module, globals, names, imports, host);
     (r, c.table)
 }
@@ -907,10 +909,6 @@ impl Compiler {
     }
 
     /// The constant's index when it fits an 8-bit operand.
-    fn kidx8(&mut self, n: f64) -> Option<usize> {
-        self.kidx8v(Value::literal(n))
-    }
-
     fn kidx8v(&mut self, v: Value) -> Option<usize> {
         let f = self.f();
         if f.kmap.contains_key(&v.bits()) || f.k.len() < 256 {

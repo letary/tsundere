@@ -827,7 +827,7 @@ pub(super) fn number_like(e: &Expr) -> bool {
 /// function: a function declaration, a class whose definition evaluates nothing (no computed key,
 /// no static initializer but an inert one, no static block, a heritage that is a name), a
 /// declaration whose initializers are `inert_expr`s, an empty statement.
-pub(super) fn inert(s: &Stmt) -> bool {
+pub(in crate::compile) fn inert(s: &Stmt) -> bool {
     match s {
         Stmt::Empty(_) => true,
         Stmt::Decl(Decl::Fn(_)) => true,
@@ -854,7 +854,7 @@ pub(super) fn inert_class(c: &Class) -> bool {
 /// made (`inert_class`), a name read, a number with a sign, an array or object literal of such
 /// (no spread, no computed key: a method or an accessor defined runs nothing). A property read or
 /// an operator on anything but literals could run a getter or a `valueOf`.
-pub(super) fn inert_expr(e: &Expr) -> bool {
+pub(in crate::compile) fn inert_expr(e: &Expr) -> bool {
     match unparen(e) {
         Expr::Lit(_) | Expr::Fn(_) | Expr::Arrow(_) | Expr::Ident(_) => true,
         Expr::Tpl(t) => t.exprs.is_empty(),

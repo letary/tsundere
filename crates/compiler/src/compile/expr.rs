@@ -383,12 +383,13 @@ impl Compiler {
         }
     }
 
-    /// The truthiness of an expression `const_prim` knows, or of a number or string literal:
-    /// evaluating any of them does nothing.
+    /// The truthiness of an expression `const_prim` knows, of a number or string literal, or of a
+    /// module's constant of a number (`scope::module_const`): evaluating any of them does nothing.
     pub(super) fn const_truthy(&self, e: &Expr) -> Option<bool> {
         match unparen(e) {
             Expr::Lit(Lit::Num(n)) => Some(n.value != 0.0 && !n.value.is_nan()),
             Expr::Lit(Lit::Str(s)) => Some(s.value.to_ill_formed_utf16().next().is_some()),
+            e @ Expr::Ident(_) if let Some((n, _)) = self.module_const(e) => Some(n != 0.0 && !n.is_nan()),
             e => self.const_prim(e).map(|v| v == Value::TRUE),
         }
     }
@@ -452,6 +453,8 @@ impl Compiler {
             Expr::Lit(Lit::Regex(re)) => self.regex_lit(re, dst)?,
             Expr::Lit(Lit::BigInt(b)) => self.bigint_lit(b, dst)?,
             Expr::Tpl(t) => self.template(t, dst)?,
+            // A module's constant of a number, its declaration run: the value its slot holds.
+            Expr::Ident(_) if let Some((n, ty)) = self.module_const(e) => self.load_val(dst, super::scope::slot_value(n, ty))?,
             Expr::Ident(id) => {
                 let name = id.sym.as_str();
                 self.check_use(name, id.span)?;
@@ -523,7 +526,7 @@ impl Compiler {
                 _ => {
                     let m = self.mark();
                     // `k * x` is `x * k` for numbers: use the constant form.
-                    let (left, right) = if b.op == BinaryOp::Mul && self.num_of(&b.left).is_some() && self.num_of(&b.right).is_none() {
+                    let (left, right) = if b.op == BinaryOp::Mul && self.num_value(&b.left).is_some() && self.num_value(&b.right).is_none() {
                         (&b.right, &b.left)
                     } else {
                         (&b.left, &b.right)
@@ -741,7 +744,7 @@ impl Compiler {
     }
 
     fn constant_element(&self, e: &Expr) -> Option<Value> {
-        self.const_prim(e).or_else(|| Some(Value::literal(const_num(e)?)))
+        self.const_prim(e).or_else(|| Some(self.num_value(e)?.1))
     }
 
     /// `dst = R[obj].prop`, `dst = R[obj][expr]` or `dst = R[obj].#name` (`private`). The caller
@@ -754,7 +757,7 @@ impl Compiler {
                     Ok(atom) => self.get_prop(dst, obj, atom),
                     Err(n) => self.get_index(dst, obj, n as f64, c.span)?,
                 },
-                e => match const_num(e) {
+                e => match self.num_of(e) {
                     Some(n) => self.get_index(dst, obj, n, c.span)?,
                     None => {
                         let ix = self.key_any(e)?;
@@ -884,8 +887,7 @@ impl Compiler {
             BinaryOp::Exp => (Op::Pow, None, None),
             _ => return Err(self.err(span, "binary operator is not supported yet")),
         };
-        if let Some(n) = self.num_of(right) {
-            let v = Value::literal(n);
+        if let Some((_, v)) = self.num_value(right) {
             if let Some(ri) = ri
                 && v.is_int()
                 && (-128..=127).contains(&v.as_int())
@@ -894,7 +896,7 @@ impl Compiler {
                 return Ok(());
             }
             if let Some(rk) = rk
-                && let Some(k) = self.kidx8(n)
+                && let Some(k) = self.kidx8v(v)
             {
                 self.emit(enc_abc(rk, dst as u32, l as u32, k as u32));
                 return Ok(());
@@ -1044,11 +1046,21 @@ impl Compiler {
 
     /// The number `e` is, when it is one whatever runs: a literal, a constant of the realm's `Math`
     /// (`Math.PI`: the property is read-only and the module's `Math` is never written,
-    /// `math_fixed`), and arithmetic of such (`Math.PI / 180`, `1 << 4`), folded as JS computes
-    /// it. Evaluating such an expression does nothing else.
+    /// `math_fixed`), a module's constant of an int32 (below), and arithmetic of such (`Math.PI /
+    /// 180`, `1 << 4`), folded as JS computes it. Evaluating such an expression does nothing else.
+    ///
+    /// A module's constant whose declaration has run where this runs (`scope::module_const`) is its
+    /// number when its slot holds an int32 as its literal would be held, so that it is typed as
+    /// that literal is; one of another number keeps its binding's type (an `f64`'s 2 is an `f64`, a
+    /// dynamic 0.5 dynamic: an `i32` place converts those where the literal is an error), and is
+    /// folded only where its value is what counts (`num_value`).
     pub(super) fn num_of(&self, e: &Expr) -> Option<f64> {
         match unparen(e) {
             Expr::Lit(Lit::Num(n)) => Some(n.value),
+            Expr::Ident(_) => match self.module_const(e)? {
+                (n, Ty::I32 | Ty::Dyn) if super::typed::int_lit(n).is_some() => Some(n),
+                _ => None,
+            },
             Expr::Unary(u) if u.op == UnaryOp::Minus => self.num_of(&u.arg).map(|v| -v),
             Expr::Unary(u) if u.op == UnaryOp::Plus => self.num_of(&u.arg),
             Expr::Bin(b) => super::typed::fold(b.op, self.num_of(&b.left)?, self.num_of(&b.right)?),
@@ -1061,6 +1073,17 @@ impl Compiler {
             }
             _ => None,
         }
+    }
+
+    /// The number `e` is when reading it runs nothing (`num_of`) and the value it is read as: a
+    /// literal's (`Value::literal`), or a module's constant's as its slot holds it
+    /// (`scope::module_const`: an `f64`'s 2 is a double), also one `num_of` leaves typed as its
+    /// binding. For the forms that take a number from the constant table.
+    pub(super) fn num_value(&self, e: &Expr) -> Option<(f64, Value)> {
+        if let Some((n, ty)) = self.module_const(e) {
+            return Some((n, super::scope::slot_value(n, ty)));
+        }
+        self.num_of(e).map(|n| (n, Value::literal(n)))
     }
 
     /// `dst = +Math.f(...)` for a call of a function `MathF` has whose result flows into typed
