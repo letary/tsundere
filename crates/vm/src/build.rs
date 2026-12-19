@@ -155,10 +155,11 @@ const RESERVE: u32 = 1 << 16;
 
 impl<'b, 'e> Builder<'b, 'e> {
     /// How deep containers may nest in a build unless the driver says otherwise
-    /// ([`limit_depth`](Builder::limit_depth)): 256 levels, above what a host's data has, and
-    /// well below what the engine's recursive readers take within the default stack budget
-    /// ([`Value::walk`](crate::Value::walk) about 960 levels, `JSON.stringify` about 450).
-    pub const DEPTH: usize = 256;
+    /// ([`limit_depth`](Builder::limit_depth)): 128 levels, above what a host's data has, and
+    /// below what the engine's recursive readers take within the default stack budget in any
+    /// build, an unoptimized one's frames included ([`Value::walk`](crate::Value::walk) about
+    /// 900 levels optimized and 180 unoptimized, `JSON.stringify` about 440 and 250).
+    pub const DEPTH: usize = 128;
 
     fn new(cx: &'b mut Cx, parts: &'b mut Parts, context: u32) -> Builder<'b, 'e> {
         Builder { cx, parts, expect: Expect::Top, failure: None, depth: Builder::DEPTH, context, seed: mix(0x9E37_79B9_7F4A_7C15, context as u64), _engine: PhantomData }
