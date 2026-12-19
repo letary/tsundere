@@ -73,8 +73,9 @@ struct PromiseData {
     state: State,
     /// The value or the reason, once settled.
     value: Handle,
-    /// What waits for the promise to settle, in the order added.
-    reactions: Vec<Reaction>,
+    /// What waits for the promise to settle, in the order added, each with the context that
+    /// reacted (`react`): its job's.
+    reactions: Vec<(Reaction, u32)>,
     /// Something reacts to it, or has: a rejection of it is not the host's to report.
     handled: bool,
 }
@@ -169,7 +170,7 @@ enum Reaction {
 impl tsundere_core::native::Trace for PromiseData {
     fn trace(&self, visit: &mut dyn FnMut(&Handle)) {
         visit(&self.value);
-        for r in &self.reactions {
+        for (r, _) in &self.reactions {
             match r {
                 Reaction::Then { on_fulfilled, on_rejected, result } => {
                     visit(on_fulfilled);
@@ -200,18 +201,22 @@ pub(crate) fn state_of(cx: &mut Cx, v: &Handle) -> Option<(State, Handle)> {
     cx.with_data(v, |d: &mut PromiseData| (d.state, d.value.clone()))
 }
 
-/// The job of one reaction to a promise settled as `state` with `value`.
-fn enqueue(cx: &mut Cx, reaction: Reaction, state: State, value: &Handle) {
+/// The job of one reaction to a promise settled as `state` with `value`. It belongs to the code
+/// that reacted (`context`: the one that called `then` or awaited), whatever code settles the
+/// promise, as a call from JS keeps its caller's context (tests/contexts.rs). A context the host
+/// frees runs none of its jobs (`Vm::run_job`): the promise of a swapped-out world, settled by a
+/// host from the live one (a request's reject), continues none of that world's code.
+fn enqueue(cx: &mut Cx, reaction: Reaction, context: u32, state: State, value: &Handle) {
     let rejected = Handle::bool(state == State::Rejected);
     match reaction {
         Reaction::Then { on_fulfilled, on_rejected, result } => {
             let handler = if state == State::Fulfilled { on_fulfilled } else { on_rejected };
             let [promise, resolve, reject] = result.into_parts();
-            cx.enqueue_job(then_job, vec![handler, value.clone(), rejected, promise, resolve, reject]);
+            cx.enqueue_job_in(context, then_job, vec![handler, value.clone(), rejected, promise, resolve, reject]);
         }
-        Reaction::Await { generator, promise } => cx.enqueue_job(await_job, vec![generator, promise, value.clone(), rejected]),
+        Reaction::Await { generator, promise } => cx.enqueue_job_in(context, await_job, vec![generator, promise, value.clone(), rejected]),
         Reaction::Gen { generator, wait } => {
-            cx.enqueue_job(crate::async_generator::job, vec![generator, Handle::int(wait as i32), value.clone(), rejected])
+            cx.enqueue_job_in(context, crate::async_generator::job, vec![generator, Handle::int(wait as i32), value.clone(), rejected])
         }
     }
 }
@@ -231,19 +236,20 @@ pub(crate) fn settle(cx: &mut Cx, p: &Handle, state: State, value: &Handle) {
     if state == State::Rejected && !handled {
         cx.promise_rejection(p, value, false);
     }
-    for r in reactions {
-        enqueue(cx, r, state, value);
+    for (r, context) in reactions {
+        enqueue(cx, r, context, state, value);
     }
 }
 
 /// Adds a reaction to `p`: kept while it is pending, a job at once when it is settled.
 fn react(cx: &mut Cx, p: &Handle, reaction: Reaction) {
+    let context = cx.current_context();
     let mut reaction = Some(reaction);
     let settled = cx.with_data(p, |d: &mut PromiseData| {
         let first = !core::mem::replace(&mut d.handled, true);
         match d.state {
             State::Pending => {
-                d.reactions.push(reaction.take().unwrap());
+                d.reactions.push((reaction.take().unwrap(), context));
                 None
             }
             state => Some((state, d.value.clone(), first)),
@@ -254,7 +260,7 @@ fn react(cx: &mut Cx, p: &Handle, reaction: Reaction) {
         if state == State::Rejected && first {
             cx.promise_rejection(p, &value, true);
         }
-        enqueue(cx, r, state, &value);
+        enqueue(cx, r, context, state, &value);
     }
 }
 

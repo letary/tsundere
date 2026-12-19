@@ -354,16 +354,28 @@ impl Cx {
         unsafe { crate::proxy::revoke(p.raw()) }
     }
 
+    /// The context whose code runs now: a number to give [`enqueue_job_in`](Cx::enqueue_job_in)
+    /// later.
+    pub fn current_context(&mut self) -> u32 {
+        unsafe { (*self.vm()).current }
+    }
+
     /// Adds a job: `f` is called with `args` (and `this` undefined) after the host's current
-    /// call into the VM is over and the jobs added before it have run (`Vm::run_jobs`): what a
-    /// promise's reaction is. It runs in the context current now, the one of the code that
-    /// queues it (dropped if the host frees that context first: `Vm::run_job`).
+    /// call into the VM is over and the jobs added before it have run (`Vm::run_jobs`). It runs
+    /// in the context current now, the one of the code that queues it (dropped if the host frees
+    /// that context first: `Vm::run_job`).
     pub fn enqueue_job(&mut self, f: super::NativeFn, args: Vec<Handle>) {
+        let context = self.current_context();
+        self.enqueue_job_in(context, f, args);
+    }
+
+    /// [`enqueue_job`](Cx::enqueue_job) in `context`: the job runs there, and not at all once
+    /// the host has freed it. What a promise's reaction is: its job belongs to the code that
+    /// reacted, not to whatever code settled the promise (a host settling a swapped-out
+    /// context's promise from the live one runs none of the old context's code).
+    pub fn enqueue_job_in(&mut self, context: u32, f: super::NativeFn, args: Vec<Handle>) {
         let args = args.into_iter().map(Handle::into_raw).collect();
-        unsafe {
-            let vm = self.vm();
-            (*vm).jobs.push_back((f, args, (*vm).current));
-        }
+        unsafe { (*self.vm()).jobs.push_back((f, args, context)) };
     }
 
     /// A new native function object (not a constructor) for `f`, named `name`.

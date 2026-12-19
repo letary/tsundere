@@ -305,6 +305,66 @@ fn contexts_keep_their_globals_and_share_values() {
     balanced();
 }
 
+/// A promise's reaction belongs to the code that reacted, not to the code that settles it: a host
+/// that swaps a context out and later settles one of its promises from the live context (a
+/// request's reject, handed over as the promise's own `reject`, a function of no context) must
+/// run none of the old context's code — its globals are gone (the viewer's "Cannot read
+/// properties of undefined (reading 'log')" from a closed launcher's `catch`).
+#[test]
+fn a_freed_contexts_reactions_never_run() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let a = engine.context();
+        let b = engine.context();
+        let note = {
+            let seen = seen.clone();
+            a.function_untyped("note", 1, move |ctx, _, args| {
+                seen.borrow_mut().push(args[0].to_string(ctx)?);
+                Ok(Value::undefined())
+            })
+        };
+        a.global().set(&a, "note", note).unwrap();
+        let script = "globalThis.mine = 'a';
+            globalThis.waits = (k) => {
+                const keep = {}, say = note;   // a local: code of a freed A would still reach it
+                (async () => {
+                    try { await new Promise((_, rej) => { keep.reject = rej; }); }
+                    catch (e) { say(k + ' catch ' + typeof mine); }
+                })();
+                new Promise((res) => { keep.resolve = res; }).then(() => say(k + ' then ' + typeof mine));
+                return keep;
+            };";
+        a.eval(script, "a.js").unwrap();
+        let waits = a.global().get(&a, "waits").unwrap();
+        let live = waits.call(&a, &Value::undefined(), &[a.string("live").unwrap()]).unwrap();
+        let late = waits.call(&a, &Value::undefined(), &[a.string("late").unwrap()]).unwrap();
+        a.run_jobs().unwrap();
+        // Settled from B while A lives: A's reactions run, in A (its globals).
+        for key in ["reject", "resolve"] {
+            live.get(&b, key).unwrap().call(&b, &Value::undefined(), &[Value::from(1)]).unwrap();
+        }
+        b.run_jobs().unwrap();
+        assert_eq!(*seen.borrow(), ["live catch string", "live then string"]);
+        // A is freed; the host settles its other promises from B: nothing of A runs.
+        let (reject, resolve) = (late.get(&b, "reject").unwrap(), late.get(&b, "resolve").unwrap());
+        drop(a);
+        reject.call(&b, &Value::undefined(), &[Value::from(1)]).unwrap();
+        resolve.call(&b, &Value::undefined(), &[Value::from(1)]).unwrap();
+        b.run_jobs().unwrap();
+        assert_eq!(seen.borrow().len(), 2, "a freed context's code ran: {:?}", seen.borrow());
+        // B's own reactions still run.
+        b.eval("globalThis.done = false; Promise.resolve().then(() => { globalThis.done = true; });", "b.js").unwrap();
+        b.run_jobs().unwrap();
+        assert_eq!(b.global().get(&b, "done").unwrap().as_bool(), Some(true));
+        drop((waits, live, late, reject, resolve, b));
+        engine.collect();
+    }
+    drop(engine);
+    balanced();
+}
+
 /// A host value whose drops are counted.
 struct Res {
     id: u32,
