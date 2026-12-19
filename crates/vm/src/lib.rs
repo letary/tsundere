@@ -852,6 +852,7 @@ mod callback;
 mod class;
 mod engine;
 mod error;
+mod info;
 #[cfg(feature = "interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "interop")))]
 pub mod interop;
@@ -871,6 +872,7 @@ pub use callback::{CallArgs, CallError, Callback};
 pub use class::Class;
 pub use engine::{Context, ContextId, Engine, Handover, Persistent};
 pub use error::{Error, ErrorKind, Exception};
+pub use info::{Dispatch, Info, Jit, info};
 pub use lists::{List, ListItem};
 pub use program::Program;
 pub use structs::Struct;

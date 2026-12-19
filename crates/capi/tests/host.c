@@ -802,6 +802,22 @@ int main(void) {
     size_t file_len = 0, msg_len = 0;
     uint8_t* file = tsun_compile(app, strlen(app), "app.js", &file_len);
     CHECK(tsun_compiled(file) == 1 && file_len > 12 && file[0] == 0);
+    {
+      /* What the engine says it is: the format and opcode table of the files it writes, and its
+       * line of text naming them. */
+      const tsun_info* info = tsun_engine_info();
+      uint32_t version, opcodes;
+      memcpy(&version, file + 4, 4);
+      memcpy(&opcodes, file + 8, 4);
+      CHECK(info->bytecode == version && info->opcodes == opcodes);
+      CHECK(info->version != NULL && info->version[0] != 0 && info->compiler == 1);
+      CHECK(info->jit >= TSUN_JIT_NOT_BUILT && info->jit <= TSUN_JIT_UNAVAILABLE);
+      CHECK((info->jit == TSUN_JIT_UNAVAILABLE) == (info->jit_unavailable != NULL));
+      CHECK(info->diagnostics != NULL);
+      char head[64];
+      snprintf(head, sizeof head, "tsundere %s (bytecode %u, ", info->version, (unsigned)version);
+      CHECK(strncmp(tsun_engine_info_text(), head, strlen(head)) == 0);
+    }
     uint8_t* msg = tsun_compile("let = ;", 7, "bad.js", &msg_len);
     CHECK(tsun_compiled(msg) == 0 && msg_len > 0);
     tsun_bytes_free(msg);

@@ -365,6 +365,31 @@ fn a_freed_contexts_reactions_never_run() {
     balanced();
 }
 
+/// `info` describes the engine that runs: the format and opcode table it names are those of the
+/// files it writes (a host's "this .tsb is of another engine" line rests on them), and its JIT and
+/// compiler are what this build has.
+#[test]
+fn info_is_the_engine_that_runs() {
+    let _t = turn();
+    let info = tsundere_vm::info();
+    let file = tsundere_vm::compile("globalThis.x = 1;", "info.js").unwrap().to_bytes();
+    let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    assert_eq!((info.bytecode, info.opcodes), (word(4), word(8)));
+    assert_eq!((info.bytecode, info.version), (tsundere_vm::file::VERSION, env!("CARGO_PKG_VERSION")));
+    assert!(info.compiler);
+    let expected = if !cfg!(feature = "dere") {
+        tsundere_vm::Jit::NotBuilt
+    } else if std::env::var("TSUN_DERE").as_deref() == Ok("0") {
+        tsundere_vm::Jit::Off
+    } else {
+        tsundere_vm::Jit::On
+    };
+    assert_eq!(info.jit, expected);
+    let text = info.to_string();
+    assert!(text.starts_with(&format!("tsundere {} (bytecode {}, opcodes {:08x}), ", info.version, info.bytecode, info.opcodes)), "{text}");
+    assert_eq!(text.contains("diagnostic build"), !info.diagnostics.is_empty(), "{text}");
+}
+
 /// A host value whose drops are counted.
 struct Res {
     id: u32,

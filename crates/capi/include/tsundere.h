@@ -135,6 +135,49 @@ void tsun_set_out_of_memory_handler(tsun_out_of_memory handler);
  *  releases no value afterwards (compiling there waits for the VM to be freed, as on any thread
  *  that does not run it). Nothing else of the VM is the thread's. */
 void tsun_adopt_thread(tsun_context* ctx);
+
+/* ---- the engine's build -------------------------------------------------------------------- */
+
+/** `tsun_info`'s `jit`. */
+#define TSUN_JIT_NOT_BUILT   0 /* the library was built without it (cargo's `--features dere`) */
+#define TSUN_JIT_OFF         1 /* built in, switched off by the environment (`TSUN_DERE=0`) */
+#define TSUN_JIT_ON          2 /* built in and on; it starts at its first compile */
+#define TSUN_JIT_UNAVAILABLE 3 /* built in and on, but it could not start: everything runs
+                                  interpreted (`jit_unavailable` says why) */
+
+/** What this build of the engine is, for a host to log when it starts or to show in an "about"
+ *  screen. More fields may be added at the end in a release; the library owns the struct. */
+typedef struct tsun_info {
+  /** The engine's version ("0.5.2"). */
+  const char* version;
+  /** The bytecode format it reads and writes, and the fingerprint of its opcode table: a bytecode
+   *  file loads only when both match (two builds of one version can still differ in the second). */
+  uint32_t bytecode;
+  uint32_t opcodes;
+  /** 1 when the interpreter was compiled optimised; 0 in a debug build, several times slower. */
+  int optimized;
+  /** 1 when the interpreter dispatches through tail calls (x86-64, AArch64), 0 for its loop. */
+  int tail_dispatch;
+  /** A `TSUN_JIT_*`, and for `TSUN_JIT_UNAVAILABLE` why (NULL otherwise). The JIT's state is the
+   *  process's at the call: `TSUN_JIT_ON` until a failed start says otherwise. */
+  int jit;
+  const char* jit_unavailable;
+  /** 1 when the library compiles source text (`tsun_eval` of a script); 0 when it runs bytecode
+   *  files only. */
+  int compiler;
+  /** The features of a build for measuring or testing, never for shipping, comma-separated
+   *  ("profile, stats"); "" in a build to ship. */
+  const char* diagnostics;
+} tsun_info;
+
+/** This build of the engine (see `tsun_info`). Needs no VM, runs no JS, may be called from any
+ *  thread. The struct and its strings are the library's, good until the next `tsun_engine_info`
+ *  or `tsun_engine_info_text` on the same thread. */
+const tsun_info* tsun_engine_info(void);
+/** The same as one line of text, worded as every host words it:
+ *  "tsundere 0.5.2 (bytecode 16, opcodes 3fa91c07), optimized, tail dispatch, JIT on, compiler on".
+ *  Good until the next call of either on the same thread. */
+const char* tsun_engine_info_text(void);
 /** Compiles `len` bytes of source (UTF-8) and runs its top-level code: undefined, or
  *  `TSUN_EXCEPTION` (a SyntaxError for source that does not compile). `filename` is for messages.
  *  Bytes that are a bytecode file (`tsun_compile`'s, `tsun-dev compile`'s: they start with a 0 byte,

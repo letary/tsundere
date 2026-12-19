@@ -10,7 +10,8 @@
 //! compiler that cannot be asked, or answers what this does not read, is let through: the
 //! compile then says what it says.
 //!
-//! It also picks the interpreter's dispatcher for the target (`dispatch`).
+//! It also picks the interpreter's dispatcher for the target (`dispatch`), and hands the crate its
+//! optimisation level (`made::OPT_LEVEL`).
 
 use std::process::Command;
 
@@ -27,6 +28,8 @@ const CHECKED_DATE: &str = "2026-12-03";
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     dispatch();
+    // The profile's level (cargo sets OPT_LEVEL for build scripts): what `tsundere_vm::info` says.
+    println!("cargo::rustc-env=TSUN_OPT_LEVEL={}", std::env::var("OPT_LEVEL").unwrap_or_default());
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let Ok(out) = Command::new(&rustc).arg("-vV").output() else { return };
     let text = String::from_utf8_lossy(&out.stdout);

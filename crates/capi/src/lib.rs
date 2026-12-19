@@ -133,6 +133,76 @@ fn c_out_of_memory(bytes: usize) {
     }
 }
 
+// ---- the engine's build
+
+/// `tsun_info` of the header: the same fields in the same order.
+#[repr(C)]
+pub struct tsun_info {
+    version: *const c_char,
+    bytecode: u32,
+    opcodes: u32,
+    optimized: c_int,
+    tail_dispatch: c_int,
+    jit: c_int,
+    jit_unavailable: *const c_char,
+    compiler: c_int,
+    diagnostics: *const c_char,
+}
+
+/// The last answer of `tsun_engine_info` / `tsun_engine_info_text` on this thread, with the
+/// strings its pointers point into: kept until the next call (the header's promise).
+struct Answer {
+    _strings: Vec<std::ffi::CString>,
+    info: tsun_info,
+    text: std::ffi::CString,
+}
+
+thread_local! {
+    static ANSWER: core::cell::RefCell<Option<Answer>> = const { core::cell::RefCell::new(None) };
+}
+
+/// Builds this thread's answer anew (the JIT's state may have changed since the last one) and
+/// hands `pick` a view of it.
+fn answer<R>(pick: impl FnOnce(&Answer) -> R) -> R {
+    use tsundere_vm::Jit;
+    let i = tsundere_vm::info();
+    let c = |s: &str| std::ffi::CString::new(s.replace('\0', "")).unwrap_or_default();
+    let version = c(i.version);
+    let diagnostics = c(&i.diagnostics.join(", "));
+    let (jit, why) = match i.jit {
+        Jit::NotBuilt => (0, None),
+        Jit::Off => (1, None),
+        Jit::On => (2, None),
+        Jit::Unavailable(why) => (3, Some(c(why))),
+        _ => (-1, None),   // a state of a newer engine than this API: the header names none
+    };
+    let info = tsun_info {
+        version: version.as_ptr(),
+        bytecode: i.bytecode,
+        opcodes: i.opcodes,
+        optimized: i.optimized as c_int,
+        tail_dispatch: matches!(i.dispatch, tsundere_vm::Dispatch::Tail) as c_int,
+        jit,
+        jit_unavailable: why.as_ref().map_or(core::ptr::null(), |w| w.as_ptr()),
+        compiler: i.compiler as c_int,
+        diagnostics: diagnostics.as_ptr(),
+    };
+    // The CStrings' buffers stay where they are when the strings move into the vector.
+    let strings = [Some(version), Some(diagnostics), why].into_iter().flatten().collect();
+    let text = c(&i.to_string());
+    ANSWER.with(|a| pick(a.borrow_mut().insert(Answer { _strings: strings, info, text })))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsun_engine_info() -> *const tsun_info {
+    answer(|a| &a.info as *const tsun_info)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsun_engine_info_text() -> *const c_char {
+    answer(|a| a.text.as_ptr())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsun_set_out_of_memory_handler(handler: Option<tsun_out_of_memory>) {
     OUT_OF_MEMORY.store(handler.map_or(core::ptr::null_mut(), |f| f as *mut c_void), core::sync::atomic::Ordering::Release);

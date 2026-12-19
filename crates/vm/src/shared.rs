@@ -183,12 +183,20 @@ pub unsafe fn freed_context_of(vm: *mut Vm, f: &Handle) -> Option<u32> {
     host::function_context(f).filter(|&id| !unsafe { context_live(vm, id) })
 }
 
-/// Installs the JIT, once, unless `TSUN_DERE=0`.
+/// Whether the JIT is switched on: unless `TSUN_DERE=0`, read once for the process, so that what
+/// `install_jit` did and what `info` says are one decision.
+#[cfg(feature = "dere")]
+pub(crate) fn jit_switched_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSUN_DERE").as_deref() != Ok("0"))
+}
+
+/// Installs the JIT, once, unless it is switched off (`jit_switched_on`).
 #[cfg(feature = "dere")]
 fn install_jit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if std::env::var("TSUN_DERE").as_deref() != Ok("0") {
+        if jit_switched_on() {
             // SAFETY: written once, before the first VM made here runs; a VM only reads it, when
             // it decides to compile a function.
             unsafe {

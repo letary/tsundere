@@ -280,8 +280,12 @@ unsafe fn compile_in(p: *mut Proto, record: bool) -> Report {
         let jit = j.get_or_insert_with(|| {
             Jit::new()
                 // Said once whatever the switches: a JIT that was meant to run and does not is a
-                // host's build or signing to fix, and nothing else shows it.
-                .map_err(|e| eprintln!("tsundere-jit: {e}: everything runs interpreted"))
+                // host's build or signing to fix, and nothing else shows it. Kept for
+                // `unavailable` too: a host whose stderr goes nowhere (a phone) asks.
+                .map_err(|e| {
+                    eprintln!("tsundere-jit: {e}: everything runs interpreted");
+                    let _ = UNAVAILABLE.set(e);
+                })
                 .ok()
         });
         match jit.as_mut() {
@@ -289,6 +293,17 @@ unsafe fn compile_in(p: *mut Proto, record: bool) -> Report {
             None => Report { entry: None, typed: 0, typed_compiled: 0, bytes: 0, ms: 0.0, refused: Some("no Cranelift on this host".into()) },
         }
     })
+}
+
+/// Why the JIT could not start (no executable memory: a hardened runtime without the JIT
+/// entitlement, a system that refuses W^X mappings), the first time it was asked to; `None` while
+/// it has not failed. Everything then runs interpreted.
+static UNAVAILABLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `UNAVAILABLE`, for `tsundere_vm::info`. The JIT starts at its first compile, not before: until
+/// then this is `None` whatever will happen.
+pub fn unavailable() -> Option<&'static str> {
+    UNAVAILABLE.get().map(String::as_str)
 }
 
 /// The name of the function of the VM at `addr`, which compiled code calls as a symbol of the

@@ -35,6 +35,16 @@ layer the Rust API and the C API both stand on.
 | `loop-dispatch`, `no-ic` | `tsundere-core`, `tsun-dev` | the interpreter's comparison builds ([interpreter.md](interpreter.md), [objects.md](objects.md)) |
 | `mem-limit`, `fuzz` | `tsun-dev` | the process ends past `TSUN_MAX_MB`; the verifier's fuzzer ([bytecode.md](bytecode.md)) |
 
+Which build a host runs is `tsundere_vm::info()` (`tsun_engine_info`, `tsun_engine_info_text`):
+the version, the bytecode format and opcode table's fingerprint (a file loads only when both
+match), optimised or not, the dispatcher, the JIT (not built in, switched off, on, or unable to
+start and why), whether it compiles source, and the diagnostic features above it was built with.
+Its `Display` is one line, for a host to log when it starts:
+
+```text
+tsundere 0.5.2 (bytecode 16, opcodes 3d744c45), optimized, tail dispatch, JIT on, compiler on
+```
+
 ### A measuring build
 
 A host built with `profile` answers two questions about a frame, on stderr, from where the host

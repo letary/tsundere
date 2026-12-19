@@ -36,6 +36,7 @@ pub mod host;
 pub mod imports;
 pub mod interp;
 mod js;
+pub mod made;
 pub mod native;
 pub mod number;
 pub mod object;
