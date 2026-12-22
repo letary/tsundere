@@ -218,7 +218,12 @@ by the kind of the key (an int32, an integral double, a string, a symbol) and `x
 by the form its site takes (one shape, several, an inherited or an own getter, a `length`, a
 read off a primitive, a dictionary); a native's call, a JS call, closures, `new`, a variable a
 closure captures in one call of many, and `for..of` over an array, a string, a set, a map and a
-generator. `bench/run.ts` is the quick table of the interpreter's own variants. On a phone (arm64 Android):
+generator. `bench/micro/builtins.js` times the builtins that walk a whole value natively, in whole
+milliseconds a row: `JSON.stringify` and `JSON.parse` of an array of records and of one kind of
+value at a time (strings, doubles, integers, records of integers, empty objects, nulls, one long
+string, an indented text), and `sort` of numbers by `(p, q) => p - q` and without a comparator;
+`BUN_JSC_useJIT=0 bun bench/micro/builtins.js` gives JavaScriptCore's interpreter, `node --jitless`
+V8's. `bench/run.ts` is the quick table of the interpreter's own variants. On a phone (arm64 Android):
 `bash bench/phone/push.sh`, then `adb shell sh /data/local/tmp/tsun-dev/run.sh`.
 
 ## CPU cycle charts
