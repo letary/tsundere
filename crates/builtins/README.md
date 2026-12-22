@@ -101,6 +101,7 @@ fails), and do not stash a `CycleGuard`.
 | buffers | `cx.array_buffer(&CLASS, len)`, `cx.array_buffer_from(&CLASS, &bytes)`, `cx.array_buffer_len(&b)`, `cx.with_buffer(&b, \|bytes\| ...)` (the bytes, lent to a closure that cannot reach the VM), `cx.typed_array(&CLASS, elem, &buffer, offset, len)`, `cx.typed_array_info(&t)` (its `Elem` and length) |
 | exceptions | `cx.throw(v)`, `cx.error(kind, msg)`, `cx.type_error(msg)`, `cx.range_error(msg)`, `cx.catch(t)` |
 | strings | `StrBuf` (a builder: `push_str`, `push_units`, `push_unit`; it stops growing at the string length limit, and `string_from` / `append_string` then raise), `cx.cycle_guard(&o)` (join's protection against an array that contains itself) |
+| JSON | `JsonWalk::new(gap, plain)` (a `JSON.stringify` call's text, stack and gap), `cx.json_write(&mut walk, &v, JsonVia::Root, steps)` (writes a prepared value: a primitive, a plain object or array walked by the VM, anything else handed back to `steps`, the builtin's `JsonSteps`; `json.rs` is the example), `quote_json(&mut StrBuf, units)` (QuoteJSONString) |
 
 A `Handle` method only reads the value: it never allocates, throws or runs JS. Anything that can
 is a `Cx` method.

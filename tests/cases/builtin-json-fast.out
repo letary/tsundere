@@ -270,6 +270,127 @@ TypeError: Converting circular structure to JSON
     --- property 'back' closes the circle
 TypeError: Do not know how to serialize a BigInt
 TypeError: Do not know how to serialize a BigInt
+toJSON on Object.prototype, mid-walk: [{"a":1},{"g":1},"late 2","late 3","late 4"] same
+toJSON on a class's prototype, mid-walk: [{"x":1,"y":2},{"g":0},[3],{"p":[5]}] same
+toJSON on Array.prototype, mid-walk: [[1],{"g":0},"arr2",{"a":"arr0"}] same
+toJSON as a getter of Object.prototype: [{"a":1},{"b":{"c":2}},{"count":5}] same
+a toJSON that is no function: [{"a":1},[2]] same
+an own toJSON that is no function: {"toJSON":1,"a":2,"b":{"toJSON":null}} same
+a later key deleted, one changed: {"a":{"g":1},"c":"changed"} same
+a later value replaced: [{"a":{"g":1},"b":{"now":"new"}},{"a":{"g":1},"b":{"now":"new"}}] same
+a later key made a getter: {"a":{"g":1},"b":"from the getter"} same
+a later key made hidden: {"a":{"g":1},"b":"data","c":3} same
+the array being walked cut short: [{"g":1},null,null] same
+cut short, an index on the prototype: {"arr":[{"g":1},null,"from the prototype"]} same
+the array being walked grown: [[{"g":1},2],[{"g":1},2,"pushed",{"y":1}]] same
+an element replaced: [{"g":1},{"z":[1,2]},null] same
+a holder let go: {"x":{"y":{"g":1,"z":[1,2,{"w":"three"}]},"after":"kept"}} same
+an array let go: {"list":[{"a":1},{"g":2},{"c":3},"end"]} same
+an object made a prototype mid-walk: [{"x":1,"y":[2]},{"g":0},{"x":1,"y":[2]},{"later":{"x":1,"y":[2]}}] same
+a dictionary object changed in place: {"mid":{"g":1},"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16,"k17":17,"k18":18,"k19":19,"k20":20,"k21":21,"k22":22,"k23":23,"k24":24,"k25":25,"k26":26,"k27":27,"k28":28,"k29":29,"k30":30,"k31":31,"k32":32,"k33":33,"k34":34,"k35":35,"k36":36,"k37":37,"k38":38,"k39":39,"k40":40,"k41":41,"k42":42,"k43":43,"k44":44,"k45":45,"k46":46,"k47":47,"k48":48,"k49":49,"k50":50,"k51":51,"k52":52,"k53":53,"k54":54,"k55":55,"k56":56,"k57":57,"k58":58,"k59":59,"k60":60,"k61":61,"k62":62,"k63":63,"k64":64,"k65":65,"k66":66,"k67":67,"k68":"changed"} same
+dictionary objects with deleted and integer keys: [{"0":0,"2":0,"6":0,"8":0,"10":0,"12":0,"14":0,"16":0,"18":0,"20":0,"22":0,"24":0,"26":0,"28":0,"30":0,"32":0,"34":0,"36":0,"38":0,"40":0,"42":0,"44":0,"46":0,"48":0,"50":0,"52":0,"54":0,"56":0,"58":0,"60":0,"62":0,"64":0,"66":0,"68":0,"70":0,"72":0,"74":0,"76":0,"78":0,"n1":0,"n5":0,"n7":0,"n9":0,"n11":0,"n13":0,"n15":0,"n17":0,"n19":0,"n21":0,"n23":0,"n25":0,"n27":0,"n29":0,"n31":0,"n33":0,"n35":0,"n37":0,"n39":0,"n41":0,"n43":0,"n45":0,"n47":0,"n49":0,"n51":0,"n53":0,"n55":0,"n57":0,"n59":0,"n61":0,"n63":0,"n65":0,"n67":0,"n69":0,"n71":0,"n73":0,"n75":0,"n77":0,"n79":0,"n3":"again"},{"0":0,"2":2,"6":6,"8":8,"10":10,"12":12,"14":14,"16":16,"18":18,"20":20,"22":22,"24":24,"26":26,"28":28,"30":30,"32":32,"34":34,"36":36,"38":38,"40":40,"42":42,"44":44,"46":46,"48":48,"50":50,"52":52,"54":54,"56":56,"58":58,"60":60,"62":62,"64":64,"66":66,"68":68,"70":70,"72":72,"74":74,"76":76,"78":78,"n1":1,"n5":5,"n7":7,"n9":9,"n11":11,"n13":13,"n15":15,"n17":17,"n19":19,"n21":21,"n23":23,"n25":25,"n27":27,"n29":29,"n31":31,"n33":33,"n35":35,"n37":37,"n39":39,"n41":41,"n43":43,"n45":45,"n47":47,"n49":49,"n51":51,"n53":53,"n55":55,"n57":57,"n59":59,"n61":61,"n63":63,"n65":65,"n67":67,"n69":69,"n71":71,"n73":73,"n75":75,"n77":77,"n79":79,"n3":"again"},{"0":0,"2":4,"6":12,"8":16,"10":20,"12":24,"14":28,"16":32,"18":36,"20":40,"22":44,"24":48,"26":52,"28":56,"30":60,"32":64,"34":68,"36":72,"38":76,"40":80,"42":84,"44":88,"46":92,"48":96,"50":100,"52":104,"54":108,"56":112,"58":116,"60":120,"62":124,"64":128,"66":132,"68":136,"70":140,"72":144,"74":148,"76":152,"78":156,"n1":2,"n5":10,"n7":14,"n9":18,"n11":22,"n13":26,"n15":30,"n17":34,"n19":38,"n21":42,"n23":46,"n25":50,"n27":54,"n29":58,"n31":62,"n33":66,"n35":70,"n37":74,"n39":78,"n41":82,"n43":86,"n45":90,"n47":94,"n49":98,"n51":102,"n53":106,"n55":110,"n57":114,"n59":118,"n61":122,"n63":126,"n65":130,"n67":134,"n69":138,"n71":142,"n73":146,"n75":150,"n77":154,"n79":158,"n3":"again"}] same
+integer keys of a class's instance: [{"0":"zero","2":"two","b":1,"a":3,"01":"not an index","4294967295":"not an index either"},{"0":"zero","2":"two","b":1,"a":3,"01":"not an index","4294967295":"not an index either"}] same
+frozen and sealed: [[{"a":1},[2]],{"b":[3],"c":{}},[4,5]] same
+wrappers and exotics inside plain values: {"n":3,"s":"x","b":true,"d":"1970-01-01T00:00:00.000Z","m":{},"t":{"0":0,"1":0},"e":{},"r":{},"list":[1,"s"]} same
+functions, symbols, undefined: {"list":[null,null,null]} same
+one object in many places: {"o":{"a":[1,{"b":2}]},"list":[{"a":[1,{"b":2}]},{"a":[1,{"b":2}]},[{"a":[1,{"b":2}]}]],"again":{"a":[1,{"b":2}]}} same
+a null prototype, nested: {"a":{"b":[1]}} same
+strings that need escapes as keys and values: {"a\"b":"c\\d","\n":"\u0001\u001f"," ":"\ud800","中":{"文":"x"}} same
+"{\n  \"a\": [\n    1,\n    {\n      \"b\": []\n    },\n    {}\n  ],\n  \"g\": {\n    \"inner\": {\n      \"c\": [\n        {\n          \"d\": 1\n        }\n      ],\n      \"e\": {}\n    }\n  },\n  \"z\": \"end\"\n}" same
+"{\n\t\"a\": [\n\t\t1,\n\t\t{\n\t\t\t\"b\": []\n\t\t},\n\t\t{}\n\t],\n\t\"g\": {\n\t\t\"inner\": {\n\t\t\t\"c\": [\n\t\t\t\t{\n\t\t\t\t\t\"d\": 1\n\t\t\t\t}\n\t\t\t],\n\t\t\t\"e\": {}\n\t\t}\n\t},\n\t\"z\": \"end\"\n}" same
+"{\n--\"a\": [\n----1,\n----{\n------\"b\": []\n----},\n----{}\n--],\n--\"g\": {\n----\"inner\": {\n------\"c\": [\n--------{\n----------\"d\": 1\n--------}\n------],\n------\"e\": {}\n----}\n--},\n--\"z\": \"end\"\n}" same
+"{\"a\":[1,{\"b\":[]},{}],\"g\":{\"inner\":{\"c\":[{\"d\":1}],\"e\":{}}},\"z\":\"end\"}" same
+"{\"a\":[1,{\"b\":[]},{}],\"g\":{\"inner\":{\"c\":[{\"d\":1}],\"e\":{}}},\"z\":\"end\"}" same
+plain: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'items' -> object with constructor 'Array'
+    |     index 1 -> object with constructor 'Object'
+    --- property 'back' closes the circle
+plain: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'items' -> object with constructor 'Array'
+    |     index 1 -> object with constructor 'Object'
+    --- property 'back' closes the circle
+plain, deep: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'c' -> object with constructor 'Object'
+    |     property 'd' -> object with constructor 'Object'
+    |     ...
+    |     property 'f' -> object with constructor 'Array'
+    --- index 0 closes the circle
+plain, deep: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'c' -> object with constructor 'Object'
+    |     property 'd' -> object with constructor 'Object'
+    |     ...
+    |     property 'f' -> object with constructor 'Array'
+    --- index 0 closes the circle
+through a getter: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'g' -> object with constructor 'Object'
+    |     property 'x' -> object with constructor 'Object'
+    --- property 'back' closes the circle
+through a getter: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'g' -> object with constructor 'Object'
+    |     property 'x' -> object with constructor 'Object'
+    --- property 'back' closes the circle
+closed in a getter's object: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'list' -> object with constructor 'Array'
+    |     index 0 -> object with constructor 'Object'
+    --- property 'self' closes the circle
+closed in a getter's object: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'list' -> object with constructor 'Array'
+    |     index 0 -> object with constructor 'Object'
+    --- property 'self' closes the circle
+closed below a getter: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'k' -> object with constructor 'Array'
+    --- index 0 closes the circle
+closed below a getter: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'k' -> object with constructor 'Array'
+    --- index 0 closes the circle
+through a proxy: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'p' -> object with constructor 'Object'
+    |     property 'inner' -> object with constructor 'Array'
+    --- index 0 closes the circle
+through a proxy: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'p' -> object with constructor 'Object'
+    |     property 'inner' -> object with constructor 'Array'
+    --- index 0 closes the circle
+an array in itself: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Array'
+    |     index 2 -> object with constructor 'Array'
+    --- index 0 closes the circle
+an array in itself: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Array'
+    |     index 2 -> object with constructor 'Array'
+    --- index 0 closes the circle
+an error's constructor: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'TypeError'
+    |     property 'self' -> object with constructor 'Object'
+    --- property 'e' closes the circle
+an error's constructor: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'TypeError'
+    |     property 'self' -> object with constructor 'Object'
+    --- property 'e' closes the circle
+a key that is empty: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     <anonymous> -> object with constructor 'Object'
+    --- property 'x' closes the circle
+a key that is empty: TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     <anonymous> -> object with constructor 'Object'
+    --- property 'x' closes the circle
+[Circular]
+[{"a":1},{"b":[2]}]
+deep: RangeError
+deep array: RangeError
 {"a":1,"b":2} a|b true
 {"a":3,"b":4} a|b true
 {"b":5,"a":6} b|a true

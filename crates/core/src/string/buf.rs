@@ -75,6 +75,32 @@ impl StrBuf {
         }
     }
 
+    /// An empty builder whose Latin-1 bytes go in `v` (emptied), with the room it has: a writer
+    /// that keeps its buffer from one string to the next (`native::cx_json`).
+    pub(crate) fn over_bytes(mut v: Vec<u8>) -> StrBuf {
+        v.clear();
+        StrBuf { buf: Buf::Narrow(v), limit: MAX_LEN, over: false }
+    }
+
+    /// The bytes of a Latin-1 builder, taken out of it (it is left empty); `None` when it is wide.
+    pub(crate) fn take_bytes(&mut self) -> Option<Vec<u8>> {
+        match &mut self.buf {
+            Buf::Narrow(v) => Some(core::mem::take(v)),
+            Buf::Wide(_) => None,
+        }
+    }
+
+    /// The bytes of a Latin-1 builder that has room for `n` more, without growing and within its
+    /// limit: where a writer of many short pieces (`native::cx_json`) appends at most `n` bytes
+    /// itself. `None` when the builder is wide, failed, or would have to grow.
+    #[inline(always)]
+    pub(crate) fn latin1_room(&mut self, n: usize) -> Option<&mut Vec<u8>> {
+        match &mut self.buf {
+            Buf::Narrow(v) if v.capacity() - v.len() >= n && v.len() + n <= self.limit && !self.over => Some(v),
+            _ => None,
+        }
+    }
+
     pub fn push_latin1(&mut self, b: &[u8]) {
         if !self.room(b.len()) {
             return;

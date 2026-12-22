@@ -1345,6 +1345,7 @@ impl Drop for Vm {
         crate::func::release();
         self.modules.clear();
         rt::release_atom_strings();
+        crate::native::release_json_spare();
         self.release_contexts();
         // What the program left in cycles goes last: nothing holds it from outside any more.
         self.collect();

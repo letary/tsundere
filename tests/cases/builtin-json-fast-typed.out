@@ -1,0 +1,48 @@
+particles: [{"x":0,"y":0,"hits":0,"name":"p","tags":[]},{"x":0,"y":-1,"hits":3,"name":"p","tags":[]},{"x":1,"y":null,"hits":6,"name":"p","tags":[]},{"x":null,"y":-3,"hits":9,"name":"p","tags":[]}] same
+a property added: {"x":1,"y":2,"hits":0,"name":"p","tags":[],"extra":[1]} same
+a field deleted: {"x":3,"y":4,"name":"p","tags":[]} same
+frozen: {"x":5,"y":6,"hits":0,"name":"p","tags":[]} same
+integer keys added: {"0":"zero","1":"one","x":7,"y":8,"hits":0,"name":"p","tags":[]} same
+a literal layout: {"at":{"x":1.5,"y":-2},"mass":10,"id":7,"label":"b"} same
+literals in an array: [{"at":{"x":1.5,"y":-2},"mass":10,"id":7,"label":"b"},{"at":{"x":0,"y":0},"mass":0.3333333333333333,"id":-1,"label":"\"q\""}] same
+f64[]: [0,0,1.5,1e+21,1e-7,null,null,null,123456789.125] same
+i32[]: [0,-1,2147483647,-2147483648,42] same
+empty f64[]: {"empty":[],"nested":[[0,0],[0,-1]]} same
+a frozen f64[]: [1,2,3] same
+an f64[] with a named property: [1.5,2.5] same
+{
+  "d": [
+    0,
+    0,
+    1.5,
+    1e+21,
+    1e-7,
+    null,
+    null,
+    null,
+    123456789.125
+  ],
+  "w": [
+    0,
+    -1,
+    2147483647,
+    -2147483648,
+    42
+  ],
+  "ps": [
+    {
+      "x": 0,
+      "y": 0,
+      "hits": 0,
+      "name": "p",
+      "tags": []
+    },
+    {
+      "x": 0,
+      "y": -1,
+      "hits": 3,
+      "name": "p",
+      "tags": []
+    }
+  ]
+}

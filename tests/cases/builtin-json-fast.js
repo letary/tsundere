@@ -207,6 +207,212 @@ print(JSON.stringify({ a: [1, { b: 2 }], c: {} , d: []}, null, "\t"));
   }
 }
 
+// --- What a getter met mid-walk changes for the plain objects and arrays around it and after it.
+{
+  // Each line: the plain call, then whether the generic path (an identity replacer) gives the same.
+  // `after` undoes what a getter did to a prototype, after each of the two calls.
+  const both = (label, make, after = () => {}) => {
+    const a = JSON.stringify(make());
+    after();
+    const b = JSON.stringify(make(), (k, x) => x);
+    after();
+    print(label, a, same(a, b));
+  };
+  class Point {
+    constructor(x, y) {
+      this.x = x;
+      this.y = y;
+    }
+  }
+  both("toJSON on Object.prototype, mid-walk:", () => [{ a: 1 }, { get g() { Object.prototype.toJSON = function (k) { return "late " + k; }; return 1; } }, { b: 2 }, [{ c: 3 }], []], () => delete Object.prototype.toJSON);
+  both("toJSON on a class's prototype, mid-walk:", () => [new Point(1, 2), { get g() { Point.prototype.toJSON = function () { return [this.x]; }; return 0; } }, new Point(3, 4), { p: new Point(5, 6) }], () => delete Point.prototype.toJSON);
+  both("toJSON on Array.prototype, mid-walk:", () => [[1], { get g() { Array.prototype.toJSON = function () { return "arr" + this.length; }; return 0; } }, [2, 3], { a: [] }], () => delete Array.prototype.toJSON);
+  both("toJSON as a getter of Object.prototype:", () => {
+    let n = 0;
+    Object.defineProperty(Object.prototype, "toJSON", { get() { n++; return undefined; }, configurable: true });
+    return [{ a: 1 }, { b: { c: 2 } }, { get count() { return n; } }];
+  }, () => delete Object.prototype.toJSON);
+  Object.prototype.toJSON = 5;
+  both("a toJSON that is no function:", () => [{ a: 1 }, [2]]);
+  delete Object.prototype.toJSON;
+  both("an own toJSON that is no function:", () => ({ toJSON: 1, a: 2, b: { toJSON: null } }));
+  // The object being walked changed by a getter of a member's value.
+  both("a later key deleted, one changed:", () => {
+    const parent = { a: { get g() { delete parent.b; parent.c = "changed"; return 1; } }, b: 2, c: 3 };
+    return parent;
+  });
+  both("a later value replaced:", () => {
+    const parent = { a: { get g() { parent.b = { now: "new" }; return 1; } }, b: "old" };
+    return [parent, parent];
+  });
+  both("a later key made a getter:", () => {
+    const parent = { a: { get g() { Object.defineProperty(parent, "b", { get() { return "from the getter"; }, enumerable: true }); return 1; } }, b: "data" };
+    return parent;
+  });
+  both("a later key made hidden:", () => {
+    const parent = { a: { get g() { Object.defineProperty(parent, "b", { enumerable: false }); return 1; } }, b: "data", c: 3 };
+    return parent;
+  });
+  both("the array being walked cut short:", () => {
+    const arr = [{ get g() { arr.length = 1; return 1; } }, 2, { x: 3 }];
+    return arr;
+  });
+  Array.prototype[2] = "from the prototype";
+  both("cut short, an index on the prototype:", () => {
+    const arr = [{ get g() { arr.length = 1; return 1; } }, 2, { x: 3 }];
+    return { arr };
+  });
+  delete Array.prototype[2];
+  both("the array being walked grown:", () => {
+    const arr = [{ get g() { arr.push("pushed", { y: 1 }); return 1; } }, 2];
+    return [arr, arr];
+  });
+  both("an element replaced:", () => {
+    const arr = [{ get g() { arr[1] = { z: [1, 2] }; arr[2] = null; return 1; } }, "old", "old"];
+    return arr;
+  });
+  // What the walk is inside, taken from where it was found: it is still written whole.
+  both("a holder let go:", () => {
+    const holder = { x: { y: { get g() { holder.x = null; return 1; }, z: [1, 2, { w: "three" }] }, after: "kept" } };
+    return holder;
+  });
+  both("an array let go:", () => {
+    const holder = { list: [{ a: 1 }, { get g() { holder.list = []; return 2; } }, { c: 3 }, "end"] };
+    return holder;
+  });
+  // A new prototype (the epoch moves) and a frozen object made between two visits.
+  both("an object made a prototype mid-walk:", () => {
+    const later = { x: 1, y: [2] };
+    return [later, { get g() { Object.create(later); Object.freeze(later); return 0; } }, later, { later }];
+  });
+  // A dictionary object (past 64 keys) changed in place by a getter below it.
+  both("a dictionary object changed in place:", () => {
+    const big = { mid: { get g() { delete big.k69; big.k68 = "changed"; big.added = "new"; return 1; } } };
+    for (let i = 0; i < 70; i++) big["k" + i] = i;
+    return big;
+  });
+  both("dictionary objects with deleted and integer keys:", () => {
+    const list = [];
+    for (let j = 0; j < 3; j++) {
+      const d = {};
+      for (let i = 0; i < 80; i++) d[i % 2 ? "n" + i : i] = i * j;
+      delete d.n3;
+      delete d[4];
+      d.n3 = "again";
+      list.push(d);
+    }
+    return list;
+  });
+  both("integer keys of a class's instance:", () => {
+    class K {
+      constructor() {
+        this.b = 1;
+        this[2] = "two";
+        this.a = 3;
+        this[0] = "zero";
+        this["01"] = "not an index";
+        this[4294967295] = "not an index either";
+      }
+    }
+    return [new K(), new K()];
+  });
+  both("frozen and sealed:", () => [Object.freeze([{ a: 1 }, [2]]), Object.seal({ b: [3], c: Object.freeze({}) }), Object.preventExtensions([4, 5])]);
+  both("wrappers and exotics inside plain values:", () => ({ n: new Number(3), s: new String("x"), b: new Boolean(true), d: new Date(0), m: new Map(), t: new Uint8Array(2), e: new Error("e"), r: /x/, list: [Object(1), Object("s")] }));
+  both("functions, symbols, undefined:", () => ({ f() {}, s: Symbol(), u: undefined, list: [function () {}, Symbol(), undefined], k: class {} }));
+  both("one object in many places:", () => {
+    const o = { a: [1, { b: 2 }] };
+    return { o, list: [o, o, [o]], again: o };
+  });
+  both("a null prototype, nested:", () => Object.assign(Object.create(null), { a: Object.assign(Object.create(null), { b: [1] }) }));
+  both("strings that need escapes as keys and values:", () => ({ 'a"b': "c\\d", "\n": "\u0001\u001f", "\u2028": "\ud800", "\u4e2d": { "\u6587": "x" } }));
+  // The same values with a gap, the generic path in between.
+  const nested = { a: [1, { b: [] }, {}], g: { get inner() { return { c: [{ d: 1 }], e: {} }; } }, z: "end" };
+  for (const space of [2, "\t", "--", 0, ""]) {
+    const a = JSON.stringify(nested, null, space);
+    print(JSON.stringify(a), same(a, JSON.stringify(nested, (k, x) => x, space)));
+  }
+}
+
+// --- Cycles: closed on the plain walk, in the generic steps below it, and through both.
+{
+  const cycle = (label, make) => {
+    for (const replacer of [undefined, (k, x) => x]) {
+      try {
+        JSON.stringify(make(), replacer);
+        print(label, "no error");
+      } catch (e) {
+        print(label, e.name + ": " + e.message);
+      }
+    }
+  };
+  cycle("plain:", () => {
+    const a = { name: "a", items: [{ ok: 1 }] };
+    a.items.push({ back: a });
+    return a;
+  });
+  cycle("plain, deep:", () => {
+    const a = { b: { c: { d: { e: { f: [] } } } } };
+    a.b.c.d.e.f.push(a.b);
+    return [a];
+  });
+  cycle("through a getter:", () => {
+    const a = { name: "a" };
+    const b = { back: a };
+    a.g = { get x() { return b; } };
+    return a;
+  });
+  cycle("closed in a getter's object:", () => {
+    const a = { list: [{ get self() { return a; } }] };
+    return a;
+  });
+  cycle("closed below a getter:", () => {
+    const inner = { k: [] };
+    inner.k.push(inner);
+    return { get x() { return inner; } };
+  });
+  cycle("through a proxy:", () => {
+    const a = { name: "a" };
+    a.p = new Proxy({ inner: [a] }, {});
+    return a;
+  });
+  cycle("an array in itself:", () => {
+    const arr = [1, 2];
+    arr.push([arr]);
+    return arr;
+  });
+  cycle("an error's constructor:", () => {
+    const e = new TypeError("t");
+    e.self = { e };
+    return { e };
+  });
+  cycle("a key that is empty:", () => {
+    const a = {};
+    a[""] = { x: a };
+    return a;
+  });
+  const c = { a: {} };
+  c.a.b = c;
+  console.log("%j", c);
+  console.log("%j", [{ a: 1 }, { b: [2] }]);
+  // Deep nesting is the stack-overflow RangeError, not a crash.
+  let deep = {};
+  for (let i = 0; i < 200000; i++) deep = { d: deep };
+  try {
+    JSON.stringify(deep);
+    print("deep: no error");
+  } catch (e) {
+    print("deep:", e.name);
+  }
+  let deepArr = [];
+  for (let i = 0; i < 200000; i++) deepArr = [deepArr];
+  try {
+    JSON.stringify(deepArr);
+    print("deep array: no error");
+  } catch (e) {
+    print("deep array:", e.name);
+  }
+}
+
 // --- Objects in parse: the same names again and again, and what breaks the pattern.
 {
   const t = '[{"a":1,"b":2},{"a":3,"b":4},{"b":5,"a":6},{"a":7},{"a":8,"b":9,"c":10},{"a":11,"b":12},' +
