@@ -337,6 +337,20 @@ pub(crate) fn to_string(js: Js, v: Value) -> Result<Value, Stop> {
     b.finish().map_err(|e| fail(Some(js), e))
 }
 
+/// The text ToString gives the number `v`, lent to `f` from the stack: ASCII, at most 25 bytes
+/// (17 digits with a sign and the most a decimal point and zeros add, `-0.0000012345678901234567`;
+/// an exponent's form is shorter). `None` when `v` is no number.
+#[inline(always)]
+pub(crate) fn with_number_text<R>(v: Value, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if v.is_int() {
+        return Some(f(int_text(v.as_int(), &mut [0; 11])));
+    }
+    if v.is_double() {
+        return Some(f(ryu_js::Buffer::new().format(v.as_double()).as_bytes()));
+    }
+    None
+}
+
 /// The decimal text of a BigInt (owned). Out of line: its buffer would cost `to_string` a register
 /// on every call.
 #[inline(never)]

@@ -35,6 +35,7 @@ mod cx_define;
 mod cx_iter;
 mod cx_json_parse;
 mod cx_own;
+mod cx_sort;
 mod name;
 mod register;
 
@@ -55,6 +56,7 @@ pub use crate::typedarray::{Elem, MAX_BYTES};
 pub use crate::weak::Weak;
 pub use cx::Cx;
 pub use cx_json_parse::ShapeHint;
+pub use cx_sort::{Difference, NUMBER_TEXT_MAX};
 pub use name::{Key, KeyRef, Name};
 pub use register::{Class, Global, Intrinsic, MathKernel, Method, Realm, Table, WellKnown};
 

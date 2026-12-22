@@ -6,11 +6,17 @@
 //! comparator call that throws. Rust's `sort_by` cannot stop on an error, and may panic (which
 //! aborts here) when a comparator is not a consistent order, which a JS comparator need not be
 //! (`() => Math.random() - 0.5`): the spec only makes the resulting order implementation-defined.
+//!
+//! Numbers are sorted without a call or a string per comparison where that answers every
+//! comparison as before: by their difference when the comparator is `(a, b) => a - b` or `b - a`
+//! (`Cx::difference_comparator`), by their text made on the stack in the default order. The same
+//! merge sort asks the same questions in the same order and gets the same answers, so the order is
+//! the one the calls or the strings give, to the last NaN.
 
 use crate::array::{check_array_length, delete_index, with_capacity};
 use crate::{message_text, this_object, to_object};
 use core::cmp::Ordering;
-use tsundere_core::native::{Args, Cx, Handle, Throw, Units};
+use tsundere_core::native::{Args, Cx, Difference, Handle, NUMBER_TEXT_MAX, Throw, Units};
 
 /// The comparator argument: undefined (the default order) or a function, checked before
 /// anything else is read (V8's message).
@@ -28,12 +34,30 @@ pub(crate) fn comparator<'a>(cx: &mut Cx, f: &'a Handle) -> Result<Option<&'a Ha
 /// `values` in the order of the comparator `f` (SortCompare: its result through ToNumber, NaN as
 /// 0), stable; the first exception it raises stops the sort.
 pub(crate) fn sort_by_comparator(cx: &mut Cx, values: Vec<Handle>, f: &Handle) -> Result<Vec<Handle>, Throw> {
+    if let Some(d) = cx.difference_comparator(f)
+        && values.iter().all(Handle::is_number)
+    {
+        return sort_by_difference(values, d);
+    }
     let this = Handle::undefined();
     merge_sort(values, |a, b| {
         let r = cx.call(f, &this, &[a.clone(), b.clone()])?;
         // NaN compares as 0 (equal), and `<` is false for it.
         Ok(cx.to_number(&r)? < 0.0)
     })
+}
+
+/// `values`, every one a number, in the order of a comparator that returns their difference
+/// (`Difference`): what each of its calls would answer, `x - y` (or `y - x`) of the two doubles
+/// below 0 (a NaN difference is not, as ToNumber's NaN is not), computed here, and asked by the
+/// same merge sort in the same order as the calls would be.
+fn sort_by_difference(values: Vec<Handle>, d: Difference) -> Result<Vec<Handle>, Throw> {
+    let keyed: Vec<(f64, Handle)> = values.into_iter().map(|v| (v.as_f64().unwrap_or(f64::NAN), v)).collect();
+    let sorted = match d {
+        Difference::Ascending => merge_sort(keyed, |x, y| Ok(x.0 - y.0 < 0.0))?,
+        Difference::Descending => merge_sort(keyed, |x, y| Ok(y.0 - x.0 < 0.0))?,
+    };
+    Ok(sorted.into_iter().map(|(_, v)| v).collect())
 }
 
 /// `sort(comparefn)`: sorts the elements present in place and returns `this`; the indices that
@@ -82,19 +106,63 @@ fn sort_values(cx: &mut Cx, items: Vec<Handle>, cmp: Option<&Handle>) -> Result<
     let (defined, undefined): (Vec<Handle>, Vec<Handle>) = items.into_iter().partition(|v| !v.is_undefined());
     let mut out = match cmp {
         Some(f) => sort_by_comparator(cx, defined, f)?,
-        None => {
-            // ToString of each value once: the strings are what the default order compares, each
-            // sorted with its value.
-            let mut keyed = Vec::with_capacity(defined.len());
-            for v in defined {
-                keyed.push((cx.to_string(&v)?, v));
-            }
-            let keyed = merge_sort(keyed, string_before)?;
-            keyed.into_iter().map(|(_, v)| v).collect()
-        }
+        None => sort_by_strings(cx, defined)?,
     };
     out.extend(undefined);
     Ok(out)
+}
+
+/// The default order: by the values' strings, code unit by code unit. ToString of each value once,
+/// each sorted with its value; numbers, whose ToString runs no code, by their text without a
+/// string made: an int32's by `int_key`, any other's by `text_key` (ASCII, whose bytes are its
+/// code units).
+fn sort_by_strings(cx: &mut Cx, defined: Vec<Handle>) -> Result<Vec<Handle>, Throw> {
+    if defined.iter().all(|v| v.as_int_held().is_some()) {
+        let keyed: Vec<(u64, Handle)> = defined.into_iter().map(|v| (int_key(v.as_int_held().unwrap_or(0)), v)).collect();
+        let keyed = merge_sort(keyed, |x, y| Ok(x.0 < y.0))?;
+        return Ok(keyed.into_iter().map(|(_, v)| v).collect());
+    }
+    if defined.iter().all(Handle::is_number) {
+        let mut keyed = Vec::with_capacity(defined.len());
+        for v in defined {
+            let key = cx.with_number_text(&v, text_key).unwrap_or_default();
+            keyed.push((key, v));
+        }
+        let keyed = merge_sort(keyed, |x, y| Ok(x.0 < y.0))?;
+        return Ok(keyed.into_iter().map(|(_, v)| v).collect());
+    }
+    let mut keyed = Vec::with_capacity(defined.len());
+    for v in defined {
+        keyed.push((cx.to_string(&v)?, v));
+    }
+    let keyed = merge_sort(keyed, string_before)?;
+    Ok(keyed.into_iter().map(|(_, v)| v).collect())
+}
+
+/// A number in the order of its ToString text, an int32's: what `<` of two keys says is what `<`
+/// of the two texts says, and equal keys are equal texts. A text is `-` (below every digit) for a
+/// negative number, then the digits of its magnitude, at most 10. Those digits padded with zeros
+/// to 10 compare as the digits do where they differ, and where one text is the other followed by
+/// zeros they are equal: the shorter text, the prefix, goes first, so the count of digits decides
+/// last. `sign << 40 | padded << 4 | count`: the padded digits are below 10^10 < 2^34.
+#[inline(always)]
+fn int_key(i: i32) -> u64 {
+    const POW10: [u64; 11] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000];
+    let n = i.unsigned_abs() as u64;
+    // `| 1` keeps the count of digits (no power of ten above 1 is odd) and makes 0 one digit.
+    let count = (n | 1).ilog10() as usize + 1;
+    ((i >= 0) as u64) << 40 | (n * POW10[10 - count]) << 4 | count as u64
+}
+
+/// A number's ToString text as a key in its order: the bytes padded with zeros to 32, as four
+/// big-endian words. No byte of the text is zero, so the first place two keys differ is the first
+/// place their texts do, or where the shorter one ends (its zero below any byte): `<` of the words
+/// in order is `<` of the texts, and equal keys are equal texts.
+fn text_key(text: &[u8]) -> [u64; 4] {
+    const _: () = assert!(NUMBER_TEXT_MAX <= 32);
+    let mut bytes = [0u8; 32];
+    bytes[..text.len()].copy_from_slice(text);
+    core::array::from_fn(|w| u64::from_be_bytes(core::array::from_fn(|j| bytes[8 * w + j])))
 }
 
 /// The default order of (string, value) pairs: the strings', whatever the values. A function

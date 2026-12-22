@@ -1,0 +1,46 @@
+empty true true  |  | 
+one true true  | 1 | 1
+two true true  | 1 2 | 2 1
+two NaN first true true 
+two NaN last true true 
+ints true true 
+doubles true true 
+ints and doubles true true 
+NaN here and there true true 
+NaN first and last true true 
+zeros true true  | -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 0 -0 0 0 0 -0 0 0 -0 | 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+zeros and NaN true true 
+infinities true true 
+int32 ends true true  | -4294967296 -2147483648 -2147483648 -1 0 1 2147483647 2147483647 4294967296 | 4294967296 2147483647 2147483647 1 0 -1 -2147483648 -2147483648 -4294967296
+sorted true true 
+reversed true true 
+all equal true true 
+all zeros true true 
+runs true true 
+100k ints true true 
+100k doubles with NaN true true 
+undefined and holes true true  | -0 0 1 1 2 3 u u u u u | 3 2 1 1 -0 0 u u u u u
+undefined, holes and NaN true true 
+Float64Array true true -Infinity -1 -0 0 -0 0 1.5 2 3 Infinity | Infinity 3 2 1.5 -0 0 -0 0 -1 -Infinity
+Float64Array with NaN true true 
+Float32Array true true 
+Int32Array true true 
+Uint8Array true true 
+Uint32Array true true 
+TypeError: Cannot convert a BigInt value to a number 1 2 3
+1 2 3 10 10 3 2 1 3 x 1
+1 true
+TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions TypeError: Cannot mix BigInt and other types, use explicit conversions
+TypeError: The comparison function must be either a function or undefined: 1 TypeError: The comparison function must be either a function or undefined: a
+true true true true true true true true true true true true true true true true true true
+true
+lengths and signs true true -1 -10 -1000000000 -2147483648 -3 -30 0 1 1 10 10 100 1000000000 2 21 2147483647 3 30 300 9
+lengths, signs and -0 true true -1 -10 -1000000000 -2147483648 -3 -30 0 -0 1 10 100 1000000000 2 21 2147483647 3 30 300 9
+doubles true true -1.5 -1e-7 -Infinity -0 0 0.000001 0.000001 0.1 0.5 1.5 1.7976931348623157e+308 10 100000000000000000000 123456789012345680000 1e+21 1e-7 2 5e-324 Infinity NaN
+long texts true true -0.0000012345678901234567 -1.2345678901234567e-308 -123456789012345680000 0.0000012345678901234567 1.2345678901234566e-7
+ints and doubles true true -2.5 -25 0.25 1 100 1e-7 2 2.5 25 3
+mixed with strings true true  -0 -0 0 1 1 10 9 NaN NaN a null true
+with undefined true true -0 0 1 20 3 u u u
+random ints true true 
+random small ints true true 
+random doubles true true 
