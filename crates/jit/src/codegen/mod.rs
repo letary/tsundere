@@ -230,6 +230,11 @@ pub struct Gen<'a> {
     /// The inlined sites, each its path and the functions it was compiled for, by the index its
     /// miss counter reports (the JIT's `inline_missed`): the earlier versions' first.
     inline_sites: Vec<(Vec<u32>, Vec<usize>)>,
+    /// `mark`'s: the instruction (its opcode and 1; 0 outside any) and the part of its code.
+    loc: u32,
+    /// The block every way out of the function but its returns' block (`fill_ret_block`) jumps
+    /// to, with what the function answers (`out`): the one place those leave from.
+    out_block: Option<Block>,
     /// The registers of the frame being made that hold an instance not made (`scalar.rs`).
     virt: Vec<(usize, scalar::Virtual)>,
 }
@@ -324,6 +329,54 @@ impl<'a> Gen<'a> {
             vpc_of: HashMap::new(),
             inline_sites: Vec::new(),
             virt: Vec::new(),
+            loc: 0,
+            out_block: None,
+        }
+    }
+
+    /// Leaves the function with the answer `r` (an instruction's index and its marks, or the
+    /// answer of newer code this code went on to): a jump to the one block that returns it
+    /// (`fill_out_block`). A `return` of its own at each exit is the frame taken down at each:
+    /// the saved registers restored, 70 bytes in a function that uses five and two of the
+    /// floating-point ones, where the jump and its constant are 10; a function has an exit a guess.
+    fn out(&mut self, r: ir::Value) {
+        let block = match self.out_block {
+            Some(b) => b,
+            None => {
+                let b = self.b.create_block();
+                self.b.set_cold_block(b);
+                self.b.append_block_param(b, I32);
+                self.out_block = Some(b);
+                b
+            }
+        };
+        self.b.ins().jump(block, &[r.into()]);
+    }
+
+    /// The block `out` jumps to, once everything that does is made.
+    fn fill_out_block(&mut self) {
+        let Some(block) = self.out_block else { return };
+        self.b.switch_to_block(block);
+        let r = self.b.block_params(block)[0];
+        self.b.ins().return_(&[r]);
+    }
+
+    /// `TSUN_DERE_SIZES=1`: the code made from here on is `part` (`crate::PARTS`) of the
+    /// instruction being made, until `unmark` of what this returns. The mark is the source
+    /// location Cranelift carries to the machine code, whose bytes the report adds up by it.
+    fn mark(&mut self, part: u32) -> u32 {
+        let was = self.loc;
+        if crate::sizes_on() {
+            self.loc = (was & 0xff) | part << 8;
+            self.b.set_srcloc(ir::SourceLoc::new(self.loc));
+        }
+        was
+    }
+
+    fn unmark(&mut self, was: u32) {
+        if crate::sizes_on() {
+            self.loc = was;
+            self.b.set_srcloc(ir::SourceLoc::new(was));
         }
     }
 
@@ -341,6 +394,7 @@ impl<'a> Gen<'a> {
     /// (`spec`), by instruction, and what its bodies hold (`Made`).
     pub fn run(mut self, config: TargetFrontendConfig) -> Made {
         self.b.switch_to_block(self.entry);
+        self.mark(crate::PART_ENTRY);
         // The function was compiled again since (the JIT's `left`): this code is the old one,
         // which closures and call sites still hold; it goes on to the new one, on the same frame.
         {
@@ -357,7 +411,7 @@ impl<'a> Gen<'a> {
             let (base, vm) = (self.base, self.vm);
             let call = self.b.ins().call_indirect(sig, newer, &[base, vm]);
             let r = self.b.inst_results(call)[0];
-            self.b.ins().return_(&[r]);
+            self.out(r);
             self.b.switch_to_block(cont);
             // Code made at the first call: its entries counted down, and at the last the function
             // compiled again from what its sites saw (the JIT's `tier`); the new code takes this
@@ -391,7 +445,7 @@ impl<'a> Gen<'a> {
                         self.b.switch_to_block(again);
                         let call = self.b.ins().call(own, &[base, vm]);
                         let r = self.b.inst_results(call)[0];
-                        self.b.ins().return_(&[r]);
+                        self.out(r);
                         true
                     }
                     None => false,
@@ -402,7 +456,7 @@ impl<'a> Gen<'a> {
                 self.b.switch_to_block(made);
                 let call = self.b.ins().call_indirect(sig, newer, &[base, vm]);
                 let r = self.b.inst_results(call)[0];
-                self.b.ins().return_(&[r]);
+                self.out(r);
                 self.b.switch_to_block(cont);
             }
         }
@@ -450,7 +504,7 @@ impl<'a> Gen<'a> {
             self.b.ins().brif(no, out, &[], cont, &[]);
             self.b.switch_to_block(out);
             let leave = self.k32(tsundere_core::object::JIT_LEAVE as i64);
-            self.b.ins().return_(&[leave]);
+            self.out(leave);
             self.b.switch_to_block(cont);
         }
         // The typed arrays of the registers that hold the same value throughout, tested once.
@@ -459,8 +513,11 @@ impl<'a> Gen<'a> {
         }
         self.coerce(0);
         self.b.ins().jump(start, &[]);
+        self.unmark(0);
         self.blocks_of_plan(start);
+        self.mark(crate::PART_RETURN);
         self.fill_ret_block();
+        self.fill_out_block();
         self.b.seal_all_blocks();
         self.b.finalize(config);
         let mut spec = core::mem::take(&mut self.spec);
@@ -610,6 +667,12 @@ impl<'a> Gen<'a> {
         if regs.is_empty() {
             return;
         }
+        let was = self.mark(crate::PART_KEEP);
+        self.keep_all_of(regs);
+        self.unmark(was);
+    }
+
+    fn keep_all_of(&mut self, regs: Vec<usize>) {
         // `TSUN_DERE_COUNT=1`: the calls of `keep_regs`, by the instruction that makes them.
         self.count(KEPT[regs.len().min(KEPT.len()) - 1], (self.cur_op >> 8) as usize);
         let size = (16 * self.reps.len().max(1)) as u32;
@@ -641,6 +704,12 @@ impl<'a> Gen<'a> {
             }
             return;
         }
+        let was = self.mark(crate::PART_KEEP);
+        self.settle_inline(regs);
+        self.unmark(was);
+    }
+
+    fn settle_inline(&mut self, regs: &[usize]) {
         // A register whose slot already holds its value (kept before, or `Loaded` on a path
         // into a join) has its count there: nothing to do. Else its count, then (every count
         // taken) its store, which releases what the slot held.
@@ -841,6 +910,12 @@ impl<'a> Gen<'a> {
 
     /// Releases `v` if it is a heap value (its count is the caller's).
     fn release_if_heap(&mut self, v: ir::Value) {
+        let was = self.mark(crate::PART_RELEASE);
+        self.release_if_heap_of(v);
+        self.unmark(was);
+    }
+
+    fn release_if_heap_of(&mut self, v: ir::Value) {
         let heap = self.is_heap(v);
         let (rel, cont) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(heap, rel, &[], cont, &[]);
@@ -1024,6 +1099,12 @@ impl<'a> Gen<'a> {
     /// Before leaving the current block toward block `s`: what `s` expects in another
     /// representation is made so here.
     fn coerce(&mut self, s: usize) {
+        let was = self.mark(crate::PART_EDGE);
+        self.coerce_of(s);
+        self.unmark(was);
+    }
+
+    fn coerce_of(&mut self, s: usize) {
         let live = self.plan.live[&self.plan.ins[self.plan.starts[s]].pc];
         for r in 0..self.reps.len() {
             let (cur, want) = (self.reps[r], self.plan.block_in[s].rep[r]);
@@ -1140,6 +1221,12 @@ impl<'a> Gen<'a> {
     /// Leaves compiled code before the instruction at `pc`, or (`throw`) with the exception it
     /// raised pending: stores the compiled registers and returns.
     fn exit(&mut self, pc: usize, throw: bool) {
+        let was = self.mark(crate::PART_EXIT);
+        self.exit_of(pc, throw);
+        self.unmark(was);
+    }
+
+    fn exit_of(&mut self, pc: usize, throw: bool) {
         self.count(if throw { "exit (exception)" } else { "exit" }, pc);
         // An instance not made, which the interpreter would find in a register: made there.
         if !self.virt.is_empty() {
@@ -1180,7 +1267,7 @@ impl<'a> Gen<'a> {
                 self.b.ins().jump(handover, &[r.into(), gid.into()]);
             }
             None => {
-                self.b.ins().return_(&[r]);
+                self.out(r);
             }
         }
     }
@@ -1453,7 +1540,11 @@ impl<'a> Gen<'a> {
         // `TSUN_DERE_SIZES=1`: the IR this instruction is given, counted under its opcode.
         if crate::sizes_on() {
             let before = self.b.func.dfg.num_insts();
+            self.loc = i.op() as u8 as u32 + 1;
+            self.b.set_srcloc(ir::SourceLoc::new(self.loc));
             self.ins_of(i, edges);
+            self.loc = 0;
+            self.b.set_srcloc(ir::SourceLoc::new(0));
             crate::size_of_op(i.name(), self.b.func.dfg.num_insts() - before);
             return;
         }
@@ -1705,11 +1796,11 @@ impl<'a> Gen<'a> {
                     self.set_frame(a, v);
                 }
                 let pc = self.k32(i.pc as i64);
-                self.b.ins().return_(&[pc]);
+                self.out(pc);
             }
             Class::RetUndef => {
                 let pc = self.k32(i.pc as i64);
-                self.b.ins().return_(&[pc]);
+                self.out(pc);
             }
             // A miss left to the interpreter is a guess that it is not taken (`plan::cold`): the
             // JIT counts the exits, and compiles the miss once they are too many.

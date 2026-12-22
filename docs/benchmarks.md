@@ -1,10 +1,9 @@
 # Benchmarks
 
 Twenty-one programs on tsundere, QuickJS, Hermes, V8 and as native Rust; what a call of a host
-function costs; start-up. The programs measured 2026-12-22 on a desktop x64 (AMD Ryzen 9 9900X,
-Windows 11), tsundere e3a5195, node v24.15.0, QuickJS 2026-06-04, Hermes hermes-v260318099.0.9 (the
-one React Native 0.89 ships); "Through a bundler", the host calls, start-up and the charts
-2026-12-15, on 79eeabd.
+function costs; start-up. Measured 2026-12-22 on a desktop x64 (AMD Ryzen 9 9900X, Windows 11),
+tsundere e3a5195, node v24.15.0, QuickJS 2026-06-04, Hermes hermes-v260318099.0.9 (the one React
+Native 0.89 ships); "Through a bundler" and the charts 2026-12-15, on 79eeabd.
 
 ## Who is who
 
@@ -170,21 +169,23 @@ stores three floats (the typed source; the loop itself is the first row).
 
 | | tsun | tsun-dere | native |
 |---|---|---|---|
-| the loop alone | 2.57 | 0.26 | |
-| `api.set4(...)`, a property of a global object | 11.0 | 10.2 | |
-| through a local (`const set4 = api.set4`) | 8.43 | 5.22 | |
-| imported from `host:bench` with a declared signature | 7.76 | 1.68 | |
+| the loop alone | 2.56 | 0.44 | |
+| `api.set4(...)`, a property of a global object | 11.0 | 9.17 | |
+| through a local (`const set4 = api.set4`) | 8.45 | 5.70 | |
+| imported from `host:bench` with a declared signature | 7.72 | 1.83 | |
 | the same Rust function called directly | | | 0.91 |
 
 An imported function with a declared signature gets its numbers in machine registers from
-compiled code: 1.4 ns above the loop ([host-imports.md](host-imports.md)). The other engines'
-host functions were not measured in this run (Hermes's command line has none to call).
+compiled code: 1.4 ns above the loop ([host-imports.md](host-imports.md)). The loop alone was
+0.26 ns on 2026-12-15 and is the same seven machine instructions now, a few bytes further into
+their function, which is all that differs. The other engines' host
+functions were not measured in this run (Hermes's command line has none to call).
 
 ## Start-up
 
-An empty program's whole process, best of 7: `tsun` and `tsun-dere` 4.9 to 5.8 ms, QuickJS 3.4,
-Hermes 9.4 (compiling the source included; React Native loads bytecode), a Rust program 3.4,
-node 28 to 32.
+An empty program's whole process, best of 7: `tsun` and `tsun-dere` 4.9 to 5.5 ms, QuickJS 3.4,
+Hermes 9.3 (compiling the source included; React Native loads bytecode), a Rust program 3.4,
+node 26 to 31.
 
 ## How it is measured
 

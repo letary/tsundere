@@ -639,8 +639,25 @@ pub(crate) fn sizes_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("TSUN_DERE_SIZES").is_some())
 }
 
+/// The parts of an instruction's code the size report tells apart (codegen, `mark`): its own
+/// path; an exit to the interpreter; uncounted registers kept; a count given back; an edge's
+/// conversions; and, of no instruction, a function's entry and its return.
+pub(crate) const PARTS: [&str; 7] = ["own", "exit", "keep", "release", "edge", "entry", "return"];
+pub(crate) const PART_EXIT: u32 = 1;
+pub(crate) const PART_KEEP: u32 = 2;
+pub(crate) const PART_RELEASE: u32 = 3;
+pub(crate) const PART_EDGE: u32 = 4;
+pub(crate) const PART_ENTRY: u32 = 5;
+pub(crate) const PART_RETURN: u32 = 6;
+
 #[derive(Default)]
 struct Sizes {
+    /// Machine code bytes by mark (`Gen::mark`: an opcode and 1 in the low byte, the part above),
+    /// `u32::MAX` what no mark covers (the frame's set-up, the padding).
+    by_loc: std::collections::HashMap<u32, u64>,
+    /// The IR instructions the generator made (before Cranelift's passes), by the same marks:
+    /// what compiling takes time by.
+    ir_by_loc: std::collections::HashMap<u32, u64>,
     by_op: std::collections::HashMap<&'static str, (u64, u64)>,
     ir: u64,
     bytes: u64,
@@ -667,6 +684,11 @@ pub(crate) fn size_of_op(op: &'static str, ir: usize) {
         e.0 += 1;
         e.1 += ir as u64;
     })
+}
+
+/// Machine code of a function compiled: `bytes` of it made under the mark `loc`.
+pub(crate) fn size_of_loc(loc: u32, bytes: usize) {
+    sizes(|s| *s.by_loc.entry(loc).or_default() += bytes as u64)
 }
 
 /// A function compiled: all its IR and its machine code.
@@ -709,6 +731,37 @@ extern "C" fn print_sizes() {
     line("(function)", s.functions, s.ir.saturating_sub(in_ops));
     for (name, (n, ir)) in v.into_iter().take(60) {
         line(name, *n, *ir);
+    }
+    // The machine code itself, by what it was made for (the lines above share the bytes out by
+    // IR instructions made, which the optimiser then moves, merges and copies).
+    let total = s.bytes.max(1) as f64;
+    let name_of = |loc: u32| -> String {
+        if loc == u32::MAX {
+            return "(frame, padding)".to_string();
+        }
+        let (op, part) = (loc & 0xff, (loc >> 8) as usize);
+        let op = if op == 0 { "(function)" } else { tsundere_core::interp::OP_NAMES.get(op as usize - 1).copied().unwrap_or("?") };
+        format!("{op}: {}", PARTS.get(part).copied().unwrap_or("?"))
+    };
+    for (what, by, total) in [("bytes", &s.by_loc, total), ("made IR", &s.ir_by_loc, s.ir_by_loc.values().sum::<u64>().max(1) as f64)] {
+        let mut parts: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+        let mut ops: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for (&loc, &b) in by {
+            let part = if loc == u32::MAX { "(frame, padding)" } else { PARTS.get((loc >> 8) as usize).copied().unwrap_or("?") };
+            *parts.entry(part).or_default() += b;
+            let op = name_of(loc);
+            *ops.entry(op.split(':').next().unwrap().to_string()).or_default() += b;
+        }
+        let table = |head: &str, mut v: Vec<(String, u64)>, most: usize| {
+            v.sort_by_key(|e| std::cmp::Reverse(e.1));
+            eprintln!("tsundere-jit: {what} {head}:");
+            for (name, b) in v.into_iter().take(most) {
+                eprintln!("tsundere-jit: {what}: {b:>10} {:>5.1}%  {name}", 100.0 * b as f64 / total);
+            }
+        };
+        table("by part", parts.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), 10);
+        table("by opcode, every part", ops.into_iter().collect(), 30);
+        table("by opcode and part", by.iter().map(|(&l, &b)| (name_of(l), b)).collect(), 40);
     }
 }
 
@@ -956,6 +1009,17 @@ impl Jit {
             let b = cranelift_frontend::FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
             codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv, Some(self_ref), &mut self.module, cell, tier_at).with_names(names.0, names.1).run(config)
         };
+        if sizes_on() {
+            let f = &self.ctx.func;
+            sizes(|s| {
+                for b in f.layout.blocks() {
+                    for i in f.layout.block_insts(b) {
+                        let loc = f.srcloc(i);
+                        *s.ir_by_loc.entry(if loc.is_default() { u32::MAX } else { loc.bits() }).or_default() += 1;
+                    }
+                }
+            });
+        }
         let t2 = Instant::now();
         let (module, ctx) = (&mut self.module, &mut self.ctx);
         if let Err(e) = stacker::maybe_grow(COMPILE_RED_ZONE, COMPILE_STACK, || module.define_function(id, ctx)) {
@@ -970,6 +1034,16 @@ impl Jit {
         let size = self.ctx.compiled_code().map_or(0, |c| c.code_info().total_size);
         if sizes_on() {
             size_of_function(self.ctx.func.dfg.num_insts(), size as usize);
+            if let Some(c) = self.ctx.compiled_code() {
+                let mut marked = 0;
+                for l in c.buffer.get_srclocs_sorted() {
+                    let n = (l.end - l.start) as usize;
+                    let loc = if l.loc.is_rel() { l.loc.as_rel().expand(self.ctx.func.params.base_srcloc()) } else { l.loc.as_abs() };
+                    size_of_loc(if loc.is_default() { u32::MAX } else { loc.bits() }, n);
+                    marked += n;
+                }
+                size_of_loc(u32::MAX, (size as usize).saturating_sub(marked));
+            }
         }
         self.module.clear_context(&mut self.ctx);
         if let Err(e) = self.module.finalize_definitions() {

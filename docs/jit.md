@@ -936,6 +936,24 @@ first-level cache, 1 MB of second-level):
 | 1000 | 38 | 222 | 235 |
 | 2000 | 41 | 225 | 266 |
 
+**Where the bytes are** (`TSUN_DERE_SIZES=1`, its second table: the machine code added up by the
+instruction it was made for and the part of that instruction's code, which the generator marks
+as source locations, `Gen::mark`; and the IR instructions made, the same way). Of the eleven
+programs of bench/typed, 57 functions: a third of the code is of no instruction (what
+Cranelift's passes made or moved), and of the rest the instructions' own paths are half, their
+exits a quarter, the returns' block an eighth; of the IR made, own paths 52 %, exits 28 %,
+uncounted registers kept 7 %, the return 5 %.
+
+Every way out of a function but its return jumps to one block that leaves (`Gen::out`). A
+`return` takes the frame down where it stands, the saved registers restored: 70 bytes in a
+function that uses five of them and two of the floating-point ones, at each of its exits, where
+the jump with its answer is 10. The eleven programs' code is 198 KB where it was 254 (events.ts
+46.2 for 58.5, nbody.ts 46.3 for 64.2, mat4.ts 30.7 for 39.1), at the same speed, and compiles
+in the same time: what Cranelift takes time by is the IR, not the bytes it ends as. Two more of
+the kind did not pay: the returns' block leaving through that block too (2 % less code, fib.ts
+1 % slower), and the exits that store the same registers held the same way storing them in one
+block (few do: 0 to 2 % less code but for mat4.ts's 16 %, the compile time within the noise).
+
 Compiling costs about 0.2 ms a function and 0.2 ms a KB of its machine code, nearly all of it
 Cranelift's (events.ts: 16 functions, 58.5 KB, 14.2 ms, of which 12.1 in Cranelift). Its two
 cheaper settings do not pay. `opt_level=none` compiles a quarter faster for code 4 to 20 % slower
