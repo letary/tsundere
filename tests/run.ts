@@ -231,6 +231,8 @@ function newestSource(except: string[]): { file: string; ms: number } {
   let newest = { file: "", ms: -1 };
   const visit = (path: string) => {
     const st = statSync(path);
+    // The core's half of the JIT is compiled with its `jit` feature alone: no other build reads it.
+    if (st.isDirectory() && except.includes("jit") && path === join(root, "crates", "core", "src", "interp", "jit")) return;
     if (st.isDirectory()) for (const f of readdirSync(path)) visit(join(path, f));
     else if (st.mtimeMs > newest.ms) newest = { file: path, ms: st.mtimeMs };
   };

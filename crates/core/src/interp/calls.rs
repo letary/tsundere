@@ -44,6 +44,17 @@ pub(super) unsafe fn op_callm(s: &mut St, i: u32) -> Ctl {
 
 /// `CallH`'s C: the site was a `CallM` (`this` is the window's); 0 a `Call`.
 pub const CALLH_M: u32 = 1;
+/// `CallH`'s C above `CALLH_M` (`callh_mark`): the mark of the builtin the site called (`Native`'s
+/// `hdr.c`: `Map.prototype.get`, ...) while every marked one it called had that mark and no
+/// unmarked native came after; `CALLH_MIXED` from then on; 0 for a site that called none yet.
+/// What the JIT reads of a site the interpreter ran before the function was compiled (its
+/// "Reads of a map"): nothing here depends on it.
+pub const CALLH_MIXED: u32 = 0x7f;
+
+/// The mark in the word `i` of a `CallH` (`CALLH_MIXED`, or 0 for none), 0 for any other word.
+pub fn callh_mark(i: u32) -> u32 {
+    if (i & 0xff) as u8 == crate::opcode::Op::CallH as u8 { c(i) as u32 >> 1 } else { 0 }
+}
 /// `Call`'s and `CallM`'s C once the site, made `CallH`, met a callee that is no native function:
 /// the site stays the generic form.
 pub const CALL_POLY: u32 = 1;
@@ -113,7 +124,7 @@ pub(super) unsafe fn op_callh(s: &mut St, i: u32) -> Ctl {
             crate::profile::native_end(s.vm, crate::profile::T_FAST | n as u64, saved);
             r
         } else {
-            callh_native(s.vm, n, fp, i)
+            callh_native(s.vm, n, fp, i, s.pc as *mut u32)
         };
         let r = check!(s, r);
         // R[A] still holds the function (nothing the call runs writes the caller's registers):
@@ -127,8 +138,14 @@ pub(super) unsafe fn op_callh(s: &mut St, i: u32) -> Ctl {
 /// `CallH`'s call of the native `n` in the window at `fp` that has no fast entry: `Call`'s (`this`
 /// undefined) or `CallM`'s, by C of the instruction `i`.
 #[inline(never)]
-unsafe fn callh_native(vm: *mut Vm, n: *const Native, fp: *mut Value, i: u32) -> Value {
+unsafe fn callh_native(vm: *mut Vm, n: *const Native, fp: *mut Value, i: u32, pc: *mut u32) -> Value {
     unsafe {
+        // The site's mark (`CALLH_MIXED`'s note): written when it changes, which is twice at most.
+        let (have, m) = (c(i) as u32 >> 1, (*n).obj.hdr.c as u32);
+        if have != m && have != CALLH_MIXED {
+            let mark = if have == 0 { m } else { CALLH_MIXED };
+            *pc = crate::opcode::enc_abc(crate::opcode::Op::CallH, a(i) as u32, b(i) as u32, c(i) as u32 & CALLH_M | mark << 1);
+        }
         if c(i) as u32 & CALLH_M == 0 {
             set(fp.add(3), Value::UNDEFINED);
         }

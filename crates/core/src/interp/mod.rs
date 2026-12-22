@@ -229,7 +229,7 @@ mod typed;
 
 pub(crate) use base::{boxed, truthy};
 pub use base::{CELL_DYN, CELL_F64, CELL_I32};
-pub use calls::{CALL_POLY, CALLH_M, NEW_STRUCT_FIELDS, NEW_STRUCT_NONE};
+pub use calls::{CALL_POLY, CALLH_M, CALLH_MIXED, NEW_STRUCT_FIELDS, NEW_STRUCT_NONE, callh_mark};
 pub(crate) use elems::{get_elem_slow, set_elem_slow};
 pub use fields::{ELEM_FIELD_I32, ELEM_FIELD_PROP};
 pub use classes::SUPER_KEY_REG;

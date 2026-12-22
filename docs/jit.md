@@ -737,6 +737,12 @@ receiver's table in compiled code, with no call through the VM (`plan::quick_cal
   compiled before it called anything (code made at a function's first call) is the call as
   written until then. A callee's site compiled into its caller is its function's site, record and
   all: the caller reads the map there too.
+- **What the interpreter saw.** A site the interpreter ran before its function was compiled is a
+  `CallH` whose C holds the mark of the builtin it called (`interp::callh_mark`: written by
+  `callh_native` when it changes, `CALLH_MIXED` once it called natives of different marks): the
+  plan takes the mark from the word, with no record and no second compile (events.ts:
+  `touchMove` is compiled twice where it was three times, `untrack` once where twice). A record
+  is for the sites of code made before they ran.
 - **The guard.** R[A] an object, a native, of that mark, with no host function: the function
   object itself, as `vmj::call` tells it (`Map.prototype.get` replaced, a subclass's own `get`, a
   map's own property, `get` bound or proxied are other callees). Then `vmj::quick_get` (or
@@ -930,6 +936,15 @@ first-level cache, 1 MB of second-level):
 | 1000 | 38 | 222 | 235 |
 | 2000 | 41 | 225 | 266 |
 
+Compiling costs about 0.2 ms a function and 0.2 ms a KB of its machine code, nearly all of it
+Cranelift's (events.ts: 16 functions, 58.5 KB, 14.2 ms, of which 12.1 in Cranelift). Its two
+cheaper settings do not pay. `opt_level=none` compiles a quarter faster for code 4 to 20 % slower
+on the numeric programs. `regalloc_algorithm=single_pass` compiles 20 to 28 % faster (events.ts
+10.9 ms, nbody.ts 10.1 for 13.8, mat4.ts 5.3 for 7.3) for code 40 to 90 % larger (events.ts 101 KB)
+and slower in every program of bench/typed, steady state, ms: events 45.4 to 51.3, raysphere 43.2
+to 53.0, aspects 135 to 167, nbody 78 to 111, fib 84 to 147, mat4 19.6 to 34.5, particles 16.2 to
+32.2, mandelbrot 13.6 to 48.8. Neither is set.
+
 What is left is the volume: compiled code is faster than the interpreter while it fits the
 first-level cache, close to it while it fits the second-level one (200 functions of 4.7 KB: 0.9
 MB), and several times slower past that, where the interpreter's bytecode (0.3 KB a function) and
@@ -994,7 +1009,7 @@ M4 (84 interpreted) and 22 under Rosetta (150).
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
 | `TSUN_DERE_POLY=0` | a property read at a site that sees several shapes goes through the VM, not the compiled probe of the shared cache (a comparison) |
 | `TSUN_DERE_SPREAD=1` | each compiled function in a memory mapping of its own, as `cranelift-jit` gives them (a comparison: "Code size") |
-| `TSUN_DERE_RET_INLINE=n` | a compiled return releases up to n registers inline (8 without it), more through the VM (a measurement's switch) |
+| `TSUN_DERE_RET_INLINE=n` | a compiled return releases up to n registers inline (4 without it), more through the VM (a measurement's switch) |
 | `TSUN_DERE_LEFT=n` | a guess is given up at its `n`th exit, whatever the function's size, and a site's callees are inlined after its `n`th call (the tests' executors: 2) |
 | `TSUN_DERE_RECOMPILE=0` | a guess that keeps failing is not given up: no count of the exits, no second compile (a comparison: "Guesses and exits") |
 | `TSUN_DERE_UNCHANGED=1` | code made at a function's first call is made again at its 50th call even when nothing it was compiled from changed (a comparison: "What is compiled, and when") |

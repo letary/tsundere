@@ -1792,6 +1792,11 @@ fn keeps(class: Class, pooled: bool) -> bool {
         // Their slow paths are the VM's (a step, `vmj::get_prop`, `vmj::set_prop`), their stores
         // release through `release_if_heap`.
         Class::GetField(_) | Class::SetField(_) | Class::GetFieldNum { .. } | Class::GetElemField { .. } | Class::GetPropNum | Class::GetProp | Class::SetProp => true,
+        // Its tests and its stores read the callee and the arguments as values; a reference an
+        // uncounted argument gives a field is counted there; the old R[C]'s release, the arrays
+        // made dense and the VM's `new_struct` are calls of the VM (events.ts: `keep_regs` was
+        // called before every `new` of an event, 400 000 times a run, for a slow path it never took).
+        Class::NewStruct => true,
         // Elements: the guards inline, the slow path a step; a store's release as above.
         Class::GetElem { .. }
         | Class::SetElem

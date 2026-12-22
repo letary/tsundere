@@ -1326,10 +1326,14 @@ impl<'a> Gen<'a> {
 /// VM's loop. `TSUN_DERE_RET_INLINE=n` sets it, for measuring: a register released inline is
 /// about 45 bytes of machine code, and a function has `this`, its parameters and its temporaries
 /// to release (a function that returns 1: 352 bytes, 62 with none inline), yet 500 functions of
-/// 24 instructions called in turn ran no faster for it (docs/jit.md, "Code size").
+/// 24 instructions called in turn ran no faster for it (docs/jit.md, "Code size"). Up to 4: a
+/// small hot function releases what it has without a call (fib.ts with none inline: 84 ms to
+/// 104), and one with more goes through the loop (8 inline made events.ts's sixteen functions 64 KB
+/// where they are 58.5, aspects.ts's five 14.4 where 11.9, at the same speed in every program of
+/// bench/typed; 3 cost aspects, raysphere and vecmath 2 to 4 %).
 fn ret_inline() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("TSUN_DERE_RET_INLINE").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+    *N.get_or_init(|| std::env::var("TSUN_DERE_RET_INLINE").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
 }
 
 /// `TSUN_DERE_INLINE_CALLS=1`: a call of a callee known only where it runs enters it from the

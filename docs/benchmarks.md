@@ -118,7 +118,10 @@ objects, sorting).
 
 ## Through a bundler
 
-tsundere runs the program it is given: it inlines no method and removes no object. That is a
+tsundere's compiler and interpreter run the program they are given: they inline no method and
+remove no object. (The JIT does both in one case, a call whose callee is known only where it
+runs: a stored handler, a method of whatever object comes. [jit.md](jit.md), "Inlined callees"
+and "Objects made for a body".) The rest is a
 bundler's work, done before the engine sees the code: [chisel](https://github.com/letary/chisel)
 writes a vector class's methods out at their calls and replaces a vector that does not escape by
 its three numbers, and [`tsun`](https://github.com/den59k/tsun) runs a project through it. The

@@ -582,13 +582,16 @@ impl<'a> Gen<'a> {
         let rc = self.b.ins().load(I32, mem(), pp, layout::RC);
         let rc = self.b.ins().iadd_imm_s(rc, 1);
         self.b.ins().store(mem(), rc, pp, layout::RC);
-        // A reference's count moved into its field: the window's slot holds undefined.
+        // A reference's count moved into its field: the window's slot holds undefined. An
+        // uncounted argument (`Ins::keeps`) has none to move: its field's is taken here.
         let undef = self.k64(Value::UNDEFINED.bits());
         for (j, k) in field_kinds.iter().enumerate() {
-            if let (Some(r), Ty::Dyn) = (arg(j), k)
-                && self.reps[r].in_frame()
-            {
-                self.b.ins().store(mem(), undef, self.base, (8 * r) as i32);
+            if let (Some(r), Ty::Dyn) = (arg(j), k) {
+                if self.reps[r].in_frame() {
+                    self.b.ins().store(mem(), undef, self.base, (8 * r) as i32);
+                } else if self.reps[r] == Rep::Borrowed {
+                    self.incref_if_heap(val(r));
+                }
             }
         }
         let this = self.object_value(cell);

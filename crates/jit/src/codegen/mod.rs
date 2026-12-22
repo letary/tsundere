@@ -255,6 +255,9 @@ fn raw() -> MemFlagsData {
     MemFlagsData::new().with_notrap()
 }
 
+/// What `TSUN_DERE_COUNT` calls a call of `vmj::keep_regs`, by how many registers it keeps.
+const KEPT: [&str; 4] = ["keep_regs of 1", "keep_regs of 2", "keep_regs of 3", "keep_regs of 4 or more"];
+
 impl<'a> Gen<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(mut b: FunctionBuilder<'a>, p: &'a Proto, plan: &'a Plan, fns: Fns, fuel: Option<Fuel>, call_conv: CallConv, self_ref: Option<ir::FuncRef>, module: &'a mut cranelift_jit::JITModule, cell: *mut usize, tier: Option<(*mut usize, usize)>) -> Gen<'a> {
@@ -607,6 +610,8 @@ impl<'a> Gen<'a> {
         if regs.is_empty() {
             return;
         }
+        // `TSUN_DERE_COUNT=1`: the calls of `keep_regs`, by the instruction that makes them.
+        self.count(KEPT[regs.len().min(KEPT.len()) - 1], (self.cur_op >> 8) as usize);
         let size = (16 * self.reps.len().max(1)) as u32;
         let slot = *self.kept.get_or_insert_with(|| self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3)));
         for (j, &r) in regs.iter().enumerate() {

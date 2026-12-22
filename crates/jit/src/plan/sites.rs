@@ -141,6 +141,16 @@ pub(super) fn quick_calls(plan: &mut Plan, p: &Proto) {
         if i.class != Class::Call || i.op() != Op::CallM || !plan.direct.get(&i.pc).is_some_and(|d| d.callee.is_none() && d.host.is_none()) {
             continue;
         }
+        // What the interpreter saw there before the function was compiled (`CallH`'s mark): the
+        // builtin, with no record to wait for; natives of other kinds, nothing to find.
+        match tsundere_core::interp::callh_mark(p.code[i.pc]) {
+            0 => {}
+            m if tsundere_core::interp::jit::quick_fn(m as u8).is_some() => {
+                plan.quick.insert(i.pc, m as u8);
+                continue;
+            }
+            _ => continue,
+        }
         match crate::inline::native_at(p, i.pc) {
             Some(Some(mark)) => {
                 plan.quick.insert(i.pc, mark);
