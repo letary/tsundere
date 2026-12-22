@@ -110,7 +110,7 @@ pub(super) fn use_def(w: u32, p: &Proto, nregs: usize) -> UseDef {
         }
         Class::MathF => UseDef { uses: set(&(a + 4..a + 4 + b).collect::<Vec<_>>()), def_fall: Regs::default(), def_jump: set(&[a]) },
         Class::Step => {
-            let e = effects(w);
+            let e = effects_of(w, p);
             if e.all {
                 UseDef { uses: Regs::all(nregs), def_fall: Regs::default(), def_jump: Regs::default() }
             } else if jump_target_of(w) {

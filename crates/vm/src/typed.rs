@@ -13,12 +13,15 @@
 //! a host's own error type) is made before the views are given back instead. A function of
 //! numbers, booleans and views also has a fast entry (`fast_entry`, `TypedFn::quick`): the same
 //! call for arguments that convert with nothing run, its views lent by the same rules
-//! (`QuickLent`), the ordinary call for any other.
+//! (`QuickLent`), the ordinary call for any other. A function of numbers and booleans alone has
+//! no `invoke` of its own: its ordinary call is one body for all of them (`call_plain`), which
+//! converts the arguments by the signature and makes the quick call on what they became.
 //!
 //! The traits are public for their bounds; what they are made of is hidden: a type outside this
 //! crate takes part through [`Struct`](crate::Struct) and [`host_type!`](crate::host_type).
 
 use core::ffi::{CStr, c_void};
+use core::cell::Cell;
 use core::marker::PhantomData;
 use std::borrow::Cow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -113,9 +116,9 @@ fn refuse<'e>(call: &Call<'_, 'e>, place: usize, v: &Value<'e>, bad: Bad<'e>) ->
 /// The answer to a call with fewer arguments than the function requires.
 #[cold]
 #[inline(never)]
-fn missing<'e, O: IntoJs<'e>>(call: &Call<'_, 'e>, required: usize) -> Result<Value<'e>, Value<'e>> {
+fn missing<'e>(call: &Call<'_, 'e>, required: usize, empty: Empty) -> Result<Value<'e>, Value<'e>> {
     if call.empty {
-        return Ok(empty_value(call.ctx, O::EMPTY));
+        return Ok(empty_value(call.ctx, empty));
     }
     let s = if required == 1 { "" } else { "s" };
     let message = format!("{}: {required} argument{s} required, {} passed", call.name, call.args.len());
@@ -1692,6 +1695,9 @@ pub trait TypedFn<M>: 'static {
     /// The fast entry (`HostFn::fast`, `fast_entry`), when every parameter is `Param::QUICK`.
     #[doc(hidden)]
     const FAST: Option<FastCall>;
+    /// What a call that is not made answers (`IntoJs::EMPTY` of the result).
+    #[doc(hidden)]
+    const EMPTY: Empty;
     /// The call: the arguments converted, the closure run, its result made.
     #[doc(hidden)]
     fn invoke<'e>(&self, call: &Call<'_, 'e>) -> Result<Value<'e>, Value<'e>>;
@@ -1721,6 +1727,17 @@ pub(crate) struct Head {
     /// The engine's VM (`Inner::vm`), which a fast entry makes enterable first.
     vm: *mut tsundere_core::Vm,
     context: u32,
+    /// The function's `HostFn::call`: what its fast entry makes of a call it does not take.
+    call: HostCall,
+    /// Its quick call (`quick_entry`), when it has a fast entry: what `call_plain` makes.
+    quick: Option<QuickCall>,
+    /// One more owner of the state, for a call (`retain_state`); `finalizer` gives it back.
+    retain: unsafe fn(*mut c_void),
+    finalizer: Finalizer,
+    /// What a call that is not made answers (`TypedFn::EMPTY`).
+    none: Empty,
+    /// The arguments `call_plain` converted and is making its quick call on, null otherwise.
+    passing: Cell<*const u64>,
 }
 
 /// A typed function's state, shared by its calls (`Rc`: one more owner for each call, since the
@@ -1747,21 +1764,61 @@ pub(crate) struct Entries {
     signature: Signature,
     call: HostCall,
     fast: Option<FastCall>,
+    quick: Option<QuickCall>,
+    retain: unsafe fn(*mut c_void),
     finalizer: Finalizer,
+    none: Empty,
+}
+
+/// Whether a function of these parameters is one of numbers and booleans alone (each maybe an
+/// `Option`, the context among them): what `call_plain` converts. Every such parameter is
+/// `Param::QUICK`, and takes the value `plain_args` makes of its argument.
+const fn plain(params: &[TypeDesc]) -> bool {
+    let mut i = 0;
+    while i < params.len() {
+        let t = params[i];
+        let scalar = matches!(
+            t.kind,
+            TypeKind::F64 | TypeKind::F32 | TypeKind::I32 | TypeKind::U32 | TypeKind::I16 | TypeKind::U16 | TypeKind::I8 | TypeKind::U8 | TypeKind::I64 | TypeKind::U64 | TypeKind::Bool
+        );
+        if !(matches!(t.kind, TypeKind::Context) || scalar && t.flags & !TypeDesc::OPTIONAL == 0) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The entries of the typed function `F` of the parameters `M`.
 struct FnEntries<F, M>(PhantomData<(F, M)>);
 
 impl<F: TypedFn<M>, M> FnEntries<F, M> {
-    const ENTRIES: Entries = Entries { signature: F::SIGNATURE, call: call_fn::<F, M>, fast: F::FAST, finalizer: drop_state::<F> };
+    /// A function of numbers and booleans has no ordinary call of its own (`call_plain`): its
+    /// `invoke` is never made.
+    const ENTRIES: Entries = Entries {
+        signature: F::SIGNATURE,
+        call: if F::FAST.is_some() && plain(F::SIGNATURE.params) { call_plain } else { call_fn::<F, M> },
+        fast: F::FAST,
+        quick: if F::FAST.is_some() { Some(quick_entry::<F, M>) } else { None },
+        retain: retain_state::<F>,
+        finalizer: drop_state::<F>,
+        none: F::EMPTY,
+    };
 }
 
 /// The entries of the typed method `F` of a class of `T`.
 struct MethodEntries<T, F, M>(PhantomData<(T, F, M)>);
 
 impl<T: 'static, F: TypedMethod<T, M>, M> MethodEntries<T, F, M> {
-    const ENTRIES: Entries = Entries { signature: F::SIGNATURE, call: call_method::<T, F, M>, fast: None, finalizer: drop_state::<Method<T, F>> };
+    const ENTRIES: Entries = Entries {
+        signature: F::SIGNATURE,
+        call: call_method::<T, F, M>,
+        fast: None,
+        quick: None,
+        retain: retain_state::<Method<T, F>>,
+        finalizer: drop_state::<Method<T, F>>,
+        none: Empty::Undefined,
+    };
 }
 
 /// The state of `x`, its head left for `create` to write.
@@ -1807,7 +1864,23 @@ unsafe fn create<'e>(ctx: &Context<'e>, name: &str, options: FunctionOptions, en
     let signature = Signature { params: s.params, result: s.result, required: s.required, flags, raw: s.raw };
     // SAFETY: the state's head, written once, before the function object can see it; the state
     // lives until its finalizer runs, with the function object.
-    unsafe { head.write(Head { signature, name: name.into(), leaf: options.leaf, empty, inner: ctx.inner, vm: ctx.inner.vm(), context: ctx.id }) };
+    unsafe {
+        head.write(Head {
+            signature,
+            name: name.into(),
+            leaf: options.leaf,
+            empty,
+            inner: ctx.inner,
+            vm: ctx.inner.vm(),
+            context: ctx.id,
+            call: entries.call,
+            quick: entries.quick,
+            retain: entries.retain,
+            finalizer: entries.finalizer,
+            none: entries.none,
+            passing: Cell::new(core::ptr::null()),
+        })
+    };
     let host = HostFn {
         context: ctx.inner as *const Inner as *mut c_void,
         call: entries.call,
@@ -1826,6 +1899,12 @@ unsafe fn create<'e>(ctx: &Context<'e>, name: &str, options: FunctionOptions, en
 unsafe extern "C" fn drop_state<X: 'static>(data: *mut c_void) {
     // SAFETY: the `Rc` `state_of` made, its own count given back once.
     finalize(|| drop(unsafe { Rc::from_raw(data as *const State<X>) }));
+}
+
+/// One more owner of a typed function's state (`Head::retain`), which `drop_state` gives back.
+unsafe fn retain_state<X: 'static>(data: *mut c_void) {
+    // SAFETY: the `Rc` `state_of` made, alive while its function object is.
+    unsafe { Rc::increment_strong_count(data as *const State<X>) };
 }
 
 /// The call of a typed function's state: the VM's call of a host function (`HostFn::call`), as
@@ -1869,27 +1948,46 @@ unsafe extern "C" fn call_fn<F: TypedFn<M>, M>(context: *mut c_void, data: *mut 
     unsafe { entered::<F>(context, data, magic, this, argc, argv, |f, call| f.invoke(call)) }
 }
 
+/// The quick call of a typed function (`quick_entry`): a fast entry's, with where the
+/// arguments of the native call JS waits on end given apart from them.
+type QuickCall = unsafe extern "C" fn(data: *mut c_void, argv: *const u64, argc: usize, top: *const u64) -> u64;
+
 /// The fast entry of a typed function every parameter of which is `Param::QUICK`
-/// (`HostFn::fast`): `TypedFn::quick` on the arguments as the VM holds them, in the function's
-/// context, and `finish`'s word, as `call_fn`'s; when `quick` takes none of the call (an argument
-/// it does not convert, too few), `call_fn` itself, the ordinary call. `this` is undefined for
-/// both: no `QUICK` parameter reads it, so the function cannot tell. Unlike `entered`, the quick
-/// call takes no count on the state: the caller holds the function object for the call
-/// (`FastCall`). The VM is made enterable here first (`Vm::native_call_at`), as the VM's own
-/// call of a native does before it calls `HostFn::call`.
+/// (`HostFn::fast`): its quick call on the arguments as the VM holds them, which end where the
+/// call's do. A jump: the call itself is `quick_entry`, which `call_plain` makes too.
 ///
 /// # Safety
 ///
 /// `data` is the `HostFn::data` of a function `function` made with this `F`; `argv` points at
 /// `argc` live words; the caller keeps the contract of `FastCall`.
 unsafe extern "C" fn fast_entry<F: TypedFn<M>, M>(data: *mut c_void, argv: *const u64, argc: usize) -> u64 {
+    // SAFETY: the entry's own arguments.
+    unsafe { quick_entry::<F, M>(data, argv, argc, argv.add(argc)) }
+}
+
+/// The quick call of a typed function every parameter of which is `Param::QUICK`:
+/// `TypedFn::quick` on the arguments, in the function's context, and `finish`'s word, as
+/// `call_fn`'s; when `quick` takes none of the call (an argument it does not convert, too few),
+/// the function's `HostFn::call`, the ordinary call. `this` is undefined for both: no `QUICK`
+/// parameter reads it, so the function cannot tell. Unlike `entered`, the quick call takes no
+/// count on the state: the caller holds the function object for the call (`FastCall`), or the
+/// state itself (`call_plain`). The VM is made enterable here first (`Vm::native_call_at`), as
+/// the VM's own call of a native does before it calls `HostFn::call`: `top` is where the
+/// arguments of the call JS waits on end, which are `argv`'s unless `call_plain` converted them.
+/// Never inlined: a function has one copy of its call, which both of its callers jump to.
+///
+/// # Safety
+///
+/// As `fast_entry`; nothing of the caller's is on the VM's register stack from `top` on.
+#[inline(never)]
+unsafe extern "C" fn quick_entry<F: TypedFn<M>, M>(data: *mut c_void, argv: *const u64, argc: usize, top: *const u64) -> u64 {
     // SAFETY: the state of the function the caller holds; the engine lives while its functions
     // can be called, and what is made of it here is used only before the call returns.
     let state = unsafe { &*(data as *const State<F>) };
     let head = &state.head;
     let inner: &'static Inner = unsafe { &*head.inner };
-    // SAFETY: the entry's own arguments (`FastCall`): the VM is enterable from here on.
-    unsafe { (*head.vm).native_call_at(argv, argc) };
+    // SAFETY: the caller's promise of `top`: the VM is enterable from here on.
+    unsafe { (*head.vm).native_call_at(top, 0) };
     let ctx = Context::view(inner, head.context);
     // SAFETY: `argc` words alive for the call at `argv`, which is never null (`FastCall`); a
     // value is its word.
@@ -1899,23 +1997,111 @@ unsafe extern "C" fn fast_entry<F: TypedFn<M>, M>(data: *mut c_void, argv: *cons
         Ok(Some(r)) => finish(inner, head.context, Ok(r)),
         Err(p) => finish(inner, head.context, Err(p)),
         // SAFETY: the ordinary call of this function, as the VM makes it.
-        Ok(None) => unsafe { slow_call::<F, M>(data, argv, argc) },
+        Ok(None) => unsafe { slow_call(data, argv, argc) },
     }
 }
 
-/// The ordinary call of a function whose fast entry took none of the call (`fast_entry`), `this`
-/// undefined.
+/// The ordinary call of a function whose quick call took none of the call (`quick_entry`), `this`
+/// undefined: its `HostFn::call`, read from its state (one body for every function).
 ///
 /// # Safety
 ///
-/// As `fast_entry`.
+/// As `fast_entry`, of any typed function's state.
 #[cold]
 #[inline(never)]
-unsafe fn slow_call<F: TypedFn<M>, M>(data: *mut c_void, argv: *const u64, argc: usize) -> u64 {
-    // SAFETY: the state of the function the caller holds.
-    let head = unsafe { &(*(data as *const State<F>)).head };
+unsafe fn slow_call(data: *mut c_void, argv: *const u64, argc: usize) -> u64 {
+    // SAFETY: a typed function's state begins with its head (`State`).
+    let head = unsafe { &*(data as *const Head) };
     // SAFETY: `HostFn::call` of this function, with its `HostFn::context` and `magic`.
-    unsafe { call_fn::<F, M>(head.inner as *mut c_void, data, head.context as i32, tsundere_core::host::bits(UNDEFINED.handle()), argc as i32, argv) }
+    unsafe { (head.call)(head.inner as *mut c_void, data, head.context as i32, tsundere_core::host::bits(UNDEFINED.handle()), argc as i32, argv) }
+}
+
+/// `HostFn::call` of every typed function of numbers and booleans alone (`plain`), in place of an
+/// `invoke` of each: the arguments converted in order by the signature's types (`plain_args`:
+/// `hold`'s rules, what they run and refuse), then the function's quick call on what they became,
+/// which converts each with nothing run and so takes the call. The quick call is reached only
+/// from here once an argument needed converting, so this is the cold half of such a function,
+/// and the only one written once.
+///
+/// The state is held for the call, as `entered` holds it: a conversion can run JS that drops the
+/// function. The converted arguments are the call's own, not on the VM's register stack: the
+/// quick call is told where the VM's arguments end (`QuickCall`'s `top`), read before anything
+/// runs.
+///
+/// # Safety
+///
+/// The VM's call of the `HostFn` `create` made over a state whose entries name this call.
+unsafe extern "C" fn call_plain(context: *mut c_void, data: *mut c_void, magic: i32, this: u64, argc: i32, argv: *const u64) -> u64 {
+    // SAFETY: the engine lives while any of its functions can be called; a typed function's
+    // state begins with its head, and is alive while the function object is.
+    let inner = unsafe { &*(context as *const Inner) };
+    let head = unsafe { &*(data as *const Head) };
+    if !argv.is_null() && argv == head.passing.get() {
+        // The quick call refused what `plain_args` made: it would come back here for ever.
+        tsundere_core::vm::internal_error("internal error: a typed function's quick call refused converted arguments");
+    }
+    // SAFETY: the VM's own (`Inner::enter`: this is its call of a native function).
+    let top = unsafe { (*head.vm).native_call_top() };
+    // SAFETY: one more owner for the call, given back below.
+    unsafe { (head.retain)(data) };
+    let ctx = Context::view(inner, magic as u32);
+    // SAFETY: `this` and the arguments are alive for the call (the caller's frame holds them).
+    let (this, args) = unsafe { (Value::borrow_bits(&this), Value::borrow_all(argv, argc)) };
+    let call = Call { ctx: &ctx, this, args, name: &head.name, leaf: head.leaf, empty: head.empty };
+    let mut made = [const { Value::undefined() }; PLAIN_ARGS];
+    let word = match catch_unwind(AssertUnwindSafe(|| plain_args(&call, &head.signature, head.none, &mut made))) {
+        Ok(Ok(n)) => {
+            let quick = head.quick.expect("a plain function has a quick call");
+            let passing = head.passing.replace(made.as_ptr() as *const u64);
+            // SAFETY: the function's quick call, on `n` words of this frame; `top` is the VM's.
+            let word = unsafe { quick(data, made.as_ptr() as *const u64, n, top) };
+            head.passing.set(passing);
+            word
+        }
+        Ok(Err(r)) => finish(inner, magic as u32, Ok(r)),
+        Err(p) => finish(inner, magic as u32, Err(p)),
+    };
+    // SAFETY: the count taken above (`drop_state` drops one owner).
+    unsafe { (head.finalizer)(data) };
+    word
+}
+
+/// The most arguments a typed function takes (`arities!`).
+const PLAIN_ARGS: usize = 16;
+
+/// The arguments of a call of a function of numbers and booleans (`plain`), converted in order
+/// into `made`: each by its parameter's `hold` (a number's ToNumber, an integer's ToInt32, a
+/// boolean's ToBoolean; null and undefined kept for an `Option`), as the value that parameter's
+/// `quick` then reads the same thing from. How many they are (one for each parameter that takes
+/// an argument, undefined for those the call left out), or what the call answers instead: the
+/// refusal of an argument (`refuse`), the answer to too few (`missing`).
+fn plain_args<'e>(call: &Call<'_, 'e>, signature: &Signature, none: Empty, made: &mut [Value<'e>; PLAIN_ARGS]) -> Result<usize, Result<Value<'e>, Value<'e>>> {
+    let required = signature.required as usize;
+    if call.args.len() < required {
+        return Err(missing(call, required, none));
+    }
+    let mut at = 0;
+    for t in signature.params {
+        if !is_arg(*t) {
+            continue;
+        }
+        let v = call.args.get(at).unwrap_or(UNDEFINED);
+        let r = if t.flags & TypeDesc::OPTIONAL != 0 && (v.is_undefined() || v.is_null()) {
+            Ok(if v.is_null() { Value::null() } else { Value::undefined() })
+        } else {
+            match t.kind {
+                TypeKind::Bool => Ok(Value::from(v.to_bool())),
+                TypeKind::F64 | TypeKind::F32 | TypeKind::I64 | TypeKind::U64 => number(call.ctx, v).map(|x| Value::new(Handle::number(x))),
+                _ => int32(call.ctx, v).map(|i| Value::new(Handle::int(i))),
+            }
+        };
+        match r {
+            Ok(x) => made[at] = x,
+            Err(bad) => return Err(Err(refuse(call, at, v, bad))),
+        }
+        at += 1;
+    }
+    Ok(at)
 }
 
 /// `HostFn::call` of a typed method.
@@ -2015,6 +2201,8 @@ macro_rules! typed {
 
             const FAST: Option<FastCall> = if $($p::QUICK &&)* true { Some(fast_entry::<F, fn($($p,)*)> as FastCall) } else { None };
 
+            const EMPTY: Empty = <<F as FnOnce<($($p::Item<'static>,)*)>>::Output as IntoJs<'static>>::EMPTY;
+
             /// `invoke` with `quick` for `hold`: nothing converts by running JS or refuses, so
             /// the order of the conversions cannot be seen. The views are lent as `invoke` lends
             /// them, the engine barred the same way, before the closure and given back after it
@@ -2071,7 +2259,7 @@ macro_rules! typed {
             fn invoke<'e>(&self, call: &Call<'_, 'e>) -> Result<Value<'e>, Value<'e>> {
                 let required = <Self as TypedFn<fn($($p,)*)>>::SIGNATURE.required as usize;
                 if call.args.len() < required {
-                    return missing::<<F as FnOnce<($($p::Item<'e>,)*)>>::Output>(call, required);
+                    return missing(call, required, <<F as FnOnce<($($p::Item<'e>,)*)>>::Output as IntoJs<'e>>::EMPTY);
                 }
                 let mut at = 0usize;
                 $(
@@ -2120,7 +2308,7 @@ macro_rules! typed {
             fn invoke<'e>(&self, this: &T, call: &Call<'_, 'e>) -> Result<Value<'e>, Value<'e>> {
                 let required = <Self as TypedMethod<T, fn(&T, $($p,)*)>>::SIGNATURE.required as usize;
                 if call.args.len() < required {
-                    return missing::<<F as FnOnce<(&'e T, $($p::Item<'e>,)*)>>::Output>(call, required);
+                    return missing(call, required, <<F as FnOnce<(&'e T, $($p::Item<'e>,)*)>>::Output as IntoJs<'e>>::EMPTY);
                 }
                 let mut at = 0usize;
                 $(

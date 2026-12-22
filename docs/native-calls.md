@@ -14,7 +14,8 @@ the **fast entry**, of one shape for every signature.
 It answers the result as an owned word, or `EXCEPTION`'s with the exception pending, exactly what
 `HostFn::call` answers for the same call. A `HostFn` has one in `fast` or `None`.
 
-`tsundere-vm` makes it (`typed.rs`, `fast_entry::<F, M>`) for a `TypedFn` every parameter of which
+`tsundere-vm` makes it (`typed.rs`, `fast_entry::<F, M>`: a jump to the function's one copy of the
+call, `quick_entry::<F, M>`) for a `TypedFn` every parameter of which
 is `Param::QUICK`: the numbers, `bool`, `&Context`, `&[T]` and `&mut [T]` of every element type
 (`Elem`: `i8` to `u64`, `f32`, `f64`), and `Option` of any of these but `&Context`. It leaves
 `fast` `None` for any other (strings, values, structs, host types, callbacks, lists, copies of
@@ -33,16 +34,27 @@ The entry:
    required is `None` too;
 3. lends the views as the ordinary call lends them ("Views", below): `None` again, with nothing
    lent, where that call would refuse one;
-4. on `None` calls the ordinary path itself (`slow_call` → `call_fn`, with `this` undefined),
-   which converts every argument again with its order, its `valueOf` calls, its messages and
-   its `Missing` rule. Nothing was done before, so nothing can be seen twice;
+4. on `None` calls the ordinary path itself (`slow_call` → the function's `HostFn::call`, with
+   `this` undefined), which converts every argument again with its order, its `valueOf` calls,
+   its messages and its `Missing` rule. Nothing was done before, so nothing can be seen twice;
 5. else calls the closure under its `leaf` bar, gives the views back (after the result is made
    when the result may borrow them, `IntoJs::BORROWS`), makes the result in the function's
    context (any `IntoJs`: a number, a string, a `Struct`, a typed array) and returns `finish`'s
    word. A panic is caught as in `entered`.
 
-It takes no count on the function's state: its caller holds the function object (the window's
-callee slot R[A] does, and nothing the call runs writes the caller's registers), and the arguments
+A function of numbers and booleans alone (each maybe an `Option`, `&Context` among them) has no
+ordinary call of its own: its `HostFn::call` is `call_plain`, one body for all of them, and its
+`invoke` is never compiled. `call_plain` holds the function's state for the call, converts the
+arguments in order by the signature's types (`plain_args`: each parameter's `hold`, so the same
+`valueOf` calls, refusals and `Missing` rule) into numbers and booleans of its own, and makes the
+function's quick call on those, which takes them all. The converted arguments are not on the VM's
+register stack, so the quick call is told where the VM's arguments end (`quick_entry`'s `top`,
+`Vm::native_call_top` read before anything runs) and makes the VM enterable there. In an embedder
+with some 350 signatures this is about 190 KB of code less (arm64, optimised for size); a call
+whose argument needs converting costs about 10 ns more, one that needs none the same.
+
+The fast entry takes no count on the function's state: its caller holds the function object (the
+window's callee slot R[A] does, and nothing the call runs writes the caller's registers), and the arguments
 the same way, so a lent view's array lives through the call.
 
 ## Views
@@ -240,10 +252,10 @@ the generic free and, for a class's instance, the lookup of its class in the con
 
 ## Source
 
-- `crates/core/src/host.rs`: `FastCall`, `HostFn::fast`, `Vm::native_call_at`.
+- `crates/core/src/host.rs`: `FastCall`, `HostFn::fast`, `Vm::native_call_at`, `Vm::native_call_top`.
 - `crates/vm/src/typed.rs`: `Param::QUICK` / `quick` / `quick_lend` / `quick_views` /
   `quick_span`, `int32_quick`, `view_quick`, `view_span`, `views_clash`, `QuickLent`,
-  `TypedFn::quick`, `fast_entry`, `slow_call`; `value.rs` `Quick`, `View::push`, `refuses`;
+  `TypedFn::quick`, `fast_entry`, `quick_entry`, `slow_call`, `plain`, `call_plain`, `plain_args`; `value.rs` `Quick`, `View::push`, `refuses`;
   `structs.rs` `names`; `engine.rs` `Context::made`, `barred`.
 - `crates/core/src/typedarray.rs` `data_of`, `extent`; `host.rs` `typed_array_of`,
   `buffer_extent`; `object.rs` `host_data_as`.

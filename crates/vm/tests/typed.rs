@@ -1241,3 +1241,73 @@ fn lists_both_ways() {
     drop(engine);
     balanced();
 }
+
+/// A function of numbers and booleans has one ordinary call for all of them (`call_plain`): an
+/// argument that needs converting is converted there, in order, and the function then runs as it
+/// does on numbers. What that call must keep: the order, the refusals and the answer to too few;
+/// the function alive when a conversion drops it; the VM enterable from the closure (its frames
+/// above the caller's arguments, not above the converted ones); a call inside a conversion.
+#[test]
+fn a_plain_function_s_ordinary_call() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let ctx = engine.context();
+        def(&ctx, "mix", |a: f64, b: i32, c: bool, d: Option<u8>, e: Option<f32>| format!("{a} {b} {c} {d:?} {e:?}"));
+        assert_eq!(text(&ctx, "mix('1.5', 2 ** 32 + 7.9, {}, '300', null)"), "1.5 7 true Some(44) None");
+        assert_eq!(text(&ctx, "mix(true, '-1', '', undefined)"), "1 -1 false None None");
+        assert_eq!(text(&ctx, "mix(null, NaN, 0, [9], '0.5', 'more')"), "0 0 false Some(9) Some(0.5)");
+        // In order, each once; the first refusal ends the call, the rest not converted.
+        ctx.eval("globalThis.seen = []; globalThis.o = n => ({ valueOf() { seen.push(n); return n } });", "test.js").unwrap();
+        assert_eq!(text(&ctx, "mix(o(1), o(2), o(3), o(4), o(5)) + ' ' + seen"), "1 2 true Some(4) Some(5.0) 1,2,4,5");
+        assert_eq!(thrown(&ctx, "globalThis.seen = []; mix(o(1), Symbol(), o(3), o(4))"), "TypeError: mix: argument 2 is a symbol, not a number");
+        assert_eq!(text(&ctx, "seen"), "1");
+        assert_eq!(thrown(&ctx, "mix(1, 2, 3, 4n)"), "TypeError: mix: argument 4 is a BigInt, not a number");
+        assert_eq!(thrown(&ctx, "mix(1, { valueOf() { throw new RangeError('mine') } }, 3)"), "RangeError: mine");
+        assert_eq!(thrown(&ctx, "mix('1', '2')"), "TypeError: mix: 3 arguments required, 2 passed");
+        let empty = ctx.function_with("flag", FunctionOptions::new().missing(Missing::Empty), |a: f64, b: f64| a < b);
+        ctx.global().set(&ctx, "flag", empty).unwrap();
+        assert_eq!(text(&ctx, "[flag('1'), flag('1', '2'), flag('2', '1')]"), "false,true,false");
+
+        // The closure enters the engine after its arguments were converted, some by JS that ran
+        // deep: what it calls runs above the caller's frame and leaves its registers alone.
+        def(&ctx, "apply", |ctx: &Context, n: u32, k: f64| {
+            let f = ctx.global().get(ctx, "fib").unwrap();
+            f.call(ctx, &Value::undefined(), &[Value::from(n as f64)]).unwrap().as_number().unwrap() * k
+        });
+        ctx.eval(
+            "globalThis.fib = n => n < 2 ? n : fib(n - 1) + fib(n - 2);
+             globalThis.deep = { valueOf() { return fib(6) } };
+             globalThis.run = () => { let a = 'a', b = 'b', c = 'c'; const r = apply('10', deep) + apply(deep, '2'); return [a, b, c, r].join() };",
+            "test.js",
+        )
+        .unwrap();
+        assert_eq!(text(&ctx, "run()"), format!("a,b,c,{}", 55.0 * 8.0 + 21.0 * 2.0));
+        assert_eq!(text(&ctx, "run()"), text(&ctx, "run()"));
+
+        // A conversion that calls the function itself, and one that drops it: the call goes on
+        // with the state it held.
+        def(&ctx, "half", |x: f64| x / 2.0);
+        assert_eq!(text(&ctx, "half({ valueOf() { return half({ valueOf() { return half('32') } }) } })"), "4");
+        let dropped = Rc::new(Cell::new(false));
+        struct Mark(Rc<Cell<bool>>);
+        impl Drop for Mark {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let mark = Mark(dropped.clone());
+        def(&ctx, "once", move |x: f64, y: f64| {
+            let _ = &mark;
+            x + y
+        });
+        ctx.eval("globalThis.gone = (f => { globalThis.once = undefined; return f })(once)(1, { valueOf() { globalThis.gone = undefined; return 2 } });", "test.js").unwrap();
+        assert_eq!(text(&ctx, "gone"), "3");
+        // A panic of the closure after a conversion: resumed at the host's call, as any other.
+        def(&ctx, "boom", |x: u32| -> u32 { panic!("boom {x}") });
+        assert_eq!(panicked(&ctx, "boom('4')"), "boom 4");
+        assert_eq!(text(&ctx, "half('3')"), "1.5");
+    }
+    drop(engine);
+    balanced();
+}

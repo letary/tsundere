@@ -636,6 +636,15 @@ impl Vm {
     pub unsafe fn native_call_at(&mut self, argv: *const u64, argc: usize) {
         self.native.top = unsafe { argv.add(argc) } as *mut Value;
     }
+
+    /// Where the native call JS waits on has its arguments end (`native_call_at`'s `argv` and
+    /// `argc`, or what the VM's own call of a native recorded): what a host function's call
+    /// reads to make the same call again on arguments of its own (`native_call_at` of this and
+    /// no arguments).
+    #[inline(always)]
+    pub fn native_call_top(&self) -> *const u64 {
+        self.native.top as *const u64
+    }
 }
 
 /// The `NativeFn` of every host function. The window of a call has the callee three slots below

@@ -88,6 +88,7 @@ mod alloc;
 mod arith;
 mod calls;
 mod elems;
+mod inline;
 mod props;
 
 /// The crate's own slow paths (lib.rs), by address.
@@ -213,7 +214,33 @@ pub struct Gen<'a> {
     /// The block of the exit of a failed guess before an instruction, with the representations
     /// it was made for: every guard of the instruction that finds them the same jumps to it.
     guess_exits: HashMap<usize, (Block, Vec<Rep>)>,
+    /// The function compiled, whatever body is being generated (`inline.rs`).
+    root: &'a Proto,
+    /// While a callee's body is generated inside its caller (`inline.rs`): where it leaves to, the
+    /// closure it runs for, its site. `None` in the function's own code.
+    inl: Option<inline::BodyCtx>,
+    /// The guess an exit being made stands for, inside a body (`guess_failed`): its index in
+    /// `vpcs` with `INLINE_PC`, which the caller counts (the JIT's `left`); 0 for any other exit.
+    exit_gid: u32,
+    /// The guesses inside bodies, each a site's path and a pc of the callee (`vpc`), by index:
+    /// the earlier versions' first (`with_names`).
+    vpcs: Vec<(Vec<u32>, u32)>,
+    vpc_of: HashMap<(Vec<u32>, u32), u32>,
+    /// The inlined sites, each its path and the functions it was compiled for, by the index its
+    /// miss counter reports (the JIT's `inline_missed`): the earlier versions' first.
+    inline_sites: Vec<(Vec<u32>, Vec<usize>)>,
 }
+
+/// What generating a function gives besides its IR: where its code leaves because a guess failed
+/// (`Gen::spec`), the guesses inside bodies (`Gen::vpcs`), the inlined sites (`Gen::inline_sites`).
+pub struct Made {
+    pub spec: Vec<(u32, Vec<u32>)>,
+    pub vpcs: Vec<(Vec<u32>, u32)>,
+    pub sites: Vec<(Vec<u32>, Vec<usize>)>,
+}
+
+/// The bit of a guess's index inside a body (`Gen::vpc`), where a pc of the function's own is.
+pub const INLINE_PC: u32 = 1 << 31;
 
 /// Frame slots and heap cells: aligned, and never a trap.
 fn mem() -> MemFlagsData {
@@ -242,22 +269,8 @@ impl<'a> Gen<'a> {
         let some = plan.entry.some.clone();
         let slots = vmj::module_slots(p);
         let facts = vec![None; n];
-        // Each call's `Site`, its cache empty, or never filled when its callee is known; they live
-        // as long as the code (a compiled function is never freed).
-        let sites = plan
-            .direct
-            .iter()
-            .map(|(&pc, d)| {
-                let seen = if d.callee.is_some_and(|f| static_entry(p, f).is_some()) { vmj::SITE_NEVER } else { vmj::SITE_EMPTY };
-                let site = Box::leak(Box::new(vmj::Site { seen, nargs: plan::call_args(p.code[pc], p) }));
-                (pc, site as *mut vmj::Site)
-            })
-            .collect();
-        let groups = plan
-            .groups
-            .iter()
-            .map(|fs| vmj::field_group(&fs.iter().map(|f| vmj::GroupField { slot: f.slot, atom: f.atom, kind: f.kind }).collect::<Vec<_>>()))
-            .collect();
+        let sites = call_sites(p, plan);
+        let groups = field_groups(plan);
         Gen {
             b,
             p,
@@ -298,12 +311,28 @@ impl<'a> Gen<'a> {
             spec: Vec::new(),
             lists: HashMap::new(),
             guess_exits: HashMap::new(),
+            root: p,
+            inl: None,
+            exit_gid: 0,
+            vpcs: Vec::new(),
+            vpc_of: HashMap::new(),
+            inline_sites: Vec::new(),
         }
     }
 
+    /// The names earlier versions of the function's code gave the guesses inside their bodies and
+    /// their inlined sites (`Made`): this code's are added after them, so that an index any
+    /// version's code reports names what it named for that code.
+    pub fn with_names(mut self, vpcs: Vec<(Vec<u32>, u32)>, sites: Vec<(Vec<u32>, Vec<usize>)>) -> Gen<'a> {
+        self.vpc_of = vpcs.iter().enumerate().map(|(k, key)| (key.clone(), INLINE_PC | k as u32)).collect();
+        self.vpcs = vpcs;
+        self.inline_sites = sites;
+        self
+    }
+
     /// Generates the function; what it returns is where its code leaves on a failed guess
-    /// (`spec`), by instruction.
-    pub fn run(mut self, config: TargetFrontendConfig) -> Vec<(u32, Vec<u32>)> {
+    /// (`spec`), by instruction, and what its bodies hold (`Made`).
+    pub fn run(mut self, config: TargetFrontendConfig) -> Made {
         self.b.switch_to_block(self.entry);
         // The function was compiled again since (the JIT's `left`): this code is the old one,
         // which closures and call sites still hold; it goes on to the new one, on the same frame.
@@ -343,7 +372,26 @@ impl<'a> Gen<'a> {
                 let (f, p) = (self.k64(tier as u64), self.k64(self.p as *const Proto as u64));
                 let call = self.b.ins().call_indirect(tsig, f, &[p]);
                 let newer = self.b.inst_results(call)[0];
-                self.b.ins().brif(newer, made, &[], cont, &[]);
+                // Not compiled again (the JIT's `unchanged`): this code is entered once more, the
+                // count set again. The call does not join the code below: a block that a call of
+                // the VM may reach first is one where no load of the frame is known (Cranelift's
+                // alias analysis), and every read of a parameter was then made again in the body.
+                let again = match self.self_ref {
+                    Some(own) => {
+                        let again = self.b.create_block();
+                        self.b.set_cold_block(again);
+                        self.b.ins().brif(newer, made, &[], again, &[]);
+                        self.b.switch_to_block(again);
+                        let call = self.b.ins().call(own, &[base, vm]);
+                        let r = self.b.inst_results(call)[0];
+                        self.b.ins().return_(&[r]);
+                        true
+                    }
+                    None => false,
+                };
+                if !again {
+                    self.b.ins().brif(newer, made, &[], cont, &[]);
+                }
                 self.b.switch_to_block(made);
                 let call = self.b.ins().call_indirect(sig, newer, &[base, vm]);
                 let r = self.b.inst_results(call)[0];
@@ -378,15 +426,16 @@ impl<'a> Gen<'a> {
         // calls go through the interpreter's own, which use no native stack and put each frame
         // where the bytecode's window is (near the stack's end, where the stack-overflow
         // RangeError comes as without compiled code).
+        // The frames of its inlined callees lie above its registers too, each with room for its
+        // own direct calls (`room`).
         if !self.plan.direct.is_empty() {
-            let most = self.plan.direct.keys().map(|&pc| plan::call_args(self.p.code[pc], self.p)).max().unwrap_or(0);
             let sp = self.b.ins().get_stack_pointer(I64);
             let at = self.k64(vmj::stack_limit_at() as u64);
             let limit = self.b.ins().load(I64, mem(), at, 0);
             let limit = self.b.ins().iadd_imm_s(limit, vmj::STACK_RESERVE as i64);
             let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
             let end = self.b.ins().load(I64, mem(), self.vm, layout::VM_STACK_END);
-            let top = self.b.ins().iadd_imm_s(self.base, 8 * (self.reps.len() + 4 + most + 3 + 256) as i64);
+            let top = self.b.ins().iadd_imm_s(self.base, 8 * room(self.plan, self.p) as i64);
             let full = self.b.ins().icmp(IntCC::UnsignedGreaterThan, top, end);
             let no = self.b.ins().bor(low, full);
             let (out, cont) = (self.b.create_block(), self.b.create_block());
@@ -403,6 +452,19 @@ impl<'a> Gen<'a> {
         }
         self.coerce(0);
         self.b.ins().jump(start, &[]);
+        self.blocks_of_plan(start);
+        self.fill_ret_block();
+        self.b.seal_all_blocks();
+        self.b.finalize(config);
+        let mut spec = core::mem::take(&mut self.spec);
+        spec.sort();
+        spec.dedup_by_key(|s| s.0);
+        Made { spec, vpcs: core::mem::take(&mut self.vpcs), sites: core::mem::take(&mut self.inline_sites) }
+    }
+
+    /// The plan's blocks, each from its state at entry (`start`: what block 0's first instruction
+    /// continues in after its fuel check, which the entry skips).
+    fn blocks_of_plan(&mut self, start: Block) {
         for bi in 0..self.blocks.len() {
             self.cur = bi;
             self.b.switch_to_block(self.blocks[bi]);
@@ -441,13 +503,6 @@ impl<'a> Gen<'a> {
                 self.goto(next);
             }
         }
-        self.fill_ret_block();
-        self.b.seal_all_blocks();
-        self.b.finalize(config);
-        let mut spec = core::mem::take(&mut self.spec);
-        spec.sort();
-        spec.dedup_by_key(|s| s.0);
-        spec
     }
 
     /// `State::drop_dead` before the instruction at `pc`: the uncounted registers nothing reads
@@ -1071,14 +1126,27 @@ impl<'a> Gen<'a> {
             }
         }
         let r = self.k32(pc as i64 | if throw { JIT_THROW as i64 } else { 0 });
-        self.b.ins().return_(&[r]);
+        // Inside a body the frame is a callee's above its caller's, which hands it to the
+        // interpreter and goes on after the call (`inline.rs`, `handover`).
+        match &self.inl {
+            Some(body) => {
+                let handover = body.handover;
+                let gid = self.k32(self.exit_gid as i64);
+                self.b.ins().jump(handover, &[r.into(), gid.into()]);
+            }
+            None => {
+                self.b.ins().return_(&[r]);
+            }
+        }
     }
 
     /// Leaves before the instruction at `pc` because what it was compiled for did not hold (a
     /// guess: a proof, a cached form, an operand's kind): an `exit` the JIT counts (`left`), which
     /// compiles the function again with `pc` and `with` generic once it happened too often.
     pub(super) fn guess_failed(&mut self, pc: usize, with: Vec<u32>) {
-        self.spec.push((pc as u32, with));
+        let at = self.vpc(pc);
+        let with = with.into_iter().map(|w| self.vpc(w as usize)).collect();
+        self.spec.push((at, with));
         // One exit an instruction and a state: its second guard jumps to the first one's.
         if let Some((block, reps)) = self.guess_exits.get(&pc)
             && *reps == self.reps
@@ -1092,7 +1160,23 @@ impl<'a> Gen<'a> {
         self.b.ins().jump(block, &[]);
         self.b.switch_to_block(block);
         self.guess_exits.insert(pc, (block, self.reps.clone()));
+        self.exit_gid = if self.inl.is_some() { at } else { 0 };
         self.exit(pc, false);
+        self.exit_gid = 0;
+    }
+
+    /// The name the JIT's records give the guess at `pc` of the code being generated: `pc` in the
+    /// function's own code; inside a body, its site's path and `pc` as one index (`INLINE_PC`).
+    pub(super) fn vpc(&mut self, pc: usize) -> u32 {
+        let Some(body) = &self.inl else { return pc as u32 };
+        let key = (body.path.clone(), pc as u32);
+        if let Some(&v) = self.vpc_of.get(&key) {
+            return v;
+        }
+        let v = INLINE_PC | self.vpcs.len() as u32;
+        self.vpcs.push(key.clone());
+        self.vpc_of.insert(key, v);
+        v
     }
 
     /// Leaves as `exit` when `c` is set, else continues in a new block.
@@ -1180,7 +1264,8 @@ impl<'a> Gen<'a> {
         if !crate::counting() {
             return;
         }
-        let at = crate::count_site(&self.p.name, pc, what, crate::plan::op_name(self.p.code[pc]));
+        let name = self.inl.as_ref().map_or(self.p.name.as_str(), |b| b.name.as_str());
+        let at = crate::count_site(name, pc, what, crate::plan::op_name(self.p.code[pc]));
         let addr = self.k64(at as u64);
         let n = self.b.ins().load(I64, mem(), addr, 0);
         let n = self.b.ins().iadd_imm_s(n, 1);
@@ -1194,7 +1279,7 @@ impl<'a> Gen<'a> {
     /// first, what it writes is the frame's after. Leaves when it raised. Returns the index of the
     /// instruction the handler went on to.
     fn step_vm(&mut self, i: &Ins) -> ir::Value {
-        let mut e = plan::effects(i.w);
+        let mut e = plan::effects_of(i.w, self.p);
         if let Some(r) = plan::key_reg(&self.p.code, i.pc) {
             e.reads.push(r);
         }
@@ -1458,8 +1543,12 @@ impl<'a> Gen<'a> {
                 self.set_at(addr, 0, v);
             }
             Class::GetUp | Class::SetUp => {
-                // The running closure's captured cell B.
-                let cl = self.b.ins().load(I64, mem(), self.base, -24);
+                // The running closure's captured cell B: in a body, of the closure its guard
+                // proved (`inline.rs`).
+                let cl = match &self.inl {
+                    Some(body) => body.closure,
+                    None => self.b.ins().load(I64, mem(), self.base, -24),
+                };
                 let cl = self.ptr(cl);
                 let cell = self.b.ins().load(I64, mem(), cl, layout::UPVALUES + 8 * i.b() as i32);
                 let cell = self.ptr(cell);
@@ -2070,6 +2159,43 @@ impl<'a> Gen<'a> {
 fn raw_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var("TSUN_DERE_RAW").as_deref() == Ok("0"))
+}
+
+/// Each direct call's `Site` of the plan of `p`, its cache empty, or never filled when its callee
+/// is known; they live as long as the code (a compiled function is never freed).
+fn call_sites(p: &Proto, plan: &Plan) -> HashMap<usize, *mut vmj::Site> {
+    plan.direct
+        .iter()
+        .map(|(&pc, d)| {
+            let seen = if d.callee.is_some_and(|f| static_entry(p, f).is_some()) { vmj::SITE_NEVER } else { vmj::SITE_EMPTY };
+            let site = Box::leak(Box::new(vmj::Site { seen, nargs: plan::call_args(p.code[pc], p) }));
+            (pc, site as *mut vmj::Site)
+        })
+        .collect()
+}
+
+/// Each field group's `vmj::FieldGroup` of `plan`, which lives as long as the code.
+fn field_groups(plan: &Plan) -> Vec<*mut vmj::FieldGroup> {
+    plan.groups.iter().map(|fs| vmj::field_group(&fs.iter().map(|f| vmj::GroupField { slot: f.slot, atom: f.atom, kind: f.kind }).collect::<Vec<_>>())).collect()
+}
+
+/// The registers above its base the code of `plan` (of `p`) may write when it calls its callees'
+/// compiled code itself: its own; a frame of any size above them at each call made there (the
+/// callee, the links, `this`, the arguments, and its 256 registers at most); and an inlined body's
+/// frame above them (`inline.rs`, its callee slot and links first) with what that one needs.
+fn room(plan: &Plan, p: &Proto) -> usize {
+    let nregs = plan.entry.rep.len();
+    let mut top = nregs;
+    if let Some(most) = plan.direct.keys().map(|&pc| plan::call_args(p.code[pc], p)).max() {
+        top = nregs + 4 + most + 3 + 256;
+    }
+    for site in plan.inlines.values() {
+        for body in &site.bodies {
+            // SAFETY: a function some closure had, which lives as long as its module.
+            top = top.max(nregs + 3 + room(&body.plan, unsafe { &*body.proto }));
+        }
+    }
+    top
 }
 
 /// How a direct call enters a typed function whose code is known when its caller is compiled: the

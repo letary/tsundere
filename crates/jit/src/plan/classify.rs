@@ -233,6 +233,28 @@ pub fn effects(w: u32) -> Effects {
 }
 
 /// The name of the opcode of `w`.
+/// `effects` of `w`, an instruction of `p`, with what the word alone does not say: a `Closure`
+/// reads the registers it captures (the cells its function's `Proto::upvals` name in the
+/// creating frame) where the frame has them, and writes them (a register that still holds its
+/// variable's value is given a cell: `interp/base.rs`, "Captured variables"). Compiled code may
+/// hold such a cell uncounted in a register whose slot holds the variable's value (`Move r1 r3`
+/// of a parameter made a cell), and its function's frame has the value there; a callee's body
+/// inlined in its caller has nothing there (codegen, `inline.rs`).
+pub fn effects_of(w: u32, p: &Proto) -> Effects {
+    let mut e = effects(w);
+    if opcode::op_of(w) == Op::Closure && !e.all {
+        let q = tsundere_core::interp::jit::module_proto(p, opcode::bx(w));
+        // SAFETY: a function of the module, which lives as long as `p`.
+        for &(reg, r) in unsafe { &(*q).upvals } {
+            if reg {
+                e.reads.push(r as usize);
+                e.writes.push(r as usize);
+            }
+        }
+    }
+    e
+}
+
 pub fn op_name(w: u32) -> &'static str {
     OP_NAMES[opcode::op_of(w) as usize]
 }

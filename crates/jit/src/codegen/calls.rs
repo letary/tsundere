@@ -136,7 +136,10 @@ impl<'a> Gen<'a> {
                 let b = self.b.create_block();
                 // Laid out after the function's other code: it runs once per call, and in
                 // the middle of the code it moves the loops (`intloop`'s, by 14 % of its cycles).
-                self.b.set_cold_block(b);
+                // A body's return is its caller's way on (`inline.rs`).
+                if self.inl.is_none() {
+                    self.b.set_cold_block(b);
+                }
                 self.b.append_block_param(b, I64);
                 self.b.append_block_param(b, I32);
                 self.ret_block = Some(b);
@@ -158,6 +161,13 @@ impl<'a> Gen<'a> {
         // `ret_done`), whatever the last instruction generated left in `reps`.
         self.quiet = true;
         self.b.ins().store(mem(), v, self.base, -24);
+        self.release_heap();
+        self.b.ins().return_(&[pc]);
+    }
+
+    /// What a return releases (`fill_ret_block`): the registers compiled code may have left a heap
+    /// value in (`Plan::heap`), each left undefined.
+    pub(super) fn release_heap(&mut self) {
         let regs: Vec<usize> = (0..self.reps.len()).filter(|&r| self.plan.heap.has(r)).collect();
         if regs.len() <= ret_inline() {
             for r in regs {
@@ -183,7 +193,6 @@ impl<'a> Gen<'a> {
             let base = self.base;
             self.call_fn(vmj::release_list as *const () as usize, &[I64, I64, I64], None, &[base, at, n]);
         }
-        self.b.ins().return_(&[pc]);
     }
 
     /// `decref` of a heap value inline: its cell is freed by the VM when this was its last count.
@@ -497,6 +506,15 @@ impl<'a> Gen<'a> {
             self.decref_inline(f);
             self.b.ins().jump(done, &[]);
         } else {
+            // The callees compiled here, each behind a test of the closure's function; any other
+            // callee goes on below (`inline.rs`).
+            let plan: &'a Plan = self.plan;
+            if let Some(site) = plan.inlines.get(&i.pc) {
+                let rest = self.b.create_block();
+                self.inline_site(i, site, done, rest);
+                self.reps = before.clone();
+                self.b.switch_to_block(rest);
+            }
             // A host function's fast entry, called from here (`host_call`), at a site that enters
             // no callee directly; else the VM's call, on the window where the bytecode has it.
             let host = (typed.is_none() && i.op() != Op::CallT && a + 4 + n <= nregs).then(|| self.b.create_block());
@@ -521,6 +539,9 @@ impl<'a> Gen<'a> {
             self.spill(r);
         }
         self.count("call", i.pc);
+        if self.plan.record.contains(&i.pc) {
+            self.record_callee(i);
+        }
         let (vm, base, pcp) = (self.vm, self.base, self.code_at(i.pc));
         let st = self.call_fn(vmj::call as *const () as usize, &[I64, I64, I64], Some(I32), &[vm, base, pcp]).unwrap();
         // An exception: the callee's window is gone (the unwinder released it), so what the
@@ -1033,7 +1054,10 @@ impl<'a> Gen<'a> {
             s.b.ins().brif(ok, b, &[], generic, &[]);
             s.b.switch_to_block(b);
         };
-        let entry = match d.callee.and_then(|q| static_entry(self.p, q)) {
+        // A body has no code of its own to call (`self_ref`): its function's own call of itself is
+        // tested as any callee is.
+        let body = self.inl.is_some();
+        let entry = match d.callee.and_then(|q| static_entry(self.p, q)).filter(|e| !(body && matches!(e, StaticEntry::Itself))) {
             Some(e) => {
                 let obj = self.is_object(f);
                 let obj = self.guard(obj);

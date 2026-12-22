@@ -40,9 +40,40 @@ compiled code; closures made before take the code at their next call.
   from what its sites saw by now; the call that counted the last goes on to the new code, and so
   does the old code from then on (the word at its entry: "Guesses and exits"). Not without the
   count of exits (`TSUN_DERE_RECOMPILE=0`, `TSUN_DERE_GUESS=0`).
-- **A function compiled after it ran** (the two above: `plan::warm`) takes a site that still has
-  not run as one on a path seldom taken: a property read there is its handler's call alone, no
-  inline form of a cache the site does not have. On a game's run the
+- **Unless nothing it was compiled from changed** (`unchanged`): the JIT keeps the bytecode that
+  code was made from (the forms of its sites, their caches' slots and shapes, the marks of misses:
+  what the plan and the code generator read of it, but the prototype epoch a `GetPropProto` was
+  filled under, which compiled code reads where it runs) and the typed functions its direct calls
+  call that had no code then. When the bytecode is the same and none of those has code now,
+  compiling again would make the same code but for the sites that still have not run (the
+  handler's call alone, below), and the code stays: it counts twice as many entries (up to 64
+  times `n`) and asks again. Typed code that runs compiled changes nothing of its bytecode, so a
+  typed loop is compiled once (bench/typed/nbody.ts's `advance`, mat4.ts's `transformPoints`), and
+  a function compiled for its callers ran before, so its sites have their forms already
+  (events.ts's `untrack`). The call of `tier` does not join the code after it: when the code stays,
+  it enters itself again. A block that a call of the VM may reach first is one where Cranelift's
+  alias analysis knows no load of the frame, and every read of a parameter in the body was made
+  again (`advance` ran 2 % slower than its code made again). `TSUN_DERE_UNCHANGED=1` compiles
+  again all the same. Events.ts's first run: 17 compiles, 50.2 KB and 11.0 ms of compiling, now
+  14, 41.6 KB and 9.5. Ms, best of 12 runs, cold (bench/driver.js) and steady (the best of runs 3
+  to 12 of 12 in one process), the switch on and off:
+
+  | | aspects | events | mat4 | nbody |
+  |---|---|---|---|---|
+  | cold, compiled again | 139.0 | 60.0 | 29.2 | 93.8 |
+  | cold, kept | 140.0 | 58.4 | 27.0 | 91.5 |
+  | steady, compiled again | 136.4 | 49.0 | 20.0 | 83.6 |
+  | steady, kept | 135.2 | 49.2 | 19.7 | 83.8 |
+
+  (aspects.ts keeps one arrow of 0.4 ms: within the noise.) The other programs of bench/typed
+  compile nothing again either way. A generated program of 200 typed loops, each calling a typed
+  function of its own that calls two small untyped helpers (compiled for it), 100 rounds of 20
+  elements: 1002 compiles and 567 ms, now 601 and 419 (the interpreter: 25 ms, since each loop is
+  compiled at its first call); with the helpers meeting objects of another class from the 50th
+  round on, their sites change and they are compiled again: 801 and 466.
+- **A function compiled after it ran** (at its 50th call, or made again then: `plan::warm`) takes
+  a site that still has not run as one on a path seldom taken: a property read there is its
+  handler's call alone, no inline form of a cache the site does not have. On a game's run the
   functions made again came to 9 % less code (16.1 MB for 17.8), for half as much compiling again
   (7.4 s for 5.0 in all): the reads are a seventh of the code, its calls and exits half.
   Such a read is counted once its site has run and holds a form of its cache
@@ -55,11 +86,14 @@ compiled code; closures made before take the code at their next call.
   30.1 to 26.3; but cards, which runs after them from the second round on, 10.1 to 10.7: its
   calls of the two enter their first code, which goes on to the newest ("Guesses and exits").
   The site's code is the same call as before, to another function.
+- **Code with a call site whose callees may yet be compiled into it** (no record yet, too few
+  calls: "Inlined callees") counts its entries too, and at the count asks `retier`, which compiles
+  the function again when a site is ready, and else counts again, four times as far.
 - A function with no instruction the plan counts as typed (`plan::may_compile`: below) is never
   asked about, and its closures have no code.
 - **A small function the JIT left interpreted, when compiled code calls it**
-  (`JIT_COMPILE_CALLEE`, `vmj::callee_compile`): at its second call from compiled code (a call, a
-  method, an inherited getter or setter), a function of at most 32 instructions
+  (`JIT_COMPILE_CALLEE`, `vmj::callee_compile`): at its 10 000th call from compiled code (a call, a
+  method, an inherited getter or setter; `TSUN_DERE_WAIT=n`: its nth), a function of at most 32 instructions
   (`plan::SMALL_CALLEE`) is compiled whatever its instructions are, for those callers only. See
   "Functions compiled for their callers" below.
 - `TSUN_DERE_ALL=1`: every function at its first call.
@@ -489,7 +523,8 @@ ms a phase, best of 16 runs, builds with functions aligned to 64 bytes:
 In the profile of a drag, `call`, `enter` and the `Map`'s read took 4.1 ms of a phase, now 3.5.
 
 **Which calls are made how.** A call whose callee is known only where it runs (a method, a value
-called) is the VM's call and nothing else. It used to be a direct call made at the site (below)
+called) is the VM's call, unless the callees the site met are compiled into the caller ("Inlined
+callees", below). It used to be a direct call made at the site (below)
 with a host function's fast entry and the VM's call beside it: the guards, the frame, the
 returns and three exits, a kilobyte at every site, for a fifth of the call's time.
 
@@ -555,11 +590,11 @@ callee has compiled code the site can enter enters it from compiled code, with n
 getter (`get id() { return this._h.id }`) or a small method has no typed instruction, so the JIT
 never compiles it by itself, and a call of it from compiled code was a nested run of the
 interpreter. Now the VM's call from compiled code (`vmj::enter`, which a call site, a method call
-and an accessor all pass through) counts the calls of a closure that has no code; at the second
-(`JIT_CALLEE_CALLS`) it asks `JIT_COMPILE_CALLEE`, which compiles the function when it has at most
-32 instructions, no rest parameter, and is no generator or async function. The code goes to
-`Proto::jit_callee` and to **`Closure::direct`**, the word a compiled call site's guard reads
-(`direct` is `entry` for a function compiled the ordinary way). `Closure::entry`, which the
+and an accessor all pass through) counts the calls of a closure that has no code; at the 10 000th
+(`JIT_CALLEE_CALLS`, the JIT's `callee_calls`) it asks `JIT_COMPILE_CALLEE`, which compiles the
+function when it has at most 32 instructions, no rest parameter, and is no generator or async
+function. The code goes to `Proto::jit_callee` and to **`Closure::direct`**, the word a compiled
+call site's guard reads (`direct` is `entry` for a function compiled the ordinary way). `Closure::entry`, which the
 interpreter's call reads, stays empty: interpreted callers go on interpreting the function, which
 for untyped code is as fast and has no entry and return to pay for (`cx` from an interpreted loop:
 18.2 ns interpreted, 19.8 ns through its compiled code). A site that met such a callee while it
@@ -572,10 +607,118 @@ loop 51 and 45; a typed loop that reads two untyped getters, calls an untyped me
 an untyped setter, 49 and 36 (the interpreter: 40). The interpreter's own calls of the same
 helpers: unchanged.
 
+**When.** It was the second call. But such a function saves its compiled callers about 5 ns a
+call (a getter read by a typed loop: 16.2 ns through the VM, 11.3 entered directly; while it is
+counted the call costs what it did, 16.5) and costs 0.2 to 0.6 ms to compile (a getter of 3
+instructions 0.29 ms, `untrack` of 13 instructions 0.62): it pays after some 50 000 calls. At the
+10 000th, a callee that is hot has lost at most a fifth of its compile to the calls before, and
+one called fewer times, whose code could not have paid for its compile, is never compiled. A
+generated program of 200 typed loops, each calling a typed function of its own that calls two
+small untyped helpers, 20 elements a round: compiles and ms of the whole run, best of 3 (the
+interpreter: 0.4 ms for 1 round, 25 for 100):
+
+| rounds | at the 2nd call | at the 10 000th | not compiled (`TSUN_DERE_CALLEES=0`) |
+|---|---|---|---|
+| 1 | 601, 382.6 | 400, 322.1 | 400, 323.1 |
+| 30 | 601, 391.8 | 401, 329.1 | 400, 333.3 |
+| 100 | 601, 407.5 | 401, 351.2 | 400, 352.0 |
+
+bench/typed/events.ts, whose two such callees (`untrack` and an arrow) are called more than
+10 000 times a run, best of 10, cold and steady: 59.3 and 50.3 ms at the 2nd call, 59.8 and 50.4 at
+the 10 000th (the noise); no other program of bench/typed compiles a function for its callers.
+
 **Returns** (`ret_done`): every return of a function jumps to one block that writes the result over
 the callee and releases the registers compiled code may have left a heap value in (`Plan::heap`),
 instead of the interpreter's loop over the whole frame. The caller releases what else the
 frame's slots hold (`calls::release_window`).
+
+## Inlined callees
+
+A `Call` or `CallM` whose callee is known only where it runs (a method read off an object, a
+handler called as a value) can have its callees' bodies compiled into its caller, each behind a
+test of the closure's function; any other callee is the call as written (`src/inline.rs`,
+`plan/inline.rs`, `codegen/inline.rs`). The compiler's inliner ([language.md](language.md),
+"Inlined calls") does it for the methods a bundler names; these are only known at run time.
+
+- **What the site saw.** On the VM's call compiled code records the function of the closure it
+  calls (`inline::Seen`, a site's record, shared by every version of its code and every copy of
+  it inlined elsewhere): a count and one compare inline, a call for a function not seen yet, up to
+  four functions (`WIDTH`). A site that met more, or anything that is no closure (a native, a
+  bound function, a proxy), is the VM's call for good, and its record costs one test from then on
+  (`push` in a loop of a million: 0.7 ns a call before that test). Only a site whose record may
+  still change what is compiled records (`Plan::record`).
+- **When.** The function is compiled again (`tier` at its 50th call, `left`, or `retier`, which
+  code with an undecided site calls at its 50th entry and then four times as far apart, up to 2^20)
+  once a site called its functions as often as compiling them in is worth: 7000 calls an
+  instruction of theirs (`inline::hot`). A body made in its caller is compiled again there, about
+  25 us an instruction, and a call made in a body instead of the VM's call of compiled code saves 3
+  to 4 ns (a loop of `f(new P(i, 1))`: 10.7 ns a call to 8.9; a method that reads and writes its
+  object's field: 19.3 to 15.4), and as many calls again are to come, at a guess. Compiling them in
+  at a site's 50th call made events.ts's first `main` 7 ms slower (10 ms more compiling, for sites
+  that run 22 000 times a run). `TSUN_DERE_LEFT=n` (the tests') makes it `n` calls.
+- **What is inlined:** a plain function (no rest parameter, generator, async function, class
+  constructor, `new.target`), of no typed signature, with no handler, exactly the call's
+  arguments as its parameters, at most 40 instructions (`MOST`), none of the functions it is
+  inlined into (a recursion stays a call); bodies two levels deep, 160 instructions in all a
+  function. More or fewer arguments, `arguments`: the call as written.
+- **The frame.** A body runs on the frame a direct call would build above its caller's registers,
+  its registers SSA variables of their own: `this` and the arguments come as the caller holds
+  them (a number in a machine register stays one, so the callee's gates on it fold; a value the
+  caller's frame holds moves to the body's slot, and the body's return releases it as the
+  callee's return releases its parameters). The callee slot holds the closure, with no count of
+  its own, for the VM's functions that read a frame's closure; a captured variable is read
+  through the closure the test proved. A return is the caller's way on: the result in R[A], the
+  count on the closure given back.
+- **Exits.** Wherever a body's code would leave (an exit at a guess, an exception, the fuel, a call
+  when the native stack is low), it stores its registers as any exit does and the caller hands
+  the frame to the interpreter (`vmj::finish_inline`: the links written, the callee finished as a
+  direct call's is), then goes on after the call in its own code, or leaves with what the callee
+  raised. A stack lists the callee's frame at the instruction that raised and the caller's at the
+  call, as without inlining. A guess that failed inside a body is the caller's to count: its name
+  is the site's path and the callee's pc (`codegen::INLINE_PC`, `Watch::vpcs`, the same in every
+  version), and the caller is compiled again without it, within its eight; the callee's own code
+  is not told. A test that meets a closure of a function the site had not seen counts down from
+  the caller's limit of exits (`left_limit`), and the caller is compiled again with the bodies of
+  what the site saw by then (`inline_missed`).
+- **Lifetimes.** The body releases its registers where the callee's return would. What differs is
+  where its frame is: above the caller's registers, not on the call's window, so a dead register
+  of the caller above the window is not overwritten by the callee and lives until the caller
+  writes it or returns, as with a direct call.
+- **The share.** A function's typed share is of its own instructions: bodies are planned only in
+  code compiled anyway, and a function the share refuses records nothing. bench/typed/aspects.ts,
+  whose `Phase.run` (19 typed of 45) calls the batches' loops: at `TSUN_DERE_SHARE=40` it is
+  compiled and inlines them, 103.5 ms steady without inlining, 94.1 with (136 at the 50 %
+  default).
+
+Measured (Windows x64, a machine shared with other work: best of runs 3 to 12 of `main` in one
+process, best of 3 processes; cold: bench/driver.js, best of 5), before and after:
+
+| | cold | steady |
+|---|---|---|
+| events.ts | 60.8 / 63.6 | 50.1 / 49.1 |
+| nbody.ts | 94.1 / 93.6 | 82.4 / 77.5 |
+| aspects.ts | 140.9 / 141.4 | 136.5 / 133.8 |
+| raysphere.ts | 48.8 / 49.0 | 44.3 / 43.7 |
+| the other seven | within 3 % | within 2 % |
+
+In twelve runs of events.ts's `main` compiled code passes through the VM 6.6 million times
+instead of 9.3 (`TSUN_DERE_COUNT=1`): `touchMove` has two of its three `onMove`s inlined (the
+third, 43 instructions, is past `MOST`) and `_emitClick` its handlers; `touchEnd`'s sites, 22 000
+calls a run, do not reach their count. It compiles 19 times instead of 17, 69 KB of machine code
+instead of 50, in 15.8 ms instead of 11.6. Compiled with every site's callees at its 50th call it
+passed 374 000 times a run instead of 776 000 and its steady state was 48 ms, its first run 68.
+What is left of its 49 ms is not calls of compiled code: its board and cards phases (22 and 9 ms, as fast interpreted) are functions the
+share leaves interpreted, objects made and dropped (an event a move), closures made per stroke,
+and the builtins (`Map`'s `get`, `set`, `delete`, `slice`, `includes`, `indexOf`, `splice`).
+`TSUN_DERE_INLINE=0` compiles as before.
+
+**A freed context.** The code knows a callee by its function's address, and the functions of a
+freed context's module are freed with it once no closure of them is left, their addresses given
+to whatever is loaded next. So the module of a function whose body some code holds stays loaded
+as long as the VM (as the code does), and when any other module is freed the records of its
+sites go, and a site elsewhere that saw one of its functions inlines nothing from then on
+(`tsundere_core::vm::JIT_FORGET`, `inline::forget`; crates/vm/tests/contexts.rs). A dropped VM
+empties every record: the next one on the thread starts with none.
 
 ## Typed native functions
 
@@ -716,18 +859,21 @@ M4 (84 interpreted) and 22 under Rosetta (150).
 | `TSUN_DERE_SKIP=a,b` | leave the functions of those names interpreted |
 | `TSUN_DERE_COLD=0` | compile the misses of the guards on declared typed fields too (a comparison) |
 | `TSUN_DERE_COLD_CALLS=0` | compile the call past an inlined body's guard, a replaced `Math` function's call, a typed store's miss and the branch of an import's presence test this host does not take, and count as before (a comparison) |
-| `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call, and one compiled at its first call again at its nth (50 when not set; the tests' executors: 2) |
+| `TSUN_DERE_WAIT=n` | compile a function with no loop at its nth call, one compiled at its first call again at its nth (50 when not set), and a small function for its compiled callers at its nth call from them (10 000 when not set); the tests' executors: 2 |
 | `TSUN_DERE_VERIFY=1` | run Cranelift's verifier on every function (on in the test modes `TSUN_DERE_ALL` and `TSUN_DERE_FUEL` and in debug builds, off otherwise: it takes a quarter of the compile time) |
 | `TSUN_DERE_POLY=0` | a property read at a site that sees several shapes goes through the VM, not the compiled probe of the shared cache (a comparison) |
 | `TSUN_DERE_SPREAD=1` | each compiled function in a memory mapping of its own, as `cranelift-jit` gives them (a comparison: "Code size") |
 | `TSUN_DERE_RET_INLINE=n` | a compiled return releases up to n registers inline (8 without it), more through the VM (a measurement's switch) |
-| `TSUN_DERE_LEFT=n` | a guess is given up at its `n`th exit, whatever the function's size (the tests' executors: 2) |
+| `TSUN_DERE_LEFT=n` | a guess is given up at its `n`th exit, whatever the function's size, and a site's callees are inlined after its `n`th call (the tests' executors: 2) |
 | `TSUN_DERE_RECOMPILE=0` | a guess that keeps failing is not given up: no count of the exits, no second compile (a comparison: "Guesses and exits") |
+| `TSUN_DERE_UNCHANGED=1` | code made at a function's first call is made again at its 50th call even when nothing it was compiled from changed (a comparison: "What is compiled, and when") |
 | `TSUN_DERE_BORROW=0` | no uncounted values: every value that may be a heap value is counted and stored where it is read (a comparison: "Representations") |
 | `TSUN_DERE_BORROW=check` | every read of an uncounted register tests that its value is alive, and the process ends where one is not (the `jit-kept` executors) |
 | `TSUN_DERE_GROUPS=0` | every typed field access tests its receiver itself, no field groups (a comparison) |
 | `TSUN_DERE_INLINE_CALLS=1` | a call of a callee known only where it runs is a direct call made at the site, as it was (a comparison: "Calls") |
 | `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |
+| `TSUN_DERE_INLINE=0` | no callee is compiled into its caller, no site records its callees (a comparison: "Inlined callees") |
+| `TSUN_DERE_INLINE_MOST=n`, `TSUN_DERE_INLINE_WIDTH=n` | inline functions of at most n instructions (40 without it), at sites of at most n functions (4) (a measurement's switches) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |
 | `TSUN_DERE_PERFMAP=1` | name compiled code in `perf-<pid>.map` in the temporary directory (Linux `perf`) |
 | `TSUN_DERE_FUEL=n` | test mode: compiled code counts instruction boundaries process-wide and exits at every nth; every third guard takes its slow path, and every third direct call goes through the VM |

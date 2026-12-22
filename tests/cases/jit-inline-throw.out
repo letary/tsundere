@@ -1,0 +1,22 @@
+6 1
+10 2
+15 3
+TypeError at check (jit-inline-throw.ts:18:5) | at run (jit-inline-throw.ts:31:38) 4
+TypeError at check (jit-inline-throw.ts:18:5) | at run (jit-inline-throw.ts:31:38) 5
+TypeError at check (jit-inline-throw.ts:18:5) | at run (jit-inline-throw.ts:31:38) 6
+10 6 8
+10 6 10
+10 6 12
+outside SyntaxError at viaNative (jit-inline-throw.ts:24:16) | at run (jit-inline-throw.ts:31:38) 13
+outside TypeError at check (jit-inline-throw.ts:18:5) | at run (jit-inline-throw.ts:31:38) 14
+gone gone gone 
+gone gone gone 
+gone gone gone 
+gone gone gone 
+gone gone gone 
+gone gone gone 
+4
+3
+2
+1
+RangeError RangeError

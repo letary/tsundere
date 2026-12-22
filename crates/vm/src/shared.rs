@@ -204,9 +204,11 @@ fn install_jit() {
                 tsundere_core::vm::JIT_WAIT = Some(tsundere_jit::wait);
                 if std::env::var("TSUN_DERE_RECOMPILE").as_deref() != Ok("0") {
                     tsundere_core::vm::JIT_LEFT = Some(tsundere_jit::left);
+                    tsundere_core::vm::JIT_FORGET = Some(tsundere_jit::forget);
                 }
                 if std::env::var("TSUN_DERE_CALLEES").as_deref() != Ok("0") {
                     tsundere_core::vm::JIT_COMPILE_CALLEE = Some(tsundere_jit::compile_callee);
+                    tsundere_core::vm::JIT_CALLEE_CALLS = tsundere_jit::callee_calls();
                 }
             }
         }

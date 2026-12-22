@@ -382,10 +382,18 @@ pub(super) unsafe fn run_nested(s: St) -> u32 {
 /// instruction it left at, or the unwinding of what it raised.
 #[inline(always)]
 pub(super) unsafe fn entered(vm: *mut Vm, fp: *mut Value, r: u32) -> u32 {
+    unsafe { entered_by(vm, fp, r, true) }
+}
+
+/// `entered`; `own` false for a frame no code of the callee's own left (an inlined body's: its
+/// caller's code counts where it left, `finish_inline`), which tells the JIT nothing.
+#[inline(always)]
+pub(super) unsafe fn entered_by(vm: *mut Vm, fp: *mut Value, r: u32, own: bool) -> u32 {
     unsafe {
         // Nothing done: the interpreter runs the frame from its first instruction.
         let cl = (*fp).ptr::<Closure>();
-        if r != crate::object::JIT_LEAVE
+        if own
+            && r != crate::object::JIT_LEAVE
             && r & JIT_THROW == 0
             && let Some(left) = crate::vm::JIT_LEFT
         {

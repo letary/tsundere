@@ -396,3 +396,54 @@ fn maps_of_another_context() {
     drop(engine);
     balanced();
 }
+
+/// A function of another context called from a typed loop until the JIT compiles its body into
+/// the loop's code (docs/jit.md, "Inlined callees": the body sits behind a test of the function's
+/// address), its context then freed and its last closure dropped: a function loaded afterwards
+/// is called as itself there, whatever address it got (the JIT keeps the module of a function
+/// whose body its code holds, and forgets the callees a freed module's sites saw: `JIT_FORGET`).
+#[test]
+fn a_freed_contexts_function_compiled_into_a_caller_is_not_taken_for_another() {
+    let _t = turn();
+    let engine = Engine::new().unwrap();
+    {
+        let app = engine.context();
+        app.eval(
+            "class P { x: f64 = 0; y: f64 = 0; constructor(x: f64, y: f64) { this.x = x; this.y = y; } }
+             function run(h: any, n: i32): f64 {
+               let s: f64 = 0;
+               const p = new P(1, 2);
+               for (let i: i32 = 0; i < n; i++) s += h(p);
+               return s;
+             }
+             const go = (h: any, rounds: number) => { let t = 0; for (let r = 0; r < rounds; r++) t += run(h, 1000); return t; };
+             globalThis.long = (h: any) => go(h, 400);
+             globalThis.short = (h: any) => go(h, 3);",
+            "app.ts",
+        )
+        .unwrap();
+        let (long, short) = (app.global().get(&app, "long").unwrap(), app.global().get(&app, "short").unwrap());
+        {
+            let old = engine.context();
+            old.eval("globalThis.h = (p) => p.x + p.y;", "old.js").unwrap();
+            let h = old.global().get(&old, "h").unwrap();
+            assert_eq!(long.call(&app, &Value::undefined(), &[h.clone()]).unwrap().to_string(&app).unwrap(), "1200000");
+            drop(h);
+        }
+        engine.collect();
+        // Each a function of its own, in a module of the same size: freed, their addresses come
+        // back.
+        for k in 2..42 {
+            let fresh = engine.context();
+            fresh.eval(&format!("globalThis.h = (p) => p.x * {k};"), "old.js").unwrap();
+            let h = fresh.global().get(&fresh, "h").unwrap();
+            assert_eq!(short.call(&app, &Value::undefined(), &[h.clone()]).unwrap().to_string(&app).unwrap(), (3000 * k).to_string(), "context {k}");
+            drop(h);
+            drop(fresh);
+            engine.collect();
+        }
+        drop((long, short));
+    }
+    drop(engine);
+    balanced();
+}

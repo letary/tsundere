@@ -59,6 +59,7 @@
 //! takes its slow path (generated only when the variable is set).
 
 mod codegen;
+mod inline;
 mod mem;
 mod plan;
 
@@ -98,10 +99,14 @@ const RECOMPILES: u32 = 8;
 /// long function not within an hour, where compiling it again (a quarter of a second) would
 /// cost more than every exit it saves. `TSUN_DERE_LEFT=n`: after `n` exits, whatever the size
 /// (a test's: 2 compiles again at once).
-fn left_limit(p: &Proto) -> u32 {
+pub(crate) fn left_limit(p: &Proto) -> u32 {
+    left_n().unwrap_or(256 + 32 * p.code.len() as u32)
+}
+
+/// `TSUN_DERE_LEFT=n`, read once.
+pub(crate) fn left_n() -> Option<u32> {
     static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    N.get_or_init(|| std::env::var("TSUN_DERE_LEFT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0))
-        .unwrap_or(256 + 32 * p.code.len() as u32)
+    *N.get_or_init(|| std::env::var("TSUN_DERE_LEFT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0))
 }
 
 /// What the JIT keeps of a function it compiled: where its code leaves when a guess fails (the
@@ -116,10 +121,58 @@ struct Watch {
     generic: std::collections::HashSet<usize>,
     cells: Vec<*mut usize>,
     recompiles: u32,
+    /// Code made at the function's first call: what it was compiled from (`tier`).
+    first: Option<First>,
+    /// The guesses inside its code's inlined bodies (`codegen::INLINE_PC` and an index here: a
+    /// site's path and a pc of the callee; each version's code adds its own, so an index means
+    /// the same in every version), and those given up, for good.
+    vpcs: Vec<(Vec<u32>, u32)>,
+    generic_inline: std::collections::HashSet<(Vec<u32>, usize)>,
+    /// Its code's inlined sites (a path, the functions of its bodies; each version's added), by
+    /// the index a site's miss counter reports (`inline_missed`).
+    sites: Vec<(Vec<u32>, Vec<usize>)>,
+    /// The word the newest code counts its entries down in before it asks `retier`, and the count
+    /// it is set to when `retier` finds nothing to inline yet (four times the last, up to
+    /// `RETIER_MOST`); how often `retier` compiled the function again (`RECOMPILES` at most).
+    countdown: Option<*mut usize>,
+    wait: usize,
+    retiers: u32,
+    /// The sites the newest code inlines, by pc (its own: a body's are not looked at).
+    inlined_now: Vec<usize>,
+}
+
+/// What code made at a function's first call was compiled from, which `tier` compares with what
+/// is there at its `calls`th entry (`unchanged`): the bytecode (the forms of its sites, their
+/// caches' slots and shapes, the marks of misses) and the typed functions its direct calls call
+/// that had no code yet (a call of one tests its callee, where one with code is entered at a
+/// constant address: codegen, `static_entry`). With them the word its entries are counted down in,
+/// and the count it is set to when the function is not compiled again.
+struct First {
+    code: Vec<u32>,
+    callees: Vec<*mut Proto>,
+    count: *mut usize,
+    wait: usize,
+    /// A site of it may have its callees compiled in later (`Plan::inline_pending`), and the
+    /// code was not asked yet: its first count is made once more as it was, not doubled (the
+    /// site's record starts with this code, so the first count ends before it says anything).
+    pending: bool,
 }
 
 thread_local! {
     static WATCH: RefCell<std::collections::HashMap<usize, Watch>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// Installed as `JIT_FORGET` (`inline::forget`): functions are about to be freed. With every
+/// function (the VM dropped) what the JIT kept of each by its address goes too.
+///
+/// # Safety
+///
+/// As `inline::forget`.
+pub unsafe fn forget(range: Option<core::ops::Range<usize>>) -> bool {
+    if range.is_none() {
+        WATCH.with(|w| w.borrow_mut().clear());
+    }
+    unsafe { inline::forget(range) }
 }
 
 /// Installed as `JIT_LEFT`: compiled code of `p` left before the instruction `pc`. Where that is
@@ -145,9 +198,13 @@ pub unsafe fn left(p: *mut Proto, pc: u32) {
         if rec.hits[k] < left_limit(unsafe { &*p }) {
             return false;
         }
-        rec.generic.insert(pc as usize);
-        for &q in &rec.with[k] {
-            rec.generic.insert(q as usize);
+        // A guess inside an inlined body is given up in that body (`plan::Known::generic`).
+        for q in core::iter::once(pc).chain(rec.with[k].clone()) {
+            if q & codegen::INLINE_PC == 0 {
+                rec.generic.insert(q as usize);
+            } else if let Some((path, x)) = rec.vpcs.get((q & !codegen::INLINE_PC) as usize).cloned() {
+                rec.generic_inline.insert((path, x as usize));
+            }
         }
         rec.recompiles += 1;
         if rec.recompiles > RECOMPILES {
@@ -158,9 +215,59 @@ pub unsafe fn left(p: *mut Proto, pc: u32) {
         true
     });
     if again {
-        if env("TSUN_DERE_LOG") {
+        if env("TSUN_DERE_LOG") && pc & codegen::INLINE_PC != 0 {
+            let at = WATCH.with(|w| w.borrow().get(&(p as usize)).and_then(|r| r.vpcs.get((pc & !codegen::INLINE_PC) as usize).cloned()));
+            let (path, x) = at.unwrap_or_default();
+            eprintln!("tsundere-jit: {} left too often in its body inlined at {path:?}, before the callee's pc {x}: compiled again", unsafe { &(*p).name });
+        } else if env("TSUN_DERE_LOG") {
             let op = unsafe { (&(*p).code).get(pc as usize) }.and_then(|w| tsundere_core::opcode::decode(*w & 0xff));
             eprintln!("tsundere-jit: {} left too often before pc {pc} ({op:?}, declared {:?}): compiled again", unsafe { &(*p).name }, unsafe { (*p).hint(pc as usize) });
+        }
+        if let Some(entry) = unsafe { compile_again(p) } {
+            unsafe { interp::jit::replace_compiled(p, entry) };
+        }
+    }
+}
+
+/// What the code of `p` calls where an inlined body of it left at a guess (codegen, `inline.rs`):
+/// the code does not leave itself, so it tells `left` (the guess's index, `codegen::INLINE_PC`).
+///
+/// # Safety
+///
+/// As `left`.
+pub(crate) unsafe extern "C" fn inline_left(p: *mut Proto, at: u32) {
+    unsafe { left(p, at) }
+}
+
+/// What the code of `p` calls when the test of an inlined site (`id`, an index of `Watch::sites`)
+/// missed as often as compiling the function again is worth (`left_limit`): the site met closures
+/// of functions it had not seen when it was compiled (one it saw and did not inline is no miss).
+/// The function is compiled again (one of its eight), its site with the bodies of what it saw by
+/// then: each time one more function at least, until the site has seen more than `inline::WIDTH`
+/// and is the call as written for good.
+///
+/// # Safety
+///
+/// As `left`.
+pub(crate) unsafe extern "C" fn inline_missed(p: *mut Proto, id: u32) {
+    let again = WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some(rec) = w.get_mut(&(p as usize)) else { return false };
+        if rec.generic.contains(&usize::MAX) {
+            return false;
+        }
+        if rec.sites.get(id as usize).is_none() {
+            return false;
+        }
+        rec.recompiles += 1;
+        if rec.recompiles > RECOMPILES {
+            rec.generic.insert(usize::MAX);
+        }
+        true
+    });
+    if again {
+        if env("TSUN_DERE_LOG") {
+            eprintln!("tsundere-jit: {}: an inlined call's test missed too often: compiled again", unsafe { &(*p).name });
         }
         if let Some(entry) = unsafe { compile_again(p) } {
             unsafe { interp::jit::replace_compiled(p, entry) };
@@ -184,6 +291,21 @@ pub unsafe fn compile_callee(p: *mut Proto) -> Option<JitEntry> {
     plan::FORCED.set(before);
     entry
 }
+
+/// The calls from compiled code after which a function the JIT left interpreted is compiled for
+/// those callers (`tsundere_core::vm::JIT_CALLEE_CALLS`, `compile_callee`). Compiled, a small
+/// untyped callee saves its compiled callers about 5 ns a call (a getter called from a typed loop:
+/// 16.2 ns through the VM, 11.3 entered directly) and costs 0.2 to 0.6 ms to compile: it pays
+/// after some 50 000 calls. Counted up to a fifth of that, a callee that turns out hot loses at
+/// most a fifth of its compile to the nested runs before it, and one called fewer times, whose code
+/// could not have paid for its compile, is not compiled. `TSUN_DERE_WAIT=n`: at its nth call (the
+/// tests' executors: 2).
+pub fn callee_calls() -> u32 {
+    std::env::var("TSUN_DERE_WAIT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0).unwrap_or(CALLEE_CALLS)
+}
+
+/// `callee_calls` without `TSUN_DERE_WAIT`.
+const CALLEE_CALLS: u32 = 10_000;
 
 /// Installed as `JIT_WAIT`: how many calls of `p` the VM counts before it asks `compile`
 /// (`tsundere_core::vm::JIT_WAIT`). A function `plan::analyze` would refuse for sure (no typed
@@ -215,8 +337,15 @@ const CALLS: u32 = 50;
 /// What code made at a function's first call (one with a loop, a small callee: nothing of it had
 /// run, so every site is compiled for whatever may come) calls at its `calls`th entry: the
 /// function is compiled again, from what its sites saw by now (`plan::warm`), and the new code's
-/// entry is what the caller goes on to; 0 when it could not be.
+/// entry is what the caller goes on to; 0 when it could not be, or when nothing it was compiled
+/// from changed (`unchanged`): the code stays, and asks again later.
 extern "C" fn tier(p: *mut Proto) -> usize {
+    if let Some(wait) = unsafe { unchanged(p) } {
+        if env("TSUN_DERE_LOG") && wait <= 2 * calls() as usize {
+            eprintln!("tsundere-jit: {} was called {} times: nothing it was compiled from changed, its code kept", unsafe { &(*p).name }, calls());
+        }
+        return 0;
+    }
     if env("TSUN_DERE_LOG") {
         eprintln!("tsundere-jit: {} was called {} times: compiled again from what its sites saw", unsafe { &(*p).name }, calls());
     }
@@ -227,6 +356,54 @@ extern "C" fn tier(p: *mut Proto) -> usize {
         }
         None => 0,
     }
+}
+
+/// Whether `p`, whose code made at its first call counted its entries, is still as that code was
+/// compiled from (`First`): no site took another form, slot or shape, none marked a miss, none of
+/// its typed callees got code, no site is ready to have its callees compiled in. Compiled again, the function would be the same code but for the
+/// sites that have not run, which it makes the handler's call alone (`plan::warm`: smaller code,
+/// the same speed on the paths that ran). So it is not: its code counts that many entries more
+/// (twice the last count, up to 64 times `calls`) and asks again, the number returned.
+/// `TSUN_DERE_UNCHANGED=1`: compiled again all the same (a comparison).
+unsafe fn unchanged(p: *mut Proto) -> Option<usize> {
+    // A site whose callees are ready to be compiled in (`has_inline_candidates`: the sites'
+    // records, which are not in the bytecode) is a change too.
+    if env("TSUN_DERE_UNCHANGED") || has_inline_candidates(unsafe { &*p }) {
+        return None;
+    }
+    WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        let first = w.get_mut(&(p as usize))?.first.as_mut()?;
+        // SAFETY: functions of the module, which live as long as `p`.
+        if !same_sites(&first.code, unsafe { &(*p).code }) || first.callees.iter().any(|&f| interp::jit::compiled(unsafe { &*f }).1.is_some()) {
+            return None;
+        }
+        if !core::mem::take(&mut first.pending) {
+            first.wait = (first.wait * 2).min(calls() as usize * 64);
+        }
+        // SAFETY: the word the code counts its entries in, which lives as long as the code.
+        unsafe { *first.count = first.wait };
+        Some(first.wait)
+    })
+}
+
+/// Whether the bytecode `now` holds what `was` held of everything the plan and the code generator
+/// read: every instruction's words, but the last word of a `GetPropProto`, the prototype epoch its
+/// cache was filled under, which compiled code reads where it runs (a cache filled again after a
+/// prototype changed, with the same shape and slot).
+fn same_sites(was: &[u32], now: &[u32]) -> bool {
+    use tsundere_core::opcode::{self, Op};
+    let mut pc = 0;
+    while pc < now.len() {
+        let len = opcode::len(opcode::op_of(opcode::generic(now[pc])));
+        let (a, b) = (&was[pc..pc + len], &now[pc..pc + len]);
+        let epoch = opcode::decode(b[0] & 0xff) == Some(Op::GetPropProto) && a[0] == b[0];
+        if a != b && !(epoch && a[..len - 1] == b[..len - 1]) {
+            return false;
+        }
+        pc += len;
+    }
+    true
 }
 
 /// `p`, compiled before, compiled again (`tier`, `left`), whatever its typed share is now: its
@@ -244,6 +421,51 @@ unsafe fn compile_again(p: *mut Proto) -> Option<JitEntry> {
     plan::FORCED.set(before);
     entry
 }
+
+/// What code calls at its `calls`th entry (and later ones, four times as far apart each) when a
+/// site of it may have its callees compiled in later (`Plan::inline_pending`: it had no record
+/// yet, or was not called as often as compiling the bodies is worth, `inline::hot`): the function
+/// compiled again, as `tier` does, when one of its sites is ready now (`inline::worth`); else
+/// nothing (0), the code stays, and its count starts again.
+extern "C" fn retier(p: *mut Proto) -> usize {
+    if has_inline_candidates(unsafe { &*p }) {
+        let again = WATCH.with(|w| {
+            let mut w = w.borrow_mut();
+            let Some(rec) = w.get_mut(&(p as usize)) else { return false };
+            rec.retiers += 1;
+            rec.retiers <= RECOMPILES && !rec.generic.contains(&usize::MAX)
+        });
+        if again {
+            return tier(p);
+        }
+        return 0;
+    }
+    WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some(rec) = w.get_mut(&(p as usize)) else { return };
+        rec.wait = rec.wait.max(calls() as usize).saturating_mul(4);
+        if let Some(at) = rec.countdown
+            && rec.wait <= RETIER_MOST
+        {
+            // SAFETY: the newest code's word, which lives as long as the code.
+            unsafe { *at = rec.wait };
+        }
+    });
+    0
+}
+
+/// Whether compiling `p` again now would compile into it a callee its newest code does not have:
+/// a site of it its newest code does not inline saw functions it may inline and called them as
+/// often as that is worth (`inline::worth`). What a recompile reads besides `p.code`: the sites'
+/// records (`inline::Seen`), a table of the JIT's own. Cheap: a walk of the code and a lookup a
+/// call site; it borrows `WATCH`, so it is called with no borrow of it held.
+pub(crate) fn has_inline_candidates(p: &Proto) -> bool {
+    let done = WATCH.with(|w| w.borrow().get(&(p as *const Proto as usize)).map(|r| r.inlined_now.clone()).unwrap_or_default());
+    inline::on() && inline::worth(p, &done)
+}
+
+/// The most entries code counts before it asks `retier` once more.
+const RETIER_MOST: usize = 1 << 20;
 
 fn calls() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -635,6 +857,15 @@ impl Jit {
         // Code made at the first call counts its entries, to be made again (`tier`).
         let tier_at: Option<(*mut usize, usize)> =
             (record && cold && plan::guessing()).then(|| (Box::leak(Box::new(calls() as usize)) as *mut usize, tier as *const () as usize));
+        // What the JIT knows of the function's inlined sites (`plan::Known`).
+        let (known, names, wait) = WATCH.with(|w| {
+            let w = w.borrow();
+            let r = w.get(&(p as *const Proto as usize));
+            let known = r
+                .map(|r| plan::Known { generic: r.generic_inline.clone(), inlined: r.sites.iter().map(|s| s.0.clone()).collect(), none: r.generic.contains(&usize::MAX) })
+                .unwrap_or_default();
+            (known, r.map(|r| (r.vpcs.clone(), r.sites.clone())).unwrap_or_default(), r.map_or(0, |r| r.wait))
+        });
         // The guesses given up for this function (`left`).
         let generic = WATCH.with(|w| w.borrow().get(&(p as *const Proto as usize)).map(|r| r.generic.clone()).unwrap_or_default());
         let analyzed = plan::GENERIC.with(|g| {
@@ -643,7 +874,7 @@ impl Jit {
             g.replace(before);
             plan
         });
-        let plan = match analyzed {
+        let mut plan = match analyzed {
             Ok(plan) => plan,
             Err(why) => {
                 if self.log {
@@ -653,6 +884,16 @@ impl Jit {
                 return r;
             }
         };
+        // The callees compiled into it (`plan::inline`).
+        if record {
+            plan::KNOWN.with(|k| *k.borrow_mut() = known);
+            plan::plan_inlines(&mut plan, p);
+        }
+        // Code with a site whose callees may be compiled in later counts its entries too, and asks
+        // `retier` at the end of the count.
+        let tier_at = tier_at.or_else(|| {
+            (record && plan.inline_pending).then(|| (Box::leak(Box::new(wait.max(calls() as usize))) as *mut usize, retier as *const () as usize))
+        });
         // The typed functions its calls call that no closure was made of yet (declared further on
         // in the module): compiled first, so that a call enters their code at an address known
         // here (codegen, `static_entry`). Each is recorded tried before it is compiled, so a
@@ -670,6 +911,15 @@ impl Jit {
                 unsafe { interp::jit::set_compiled(f, entry) };
             }
         }
+        // What code made at the first call is compiled from, which `tier` compares with what is
+        // there then (`unchanged`).
+        let mut first = tier_at.filter(|t| t.1 == tier as *const () as usize).map(|(count, _)| First {
+            code: p.code.clone(),
+            callees: plan.direct.values().filter_map(|d| d.callee).filter(|&f| !core::ptr::eq(f, p) && interp::jit::compiled(unsafe { &*f }).1.is_none()).collect(),
+            count,
+            wait: calls() as usize,
+            pending: plan.inline_pending,
+        });
         let t1 = Instant::now();
         // `JitEntry`: (base, vm) -> the instruction index.
         let mut sig = self.module.make_signature();
@@ -695,9 +945,9 @@ impl Jit {
         let self_ref = self.module.declare_func_in_func(id, &mut self.ctx.func);
         // The word the code reads at its entry: 0, or the entry of the code that replaced it.
         let cell: *mut usize = Box::leak(Box::new(0usize));
-        let spec = {
+        let made = {
             let b = cranelift_frontend::FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
-            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv, Some(self_ref), &mut self.module, cell, tier_at).run(config)
+            codegen::Gen::new(b, p, &plan, fns, self.fuel, config.default_call_conv, Some(self_ref), &mut self.module, cell, tier_at).with_names(names.0, names.1).run(config)
         };
         let t2 = Instant::now();
         let (module, ctx) = (&mut self.module, &mut self.ctx);
@@ -730,9 +980,15 @@ impl Jit {
                     unsafe { *old = code as usize };
                 }
                 rec.cells.push(cell);
-                rec.hits = vec![0; spec.len()];
-                rec.spec = spec.iter().map(|s| s.0).collect();
-                rec.with = spec.into_iter().map(|s| s.1).collect();
+                rec.hits = vec![0; made.spec.len()];
+                rec.spec = made.spec.iter().map(|s| s.0).collect();
+                rec.with = made.spec.into_iter().map(|s| s.1).collect();
+                rec.vpcs = made.vpcs;
+                rec.sites = made.sites;
+                inline::hold(&plan);
+                rec.countdown = tier_at.filter(|t| t.1 == retier as *const () as usize).map(|t| t.0);
+                rec.inlined_now = plan.inlines.keys().copied().collect();
+                rec.first = first.take();
             });
         }
         if perf_map() {
@@ -745,7 +1001,7 @@ impl Jit {
         if self.log {
             let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
             eprintln!(
-                "tsundere-jit: compiled {} ({} words, {covered} instructions, {typed} typed -> {size} bytes) in {:.3} ms (analysis {:.3}, IR {:.3}, cranelift {:.3}); leaves at {}",
+                "tsundere-jit: compiled {} ({} words, {covered} instructions, {typed} typed -> {size} bytes) in {:.3} ms (analysis {:.3}, IR {:.3}, cranelift {:.3}); leaves at {}{}",
                 p.name,
                 p.code.len(),
                 r.ms,
@@ -753,6 +1009,10 @@ impl Jit {
                 ms(t1, t2),
                 ms(t2, Instant::now()),
                 plan.exits(self.fuel.is_some()),
+                match plan::describe_inlines(&plan) {
+                    d if d.is_empty() => String::new(),
+                    d => format!("; inlined ({} instructions): {d}", plan::inlined(&plan)),
+                },
             );
         }
         r

@@ -500,8 +500,17 @@ pub static mut JIT_COMPILE_CALLEE: Option<unsafe fn(*mut Proto) -> Option<JitEnt
 /// it failed too often (its `left`). The interpreter goes on with the call whatever it does.
 pub static mut JIT_LEFT: Option<unsafe fn(*mut Proto, u32)> = None;
 
-/// The calls from compiled code after which `JIT_COMPILE_CALLEE` is asked.
-pub const JIT_CALLEE_CALLS: u32 = 2;
+/// What the JIT is asked before functions are freed: those at the addresses of `Some(range)` (a
+/// freed context's module no closure of which is left, `gc.rs`), or every function (`None`: the
+/// VM is dropped). It knows functions by address (the callees its call sites saw, those whose
+/// bodies it compiled into their callers), and an address may come back as another function. It
+/// answers false for a module that has to stay loaded: code that may still run holds a body of
+/// one of its functions, behind a test of that address. Otherwise it forgets what it knew of them.
+pub static mut JIT_FORGET: Option<unsafe fn(Option<core::ops::Range<usize>>) -> bool> = None;
+
+/// The calls from compiled code after which `JIT_COMPILE_CALLEE` is asked: the JIT's count, set
+/// with the hook (`tsundere_jit::callee_calls`).
+pub static mut JIT_CALLEE_CALLS: u32 = 2;
 
 /// `JIT_WAIT`'s answer for a function the JIT would not compile.
 pub const JIT_NEVER: u32 = u32::MAX;
@@ -1343,6 +1352,9 @@ impl Drop for Vm {
         self.bridges.release(None);
         // The prototype / constructor cycles the engine made.
         crate::func::release();
+        if let Some(forget) = unsafe { JIT_FORGET } {
+            unsafe { forget(None) };
+        }
         self.modules.clear();
         rt::release_atom_strings();
         crate::native::release_json_spare();

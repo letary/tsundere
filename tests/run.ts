@@ -18,7 +18,9 @@
 //                             `--bless` leaves the .out alone.
 //   // @jit: <name>, ...      on the `jit` executor, `TSUN_DERE_LOG=1` must report each of these
 //                             functions compiled: a case that exists to exercise the JIT fails
-//                             when the JIT stops compiling it. The line may repeat.
+//                             when the JIT stops compiling it. `a inlines b`: a compile of `a`
+//                             compiled the callee `b` into it (docs/jit.md, "Inlined callees").
+//                             The line may repeat.
 //   // @skip: <reason>        a known failure (a bug or a missing feature): not run, listed at the
 //                             end. These are the bug reports: the case stays as it should be.
 //   // @skip(jit,stats): <r>  the same, on those executors only. A name also covers the executors
@@ -316,8 +318,15 @@ function check(c: Case, e: Executor, r: Result, expected: string): string | unde
 function checkJit(c: Case, e: Executor, r: Result): string | undefined {
   if (e.name !== JIT_LOG_EXECUTOR || c.jit.length === 0) return undefined;
   const compiled = new Set([...r.stderr.matchAll(/^tsundere-jit: compiled (\S+) \(/gm)].map((m) => m[1]));
-  const missing = c.jit.filter((f) => !compiled.has(f));
-  if (missing.length) return `the JIT did not compile ${missing.map((f) => `\`${f}\``).join(", ")} (@jit)`;
+  // `caller inlines callee`: a compile of the caller that compiled the callee into it.
+  const inlined = (f: string) => {
+    const [caller, callee] = f.split(" inlines ").map((s) => s.trim());
+    return [...r.stderr.matchAll(/^tsundere-jit: compiled (\S+) \(.*; inlined \(\d+ instructions\): (.*)$/gm)].some(
+      (m) => m[1] === caller && m[2].split(/[\s,\[\]]+/).some((s) => s.startsWith(callee + "@")),
+    );
+  };
+  const missing = c.jit.filter((f) => (f.includes(" inlines ") ? !inlined(f) : !compiled.has(f)));
+  if (missing.length) return `the JIT did not compile ${missing.map((f) => `\`${f}\``).join(", ")} (@jit; \`a inlines b\`: a with b compiled into it)`;
   return undefined;
 }
 

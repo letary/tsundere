@@ -351,6 +351,10 @@ pub(crate) unsafe fn collect(vm: &mut crate::vm::Vm) -> Collected {
         if !freed.is_empty() {
             crate::shape::bump_proto_epoch();
         }
+        // A module the JIT compiled a function of into another's code stays (`JIT_FORGET`).
+        if let Some(forget) = crate::vm::JIT_FORGET {
+            modules.retain(|(_, range)| forget(Some(range.clone())));
+        }
         // No closure of these modules is left, alive or dead.
         let gone = modules.len();
         vm.drop_modules(modules.into_iter().map(|(i, _)| i).collect());

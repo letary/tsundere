@@ -87,12 +87,14 @@ use std::collections::HashMap;
 
 mod classify;
 mod fields;
+mod inline;
 mod liveness;
 mod policy;
 mod sites;
 
 pub use self::classify::*;
 pub use self::fields::{Field, Pooled, num_store};
+pub use self::inline::{Body, KNOWN, Known, Site, describe as describe_inlines, inlinable, inlined, instructions, plan_inlines};
 pub use self::liveness::*;
 pub use self::policy::*;
 use self::sites::*;
@@ -609,6 +611,13 @@ pub struct Plan {
     /// and each group's fields.
     pub pooled: HashMap<usize, Pooled>,
     pub groups: Vec<Vec<Field>>,
+    /// The calls whose callees are compiled here (`inline.rs`), by pc; whether a site here or in
+    /// a body may have its callees compiled in later (no record yet, or not called often enough).
+    pub inlines: HashMap<usize, Site>,
+    pub inline_pending: bool,
+    /// The calls whose callees the code records (`crate::inline::Seen`): a site whose record may
+    /// still change what is compiled here (none yet, too few calls, a test that may miss).
+    pub record: std::collections::HashSet<usize>,
 }
 
 impl Plan {
@@ -867,6 +876,13 @@ fn cold_call() -> bool {
 }
 
 pub fn analyze(p: &Proto) -> Result<Plan, String> {
+    analyze_in(p, None)
+}
+
+/// `analyze`, or (`body`: the representations of `this` and the parameters a call gives it) the
+/// plan of a callee compiled into its caller at that call (`inline.rs`): compiled whatever its
+/// typed share, its entry state the call's.
+fn analyze_in(p: &Proto, body: Option<&[Rep]>) -> Result<Plan, String> {
     let code = &p.code;
     let nregs = p.nregs as usize;
     // The tests of an optional import's presence (`if (getLayer) ...`), by the pc of the jump:
@@ -1000,7 +1016,7 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     // its two calls per pair of bodies through the VM, 173 ms; compiled, 152).
     let small_typed = (p.sig.as_ref().is_some_and(|s| s.typed()) || news > 0) && ins.len() <= SMALL_TYPED;
     let forced = FORCED.get() == p as *const Proto;
-    if std::env::var_os("TSUN_DERE_ALL").is_none() && !small_typed && !forced {
+    if std::env::var_os("TSUN_DERE_ALL").is_none() && !small_typed && !forced && body.is_none() {
         if typed == 0 {
             return Err("no typed opcode".to_string());
         }
@@ -1053,6 +1069,9 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
     let block_at: HashMap<usize, usize> = starts.iter().enumerate().map(|(b, &n)| (ins[n].pc, b)).collect();
     let arrived: Vec<bool> = (0..nregs).map(|r| r <= p.nparams as usize).collect();
     let mut entry = State { rep: vec![Rep::Frame; nregs], init: arrived.clone(), some: arrived };
+    if let Some(reps) = body {
+        entry.rep.copy_from_slice(reps);
+    }
     // A typed function's typed parameters hold a double or an int32 (its callers are checked:
     // `Proto::sig`): compiled code reads them so at its entry (`codegen`, `run`).
     if let Some(sig) = &p.sig {
@@ -1083,6 +1102,9 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         heap: Regs::default(),
         pooled: HashMap::new(),
         groups: Vec::new(),
+        inlines: HashMap::new(),
+        inline_pending: false,
+        record: std::collections::HashSet::new(),
     };
     plan.intrinsics = intrinsics(&plan, p);
     plan.natives = natives(&plan, p);
@@ -1160,10 +1182,13 @@ pub fn analyze(p: &Proto) -> Result<Plan, String> {
         }
     }
     // `this` and the parameters, which arrive in the frame; a typed function's typed parameter
-    // holds a number (its callers are checked), which needs no release.
+    // holds a number (its callers are checked), which needs no release. A body's (`inline.rs`)
+    // are in its frame only when a value moved there from its caller's (`Loaded`): any other one
+    // its caller holds as a number, and its slot holds what a frame further out left there.
     for r in 0..=(p.nparams as usize).min(nregs.saturating_sub(1)) {
         let typed = r > 0 && p.sig.as_ref().is_some_and(|s| s.params.get(r - 1).is_some_and(|t| *t != Ty::Dyn));
-        if !typed {
+        let arrived = body.is_none_or(|reps| reps[r] == Rep::Loaded);
+        if !typed && arrived {
             plan.heap.add(r);
         }
     }
@@ -1188,7 +1213,7 @@ fn heap_regs(heap: &mut Regs, i: &Ins, after: &State, p: &Proto) {
         Class::NewStruct => heap.add(i.c()),
         Class::NewArr | Class::NewObj => heap.add(i.a()),
         Class::Step => {
-            let e = effects(i.w);
+            let e = effects_of(i.w, p);
             if e.all {
                 *heap = Regs::all(nregs);
             } else {
@@ -1620,7 +1645,7 @@ pub fn step(st: &mut State, i: &Ins, p: &Proto, check: bool) -> Result<Option<St
             }
         }
         Class::Step => {
-            let e = effects(i.w);
+            let e = effects_of(i.w, p);
             for &r in e.reads.iter().chain(&e.writes) {
                 reg(r)?;
             }

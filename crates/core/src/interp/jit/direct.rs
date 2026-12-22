@@ -221,6 +221,21 @@ pub unsafe extern "C" fn finish_up(vm: *mut Vm, base: *mut Value, up: *mut Value
     }
 }
 
+/// An inlined body (the JIT's "Inlined callees": a callee's instructions compiled into its
+/// caller's code, on a frame above the caller's registers at `up` built as a direct call's is)
+/// that left its compiled code before its instruction `r` (or with what it raised: `JIT_THROW`):
+/// the frame handed to the interpreter and the call finished, as `finish_up` does for a direct
+/// call. The code that left is its caller's, which counts its own exits: the callee's function is
+/// told nothing (`JIT_LEFT`).
+pub unsafe extern "C" fn finish_inline(vm: *mut Vm, base: *mut Value, up: *mut Value, r: u32) -> u32 {
+    unsafe {
+        incref_if_heap(*up);
+        set(up.add(1), Value::raw_ptr(&raw const crate::interp::base::JIT_RET[0]));
+        set(up.add(2), Value::raw_ptr(base));
+        entered_by(vm, up, r, false)
+    }
+}
+
 /// The counters of the `profile` feature a call of JS by compiled code adds one to (`profile.rs`:
 /// JS calls, and those made by compiled code); `None` in any other build.
 pub fn profile_counters() -> Option<[*mut u64; 2]> {
