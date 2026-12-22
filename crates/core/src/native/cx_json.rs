@@ -105,10 +105,11 @@ pub struct JsonWalk {
 
 /// The bytes of the last call's text, kept for the next: a text of a few hundred kilobytes is
 /// written again without growing its buffer from nothing (a copy at each doubling, and memory the
-/// system maps afresh). At most `SPARE_MAX` bytes are kept.
+/// system maps afresh). At most `SPARE_MAX` bytes are kept: 2 MB holds what an API answers with
+/// and is little for a host to hold idle (a phone's); the buffer of a longer text is given back.
 static mut SPARE: Vec<u8> = Vec::new();
 
-const SPARE_MAX: usize = 1 << 23;
+const SPARE_MAX: usize = 1 << 21;
 
 impl Drop for JsonWalk {
     fn drop(&mut self) {
