@@ -33,6 +33,7 @@ mod cx_bigint;
 mod cx_buffer;
 mod cx_define;
 mod cx_iter;
+mod cx_json_parse;
 mod cx_own;
 mod name;
 mod register;
@@ -53,6 +54,7 @@ pub use crate::shape::Integrity;
 pub use crate::typedarray::{Elem, MAX_BYTES};
 pub use crate::weak::Weak;
 pub use cx::Cx;
+pub use cx_json_parse::ShapeHint;
 pub use name::{Key, KeyRef, Name};
 pub use register::{Class, Global, Intrinsic, MathKernel, Method, Realm, Table, WellKnown};
 

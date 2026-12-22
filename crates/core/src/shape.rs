@@ -578,9 +578,16 @@ pub(crate) unsafe fn free_dead_roots(alive: impl Fn(*mut Obj) -> bool) -> usize 
             drop(Box::from_raw(s));
             freed += 1;
         }
+        if freed > 0 {
+            SHAPES_FREED += 1;
+        }
         freed
     }
 }
+
+/// How many times `free_dead_roots` freed shapes: a shape's address kept from before the count
+/// moved may name a freed shape, or a new one at a freed one's address (`native::ShapeHint`).
+pub(crate) static mut SHAPES_FREED: u64 = 0;
 
 /// The layout of a class's instances whose prototype is `proto` (counted), with `cap` inline
 /// slots (at least as many as the fields): its fields (atom and kind, in slot order) as data

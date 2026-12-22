@@ -238,3 +238,101 @@ for (const t of ['{"a":1,}', '{"a" 1}', '{a:1}', '[{"a":1},{"a":1,]', '{"a":1,"b
     print(e.name + ":", e.message);
   }
 }
+
+// --- Objects in parse, made with the shape the object before them got: what the program does with
+// them afterwards, and the names that look like the expected ones but are not.
+{
+  const generic = (t) => JSON.stringify(JSON.parse(t, (k, x) => x));
+  const show = (t) => {
+    let v;
+    try {
+      v = JSON.parse(t);
+    } catch (e) {
+      print(e.name + ":", e.message, same(e.message, (() => { try { JSON.parse(t, (k, x) => x); } catch (g) { return g.message; } })()));
+      return;
+    }
+    const keys = (o) => (o && typeof o === "object" ? (Array.isArray(o) ? o.map(keys).join(" ") : "{" + Object.keys(o).join(",") + "}") : "");
+    print(JSON.stringify(v), keys(v), same(JSON.stringify(v), generic(t)));
+  };
+  for (const t of [
+    '[{"ab":1},{"a":2},{"abc":3},{"ab":4},{"a":5,"ab":6},{"ab":7,"a":8}]',
+    '[{"a":1},{"a\\"":2},{"a\\\\":3},{"a\\\\":4},{"a":5}]',
+    '[{"a":1},{"\\u0061":2},{"a":3},{"\\u0061":4,"b":5},{"a":6,"b":7}]',
+    '[{"a":1,"b":2},{"a":1,"a":2},{"a":3,"b":4},{"a":5,"b":6,"a":7},{"b":8,"a":9}]',
+    '[{"1":1,"0":2},{"1":3,"0":4},{"0":5,"1":6},{"01":7,"1":8},{"-1":9,"1":0}]',
+    '[{"__proto__":1},{"__proto__":2},{"__proto__":{"p":3},"q":4}]',
+    '[{"":0},{"":1,"a":2},{"a":3,"":4}]',
+    '[{"a" : 1 , "b":2}, { "a":1,"b" :2 },{"a":1,\n"b":2}\n,\t{"a":1,"b":2}]',
+    '[[{"a":1}],[{"a":2,"b":3}],[{"b":1,"a":2}],[[{"a":4}]],{"a":{"a":{"a":5}}}]',
+    '[{"x":{"p":1,"q":2},"y":[{"p":3,"q":4}]},{"x":{"q":5,"p":6},"y":[{"p":7}]},{"x":{"p":8,"q":9},"y":[]}]',
+    '{"a":{"b":1},"c":{"b":2},"d":[{"b":3},{"e":4}]}',
+    '[{"\u00e9":1,"\u00ff":2},{"\u00e9":3,"\u00ff":4},{"\u00ff":5}]',
+    '["\u4e2d",{"a":1,"\u6587":2},{"a":3,"\u6587":4},{"\u6587":5,"a":6}]',
+    '[{"a":1,"b":2},{"a":1,"b":2,',
+    '[{"a":1,"b":2},{"a":1,"b"',
+    '[{"a":1,"b":2},{"a":1,"b":}',
+    '[{"a":1,"b":2},{"a":1 "b":2}]',
+    '[{"a":1,"b":2},{"a":1,"b":2,"c"}]',
+    '[{"a":1,"b":2},{"a":1,"b',
+    '[{"a":1,"b":2},{"a":1,"b":2}',
+    '[{"ab":1},{"a',
+    '[{"a\\u00":1}]',
+    '[{"a":1},{"a\\u0":1}]',
+  ]) show(t);
+  // Objects of a shape their names were predicted for are independent, ordinary objects: changed,
+  // deleted from, frozen, made prototypes, given other prototypes.
+  const t = "[" + Array.from({ length: 50 }, (_, i) => `{"id":${i},"name":"n${i}","ok":${i % 2 === 0}}`).join(",") + "]";
+  const a = JSON.parse(t);
+  const b = JSON.parse(t);
+  print(a !== b, a[0] !== b[0], same(JSON.stringify(a), JSON.stringify(b)), Object.keys(a[49]).join(), a[49].hasOwnProperty("ok"), "x" in a[49]);
+  a[0].extra = 1;
+  delete a[1].name;
+  a[2].name = "renamed";
+  Object.freeze(a[3]);
+  try {
+    a[3].id = 99;
+  } catch (e) {
+    print(e.name);
+  }
+  const child = Object.create(a[4]);
+  child.own = 1;
+  Object.setPrototypeOf(a[5], { inherited: "yes" });
+  a[6].__proto__ = { viaSetter: true };
+  print(JSON.stringify(a.slice(0, 7)), a[3].id, Object.isFrozen(a[3]), child.name, child.own, a[5].inherited, a[6].viaSetter, Object.keys(a[6]).join());
+  print(JSON.stringify(b.slice(0, 7)), Object.isFrozen(b[3]), Object.getPrototypeOf(b[5]) === Object.prototype);
+  // Parsed again after the first results were changed: the same objects as the first time.
+  const c = JSON.parse(t);
+  print(same(JSON.stringify(c), JSON.stringify(b)), Object.keys(c[0]).join(), Object.keys(c[1]).join(), Object.isFrozen(c[3]));
+  // A property read in a loop over rows of one shape, then rows of others, then literals of the
+  // same names.
+  const sum = (rows) => {
+    let s = 0;
+    for (const r of rows) s += r.id + (r.name ? r.name.length : 0) + (r.ok ? 1 : 0);
+    return s;
+  };
+  const other = JSON.parse("[" + Array.from({ length: 50 }, (_, i) => `{"name":"m${i}","id":${i}}`).join(",") + "]");
+  const mixed = JSON.parse('[{"id":1},{"id":2,"name":"x"},{"ok":true,"id":3},{"id":4,"name":"yy","ok":false,"more":1}]');
+  const literals = Array.from({ length: 50 }, (_, i) => ({ id: i, name: "n" + i, ok: i % 2 === 0 }));
+  print(sum(c), sum(other), sum(mixed), sum(literals), sum(c), sum(a));
+  // Many members: an object literal's most inline (60), past it, and past a dictionary's limit.
+  for (const n of [59, 60, 61, 64, 65, 66]) {
+    const o = {};
+    for (let i = 0; i < n; i++) o["m" + ((i * 7) % n)] = i;
+    const text = JSON.stringify(o);
+    const two = JSON.parse(`[${text},${text}]`);
+    two[1]["m0"] = "changed";
+    two[1].added = true;
+    delete two[0]["m1"];
+    print(n, Object.keys(two[0]).length, Object.keys(two[1]).length, two[1]["m" + (n - 1)], same(JSON.stringify(JSON.parse(text)), generic(text)), JSON.stringify(two[1]).length);
+  }
+  // A repeated name among many.
+  const rep = "{" + Array.from({ length: 70 }, (_, i) => `"k${i % 40}":${i}`).join(",") + "}";
+  print(JSON.stringify(JSON.parse(rep)) === generic(rep), Object.keys(JSON.parse(rep)).length, JSON.parse(rep).k5);
+  // The records the reviver sees are of the objects as parsed, also when they repeat a layout.
+  const seen = [];
+  JSON.parse('[{"a":1,"b":[2]},{"a":3,"b":[4]},{"b":[5],"a":6}]', function (k, v) {
+    seen.push(k + "=" + JSON.stringify(v));
+    return v;
+  });
+  print(seen.join(" "));
+}

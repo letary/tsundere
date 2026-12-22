@@ -5,6 +5,14 @@
 //! The parser is compiled once for each width of a string's units (`Unit`), so reading a unit is
 //! reading a slice.
 //!
+//! What the arrays and objects still open hold so far is on stacks the parser keeps for all of
+//! them, and each is made at once when it closes (`Cx::array_from_tail`,
+//! `Cx::object_from_members`): an object with its final shape, every value in an inline slot. A
+//! member's name is no string: its atom is made from the units of the text (`Cx::name_of_units`),
+//! or, when its units are those of the name the last object completed at the same depth had in
+//! the same place, taken from that one with no lookup (`Expect`: the records of an array repeat
+//! their names), and an object of the same names then gets that one's shape (`ShapeHint`).
+//!
 //! The parser is a loop with an explicit stack of the arrays and objects still open, as V8's
 //! is: nesting depth is bounded by memory, not by the native stack. A reviver walks the result
 //! recursively afterwards (InternalizeJSONProperty) and gets the context argument of "JSON.parse
@@ -12,7 +20,7 @@
 //! replaced, `{}` otherwise. That needs the parse record of every value, which is only built
 //! when there is a reviver.
 
-use tsundere_core::native::{Args, Cx, ErrorKind, Handle, StrBuf, Throw, Units};
+use tsundere_core::native::{Args, Cx, ErrorKind, Handle, Name, ShapeHint, StrBuf, Throw, Units};
 
 /// JSON Parse Record: a value as parsed, and what a reviver's context needs of it.
 enum Record {
@@ -31,12 +39,25 @@ impl Record {
     }
 }
 
-/// An array or an object still open, with the records of what it holds so far when they are
-/// kept.
+/// An array or an object still open. What it holds so far is on the parser's stacks, from where
+/// it starts there.
 enum Frame {
-    Array(Vec<Handle>, Vec<Record>),
-    /// The object, the name of the member whose value comes next, the members' records.
-    Object(Handle, Handle, Vec<(Handle, Record)>),
+    /// Where the array's elements start in `values`, and their records in `records`.
+    Array { values: usize, records: usize },
+    /// Where the object's members start in `members` (and `spans`), and their records in
+    /// `member_records`; the name of the member whose value comes next and where it is in the
+    /// text; whether some name so far was not the one `expect` had for its place.
+    Object { members: usize, records: usize, name: Name, span: (usize, usize), missed: bool },
+}
+
+/// The names of the last object completed at one depth of nesting, which the next object at that
+/// depth likely repeats in the same order (the elements of an array of records, the same member
+/// of each), and the shape that object got.
+#[derive(Default)]
+struct Expect {
+    /// Each name and where it is in the text: the units between its quotes.
+    names: Vec<(usize, usize, Name)>,
+    shape: ShapeHint,
 }
 
 /// `JSON.parse(text, reviver)`.
@@ -45,8 +66,8 @@ pub fn parse(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
     let reviver = args.get(1);
     let keep = reviver.is_callable();
     let (value, record) = match text.as_units().expect("ToString makes a string") {
-        Units::Narrow(u) => Parser { text: &text, u, pos: 0, keep }.parse(cx)?,
-        Units::Wide(u) => Parser { text: &text, u, pos: 0, keep }.parse(cx)?,
+        Units::Narrow(u) => Parser::new(&text, u, keep).parse(cx)?,
+        Units::Wide(u) => Parser::new(&text, u, keep).parse(cx)?,
     };
     if !keep {
         return Ok(value);
@@ -59,7 +80,7 @@ pub fn parse(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
 }
 
 /// A unit of the text: a byte of a Latin-1 string, a UTF-16 code unit of another.
-trait Unit: Copy {
+trait Unit: Copy + PartialEq {
     fn unit(self) -> u16;
     fn units(s: &[Self]) -> Units<'_>;
 }
@@ -90,6 +111,24 @@ struct Parser<'t, U: Unit> {
     pos: usize,
     /// Whether to build the parse records (there is a reviver).
     keep: bool,
+    /// The elements of the open arrays read so far, those of an array after those of the one it
+    /// is in.
+    values: Vec<Handle>,
+    /// The members of the open objects read so far, likewise, and where each one's name is in
+    /// the text (`spans`, one for each member).
+    members: Vec<(Name, Handle)>,
+    spans: Vec<(usize, usize)>,
+    /// The records of `values` and of `members`, when they are kept.
+    records: Vec<Record>,
+    member_records: Vec<(Handle, Record)>,
+    /// By depth of nesting: what the next object at that depth likely has.
+    expect: Vec<Expect>,
+}
+
+/// A string's units: `from..to` of the text, or built when it has escapes.
+enum Scanned {
+    Plain(usize, usize),
+    Built(StrBuf),
 }
 
 const WHITESPACE: [u16; 4] = [0x20, 0x09, 0x0a, 0x0d];
@@ -98,7 +137,22 @@ const WHITESPACE: [u16; 4] = [0x20, 0x09, 0x0a, 0x0d];
 const POW10: [f64; 23] =
     [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
 
-impl<U: Unit> Parser<'_, U> {
+impl<'t, U: Unit> Parser<'t, U> {
+    fn new(text: &'t Handle, u: &'t [U], keep: bool) -> Self {
+        Parser {
+            text,
+            u,
+            pos: 0,
+            keep,
+            values: Vec::new(),
+            members: Vec::new(),
+            spans: Vec::new(),
+            records: Vec::new(),
+            member_records: Vec::new(),
+            expect: Vec::new(),
+        }
+    }
+
     #[inline(always)]
     fn peek(&self) -> Option<u16> {
         self.u.get(self.pos).map(|c| c.unit())
@@ -110,7 +164,12 @@ impl<U: Unit> Parser<'_, U> {
         self.u[i].unit()
     }
 
+    /// Skips whitespace: none, most often, which one test of the next unit tells.
+    #[inline(always)]
     fn skip_whitespace(&mut self) {
+        if self.peek().is_some_and(|c| c > 0x20) {
+            return;
+        }
         while self.peek().is_some_and(|c| WHITESPACE.contains(&c)) {
             self.pos += 1;
         }
@@ -122,26 +181,23 @@ impl<U: Unit> Parser<'_, U> {
             // A value.
             self.skip_whitespace();
             let start = self.pos;
-            let (mut value, mut record) = match self.peek() {
-                Some(0x22) => {
-                    let s = self.string(cx)?;
-                    self.leaf(s, start)
-                }
-                Some(c) if c == b'-' as u16 || is_digit(c) => {
-                    let n = self.number(cx)?;
-                    self.leaf(n, start)
-                }
+            let mut record = None;
+            let mut value = match self.peek() {
+                Some(0x22) => self.string(cx)?,
+                Some(c) if c == b'-' as u16 || is_digit(c) => self.number(cx)?,
                 Some(0x7b) => {
                     self.pos += 1;
                     self.skip_whitespace();
                     if self.peek() == Some(0x7d) {
                         self.pos += 1;
                         let o = cx.object();
-                        let r = self.keep.then(|| Record::Object(o.clone(), Vec::new()));
-                        (o, r)
+                        if self.keep {
+                            record = Some(Record::Object(o.clone(), Vec::new()));
+                        }
+                        o
                     } else {
-                        let name = self.member_name(cx, "Expected property name or '}' in JSON")?;
-                        stack.push(Frame::Object(cx.object(), name, Vec::new()));
+                        let (name, span, hit) = self.member_name(cx, stack.len(), 0, "Expected property name or '}' in JSON")?;
+                        stack.push(Frame::Object { members: self.members.len(), records: self.member_records.len(), name, span, missed: !hit });
                         continue;
                     }
                 }
@@ -151,22 +207,28 @@ impl<U: Unit> Parser<'_, U> {
                     if self.peek() == Some(0x5d) {
                         self.pos += 1;
                         let a = cx.array(Vec::new());
-                        let r = self.keep.then(|| Record::Array(a.clone(), Vec::new()));
-                        (a, r)
+                        if self.keep {
+                            record = Some(Record::Array(a.clone(), Vec::new()));
+                        }
+                        a
                     } else {
-                        stack.push(Frame::Array(Vec::new(), Vec::new()));
+                        stack.push(Frame::Array { values: self.values.len(), records: self.records.len() });
                         continue;
                     }
                 }
-                Some(0x74) => self.literal(cx, b"true", Handle::bool(true), start)?,
-                Some(0x66) => self.literal(cx, b"false", Handle::bool(false), start)?,
-                Some(0x6e) => self.literal(cx, b"null", Handle::null(), start)?,
+                Some(0x74) => self.literal(cx, b"true", Handle::bool(true))?,
+                Some(0x66) => self.literal(cx, b"false", Handle::bool(false))?,
+                Some(0x6e) => self.literal(cx, b"null", Handle::null())?,
                 _ => return Err(self.unexpected(cx, self.pos)),
             };
+            if self.keep && record.is_none() {
+                record = Some(Record::Leaf(value.clone(), start, self.pos));
+            }
             // The value completes what is open, until something expects another value.
             loop {
                 self.skip_whitespace();
                 let next = self.peek();
+                let depth = stack.len().wrapping_sub(1);
                 match stack.last_mut() {
                     None => {
                         if next.is_some() {
@@ -174,9 +236,9 @@ impl<U: Unit> Parser<'_, U> {
                         }
                         return Ok((value, record));
                     }
-                    Some(Frame::Array(items, records)) => {
-                        items.push(value);
-                        records.extend(record);
+                    Some(Frame::Array { .. }) => {
+                        self.values.push(value);
+                        self.records.extend(record.take());
                         match next {
                             Some(0x2c) => {
                                 self.pos += 1;
@@ -186,18 +248,20 @@ impl<U: Unit> Parser<'_, U> {
                             _ => return Err(self.error(cx, "Expected ',' or ']' after array element in JSON", self.pos)),
                         }
                     }
-                    Some(Frame::Object(o, name, members)) => {
-                        // CreateDataProperty: a repeated name takes the later value.
-                        // CreateDataProperty: no setter runs, `__proto__` is an own member.
-                        cx.create_data_property(o, name, &value)?;
-                        if let Some(r) = record {
-                            members.push((name.clone(), r));
+                    Some(Frame::Object { members, name, span, missed, .. }) => {
+                        self.members.push((*name, value));
+                        self.spans.push(*span);
+                        if let Some(r) = record.take() {
+                            let key = cx.name_key(*name);
+                            self.member_records.push((key, r));
                         }
                         match next {
                             Some(0x2c) => {
                                 self.pos += 1;
                                 self.skip_whitespace();
-                                *name = self.member_name(cx, "Expected double-quoted property name in JSON")?;
+                                let i = self.members.len() - *members;
+                                let (n, s, hit) = self.member_name(cx, depth, i, "Expected double-quoted property name in JSON")?;
+                                (*name, *span, *missed) = (n, s, *missed || !hit);
                                 break;
                             }
                             Some(0x7d) => self.pos += 1,
@@ -206,15 +270,20 @@ impl<U: Unit> Parser<'_, U> {
                     }
                 }
                 // The innermost array or object is complete.
-                (value, record) = match stack.pop() {
-                    Some(Frame::Array(items, records)) => {
-                        let a = cx.array(items);
-                        let r = self.keep.then(|| Record::Array(a.clone(), records));
-                        (a, r)
+                value = match stack.pop() {
+                    Some(Frame::Array { values, records }) => {
+                        let a = cx.array_from_tail(&mut self.values, values);
+                        if self.keep {
+                            record = Some(Record::Array(a.clone(), self.records.drain(records..).collect()));
+                        }
+                        a
                     }
-                    Some(Frame::Object(o, _, members)) => {
-                        let r = self.keep.then(|| Record::Object(o.clone(), members));
-                        (o, r)
+                    Some(Frame::Object { members, records, missed, .. }) => {
+                        let o = self.object(cx, depth, members, missed);
+                        if self.keep {
+                            record = Some(Record::Object(o.clone(), self.member_records.drain(records..).collect()));
+                        }
+                        o
                     }
                     None => unreachable!("a frame was on the stack"),
                 };
@@ -222,36 +291,74 @@ impl<U: Unit> Parser<'_, U> {
         }
     }
 
-    fn leaf(&self, v: Handle, start: usize) -> (Handle, Option<Record>) {
-        let r = self.keep.then(|| Record::Leaf(v.clone(), start, self.pos));
-        (v, r)
+    /// The object at `depth` whose members are `members[from..]`, complete. Its names become what
+    /// the next object at that depth is expected to have, unless they are that already.
+    fn object(&mut self, cx: &mut Cx, depth: usize, from: usize, missed: bool) -> Handle {
+        if self.expect.len() <= depth {
+            self.expect.resize_with(depth + 1, Expect::default);
+        }
+        let e = &mut self.expect[depth];
+        if missed || e.names.len() != self.members.len() - from {
+            e.names.clear();
+            e.names.extend(self.spans[from..].iter().zip(&self.members[from..]).map(|(&(f, t), &(name, _))| (f, t, name)));
+        }
+        self.spans.truncate(from);
+        cx.object_from_members(&mut self.members, from, &mut e.shape)
     }
 
-    /// A member's name and the `:` after it (whitespace before the name is skipped).
-    fn member_name(&mut self, cx: &mut Cx, expected: &str) -> Result<Handle, Throw> {
+    /// A member's name and the `:` after it (whitespace before the name is skipped): the name,
+    /// where it is in the text, and whether it is the name `expect` has for member `i` of an
+    /// object at `depth`. That one is read as a comparison of its units with those of the name it
+    /// expects, which were a string's: no string is made, nor is the name looked up.
+    fn member_name(&mut self, cx: &mut Cx, depth: usize, i: usize, expected: &str) -> Result<(Name, (usize, usize), bool), Throw> {
         if self.peek() != Some(0x22) {
             return Err(self.error(cx, expected, self.pos));
         }
-        let name = self.string(cx)?;
+        let from = self.pos + 1;
+        let (name, to, hit) = match self.expect.get(depth).and_then(|e| e.names.get(i)) {
+            Some(&(f, t, name)) if self.u.get(from + t - f).is_some_and(|c| c.unit() == 0x22) && self.u[from..from + t - f] == self.u[f..t] => {
+                self.pos = from + t - f + 1;
+                (name, from + t - f, true)
+            }
+            _ => {
+                let name = match self.scan_string(cx)? {
+                    Scanned::Plain(s, e) => cx.name_of_units(U::units(&self.u[s..e])),
+                    Scanned::Built(b) => cx.name_of_units(b.units()),
+                };
+                (name, self.pos - 1, false)
+            }
+        };
         self.skip_whitespace();
         if self.peek() != Some(0x3a) {
             return Err(self.error(cx, "Expected ':' after property name in JSON", self.pos));
         }
         self.pos += 1;
-        Ok(name)
+        Ok((name, (from, to), hit))
     }
 
     /// `true`, `false` or `null`, the first unit already seen.
-    fn literal(&mut self, cx: &mut Cx, word: &[u8], v: Handle, start: usize) -> Result<(Handle, Option<Record>), Throw> {
+    #[inline(always)]
+    fn literal(&mut self, cx: &mut Cx, word: &[u8], v: Handle) -> Result<Handle, Throw> {
+        if self.u.get(self.pos..self.pos + word.len()).is_some_and(|s| s.iter().zip(word).all(|(c, w)| c.unit() == *w as u16)) {
+            self.pos += word.len();
+            return Ok(v);
+        }
+        Err(self.bad_literal(cx, word))
+    }
+
+    /// The SyntaxError of a literal misspelled or cut short: at its first unit that is not the
+    /// word's, or at the end.
+    #[cold]
+    fn bad_literal(&self, cx: &mut Cx, word: &[u8]) -> Throw {
         for (i, &c) in word.iter().enumerate().skip(1) {
-            match self.u.len() > self.pos + i {
-                false => return Err(self.unexpected(cx, self.u.len())),
-                true if self.at(self.pos + i) != c as u16 => return Err(self.unexpected(cx, self.pos + i)),
-                true => {}
+            if self.u.len() <= self.pos + i {
+                return self.unexpected(cx, self.u.len());
+            }
+            if self.at(self.pos + i) != c as u16 {
+                return self.unexpected(cx, self.pos + i);
             }
         }
-        self.pos += word.len();
-        Ok(self.leaf(v, start))
+        unreachable!("a literal that is the word")
     }
 
     /// A number: `-`? (`0` | [1-9][0-9]*) (`.` [0-9]+)? ([eE] [+-]? [0-9]+)?.
@@ -280,6 +387,15 @@ impl<U: Unit> Parser<'_, U> {
             }
         } else {
             self.digits(&mut d);
+        }
+        // An integer, the commonest number: its value as it is (-0 is a double, as below).
+        if !self.peek().is_some_and(|c| c == b'.' as u16 || c == b'e' as u16 || c == b'E' as u16)
+            && d.exact
+            && d.value <= 1 << 53
+            && !(negative && d.value == 0)
+        {
+            let n = d.value as i64;
+            return Ok(Handle::integer(if negative { -n } else { n }));
         }
         let mut scale: i32 = 0;
         if self.peek() == Some(b'.' as u16) {
@@ -319,10 +435,16 @@ impl<U: Unit> Parser<'_, U> {
     #[inline(always)]
     fn digits(&mut self, d: &mut Digits) {
         while let Some(c) = self.peek().filter(|c| is_digit(*c)) {
-            // 19 digits fit a u64; past that the value is no longer what the digits say.
-            match d.value.checked_mul(10).and_then(|v| v.checked_add((c - b'0' as u16) as u64)) {
-                Some(v) => d.value = v,
-                None => d.exact = false,
+            let digit = (c - b'0' as u16) as u64;
+            // Below 10^18 another digit cannot overflow; past it, 19 digits fit a u64 and more
+            // are no longer what the value says.
+            if d.value < 1_000_000_000_000_000_000 {
+                d.value = d.value * 10 + digit;
+            } else {
+                match d.value.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+                    Some(v) => d.value = v,
+                    None => d.exact = false,
+                }
             }
             self.pos += 1;
         }
@@ -330,6 +452,15 @@ impl<U: Unit> Parser<'_, U> {
 
     /// A string, at its opening quote. Without escapes it is a substring of the text.
     fn string(&mut self, cx: &mut Cx) -> Result<Handle, Throw> {
+        match self.scan_string(cx)? {
+            Scanned::Plain(from, to) => Ok(cx.substring(self.text, from, to)),
+            Scanned::Built(b) => cx.string_from(&b),
+        }
+    }
+
+    /// A string's units, at its opening quote: where they are in the text when it has no escapes,
+    /// else built.
+    fn scan_string(&mut self, cx: &mut Cx) -> Result<Scanned, Throw> {
         self.pos += 1;
         let start = self.pos;
         let mut built: Option<StrBuf> = None;
@@ -374,13 +505,13 @@ impl<U: Unit> Parser<'_, U> {
         }
         let end = self.pos;
         self.pos += 1;
-        match built {
-            None => Ok(cx.substring(self.text, start, end)),
+        Ok(match built {
+            None => Scanned::Plain(start, end),
             Some(mut b) => {
                 b.push_units(U::units(&self.u[run..end]));
-                cx.string_from(&b)
+                Scanned::Built(b)
             }
-        }
+        })
     }
 
     /// The SyntaxError `msg` at `pos`, with its line and column as V8 counts them (`\r\n`, `\r`
