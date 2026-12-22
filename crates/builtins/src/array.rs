@@ -186,7 +186,8 @@ pub(crate) fn array_with_holes(cx: &mut Cx, items: Vec<Option<Handle>>) -> Resul
 /// array of the realm's asks nothing (`Cx::plain_array_species`): that path costs a few loads.
 #[inline(always)]
 pub(crate) fn array_species_create(cx: &mut Cx, o: &Handle, len: u64) -> Result<Option<Handle>, Throw> {
-    if !o.is_array() || cx.plain_array_species(o, array) {
+    // A proxy of an array is an array here (IsArray): its `constructor` is asked, through it.
+    if cx.plain_array_species(o, array) || !cx.is_array(o)? {
         return Ok(None);
     }
     species_of(cx, o, len)
@@ -214,10 +215,14 @@ fn species_of(cx: &mut Cx, o: &Handle, len: u64) -> Result<Option<Handle>, Throw
 /// Whether a method that makes a new array makes an ordinary one of `this` with nothing to ask:
 /// an object that is no array, or an array whose species is `Array` for certain
 /// (`Cx::plain_array_species`). No JS runs, so the answer can come before the spec's first step:
-/// the method then takes its own fast path, and anything else the spec's steps (`Out`).
+/// the method then takes its own fast path, and anything else the spec's steps (`Out`). A proxy
+/// is not one: it may stand for an array (`Cx::is_array`), and reading it runs its traps.
 #[inline(always)]
 pub(crate) fn plain_receiver(cx: &mut Cx, this: &Handle) -> bool {
-    this.is_object() && (!this.is_array() || cx.plain_array_species(this, array))
+    if this.is_array() {
+        return cx.plain_array_species(this, array);
+    }
+    this.is_object() && this.proxy_target().is_none()
 }
 
 /// Where a method puts what it makes: its own list of elements (with holes), made an ordinary
@@ -317,8 +322,8 @@ pub fn array(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
 }
 
 /// `Array.isArray(arg)`.
-pub fn is_array(_cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
-    Ok(Handle::bool(args.get(0).is_array()))
+pub fn is_array(cx: &mut Cx, _this: &Handle, args: Args) -> Result<Handle, Throw> {
+    Ok(Handle::bool(cx.is_array(args.get(0))?))
 }
 
 /// `Array.of(...items)`: an array of the items, whatever their number.

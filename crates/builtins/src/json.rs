@@ -59,7 +59,7 @@ pub(crate) fn stringify_value(cx: &mut Cx, value: &Handle) -> Result<Option<Hand
 fn serialize<'a>(cx: &mut Cx, st: &mut State<'a>, value: &Handle, replacer: &'a Handle, space: &Handle) -> Result<Handle, Throw> {
     if replacer.is_callable() {
         st.replacer = Some(replacer);
-    } else if replacer.is_array() {
+    } else if cx.is_array(replacer)? {
         let mut names: Vec<Handle> = Vec::new();
         let len = cx.length_of_array_like(replacer)?;
         for k in 0..len {
@@ -172,8 +172,10 @@ impl JsonSteps for State<'_> {
         if value.is_bigint() {
             return Err(cx.type_error("Do not know how to serialize a BigInt"));
         }
+        // IsArray: a proxy of an array is written as one, its length and elements read through it.
+        let array = cx.is_array(value)?;
         enter(cx, self, walk, value, via)?;
-        if value.is_array() {
+        if array {
             write_array(cx, self, walk, value)?;
         } else {
             write_object(cx, self, walk, value)?;

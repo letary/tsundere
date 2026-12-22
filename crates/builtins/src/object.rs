@@ -315,7 +315,10 @@ pub(crate) fn tag_string(cx: &mut Cx, this: &Handle) -> Result<Handle, Throw> {
         return cx.string("[object Undefined]");
     } else if this.is_null() {
         return cx.string("[object Null]");
-    } else if this.is_array() {
+    } else if matches!(this.proxy_target(), Some((_, true))) {
+        // IsArray of a revoked proxy, in V8's words for this method.
+        return Err(cx.type_error("Cannot perform 'Object.prototype.toString' on a proxy that has been revoked"));
+    } else if cx.is_array(this)? {
         "Array"
     } else if this.is_callable() {
         "Function"

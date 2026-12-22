@@ -1,0 +1,40 @@
+true true false false
+[object Array] [object Array] [object Object]
+[1,[2,[3]],"x"] [1,[2,[3]],"x"] {"0":"a","length":1}
+{"a":[1,[2,[3]],"x"],"b":[[1,[2,[3]],"x"],{"0":"a","length":1}]} [
+ [
+  1,
+  [
+   2,
+   [
+    3
+   ]
+  ],
+  "x"
+ ]
+]
+{"c":3,"a":1}
+[] [null,null]
+["a","b"] toJSON,length,0,1
+[2,4,6] {"doubled":[2,4,6]}
+[1,[2,{"a":[3]}]]
+[10,20,30]
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    --- index 0 closes the circle
+[0,1,[2,[3]],"x"] 7 2
+[1,[2,[3]],"x",9] [1,[2,[3]],"x",1,[2,[3]],"x"]
+[1,[2,[3]],"x",[1,[2,[3]],"x"]] [1,2,3,"x"] 1
+[1,2,2,4]
+3 2 2
+true true true
+number,object,string true 1 3
+a! true
+TypeError: Cannot perform 'IsArray' on a proxy that has been revoked
+TypeError: Cannot perform 'get' on a proxy that has been revoked
+TypeError: Cannot perform 'get' on a proxy that has been revoked
+TypeError: Cannot perform 'IsArray' on a proxy that has been revoked
+TypeError: Cannot perform 'Object.prototype.toString' on a proxy that has been revoked
+TypeError: Cannot perform 'IsArray' on a proxy that has been revoked
+3 2 3 3 true 1-2,3-x
+false false

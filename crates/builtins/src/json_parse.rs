@@ -605,7 +605,7 @@ fn internalize(cx: &mut Cx, r: &Revive, holder: &Handle, name: &Handle, record: 
         let s = cx.substring(r.text, *from, *to);
         cx.create_data_property(&context, &r.source, &s)?;
     }
-    if val.is_array() {
+    if cx.is_array(&val)? {
         let items: &[Record] = match record {
             Some(Record::Array(_, items)) => items,
             _ => &[],

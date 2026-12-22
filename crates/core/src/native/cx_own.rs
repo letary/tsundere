@@ -121,6 +121,22 @@ impl Cx {
         Self::result(unsafe { interp::delete_key(js, o.raw(), key.raw()) }).map(drop)
     }
 
+    /// IsArray(v) (ECMA-262 7.2.2): an array, or a proxy whose target is one, to the end of a chain
+    /// of proxies; a TypeError for a proxy that was revoked. What `Array.isArray`, JSON, `concat`,
+    /// `flat`, the species of a new array and `Object.prototype.toString` ask. `Handle::is_array`
+    /// is the other question: whether the value itself is an array, whose elements are read where
+    /// they are.
+    pub fn is_array(&mut self, v: &Handle) -> Result<bool, Throw> {
+        if v.is_array() {
+            return Ok(true);
+        }
+        match v.proxy_target() {
+            Some((_, true)) => Err(self.type_error("Cannot perform 'IsArray' on a proxy that has been revoked")),
+            Some((target, false)) => Ok(target.is_array()),
+            None => Ok(false),
+        }
+    }
+
     /// HasOwnProperty(o, ToPropertyKey(key)) on the value as it is (ToObject is the builtin's
     /// step): an array's or a string's indices and `length`, an object's or a function's
     /// properties, a function's `length` and `name`, a constructor's `prototype`.

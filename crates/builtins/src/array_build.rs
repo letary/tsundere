@@ -18,7 +18,8 @@ use tsundere_core::native::{Args, Cx, Handle, Throw, WellKnown};
 pub fn concat(cx: &mut Cx, this: &Handle, args: Args) -> Result<Handle, Throw> {
     // Nothing to ask (an ordinary result, IsConcatSpreadable is IsArray): the elements gathered,
     // the array made once.
-    if plain_receiver(cx, this) && cx.spreadable_is_array() {
+    // A proxy among the items may stand for an array, which spreads: the spec's steps ask it.
+    if plain_receiver(cx, this) && cx.spreadable_is_array() && args.iter().all(|e| e.proxy_target().is_none()) {
         let mut out = Vec::new();
         for e in core::iter::once(this).chain(args.iter()) {
             if e.is_array() {
@@ -73,7 +74,7 @@ fn spreadable(cx: &mut Cx, e: &Handle) -> Result<bool, Throw> {
             return Ok(s.to_boolean());
         }
     }
-    Ok(e.is_array())
+    cx.is_array(e)
 }
 
 /// FlattenIntoArray: the elements of `source` below `len` that are present, each through
@@ -90,7 +91,7 @@ fn flatten(cx: &mut Cx, out: &mut Out, source: &Handle, len: u64, depth: f64, ma
         if let Some((f, this_arg)) = mapper {
             e = cx.call(f, this_arg, &[e, Handle::integer(k as i64), source.clone()])?;
         }
-        if depth > 0.0 && e.is_array() {
+        if depth > 0.0 && cx.is_array(&e)? {
             let n = cx.length_of_array_like(&e)?;
             // An infinite depth stays infinite.
             flatten(cx, out, &e, n, depth - 1.0, None)?;
