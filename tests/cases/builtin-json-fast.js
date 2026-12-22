@@ -1,0 +1,240 @@
+// JSON's fast paths against its generic ones: `stringify` with a replacer that returns its value
+// and `parse` with a reviver that returns its value take the generic path and must give what the
+// call without them gives; a number's value is ToNumber of its text, however it was read.
+
+const same = (a, b) => (Object.is(a, b) ? "same" : `DIFFERENT: ${String(a)} / ${String(b)}`);
+
+// --- Numbers: the text of each, parsed, against Number(text).
+const numbers = [
+  "0", "-0", "0.0", "-0.0", "0e0", "0E+5", "-0e-5", "1", "-1", "9", "10", "123456789",
+  "2147483647", "2147483648", "-2147483648", "-2147483649", "4294967295", "4294967296",
+  "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740994",
+  "18014398509481984", "9999999999999999999", "18446744073709551615", "18446744073709551616",
+  "99999999999999999999999999", "123456789012345678901234567890",
+  "0.1", "0.2", "0.3", "0.5", "1.5", "1.50", "1.0", "-1.0", "3.14159", "2.718281828459045",
+  "0.30000000000000004", "0.1e1", "1e0", "1e1", "1e22", "1e23", "1E22", "1e+22", "1e-22",
+  "1e-23", "9007199254740992e22", "9007199254740993e22", "9007199254740992e-22",
+  "123456789012345.678", "1234567890123456.78", "12345678901234567.8", "0.000001", "0.0000001",
+  "1e21", "1e-7", "1.7976931348623157e308", "1.7976931348623159e308", "1e309", "-1e309",
+  "5e-324", "4.9e-324", "2.4703282292062328e-324", "2.5e-324", "1e-400", "-1e-400",
+  "2.2250738585072011e-308", "2.2250738585072014e-308", "1e99999999999999999999",
+  "1e-99999999999999999999", "0e99999999999999999999", "0.00000000000000000000000000001",
+  "100000000000000000000000000000e-29", "0.0000000000000000000000000000000000001e37",
+  "8.5", "8.25", "1234.5678", "0.37", "36999.63", "1.25e2", "125e-2", "5e-1", "4.35", "0.07",
+  "179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+];
+for (const t of numbers) {
+  const v = JSON.parse(t);
+  print(t.length > 40 ? t.slice(0, 40) + "..." : t, "=>", Object.is(v, -0) ? "-0" : String(v), same(v, Number(t)));
+}
+// Many of them, in an array and as members, with whitespace around: only the count is printed.
+{
+  let seed = 20261222;
+  const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff);
+  const texts = [];
+  for (let i = 0; i < 4000; i++) {
+    const digits = 1 + (next() % 21);
+    let t = next() % 4 === 0 ? "-" : "";
+    let int = "";
+    for (let k = 0; k < digits; k++) int += String(next() % 10);
+    int = int.replace(/^0+(?=\d)/, "");
+    t += int;
+    if (next() % 2 === 0) {
+      t += ".";
+      const frac = 1 + (next() % 20);
+      for (let k = 0; k < frac; k++) t += String(next() % 10);
+    }
+    if (next() % 3 === 0) t += (next() % 2 ? "e" : "E") + ["", "+", "-"][next() % 3] + String(next() % 40);
+    texts.push(t);
+  }
+  const arr = JSON.parse("[ " + texts.join(" ,\n\t") + " ]");
+  const obj = JSON.parse("{" + texts.map((t, i) => `"k${i}": ${t}`).join(",") + "}");
+  let bad = 0;
+  for (let i = 0; i < texts.length; i++) {
+    const want = Number(texts[i]);
+    if (!Object.is(arr[i], want) || !Object.is(obj["k" + i], want)) bad++;
+  }
+  print("generated numbers:", texts.length, "wrong:", bad);
+  // The same text as a string of 16-bit units.
+  const wide = JSON.parse('["\u4e2d", ' + texts.join(",") + "]");
+  bad = 0;
+  for (let i = 0; i < texts.length; i++) if (!Object.is(wide[i + 1], Number(texts[i]))) bad++;
+  print("in a wide text:", wide[0], "wrong:", bad);
+}
+for (const t of ["-", "-a", "01", "-01", "1.", "1.e1", ".5", "1e", "1e+", "1e-", "+1", "1..2", "0x10", "1e1.5", "--1", "1 2", "\u4e2d-", "\u4e2d1."]) {
+  try {
+    print(JSON.stringify(t), "=>", JSON.parse(t));
+  } catch (e) {
+    print(JSON.stringify(t), "throws", e.name + ":", e.message);
+  }
+}
+
+// --- Strings: every unit below 0x100 and around the surrogates, quoted and read back.
+{
+  let narrow = "";
+  for (let c = 0; c < 0x100; c++) narrow += String.fromCharCode(c);
+  const q = JSON.stringify(narrow);
+  print(q.length, q.slice(0, 120));
+  print(q.slice(120));
+  print("back:", same(JSON.parse(q), narrow));
+  const wides = [
+    "\u4e2d\u6587", "a\u4e2d\"b\\c\n\u0001\u001f\u007f\u0080\u00ff\u0100", "\ud83d\ude00", "x\ud83d\ude00y",
+    "\ud83d", "\ude00", "\ude00\ud83d", "\ud83d\ud83d\ude00", "\ud83d\ude00\ude00", "a\ud800", "\udfffa",
+    "\ud800\u4e2d", "\u4e2d\udbff\udc00\u4e2d", "\ud7ff\ue000", "\u2028\u2029", "\u4e2d\"", "\"\u4e2d", "\u4e2d\u0000",
+  ];
+  for (const w of wides) {
+    const t = JSON.stringify(w);
+    print(t, same(JSON.parse(t), w), same(JSON.stringify(w, (k, v) => v), t));
+  }
+  print(JSON.stringify({ "\u4e2d\n": "\ud800", 'a"b': "\u0007" }));
+  print(JSON.stringify("x".repeat(70000)).length, JSON.stringify("\n".repeat(1000) + "\u4e2d").length);
+  print(same(JSON.parse(JSON.stringify("a\tb".repeat(5000))), "a\tb".repeat(5000)));
+}
+
+// --- Values: what `stringify` writes of each, alone, with the generic path, and read back.
+class Point {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+  }
+  get norm() {
+    return Math.hypot(this.x, this.y);
+  }
+}
+class Stamped {
+  constructor(n) {
+    this.n = n;
+  }
+  toJSON(key) {
+    return { stamped: this.n, key };
+  }
+}
+const getter = { a: 1, get b() { return [this.a, "got"]; }, c: 3 };
+const hidden = Object.defineProperty({ shown: 1 }, "hidden", { value: 2, enumerable: false });
+const late = { a: 1, get b() { delete this.c; this.d = 4; return 2; }, c: 3 };
+const indexed = { b: 1, 2: "two", a: 2, 0: "zero", "-1": "minus", "01": "padded", 1: "one" };
+const many = {};
+for (let i = 0; i < 100; i++) many["key" + ((i * 37) % 100)] = i;
+delete many.key37;
+const sparse = [1, , 3];
+sparse.length = 5;
+const tagged = [1, 2];
+tagged.extra = "not written";
+const nullProto = Object.assign(Object.create(null), { a: 1, b: [2] });
+const inherited = Object.create({ up: 1 }, { own: { value: 2, enumerable: true } });
+const sym = { [Symbol("s")]: 1, plain: Symbol("v"), f() {}, u: undefined, n: null };
+const frozen = Object.freeze({ a: Object.freeze([1, 2]), b: Object.seal({ c: 1 }) });
+const values = [
+  null, true, false, 0, -0, 1, -1, 1.5, 1e21, 1e-7, NaN, Infinity, -Infinity, 2147483648, "", "s",
+  [], {}, [[]], [{}], { a: [] }, { a: {} }, [null, undefined, () => 1, Symbol("x")],
+  { a: 1, b: "two", c: [3, 4.5, "five"], d: { e: null, f: true, g: { h: [] } } },
+  new Point(3, 4), [new Point(1, 2), new Point(3, 4)],
+  getter, hidden, indexed, many, sparse, tagged, nullProto, inherited, sym, frozen,
+  new Date(0), [new Number(1), new String("s"), new Boolean(false), Object(1n).constructor === BigInt ? "bigint wrapper" : 0],
+  new Map([[1, 2]]), new Set([1]), new Uint8Array([1, 2, 3]), new Float64Array([0.5, -0]), /re/g, new Error("e"),
+  [1, 2, 3], [1.5, 2.5], [0.1, 1, -0, 1e300], ["a", 1, null], new Array(3), Array.from({ length: 3 }, (_, i) => i * 0.5),
+  { length: 2, 0: "a", 1: "b" }, (() => { const o = { z: 1 }; o.y = 2; delete o.z; o.z = 3; return o; })(),
+  { __proto__: null, x: 1 }, JSON.parse('{"__proto__": 1, "a": 2}'), { ["__proto__"]: 5 },
+];
+for (const v of values) {
+  const a = JSON.stringify(v);
+  const b = JSON.stringify(v, (k, x) => x);
+  const c = JSON.stringify(v, null, 0);
+  const d = JSON.stringify({ in: [v] });
+  print(a, same(a, b), same(a, c), a === undefined ? same(d, '{"in":[null]}') : same(d, `{"in":[${a}]}`));
+  if (a !== undefined) {
+    const back = JSON.stringify(JSON.parse(a));
+    const viaReviver = JSON.stringify(JSON.parse(a, (k, x) => x));
+    print("  back:", same(back, viaReviver), back === a ? "" : back);
+  }
+}
+// `toJSON` gets the key, and a getter that changes its object changes what a second walk sees.
+print(JSON.stringify(new Stamped(1)), JSON.stringify([new Stamped(2), { s: new Stamped(3) }]), JSON.stringify({ in: [new Stamped(4)] }));
+print(JSON.stringify(late), JSON.stringify(late), JSON.stringify([late]));
+print(JSON.stringify(values.slice(0, 40), null, 2) === JSON.stringify(values.slice(0, 40), (k, x) => x, 2));
+print(JSON.stringify({ a: [1, { b: 2 }], c: {} , d: []}, null, "\t"));
+
+// --- What changes under a walk, or before one.
+{
+  const o = { a: 1, b: { c: 2 } };
+  const list = [o, o, { o }];
+  print(JSON.stringify(list));
+  Object.prototype.toJSON = function () { return "from Object.prototype"; };
+  print(JSON.stringify(list), JSON.stringify({}), JSON.stringify([{}]));
+  delete Object.prototype.toJSON;
+  print(JSON.stringify(list));
+  Array.prototype.toJSON = function () { return "an array of " + this.length; };
+  print(JSON.stringify(list), JSON.stringify({ a: [] }));
+  delete Array.prototype.toJSON;
+  Number.prototype.toJSON = function () { return "never called"; };
+  String.prototype.toJSON = function () { return "never called"; };
+  print(JSON.stringify([1, "s", { n: 2 }]));
+  delete Number.prototype.toJSON;
+  delete String.prototype.toJSON;
+  Array.prototype[1] = "from the prototype";
+  print(JSON.stringify([0, , 2]));
+  delete Array.prototype[1];
+  Object.prototype.inherited = 1;
+  print(JSON.stringify({ own: 1 }), JSON.stringify(JSON.parse('{"inherited": 2}')));
+  delete Object.prototype.inherited;
+  Point.prototype.toJSON = function () { return `(${this.x}, ${this.y})`; };
+  print(JSON.stringify([new Point(1, 2), { p: new Point(3, 4) }]));
+  delete Point.prototype.toJSON;
+  print(JSON.stringify([new Point(1, 2)]));
+  // A getter met mid-walk changes what comes after it.
+  const arr = [1, 2, 3, 4];
+  const trap = { a: 1, get b() { arr.length = 2; arr.push("pushed"); shared.x = "changed"; return 2; }, arr };
+  const shared = { x: "first" };
+  print(JSON.stringify([shared, trap, shared, arr]));
+  const proxied = new Proxy({ a: 1, b: [2] }, { get: (t, k) => (k === "a" ? "trapped" : t[k]) });
+  print(JSON.stringify({ p: proxied, in: [proxied] }));
+  const cyc = { name: "cyc", items: [{ ok: 1 }] };
+  cyc.items.push({ back: cyc });
+  try {
+    JSON.stringify(cyc);
+  } catch (e) {
+    print(e.name + ": " + e.message);
+  }
+  try {
+    JSON.stringify([1n]);
+  } catch (e) {
+    print(e.name + ": " + e.message);
+  }
+  try {
+    JSON.stringify({ deep: { n: 1n } });
+  } catch (e) {
+    print(e.name + ": " + e.message);
+  }
+}
+
+// --- Objects in parse: the same names again and again, and what breaks the pattern.
+{
+  const t = '[{"a":1,"b":2},{"a":3,"b":4},{"b":5,"a":6},{"a":7},{"a":8,"b":9,"c":10},{"a":11,"b":12},' +
+    '{"a":1,"a":2,"b":3},{"a":1,"b":2,"a":3},{"1":"x","a":1,"0":"y"},{"a":1,"b":2},{},{"":0,"a":1},' +
+    '{"__proto__":{"x":1},"a":2},{"a":{"a":{"a":1,"b":2},"b":[{"a":1,"b":2}]},"b":3},{"\\u0061":1,"b":2},' +
+    '{"a\\n":1,"b":2},{"\u4e2d":1,"a":2},{"\u4e2d":3,"a":4},{"length":1,"constructor":2,"toString":3}]';
+  const v = JSON.parse(t);
+  for (const o of v) print(JSON.stringify(o), Object.keys(o).join("|"), Object.getPrototypeOf(o) === Object.prototype);
+  print(same(JSON.stringify(v), JSON.stringify(JSON.parse(t, (k, x) => x))));
+  print(v[12].__proto__.x, Object.getOwnPropertyNames(v[12]).join(), typeof v[18].toString);
+  // Objects of one layout are independent objects.
+  v[0].a = "changed";
+  v[0].z = 1;
+  delete v[1].a;
+  print(JSON.stringify(v.slice(0, 2)), JSON.stringify(v[5]), JSON.stringify(v[9]));
+  const rows = JSON.parse("[" + Array.from({ length: 300 }, (_, i) => `{"id":${i},"name":"n${i}","tags":["a","b"],"owner":{"id":${i % 7},"ok":${i % 2 === 0}},"note":null}`).join(",") + "]");
+  print(rows.length, JSON.stringify(rows[299]), rows.every((r, i) => r.id === i && r.owner.id === i % 7 && Object.keys(r).join() === "id,name,tags,owner,note"));
+  const wide = JSON.parse('[{"a":1,"\u4e2d":"\u6587"},{"a":2,"\u4e2d":"\u6587"}]');
+  print(JSON.stringify(wide), Object.keys(wide[1]).join());
+  const big = {};
+  for (let i = 0; i < 200; i++) big["k" + i] = i;
+  const twice = JSON.parse(`[${JSON.stringify(big)},${JSON.stringify(big)}]`);
+  print(Object.keys(twice[1]).length, twice[1].k199, same(JSON.stringify(twice[0]), JSON.stringify(big)));
+}
+for (const t of ['{"a":1,}', '{"a" 1}', '{a:1}', '[{"a":1},{"a":1,]', '{"a":1,"b"}', '[{"a":1},{"a"', '{"a":1 "b":2}', "[1,]", '["a\tb"]', '"\\x"', '"\\u12g4"', '"abc']) {
+  try {
+    print(JSON.stringify(JSON.parse(t)));
+  } catch (e) {
+    print(e.name + ":", e.message);
+  }
+}

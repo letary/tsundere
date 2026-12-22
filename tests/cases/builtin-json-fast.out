@@ -1,0 +1,310 @@
+0 => 0 same
+-0 => -0 same
+0.0 => 0 same
+-0.0 => -0 same
+0e0 => 0 same
+0E+5 => 0 same
+-0e-5 => -0 same
+1 => 1 same
+-1 => -1 same
+9 => 9 same
+10 => 10 same
+123456789 => 123456789 same
+2147483647 => 2147483647 same
+2147483648 => 2147483648 same
+-2147483648 => -2147483648 same
+-2147483649 => -2147483649 same
+4294967295 => 4294967295 same
+4294967296 => 4294967296 same
+9007199254740991 => 9007199254740991 same
+9007199254740992 => 9007199254740992 same
+9007199254740993 => 9007199254740992 same
+9007199254740994 => 9007199254740994 same
+18014398509481984 => 18014398509481984 same
+9999999999999999999 => 10000000000000000000 same
+18446744073709551615 => 18446744073709552000 same
+18446744073709551616 => 18446744073709552000 same
+99999999999999999999999999 => 1e+26 same
+123456789012345678901234567890 => 1.2345678901234568e+29 same
+0.1 => 0.1 same
+0.2 => 0.2 same
+0.3 => 0.3 same
+0.5 => 0.5 same
+1.5 => 1.5 same
+1.50 => 1.5 same
+1.0 => 1 same
+-1.0 => -1 same
+3.14159 => 3.14159 same
+2.718281828459045 => 2.718281828459045 same
+0.30000000000000004 => 0.30000000000000004 same
+0.1e1 => 1 same
+1e0 => 1 same
+1e1 => 10 same
+1e22 => 1e+22 same
+1e23 => 1e+23 same
+1E22 => 1e+22 same
+1e+22 => 1e+22 same
+1e-22 => 1e-22 same
+1e-23 => 1e-23 same
+9007199254740992e22 => 9.007199254740992e+37 same
+9007199254740993e22 => 9.007199254740994e+37 same
+9007199254740992e-22 => 9.007199254740992e-7 same
+123456789012345.678 => 123456789012345.67 same
+1234567890123456.78 => 1234567890123456.8 same
+12345678901234567.8 => 12345678901234568 same
+0.000001 => 0.000001 same
+0.0000001 => 1e-7 same
+1e21 => 1e+21 same
+1e-7 => 1e-7 same
+1.7976931348623157e308 => 1.7976931348623157e+308 same
+1.7976931348623159e308 => Infinity same
+1e309 => Infinity same
+-1e309 => -Infinity same
+5e-324 => 5e-324 same
+4.9e-324 => 5e-324 same
+2.4703282292062328e-324 => 5e-324 same
+2.5e-324 => 5e-324 same
+1e-400 => 0 same
+-1e-400 => -0 same
+2.2250738585072011e-308 => 2.225073858507201e-308 same
+2.2250738585072014e-308 => 2.2250738585072014e-308 same
+1e99999999999999999999 => Infinity same
+1e-99999999999999999999 => 0 same
+0e99999999999999999999 => 0 same
+0.00000000000000000000000000001 => 1e-29 same
+100000000000000000000000000000e-29 => 1 same
+0.0000000000000000000000000000000000001e... => 1 same
+8.5 => 8.5 same
+8.25 => 8.25 same
+1234.5678 => 1234.5678 same
+0.37 => 0.37 same
+36999.63 => 36999.63 same
+1.25e2 => 125 same
+125e-2 => 1.25 same
+5e-1 => 0.5 same
+4.35 => 4.35 same
+0.07 => 0.07 same
+1797693134862315700000000000000000000000... => Infinity same
+generated numbers: 4000 wrong: 0
+in a wide text: 中 wrong: 0
+"-" throws SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+"-a" throws SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+"01" throws SyntaxError: Unexpected number in JSON at position 1 (line 1 column 2)
+"-01" throws SyntaxError: Unexpected number in JSON at position 2 (line 1 column 3)
+"1." throws SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)
+"1.e1" throws SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)
+".5" throws SyntaxError: Unexpected token '.', ".5" is not valid JSON
+"1e" throws SyntaxError: Exponent part is missing a number in JSON at position 2 (line 1 column 3)
+"1e+" throws SyntaxError: Exponent part is missing a number in JSON at position 3 (line 1 column 4)
+"1e-" throws SyntaxError: Exponent part is missing a number in JSON at position 3 (line 1 column 4)
+"+1" throws SyntaxError: Unexpected token '+', "+1" is not valid JSON
+"1..2" throws SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)
+"0x10" throws SyntaxError: Unexpected non-whitespace character after JSON at position 1 (line 1 column 2)
+"1e1.5" throws SyntaxError: Unexpected non-whitespace character after JSON at position 3 (line 1 column 4)
+"--1" throws SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+"1 2" throws SyntaxError: Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)
+"中-" throws SyntaxError: Unexpected token '中', "中-" is not valid JSON
+"中1." throws SyntaxError: Unexpected token '中', "中1." is not valid JSON
+400 "\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\
+u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~ ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ"
+back: same
+"中文" same same
+"a中\"b\\c\n\u0001\u001fÿĀ" same same
+"😀" same same
+"x😀y" same same
+"\ud83d" same same
+"\ude00" same same
+"\ude00\ud83d" same same
+"\ud83d😀" same same
+"😀\ude00" same same
+"a\ud800" same same
+"\udfffa" same same
+"\ud800中" same same
+"中􏰀中" same same
+"퟿" same same
+"  " same same
+"中\"" same same
+"\"中" same same
+"中\u0000" same same
+{"中\n":"\ud800","a\"b":"\u0007"}
+70002 2003
+same
+null same same same
+  back: same 
+true same same same
+  back: same 
+false same same same
+  back: same 
+0 same same same
+  back: same 
+0 same same same
+  back: same 
+1 same same same
+  back: same 
+-1 same same same
+  back: same 
+1.5 same same same
+  back: same 
+1e+21 same same same
+  back: same 
+1e-7 same same same
+  back: same 
+null same same same
+  back: same 
+null same same same
+  back: same 
+null same same same
+  back: same 
+2147483648 same same same
+  back: same 
+"" same same same
+  back: same 
+"s" same same same
+  back: same 
+[] same same same
+  back: same 
+{} same same same
+  back: same 
+[[]] same same same
+  back: same 
+[{}] same same same
+  back: same 
+{"a":[]} same same same
+  back: same 
+{"a":{}} same same same
+  back: same 
+[null,null,null,null] same same same
+  back: same 
+{"a":1,"b":"two","c":[3,4.5,"five"],"d":{"e":null,"f":true,"g":{"h":[]}}} same same same
+  back: same 
+{"x":3,"y":4} same same same
+  back: same 
+[{"x":1,"y":2},{"x":3,"y":4}] same same same
+  back: same 
+{"a":1,"b":[1,"got"],"c":3} same same same
+  back: same 
+{"shown":1} same same same
+  back: same 
+{"0":"zero","1":"one","2":"two","b":1,"a":2,"-1":"minus","01":"padded"} same same same
+  back: same 
+{"key0":0,"key74":2,"key11":3,"key48":4,"key85":5,"key22":6,"key59":7,"key96":8,"key33":9,"key70":10,"key7":11,"key44":12,"key81":13,"key18":14,"key55":15,"key92":16,"key29":17,"key66":18,"key3":19,"key40":20,"key77":21,"key14":22,"key51":23,"key88":24,"key25":25,"key62":26,"key99":27,"key36":28,"key73":29,"key10":30,"key47":31,"key84":32,"key21":33,"key58":34,"key95":35,"key32":36,"key69":37,"key6":38,"key43":39,"key80":40,"key17":41,"key54":42,"key91":43,"key28":44,"key65":45,"key2":46,"key39":47,"key76":48,"key13":49,"key50":50,"key87":51,"key24":52,"key61":53,"key98":54,"key35":55,"key72":56,"key9":57,"key46":58,"key83":59,"key20":60,"key57":61,"key94":62,"key31":63,"key68":64,"key5":65,"key42":66,"key79":67,"key16":68,"key53":69,"key90":70,"key27":71,"key64":72,"key1":73,"key38":74,"key75":75,"key12":76,"key49":77,"key86":78,"key23":79,"key60":80,"key97":81,"key34":82,"key71":83,"key8":84,"key45":85,"key82":86,"key19":87,"key56":88,"key93":89,"key30":90,"key67":91,"key4":92,"key41":93,"key78":94,"key15":95,"key52":96,"key89":97,"key26":98,"key63":99} same same same
+  back: same 
+[1,null,3,null,null] same same same
+  back: same 
+[1,2] same same same
+  back: same 
+{"a":1,"b":[2]} same same same
+  back: same 
+{"own":2} same same same
+  back: same 
+{"n":null} same same same
+  back: same 
+{"a":[1,2],"b":{"c":1}} same same same
+  back: same 
+"1970-01-01T00:00:00.000Z" same same same
+  back: same 
+[1,"s",false,"bigint wrapper"] same same same
+  back: same 
+{} same same same
+  back: same 
+{} same same same
+  back: same 
+{"0":1,"1":2,"2":3} same same same
+  back: same 
+{"0":0.5,"1":0} same same same
+  back: same 
+{} same same same
+  back: same 
+{} same same same
+  back: same 
+[1,2,3] same same same
+  back: same 
+[1.5,2.5] same same same
+  back: same 
+[0.1,1,0,1e+300] same same same
+  back: same 
+["a",1,null] same same same
+  back: same 
+[null,null,null] same same same
+  back: same 
+[0,0.5,1] same same same
+  back: same 
+{"0":"a","1":"b","length":2} same same same
+  back: same 
+{"y":2,"z":3} same same same
+  back: same 
+{"x":1} same same same
+  back: same 
+{"__proto__":1,"a":2} same same same
+  back: same 
+{"__proto__":5} same same same
+  back: same 
+{"stamped":1,"key":""} [{"stamped":2,"key":"0"},{"s":{"stamped":3,"key":"s"}}] {"in":[{"stamped":4,"key":"0"}]}
+{"a":1,"b":2} {"a":1,"b":2,"d":4} [{"a":1,"b":2,"d":4}]
+true
+{
+	"a": [
+		1,
+		{
+			"b": 2
+		}
+	],
+	"c": {},
+	"d": []
+}
+[{"a":1,"b":{"c":2}},{"a":1,"b":{"c":2}},{"o":{"a":1,"b":{"c":2}}}]
+"from Object.prototype" "from Object.prototype" "from Object.prototype"
+[{"a":1,"b":{"c":2}},{"a":1,"b":{"c":2}},{"o":{"a":1,"b":{"c":2}}}]
+"an array of 3" {"a":"an array of 0"}
+[1,"s",{"n":2}]
+[0,"from the prototype",2]
+{"own":1} {"inherited":2}
+["(1, 2)",{"p":"(3, 4)"}]
+[{"x":1,"y":2}]
+[{"x":"first"},{"a":1,"b":2,"arr":[1,2,"pushed"]},{"x":"changed"},[1,2,"pushed"]]
+{"p":{"a":"trapped","b":[2]},"in":[{"a":"trapped","b":[2]}]}
+TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    |     property 'items' -> object with constructor 'Array'
+    |     index 1 -> object with constructor 'Object'
+    --- property 'back' closes the circle
+TypeError: Do not know how to serialize a BigInt
+TypeError: Do not know how to serialize a BigInt
+{"a":1,"b":2} a|b true
+{"a":3,"b":4} a|b true
+{"b":5,"a":6} b|a true
+{"a":7} a true
+{"a":8,"b":9,"c":10} a|b|c true
+{"a":11,"b":12} a|b true
+{"a":2,"b":3} a|b true
+{"a":3,"b":2} a|b true
+{"0":"y","1":"x","a":1} 0|1|a true
+{"a":1,"b":2} a|b true
+{}  true
+{"":0,"a":1} |a true
+{"__proto__":{"x":1},"a":2} __proto__|a true
+{"a":{"a":{"a":1,"b":2},"b":[{"a":1,"b":2}]},"b":3} a|b true
+{"a":1,"b":2} a|b true
+{"a\n":1,"b":2} a
+|b true
+{"中":1,"a":2} 中|a true
+{"中":3,"a":4} 中|a true
+{"length":1,"constructor":2,"toString":3} length|constructor|toString true
+same
+1 __proto__,a number
+[{"a":"changed","b":2,"z":1},{"b":4}] {"a":11,"b":12} {"a":1,"b":2}
+300 {"id":299,"name":"n299","tags":["a","b"],"owner":{"id":5,"ok":false},"note":null} true
+[{"a":1,"中":"文"},{"a":2,"中":"文"}] a,中
+200 199 same
+SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+SyntaxError: Expected ':' after property name in JSON at position 5 (line 1 column 6)
+SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+SyntaxError: Expected double-quoted property name in JSON at position 16 (line 1 column 17)
+SyntaxError: Expected ':' after property name in JSON at position 10 (line 1 column 11)
+SyntaxError: Expected ':' after property name in JSON at position 13 (line 1 column 14)
+SyntaxError: Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)
+SyntaxError: Unexpected token ']', "[1,]" is not valid JSON
+SyntaxError: Bad control character in string literal in JSON at position 3 (line 1 column 4)
+SyntaxError: Bad escaped character in JSON at position 2 (line 1 column 3)
+SyntaxError: Bad Unicode escape in JSON at position 5 (line 1 column 6)
+SyntaxError: Unterminated string in JSON at position 4 (line 1 column 5)

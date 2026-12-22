@@ -352,35 +352,78 @@ fn constructor_name(cx: &mut Cx, o: &Handle) -> Result<String, Throw> {
 }
 
 /// QuoteJSONString: `"`, the units with `"`, `\` and the control characters escaped (the short
-/// forms where JSON has them, `\u00XX` otherwise) and a lone surrogate as `\uDXXX`, `"`.
+/// forms where JSON has them, `\u00XX` otherwise) and a lone surrogate as `\uDXXX`, `"`. The
+/// units between two escapes are found in one scan and appended in one copy.
 fn quote(out: &mut StrBuf, u: Units) {
     out.push_latin1(b"\"");
-    let mut i = 0;
-    while i < u.len() {
-        let c = u.at(i);
-        match c {
-            0x22 => out.push_latin1(b"\\\""),
-            0x5c => out.push_latin1(b"\\\\"),
-            0x08 => out.push_latin1(b"\\b"),
-            0x0c => out.push_latin1(b"\\f"),
-            0x0a => out.push_latin1(b"\\n"),
-            0x0d => out.push_latin1(b"\\r"),
-            0x09 => out.push_latin1(b"\\t"),
-            0..0x20 => hex_escape(out, c),
-            0xd800..0xdc00 if i + 1 < u.len() && (0xdc00..0xe000).contains(&u.at(i + 1)) => {
-                out.push_unit(c);
-                out.push_unit(u.at(i + 1));
+    match u {
+        Units::Narrow(b) => {
+            let mut run = 0;
+            for (i, &c) in b.iter().enumerate() {
+                if ESCAPED[c as usize] {
+                    out.push_latin1(&b[run..i]);
+                    escape(out, c as u16);
+                    run = i + 1;
+                }
+            }
+            out.push_latin1(&b[run..]);
+        }
+        Units::Wide(w) => {
+            let (mut run, mut i) = (0, 0);
+            while i < w.len() {
+                let c = w[i];
+                if c < 0x100 && ESCAPED[c as usize] {
+                    out.push_units(Units::Wide(&w[run..i]));
+                    escape(out, c);
+                    run = i + 1;
+                } else if (0xd800..0xe000).contains(&c) {
+                    if c < 0xdc00 && i + 1 < w.len() && (0xdc00..0xe000).contains(&w[i + 1]) {
+                        // A pair stays as it is.
+                        i += 1;
+                    } else {
+                        out.push_units(Units::Wide(&w[run..i]));
+                        hex_escape(out, c);
+                        run = i + 1;
+                    }
+                }
                 i += 1;
             }
-            0xd800..0xe000 => hex_escape(out, c),
-            _ => out.push_unit(c),
+            out.push_units(Units::Wide(&w[run..]));
         }
-        i += 1;
     }
     out.push_latin1(b"\"");
 }
 
+/// The units below 0x100 that QuoteJSONString escapes: `"`, `\` and the control characters.
+const ESCAPED: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = true;
+        i += 1;
+    }
+    t[0x22] = true;
+    t[0x5c] = true;
+    t
+};
+
+/// The escape of a unit `ESCAPED` marks.
+fn escape(out: &mut StrBuf, c: u16) {
+    match c {
+        0x22 => out.push_latin1(b"\\\""),
+        0x5c => out.push_latin1(b"\\\\"),
+        0x08 => out.push_latin1(b"\\b"),
+        0x0c => out.push_latin1(b"\\f"),
+        0x0a => out.push_latin1(b"\\n"),
+        0x0d => out.push_latin1(b"\\r"),
+        0x09 => out.push_latin1(b"\\t"),
+        _ => hex_escape(out, c),
+    }
+}
+
 /// `\uXXXX`, lowercase.
 fn hex_escape(out: &mut StrBuf, c: u16) {
-    out.push_str(&format!("\\u{c:04x}"));
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let d = |shift: u16| HEX[(c >> shift & 0xf) as usize];
+    out.push_latin1(&[b'\\', b'u', d(12), d(8), d(4), d(0)]);
 }
