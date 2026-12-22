@@ -15,6 +15,7 @@ mod concat;
 mod fib;
 mod hostcalls;
 mod intloop;
+mod json;
 mod mandelbrot;
 mod mat4;
 mod mat4struct;
@@ -22,6 +23,7 @@ mod nbody;
 mod parser;
 mod particles;
 mod raysphere;
+mod sort;
 mod vecmath;
 
 use std::time::Instant;
@@ -49,6 +51,7 @@ fn main() {
         "concat" => concat::main,
         "fib" => fib::main,
         "intloop" => intloop::main,
+        "json" => json::main,
         "mandelbrot" => mandelbrot::main,
         "mat4" => mat4::main,
         "mat4struct" => mat4struct::main,
@@ -56,6 +59,7 @@ fn main() {
         "parser" => parser::main,
         "particles" => particles::main,
         "raysphere" => raysphere::main,
+        "sort" => sort::main,
         "vecmath" => vecmath::main,
         "hostcalls/empty" => hostcalls::empty,
         "hostcalls/set4" => hostcalls::set4_loop,

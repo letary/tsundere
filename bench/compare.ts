@@ -97,8 +97,8 @@ const engines: Engine[] = [
 ].filter((e) => !e.exe.includes(root) || existsSync(e.exe));
 
 const nativeNames = new Set([
-  "array", "classes", "collections", "concat", "fib", "intloop", "mandelbrot", "mat4", "mat4struct",
-  "nbody", "parser", "particles", "raysphere", "vecmath",
+  "array", "classes", "collections", "concat", "fib", "intloop", "json", "mandelbrot", "mat4", "mat4struct",
+  "nbody", "parser", "particles", "raysphere", "sort", "vecmath",
 ]);
 const typedOf = (dir: string, name: string) => {
   const f = join(dir, name + ".ts");

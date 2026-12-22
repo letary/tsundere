@@ -1,9 +1,10 @@
 # Benchmarks
 
-Nineteen programs on tsundere, QuickJS, Hermes, V8 and as native Rust; what a call of a host
+Twenty-one programs on tsundere, QuickJS, Hermes, V8 and as native Rust; what a call of a host
 function costs; start-up. Measured 2026-12-15 on a desktop x64 (AMD Ryzen 9 9900X, Windows 11),
 tsundere 79eeabd, node v24.15.0, QuickJS 2026-06-04, Hermes hermes-v260318099.0.9 (the one React
-Native 0.89 ships); the `events` rows 2026-12-18, on dd9f525.
+Native 0.89 ships); the `events` rows 2026-12-18, on dd9f525; the `json` and `sort` rows 2026-12-22,
+on a1b5f68.
 
 ## Who is who
 
@@ -22,7 +23,7 @@ Native 0.89 ships); the `events` rows 2026-12-18, on dd9f525.
 Milliseconds, the best of 7 rounds, timed inside the program. The first eleven programs have a
 source with declared types (`bench/typed/*.ts`: classes of `f64` fields, `f64` / `i32`), which is what
 both tsundere columns run; the other engines run the plain JavaScript (`bench/*.js`). The last
-eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has nothing to say.
+ten declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has nothing to say.
 
 | | tsun | tsun-dere | qjs | hermes | v8-jitless | v8 | native |
 |---|---|---|---|---|---|---|---|
@@ -41,8 +42,10 @@ eight declare nothing, so `tsun` runs what everyone runs and `tsun-dere` has not
 | classes | 180 | | 523 | 240 | 230 | 14.8 | 2.66 |
 | collections | 75.1 | | 217 | 165 | 127 | 67.1 | 45.0 |
 | concat | 65.3 | | 201 | 92 | 52.9 | 16.7 | 13.1 |
+| json | 88.0 | | 757 | 308 | 197 | 198 | 335 |
 | parser | 86.3 | | 316 | 149 | 91.6 | 25.7 | 24.7 |
 | regexp | 91.0 | | 165 | 197 | 48.3 | 18.4 | |
+| sort | 125 | | 474 | 1469 | 246 | 204 | 95.4 |
 | strings | 101 | | 235 | 202 | 132 | 81.2 | |
 | table | 97.8 | | 128 | 165 | 157 | 141 | |
 
@@ -65,14 +68,14 @@ The first eleven without their types: `tsun` on the plain JavaScript, the text H
 What the numbers say:
 
 - **Against the interpreters, `tsun` wins**, the numeric programs with their types declared. It is
-  1.3 to 5.6 times as fast as QuickJS on every program, 1.01 to 2.2 times as fast as Hermes, and
-  faster than V8's interpreter on all but `concat` and `regexp`.
+  1.3 to 8.6 times as fast as QuickJS on every program, 1.01 to 3.5 times as fast as Hermes (and
+  11.8 times on `sort`), and faster than V8's interpreter on all but `concat` and `regexp`.
 - **Hermes comes closest, and on plain arithmetic it is ahead.** Its compiler proves by itself
   where a value is a number and gives those operations instructions of their own (`MulN`,
   `AddN`): on the plain JavaScript it is 1.1 to 1.8 times as fast as `tsun` on `mandelbrot`,
   `particles`, `mat4`, `mat4struct` and `raysphere`. Declared, they are `tsun`'s again, by 1 %
-  (`mandelbrot`) to 28 % (`mat4`). On the other fourteen `tsun` is ahead on the same text, by 4 %
-  (`events`) to 2.2 times (`collections`); `fib`, whose numbers come in as a call's
+  (`mandelbrot`) to 28 % (`mat4`). On the other sixteen `tsun` is ahead on the same text, by 4 %
+  (`events`) to 3.5 times (`json`), and 11.8 times on `sort`; `fib`, whose numbers come in as a call's
   arguments, gets none of those instructions.
 - **`tsun-dere` is 1.3 to 7.6 times `tsun`** where the types are declared (but on `events`, below): most on fields in
   place (`particles`) and loops of arithmetic (`intloop`, `mandelbrot`), least where every
@@ -89,10 +92,17 @@ What the numbers say:
   tracked by closures. Little of it is arithmetic, so the types give 16 % and the JIT nothing
   (5 % slower than `tsun`, its compiling included): what it measures is calls, closures, `Map` and allocation.
 - **Code that declares nothing is interpreted**, with the JIT or without. There V8's JIT is
-  1.1 to 12.2 times as fast as `tsun` (and slower on `table`).
+  1.1 to 12.2 times as fast as `tsun` (and slower on `table`, `json` and `sort`).
 - **V8's JIT is ahead of `tsun-dere`** on every typed program: least on `mandelbrot` (1.1 times),
   1.2 on `particles`, 1.6 on `fib`, most on `vecmath` (5.5).
-- **Native code** is 1.2 (`mandelbrot`) to 68 times as fast as tsundere's best.
+- **`json` and `sort` are the engine's own code**, which no JIT speeds up: `JSON.stringify` and
+  `JSON.parse` of what an API answers with (2000 records, 250 KB of text), and sorts of numbers,
+  records and strings. `tsun` writes a plain object from its slots and makes a parsed one at its
+  `}` with its final shape; a sort of numbers by `(p, q) => p - q` calls nothing, and their
+  default order makes no strings (`bench/micro/builtins.js` times each of these alone, beside
+  JavaScriptCore's interpreter).
+- **Native code** is 1.2 (`mandelbrot`) to 68 times as fast as tsundere's best. Native `json` is
+  `serde_json` with its dynamic `Value`, not a program that declares the document's type.
 - **`regexp` takes 91 to 93 ms on `tsun` every round** again. The `dere` build, which interprets
   it the same way, still takes one of two times, 91 ms or 141, alternately (the median 140).
   The cell is the best, as everywhere.
@@ -103,7 +113,8 @@ What each program stresses: `mandelbrot`, `intloop`, `fib` arithmetic, loops and
 classes, methods called per instance, a host written twice per instance; `events` handlers called
 through listeners, an object per event; `array`, `classes`, `collections`,
 `parser` everyday JavaScript (closures, polymorphic calls, `Map` / `Set`, exceptions); `concat`,
-`strings`, `regexp`, `table` the library (strings, regular expressions, JSON, big objects).
+`strings`, `regexp`, `table`, `json`, `sort` the library (strings, regular expressions, JSON, big
+objects, sorting).
 
 ## Through a bundler
 

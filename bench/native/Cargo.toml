@@ -2,11 +2,16 @@
 # Its own workspace (not a member of the engine's), built into target/native:
 #   cargo build --release --manifest-path bench/native/Cargo.toml --target-dir target/native
 # The profile is the engine's release profile; no SIMD intrinsics, no unsafe, no target-cpu.
+# One dependency, for the `json` program alone: serde_json, the JSON a Rust program would use, with
+# objects that keep their keys in order as a JS object does.
 [package]
 name = "bench-native"
 version = "0.0.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [workspace]
 
