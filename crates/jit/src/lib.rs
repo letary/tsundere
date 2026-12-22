@@ -139,6 +139,9 @@ struct Watch {
     retiers: u32,
     /// The sites the newest code inlines, by pc (its own: a body's are not looked at).
     inlined_now: Vec<usize>,
+    /// The sites of the newest code and its bodies that may yet be found to call a builtin
+    /// compiled code reads itself (`Plan::quick_open`), each its function and pc.
+    quick_open: Vec<(usize, usize)>,
 }
 
 /// What code made at a function's first call was compiled from, which `tier` compares with what
@@ -424,7 +427,8 @@ unsafe fn compile_again(p: *mut Proto) -> Option<JitEntry> {
 
 /// What code calls at its `calls`th entry (and later ones, four times as far apart each) when a
 /// site of it may have its callees compiled in later (`Plan::inline_pending`: it had no record
-/// yet, or was not called as often as compiling the bodies is worth, `inline::hot`): the function
+/// yet, or was not called as often as compiling the bodies is worth, `inline::hot`), or be found
+/// to call a builtin compiled code reads itself (`Plan::quick_open`): the function
 /// compiled again, as `tier` does, when one of its sites is ready now (`inline::worth`); else
 /// nothing (0), the code stays, and its count starts again.
 extern "C" fn retier(p: *mut Proto) -> usize {
@@ -456,12 +460,15 @@ extern "C" fn retier(p: *mut Proto) -> usize {
 
 /// Whether compiling `p` again now would compile into it a callee its newest code does not have:
 /// a site of it its newest code does not inline saw functions it may inline and called them as
-/// often as that is worth (`inline::worth`). What a recompile reads besides `p.code`: the sites'
-/// records (`inline::Seen`), a table of the JIT's own. Cheap: a walk of the code and a lookup a
-/// call site; it borrows `WATCH`, so it is called with no borrow of it held.
+/// often as that is worth (`inline::worth`); or a site of it or of its bodies that the newest code
+/// calls through the VM was found to call a builtin compiled code reads itself (`Plan::quick`).
+/// What a recompile reads besides `p.code`: the sites' records (`inline::Seen`), a table of the
+/// JIT's own. Cheap: a walk of the code and a lookup a call site; it borrows `WATCH`, so it is
+/// called with no borrow of it held.
 pub(crate) fn has_inline_candidates(p: &Proto) -> bool {
-    let done = WATCH.with(|w| w.borrow().get(&(p as *const Proto as usize)).map(|r| r.inlined_now.clone()).unwrap_or_default());
-    inline::on() && inline::worth(p, &done)
+    let (done, open) = WATCH.with(|w| w.borrow().get(&(p as *const Proto as usize)).map(|r| (r.inlined_now.clone(), r.quick_open.clone())).unwrap_or_default());
+    // SAFETY: the functions of the newest code's bodies are held (`inline::hold`).
+    (inline::on() && inline::worth(p, &done)) || open.iter().any(|&(f, pc)| inline::native_at(unsafe { &*(f as *const Proto) }, pc).is_some_and(|m| m.is_some()))
 }
 
 /// The most entries code counts before it asks `retier` once more.
@@ -988,6 +995,7 @@ impl Jit {
                 inline::hold(&plan);
                 rec.countdown = tier_at.filter(|t| t.1 == retier as *const () as usize).map(|t| t.0);
                 rec.inlined_now = plan.inlines.keys().copied().collect();
+                rec.quick_open = plan::quick_open_of(&plan, p);
                 rec.first = first.take();
             });
         }
@@ -1001,7 +1009,7 @@ impl Jit {
         if self.log {
             let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
             eprintln!(
-                "tsundere-jit: compiled {} ({} words, {covered} instructions, {typed} typed -> {size} bytes) in {:.3} ms (analysis {:.3}, IR {:.3}, cranelift {:.3}); leaves at {}{}",
+                "tsundere-jit: compiled {} ({} words, {covered} instructions, {typed} typed -> {size} bytes) in {:.3} ms (analysis {:.3}, IR {:.3}, cranelift {:.3}); leaves at {}{}{}",
                 p.name,
                 p.code.len(),
                 r.ms,
@@ -1012,6 +1020,10 @@ impl Jit {
                 match plan::describe_inlines(&plan) {
                     d if d.is_empty() => String::new(),
                     d => format!("; inlined ({} instructions): {d}", plan::inlined(&plan)),
+                },
+                match plan::describe_quick(&plan) {
+                    d if d.is_empty() => String::new(),
+                    d => format!("; reads: {d}"),
                 },
             );
         }

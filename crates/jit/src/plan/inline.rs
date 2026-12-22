@@ -29,6 +29,17 @@ pub struct Site {
     pub bodies: Vec<Body>,
     pub known: Vec<*const Proto>,
     pub path: Vec<u32>,
+    /// The argument whose instance is not made (`scalar.rs`, `removable`), if one is.
+    pub virt: Option<Virt>,
+}
+
+/// An argument of an inlined call whose instance the `NewStruct` right before the call does not
+/// make: the caller's register, each body's (`this` 0, the arguments from 1), the `NewStruct`'s pc.
+#[derive(Clone, Copy, Debug)]
+pub struct Virt {
+    pub reg: usize,
+    pub param: usize,
+    pub new_pc: usize,
 }
 
 /// The most instructions of a function inlined (reachable from its start), its levels (a body's
@@ -72,10 +83,15 @@ pub fn plan_inlines(plan: &mut Plan, p: &Proto) {
 fn sites(plan: &mut Plan, p: &Proto, path: &[u32], chain: &[*const Proto], known: &Known, budget: &mut usize) {
     let mut pcs: Vec<usize> = plan.direct.iter().filter(|(_, d)| d.callee.is_none() && d.host.is_none()).map(|(&pc, _)| pc).collect();
     pcs.sort_unstable();
+    // The instances the caller made that each site's arguments hold fresh (`scalar.rs`).
+    let at: Vec<usize> = pcs.iter().filter_map(|&pc| plan.ins.iter().position(|i| i.pc == pc)).collect();
+    let fresh = if scalar::knowing() { scalar::fresh(plan, p, &at) } else { HashMap::new() };
     for pc in pcs {
         let Some(n) = plan.ins.iter().position(|i| i.pc == pc) else { continue };
         let i = &plan.ins[n];
-        if !matches!(i.op(), Op::Call | Op::CallM) {
+        // A site that called a builtin whose read compiled code makes itself (`Plan::quick`)
+        // inlines nothing: the read runs with uncounted registers as they are.
+        if !matches!(i.op(), Op::Call | Op::CallM) || plan.quick.contains_key(&pc) {
             continue;
         }
         let (a, nargs) = (i.a(), i.b());
@@ -109,6 +125,10 @@ fn sites(plan: &mut Plan, p: &Proto, path: &[u32], chain: &[*const Proto], known
         let st = state_at(plan, p, n);
         let this = (i.op() == Op::CallM).then_some(a + 3);
         let args: Vec<usize> = (a + 4..a + 4 + nargs).collect();
+        let facts: Vec<scalar::Fact> = match fresh.get(&n) {
+            Some(st) => args.iter().enumerate().filter_map(|(k, &r)| Some(scalar::Fact { reg: 1 + k, class: scalar::class_of(&plan.ins[st[r]?], p) })).collect(),
+            None => Vec::new(),
+        };
         let mut bodies = Vec::new();
         let mut skipped = other;
         for q in ok {
@@ -118,7 +138,9 @@ fn sites(plan: &mut Plan, p: &Proto, path: &[u32], chain: &[*const Proto], known
             let generic: HashSet<usize> = known.generic.iter().filter(|(s, _)| *s == at).map(|(_, x)| *x).collect();
             let planned = GENERIC.with(|g| {
                 let before = g.replace(generic);
+                let told = scalar::FACTS.with(|f| f.replace(facts.clone()));
                 let r = analyze_in(qp, Some(&entry));
+                scalar::FACTS.with(|f| f.replace(told));
                 g.replace(before);
                 r
             });
@@ -135,15 +157,38 @@ fn sites(plan: &mut Plan, p: &Proto, path: &[u32], chain: &[*const Proto], known
                 let mut deeper = chain.to_vec();
                 deeper.push(q);
                 sites(&mut bp, qp, &at, &deeper, known, budget);
-                plan.inline_pending |= bp.inline_pending;
             }
+            // A site of the body may have its callees compiled in later, or be found to call a
+            // builtin compiled code reads itself (`quick_calls`).
+            plan.inline_pending |= bp.inline_pending;
             bodies.push(Body { proto: q, plan: bp, this, args: args.clone() });
         }
         if !bodies.is_empty() {
-            plan.inlines.insert(pc, Site { bodies, known: skipped, path: at });
+            let virt = if scalar::removing() { fresh.get(&n).and_then(|st| removed(plan, p, n, &args, &bodies, st)) } else { None };
+            if let Some(v) = virt {
+                plan.removed.insert(v.new_pc, pc);
+            }
+            plan.inlines.insert(pc, Site { bodies, known: skipped, path: at, virt });
             plan.record.insert(pc);
         }
     }
+}
+
+/// The argument of the call `plan.ins[n]` (of `p`; its argument registers `args`, `st` what they
+/// hold fresh) whose instance need not be made (`scalar.rs`): made by the `NewStruct` right before
+/// the call, of a class of numbers alone, and given to bodies none of which lets it go.
+fn removed(plan: &Plan, p: &Proto, n: usize, args: &[usize], bodies: &[Body], st: &[Option<usize>]) -> Option<Virt> {
+    args.iter().enumerate().find_map(|(k, &r)| {
+        let m = st[r]?;
+        let new = &plan.ins[m];
+        if m + 1 != n || new.next() != plan.ins[n].pc {
+            return None;
+        }
+        let class = scalar::class_of(new, p);
+        // SAFETY: functions some closure had, which live as long as their module.
+        let ok = scalar::numbers_only(class) && bodies.iter().all(|b| b.plan.entry.rep.get(1 + k) == Some(&Rep::Loaded) && scalar::removable(&b.plan, unsafe { &*b.proto }, 1 + k, class));
+        ok.then_some(Virt { reg: r, param: 1 + k, new_pc: new.pc })
+    })
 }
 
 /// Whether a closure of `q` called with `nargs` arguments from the functions of `chain` (the one
@@ -228,12 +273,15 @@ pub fn describe(plan: &Plan) -> String {
     pcs.sort();
     let mut out = Vec::new();
     for pc in pcs {
-        for b in &plan.inlines[pc].bodies {
+        let site = &plan.inlines[pc];
+        // An instance not made for the site's bodies: `(no new@pc)`, the `NewStruct`'s pc.
+        let virt = site.virt.map_or(String::new(), |v| format!(" (no new@{})", v.new_pc));
+        for b in &site.bodies {
             // SAFETY: as in `sites`.
             let name = unsafe { &(*b.proto).name };
             let name = if name.is_empty() { "<anonymous>" } else { name.as_str() };
             let inner = describe(&b.plan);
-            out.push(if inner.is_empty() { format!("{name}@{pc}") } else { format!("{name}@{pc} [{inner}]") });
+            out.push(if inner.is_empty() { format!("{name}@{pc}{virt}") } else { format!("{name}@{pc}{virt} [{inner}]") });
         }
     }
     out.join(", ")

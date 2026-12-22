@@ -20,7 +20,10 @@
 //                             functions compiled: a case that exists to exercise the JIT fails
 //                             when the JIT stops compiling it. `a inlines b`: a compile of `a`
 //                             compiled the callee `b` into it (docs/jit.md, "Inlined callees").
-//                             The line may repeat.
+//                             `a reads Map.get`: a compile of `a` made a call of that builtin a
+//                             read of its receiver's table (docs/jit.md, "Reads of a map").
+//                             `a removes b`: and made no instance an argument of it held there
+//                             ("Objects made for a body"). The line may repeat.
 //   // @skip: <reason>        a known failure (a bug or a missing feature): not run, listed at the
 //                             end. These are the bug reports: the case stays as it should be.
 //   // @skip(jit,stats): <r>  the same, on those executors only. A name also covers the executors
@@ -325,8 +328,20 @@ function checkJit(c: Case, e: Executor, r: Result): string | undefined {
       (m) => m[1] === caller && m[2].split(/[\s,\[\]]+/).some((s) => s.startsWith(callee + "@")),
     );
   };
-  const missing = c.jit.filter((f) => (f.includes(" inlines ") ? !inlined(f) : !compiled.has(f)));
-  if (missing.length) return `the JIT did not compile ${missing.map((f) => `\`${f}\``).join(", ")} (@jit; \`a inlines b\`: a with b compiled into it)`;
+  // `caller reads Map.get`: a compile of the caller that reads the builtin's table itself.
+  const reads = (f: string) => {
+    const [caller, builtin] = f.split(" reads ").map((s) => s.trim());
+    return [...r.stderr.matchAll(/^tsundere-jit: compiled (\S+) \(.*; reads: (.*)$/gm)].some((m) => m[1] === caller && m[2].split(/[\s,]+/).some((s) => s.startsWith(builtin + "@")));
+  };
+  // `caller removes callee`: such a compile that made no instance its argument held (`b@pc (no new@pc)`).
+  const removed = (f: string) => {
+    const [caller, callee] = f.split(" removes ").map((s) => s.trim());
+    return [...r.stderr.matchAll(/^tsundere-jit: compiled (\S+) \(.*; inlined \(\d+ instructions\): (.*)$/gm)].some(
+      (m) => m[1] === caller && m[2].split(/[,\[\]]+/).some((s) => s.trim().startsWith(callee + "@") && s.includes(" (no new@")),
+    );
+  };
+  const missing = c.jit.filter((f) => (f.includes(" inlines ") ? !inlined(f) : f.includes(" removes ") ? !removed(f) : f.includes(" reads ") ? !reads(f) : !compiled.has(f)));
+  if (missing.length) return `the JIT did not compile ${missing.map((f) => `\`${f}\``).join(", ")} (@jit; \`a inlines b\`: a with b compiled into it; \`a removes b\`: and no instance made for it; \`a reads Map.get\`: a reading the map itself)`;
   return undefined;
 }
 

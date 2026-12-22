@@ -120,6 +120,8 @@ pub mod layout {
     pub const CLOSURE_DIRECT: i32 = offset_of!(Closure, direct) as i32;
     /// `Header::b` (a closure's register count) and `Header::a` (its parameter count).
     pub const HDR_B: i32 = offset_of!(Header, b) as i32;
+    /// `Header::c`: a native's mark (`quick_fn`).
+    pub const HDR_C: i32 = offset_of!(Header, c) as i32;
     pub const VM_STACK_END: i32 = offset_of!(crate::vm::Vm, stack_end) as i32;
     /// `Vm::native.top`: where an entry into the VM from a native's call puts its frames, which a
     /// raw call of a host function from compiled code sets as a native's call does.

@@ -1,0 +1,58 @@
+0 one one one two.5 nan nan zero zero empty ab ab undefined obj undefined sym undefined true undefined null undef big big undefined 23
+1 one one one two.5 nan nan zero zero empty ab ab undefined obj undefined sym undefined true undefined null undef big big undefined 23
+2 one one one two.5 nan nan zero zero empty ab ab undefined obj undefined sym undefined true undefined null undef big big undefined 23
+3 one one one two.5 nan nan zero zero empty ab ab undefined obj undefined sym undefined true undefined null undef big big undefined 23
+4 one one one two.5 nan nan zero zero empty ab ab undefined obj undefined sym undefined true undefined null undef big big undefined 23
+5 one one one two.5 nan nan zero zero empty ab ab undefined obj undefined sym undefined true undefined null undef big big undefined 23
+sum 0 41764
+sum 1 42803
+sum 2 43843
+sum 3 44884
+sum 4 45926
+sum 5 46969
+has 0 1000874498 546551 undef,one,undef,one,undef,one, u,undefined,u,undefined,u,undefined,
+has 1 1000874498 546551 undef,one,undef,one,undef,one, u,undefined,u,undefined,u,undefined,
+has 2 1000874498 546551 undef,one,undef,one,undef,one, u,undefined,u,undefined,u,undefined,
+has 3 1000874498 546551 undef,one,undef,one,undef,one, u,undefined,u,undefined,u,undefined,
+has 4 1000874498 546551 undef,one,undef,one,undef,one, u,undefined,u,undefined,u,undefined,
+has 5 1000874498 546551 undef,one,undef,one,undef,one, u,undefined,u,undefined,u,undefined,
+churn 0 472 8
+churn 1 511.5 8
+churn 2 544 8
+churn 3 577.5 8
+churn 4 612 8
+churn 5 647.5 8
+kept 0 10 9 0
+kept 1 20 10 0
+kept 2 30 11 0
+kept 3 40 12 0
+last 0 7 7
+last 1 12 12
+last 2 17 17
+last 3 24 24
+last 4 31 31
+last 5 40 40
+plain plain plain ab undefined 3 0
+own own sub own undefined own undefined 3 3
+shadow own property 1 own property ab own property NaN 3
+borrowed TypeError
+proxied TypeError TypeError
+a set TypeError 7
+frozen frozen undefined frozen nan 3 5
+orphan orphan undefined undefined 3 1
+call one TypeError true
+replaced replaced 1 true replaced ab true replaced NaN true 3 replaced undefined true,replaced 1 true,replaced undefined true,replaced 1 true,replaced undefined true,replaced 1 true,
+put back one ab nan 3 3009
+again 0 one ab nan 3 10135
+again 1 plain plain ab undefined 3 10135
+again 2 one ab nan 3 10135
+again 3 plain plain ab undefined 3 10135
+body 0 556.25
+body 1 557.25
+body 2 567.25
+body 3 667.25
+body 4 667.5
+body 5 668.5
+body 6 678.5
+body 7 778.5
+body 2 11 TypeError

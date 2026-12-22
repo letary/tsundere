@@ -62,9 +62,18 @@ pub struct Field {
     pub kind: u32,
 }
 
+thread_local! {
+    /// The accesses the facts at a body's entry prove (`scalar::known`), while its groups are
+    /// made: no group's, as if they were no field accesses.
+    static PROVED: std::cell::RefCell<std::collections::HashSet<usize>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
 /// The register a field access reads its receiver from, and the field, when `i` is one.
-fn site(i: &Ins, p: &Proto) -> Option<(usize, Field)> {
+pub(super) fn site(i: &Ins, p: &Proto) -> Option<(usize, Field)> {
     use tsundere_core::interp::jit::{FIELD_F64, FIELD_I32, FIELD_READ, FIELD_WRITE};
+    if PROVED.with(|k| k.borrow().contains(&i.pc)) {
+        return None;
+    }
     // A guess given up (`generic`), or a guarded read the interpreter saw miss (`missed`: its
     // values are not all of the layout, an array of an interface's objects filled with ordinary
     // literals): the access is its own, with its own cache and slow path, where a group's lead
@@ -210,8 +219,10 @@ fn join(a: &Last, b: &Last) -> Last {
 /// the access `n` found for its receiver before it (`found`).
 fn transfer(st: &mut Last, n: usize, i: &Ins, p: &Proto, found: &mut Option<Option<usize>>) -> Last {
     let nregs = st.len();
-    // A property's access in a group (`site`) is a proof or an exit: quiet as a declared field's.
-    if !quiet(i.class) && site(i, p).is_none() && elem_site(i, p).is_none() {
+    // A property's access in a group (`site`) is a proof or an exit: quiet as a declared field's;
+    // one a fact proves is a load or a store.
+    let proved = PROVED.with(|k| k.borrow().contains(&i.pc));
+    if !proved && !quiet(i.class) && site(i, p).is_none() && elem_site(i, p).is_none() {
         st.fill(None);
         return st.clone();
     }
@@ -244,9 +255,39 @@ fn transfer(st: &mut Last, n: usize, i: &Ins, p: &Proto, found: &mut Option<Opti
 
 /// The groups of `plan`'s typed field accesses: what each pooled access is, by pc, and each
 /// group's fields.
+///
+/// The accesses a body's facts prove (`scalar::known`: of an instance its caller made) are in a
+/// group of their own, with no lead: each reads or writes the layout's slot with no test, and
+/// takes part in no other group (another's lead proves nothing of a slot of theirs).
 pub(super) fn field_groups(plan: &Plan, p: &Proto) -> (HashMap<usize, Pooled>, Vec<Vec<Field>>) {
     let none = (HashMap::new(), Vec::new());
-    if std::env::var_os("TSUN_DERE_GROUPS").is_some_and(|v| v == "0") || !plan.ins.iter().any(|i| site(i, p).is_some() || elem_site(i, p).is_some()) {
+    if std::env::var_os("TSUN_DERE_GROUPS").is_some_and(|v| v == "0") {
+        return none;
+    }
+    let facts = scalar::FACTS.with(|f| f.borrow().clone());
+    let known = if facts.is_empty() { HashMap::new() } else { scalar::known(plan, p, &facts) };
+    PROVED.with(|k| *k.borrow_mut() = known.keys().copied().collect());
+    let (mut pooled, mut groups) = made_groups(plan, p);
+    PROVED.with(|k| k.borrow_mut().clear());
+    if !known.is_empty() {
+        let mut fs: Vec<Field> = Vec::new();
+        let mut pcs: Vec<(&usize, &(usize, Field))> = known.iter().collect();
+        pcs.sort_by_key(|(pc, _)| **pc);
+        for (&pc, &(_, f)) in pcs {
+            if !fs.contains(&f) {
+                fs.push(f);
+            }
+            pooled.insert(pc, Pooled::Follow(groups.len(), f.slot));
+        }
+        groups.push(fs);
+    }
+    (pooled, groups)
+}
+
+/// `field_groups` of the accesses no fact proves.
+fn made_groups(plan: &Plan, p: &Proto) -> (HashMap<usize, Pooled>, Vec<Vec<Field>>) {
+    let none = (HashMap::new(), Vec::new());
+    if !plan.ins.iter().any(|i| site(i, p).is_some() || elem_site(i, p).is_some()) {
         return none;
     }
     let nregs = p.nregs as usize;

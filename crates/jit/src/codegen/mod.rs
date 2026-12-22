@@ -90,6 +90,7 @@ mod calls;
 mod elems;
 mod inline;
 mod props;
+mod scalar;
 
 /// The crate's own slow paths (lib.rs), by address.
 #[derive(Clone, Copy)]
@@ -229,6 +230,8 @@ pub struct Gen<'a> {
     /// The inlined sites, each its path and the functions it was compiled for, by the index its
     /// miss counter reports (the JIT's `inline_missed`): the earlier versions' first.
     inline_sites: Vec<(Vec<u32>, Vec<usize>)>,
+    /// The registers of the frame being made that hold an instance not made (`scalar.rs`).
+    virt: Vec<(usize, scalar::Virtual)>,
 }
 
 /// What generating a function gives besides its IR: where its code leaves because a guess failed
@@ -317,6 +320,7 @@ impl<'a> Gen<'a> {
             vpcs: Vec::new(),
             vpc_of: HashMap::new(),
             inline_sites: Vec::new(),
+            virt: Vec::new(),
         }
     }
 
@@ -583,6 +587,9 @@ impl<'a> Gen<'a> {
             vmj::prove_fields as *const () as usize,
             vmj::check_kept as *const () as usize,
             vmj::math_f as *const () as usize,
+            vmj::quick_get as *const () as usize,
+            vmj::quick_map_has as *const () as usize,
+            vmj::quick_set_has as *const () as usize,
             f.fmod,
             f.to_int32,
             f.mul_wrap,
@@ -718,7 +725,12 @@ impl<'a> Gen<'a> {
                 let x = self.b.use_var(self.vf[r]);
                 self.b.ins().bitcast(I64, MemFlagsData::new(), x)
             }
-            Rep::Loaded | Rep::Boxed => self.b.use_var(self.vb[r]),
+            Rep::Loaded | Rep::Boxed => {
+                // An instance not made is no value until it is made (`scalar.rs`): the plan proved
+                // nothing reads it as one.
+                assert!(self.virt.iter().all(|(x, _)| *x != r), "tsundere-jit: {}: r{r}, an instance not made, read as a value", self.p.name);
+                self.b.use_var(self.vb[r])
+            }
             Rep::Borrowed => {
                 let v = self.b.use_var(self.vb[r]);
                 if self.check {
@@ -828,6 +840,30 @@ impl<'a> Gen<'a> {
         let (rel, cont) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(heap, rel, &[], cont, &[]);
         self.b.switch_to_block(rel);
+        self.call_fn(vmj::release as *const () as usize, &[I64], None, &[v]);
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+
+    /// Gives back the count of `v` (the caller's) where uncounted registers may be live: inline when
+    /// it is not the last, which frees nothing and so no value they read; the last through the VM
+    /// (`release_if_heap`: kept first, `call_fn`), which the instruction at `pc` counts.
+    fn drop_count(&mut self, v: ir::Value, pc: usize) {
+        let heap = self.is_heap(v);
+        let (cell, dec, last, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(last);
+        self.b.ins().brif(heap, cell, &[], cont, &[]);
+        self.b.switch_to_block(cell);
+        let p = self.ptr(v);
+        let rc = self.b.ins().load(I32, mem(), p, layout::RC);
+        let one = self.b.ins().icmp_imm_u(IntCC::Equal, rc, 1);
+        self.b.ins().brif(one, last, &[], dec, &[]);
+        self.b.switch_to_block(dec);
+        let rc = self.b.ins().iadd_imm_s(rc, -1);
+        self.b.ins().store(mem(), rc, p, layout::RC);
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(last);
+        self.count("last count given back through the VM", pc);
         self.call_fn(vmj::release as *const () as usize, &[I64], None, &[v]);
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(cont);
@@ -1100,6 +1136,10 @@ impl<'a> Gen<'a> {
     /// raised pending: stores the compiled registers and returns.
     fn exit(&mut self, pc: usize, throw: bool) {
         self.count(if throw { "exit (exception)" } else { "exit" }, pc);
+        // An instance not made, which the interpreter would find in a register: made there.
+        if !self.virt.is_empty() {
+            self.virtual_exit(pc, throw);
+        }
         if !throw || self.handled(pc) {
             // What the interpreter can read from `pc` on (a handler's registers included).
             // What the interpreter can read from `pc` on and the frame does not hold: the
@@ -1416,6 +1456,10 @@ impl<'a> Gen<'a> {
     }
 
     fn ins_of(&mut self, i: &Ins, edges: &Edges) {
+        // A field of an instance not made: its variable (`scalar.rs`).
+        if !self.virt.is_empty() && self.virtual_access(i, edges) {
+            return;
+        }
         match i.class {
             Class::F(op, rhs) => {
                 let x = self.f(i.b());

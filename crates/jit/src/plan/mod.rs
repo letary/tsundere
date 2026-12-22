@@ -90,6 +90,7 @@ mod fields;
 mod inline;
 mod liveness;
 mod policy;
+mod scalar;
 mod sites;
 
 pub use self::classify::*;
@@ -97,7 +98,9 @@ pub use self::fields::{Field, Pooled, num_store};
 pub use self::inline::{Body, KNOWN, Known, Site, describe as describe_inlines, inlinable, inlined, instructions, plan_inlines};
 pub use self::liveness::*;
 pub use self::policy::*;
+pub use self::scalar::{Access, access};
 use self::sites::*;
+pub use self::sites::{describe_quick, quick_open_of};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rep {
@@ -615,9 +618,16 @@ pub struct Plan {
     /// a body may have its callees compiled in later (no record yet, or not called often enough).
     pub inlines: HashMap<usize, Site>,
     pub inline_pending: bool,
+    /// The `NewStruct`s whose instances are not made (`scalar.rs`), by pc: the pc of the call
+    /// after each, whose site's bodies take its fields.
+    pub removed: HashMap<usize, usize>,
     /// The calls whose callees the code records (`crate::inline::Seen`): a site whose record may
     /// still change what is compiled here (none yet, too few calls, a test that may miss).
     pub record: std::collections::HashSet<usize>,
+    /// The calls of a builtin the realm marked that compiled code makes itself (`quick_calls`):
+    /// the builtin's mark, by pc; and the sites that may yet be found to call one (no record yet).
+    pub quick: HashMap<usize, u8>,
+    pub quick_open: Vec<usize>,
 }
 
 impl Plan {
@@ -1104,11 +1114,15 @@ fn analyze_in(p: &Proto, body: Option<&[Rep]>) -> Result<Plan, String> {
         groups: Vec::new(),
         inlines: HashMap::new(),
         inline_pending: false,
+        removed: HashMap::new(),
         record: std::collections::HashSet::new(),
+        quick: HashMap::new(),
+        quick_open: Vec::new(),
     };
     plan.intrinsics = intrinsics(&plan, p);
     plan.natives = natives(&plan, p);
     plan.direct = direct_calls(&plan, p);
+    quick_calls(&mut plan, p);
     for i in plan.ins.iter_mut() {
         i.call_ret = plan.direct.get(&i.pc).filter(|d| d.callee.is_some() && d.ret != Ty::Dyn).map(|d| d.ret);
     }
@@ -1116,7 +1130,7 @@ fn analyze_in(p: &Proto, body: Option<&[Rep]>) -> Result<Plan, String> {
     (plan.pooled, plan.groups) = fields::field_groups(&plan, p);
     if borrow() != Borrow::Off {
         for i in plan.ins.iter_mut() {
-            i.keeps = keeps(i.class, plan.pooled.contains_key(&i.pc)) || (i.class == Class::Call && plan.intrinsics.contains_key(&i.pc));
+            i.keeps = keeps(i.class, plan.pooled.contains_key(&i.pc)) || (i.class == Class::Call && (plan.intrinsics.contains_key(&i.pc) || plan.quick.contains_key(&i.pc)));
         }
     }
 
@@ -1739,8 +1753,9 @@ pub fn borrow() -> Borrow {
 
 /// Whether an instruction of `class` (`pooled`: a field access in a group) runs with uncounted
 /// registers as they are. So does a call of a `Math` function compiled code computes itself
-/// (`analyze`): it reads the callee and the arguments as values, and the call as written, which
-/// it makes when the callee is another function, is a call of the VM like any other. Each one listed makes its releases, its calls of the VM that may run
+/// (`analyze`), and one of a builtin whose read compiled code makes itself (`Plan::quick`): it
+/// reads the callee and the arguments as values, and the call as written, which it makes when the
+/// callee is another function, is a call of the VM like any other. Each one listed makes its releases, its calls of the VM that may run
 /// code and its exits through the code generator's `call_fn` and `exit`, which keep those
 /// registers first, and reads its operands as values (`bits`), never from the frame.
 fn keeps(class: Class, pooled: bool) -> bool {

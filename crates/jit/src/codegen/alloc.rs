@@ -2,6 +2,7 @@
 //! `NewStruct`, typed arrays, each off the heap's free list in machine code.
 
 use super::*;
+use super::scalar::Virtual;
 
 impl<'a> Gen<'a> {
     // ---------------------------------------------------------------------------------------------
@@ -431,6 +432,11 @@ impl<'a> Gen<'a> {
     /// before anything is done (the `new` as written); an empty or stale cache, an empty free
     /// list, go to the VM's `new_struct`, which makes it or misses, and so does every third pass in
     /// the fuel mode.
+    ///
+    /// One whose instance is not made (`Plan::removed`: `scalar.rs`) makes the same tests but the
+    /// free list's, and its fields' values and its layout go to variables (`Virtual`) with a count
+    /// on the prototype; one the VM made is taken apart into them, its cell freed. R[C] holds
+    /// undefined.
     pub(super) fn new_struct(&mut self, i: &Ins, edges: &Edges) {
         use tsundere_core::vm::Ty;
         let (a, n, c) = (i.a(), i.b(), i.c());
@@ -499,10 +505,13 @@ impl<'a> Gen<'a> {
             }
         }
         // The instance, as `func::new_this`'s fast path makes it (`new_inline`'s checks).
+        let virt = self.plan.removed.contains_key(&i.pc).then(|| self.new_virtual(q, false));
         let qv = self.k64(q as u64);
         let free = self.b.ins().load(I64, mem(), qv, layout::PROTO_INST_FREE);
-        let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, free, 0);
-        next(self, some, slow);
+        if virt.is_none() {
+            let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, free, 0);
+            next(self, some, slow);
+        }
         let fs = self.b.ins().load(I64, mem(), qv, layout::PROTO_INST_FN_SHAPE);
         let cs = self.b.ins().load(I64, mem(), fp, layout::SHAPE);
         let same = self.b.ins().icmp(IntCC::Equal, fs, cs);
@@ -533,6 +542,16 @@ impl<'a> Gen<'a> {
         let marked = self.b.ins().uload8(I32, mem(), ps, layout::SHAPE_IS_PROTO);
         let marked = self.b.ins().icmp_imm_u(IntCC::NotEqual, marked, 0);
         next(self, marked, slow);
+        if let Some(v) = virt {
+            let mut bits = Vec::new();
+            for (j, k) in field_kinds.iter().enumerate() {
+                bits.push(match arg(j) {
+                    None => self.k64(values[j]),
+                    Some(r) => self.slot_bits(*k, r, val(r)),
+                });
+            }
+            return self.new_virtual_struct(i, edges, v, &bits, [shape, pv, pp], [missb, slow, hitb], &before);
+        }
         let cell = self.b.ins().load(I64, mem(), free, 0);
         let some = self.b.ins().icmp_imm_u(IntCC::NotEqual, cell, 0);
         let some = self.guard(some);
@@ -555,45 +574,7 @@ impl<'a> Gen<'a> {
         for (j, k) in field_kinds.iter().enumerate() {
             let v = match arg(j) {
                 None => self.k64(values[j]),
-                Some(r) => match (*k, self.reps[r]) {
-                    (Ty::Dyn, _) => val(r),
-                    (Ty::F64, Rep::Float) => val(r),
-                    (Ty::F64, Rep::Int) => {
-                        let x = self.b.use_var(self.vi[r]);
-                        let d = self.b.ins().fcvt_from_sint(F64, x);
-                        self.b.ins().bitcast(I64, MemFlagsData::new(), d)
-                    }
-                    (Ty::F64, _) => {
-                        let v = val(r);
-                        let is_int = self.is_int(v);
-                        let x = self.b.ins().ireduce(I32, v);
-                        let d = self.b.ins().fcvt_from_sint(F64, x);
-                        let d = self.b.ins().bitcast(I64, MemFlagsData::new(), d);
-                        self.b.ins().select(is_int, d, v)
-                    }
-                    (_, Rep::Int) => val(r),
-                    (_, Rep::Float) => {
-                        let x = self.b.use_var(self.vf[r]);
-                        let n = self.to_int32(x);
-                        self.box_int(n)
-                    }
-                    (_, _) => {
-                        let v = val(r);
-                        let (intb, dblb, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-                        let res = self.b.append_block_param(join, I64);
-                        let is_int = self.is_int(v);
-                        self.b.ins().brif(is_int, intb, &[], dblb, &[]);
-                        self.b.switch_to_block(intb);
-                        self.b.ins().jump(join, &[v.into()]);
-                        self.b.switch_to_block(dblb);
-                        let d = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
-                        let x = self.to_int32(d);
-                        let x = self.box_int(x);
-                        self.b.ins().jump(join, &[x.into()]);
-                        self.b.switch_to_block(join);
-                        res
-                    }
-                },
+                Some(r) => self.slot_bits(*k, r, val(r)),
             };
             self.b.ins().store(mem(), v, cell, layout::INLINE + 8 * j as i32);
         }
@@ -637,6 +618,122 @@ impl<'a> Gen<'a> {
         }
         let v = self.load_slot(c);
         self.set(c, Rep::Loaded, v);
+        self.goto_as(fall, &edges.0);
+    }
+
+    /// What `NewStruct` stores into a field of kind `k` given R[`r`] (its bits `v`): the value
+    /// as the slot's kind holds it (`structs::value_of_kind`; the plan proved a number field a
+    /// number).
+    fn slot_bits(&mut self, k: tsundere_core::vm::Ty, r: usize, v: ir::Value) -> ir::Value {
+        use tsundere_core::vm::Ty;
+        match (k, self.reps[r]) {
+            (Ty::Dyn, _) => v,
+            (Ty::F64, Rep::Float) => v,
+            (Ty::F64, Rep::Int) => {
+                let x = self.b.use_var(self.vi[r]);
+                let d = self.b.ins().fcvt_from_sint(F64, x);
+                self.b.ins().bitcast(I64, MemFlagsData::new(), d)
+            }
+            (Ty::F64, _) => {
+                let is_int = self.is_int(v);
+                let x = self.b.ins().ireduce(I32, v);
+                let d = self.b.ins().fcvt_from_sint(F64, x);
+                let d = self.b.ins().bitcast(I64, MemFlagsData::new(), d);
+                self.b.ins().select(is_int, d, v)
+            }
+            (_, Rep::Int) => v,
+            (_, Rep::Float) => {
+                let x = self.b.use_var(self.vf[r]);
+                let n = self.to_int32(x);
+                self.box_int(n)
+            }
+            (_, _) => {
+                let (intb, dblb, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let res = self.b.append_block_param(join, I64);
+                let is_int = self.is_int(v);
+                self.b.ins().brif(is_int, intb, &[], dblb, &[]);
+                self.b.switch_to_block(intb);
+                self.b.ins().jump(join, &[v.into()]);
+                self.b.switch_to_block(dblb);
+                let d = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
+                let x = self.to_int32(d);
+                let x = self.box_int(x);
+                self.b.ins().jump(join, &[x.into()]);
+                self.b.switch_to_block(join);
+                res
+            }
+        }
+    }
+
+    /// The rest of a `NewStruct` whose instance is not made (`new_struct`, its tests passed so
+    /// far in the current block; `bits` what its slots would hold, `[shape, pv, pp]` its layout and
+    /// its prototype's value and cell; `[missb, slow, hitb]` its blocks): the variables of `v`
+    /// given them and the count on the prototype taken, R[C] undefined. The VM's `new_struct`
+    /// (`slow`, every third pass in the fuel mode too) makes a cell, which is taken apart into the
+    /// variables and freed.
+    #[allow(clippy::too_many_arguments)]
+    fn new_virtual_struct(&mut self, i: &Ins, edges: &Edges, v: Virtual, bits: &[ir::Value], [shape, pv, pp]: [ir::Value; 3], [missb, slow, hitb]: [Block; 3], before: &[Rep]) {
+        let (a, n, c) = (i.a(), i.b(), i.c());
+        let go = self.b.create_block();
+        let ok = self.guard_forced();
+        self.b.ins().brif(ok, go, &[], slow, &[]);
+        self.b.switch_to_block(go);
+        for (f, x) in v.fields.iter().zip(bits) {
+            self.b.def_var(*f, *x);
+        }
+        self.b.def_var(v.shape, shape);
+        self.b.def_var(v.proto, pv);
+        // The count on the prototype every instance of the layout holds.
+        let rc = self.b.ins().load(I32, mem(), pp, layout::RC);
+        let rc = self.b.ins().iadd_imm_s(rc, 1);
+        self.b.ins().store(mem(), rc, pp, layout::RC);
+        let undef = self.k64(Value::UNDEFINED.bits());
+        self.set_frame(c, undef);
+        self.b.ins().jump(hitb, &[]);
+
+        // The VM: the window and R[C] as the frame holds them; what it made taken apart.
+        self.b.switch_to_block(slow);
+        self.count("new struct through the VM", i.pc);
+        let mut regs = vec![a];
+        regs.extend(a + 4..a + 4 + n);
+        regs.push(c);
+        self.spill_many(&regs);
+        let (base, pcp) = (self.base, self.code_at(i.pc));
+        let r = self.call_fn(vmj::new_struct as *const () as usize, &[I64, I64], Some(I32), &[base, pcp]).unwrap();
+        let took = self.b.create_block();
+        self.b.ins().brif(r, took, &[], missb, &[]);
+        self.b.switch_to_block(took);
+        let o = self.load_slot(c);
+        self.store_undef(base, (8 * c) as i32);
+        let cell = self.ptr(o);
+        let shape = self.b.ins().load(I64, mem(), cell, layout::SHAPE);
+        let pcell = self.b.ins().load(I64, mem(), shape, layout::SHAPE_PROTO);
+        for (j, f) in v.fields.iter().enumerate() {
+            let x = self.b.ins().load(I64, mem(), cell, layout::INLINE + 8 * j as i32);
+            self.b.def_var(*f, x);
+        }
+        self.b.def_var(v.shape, shape);
+        let pv = self.object_value(pcell);
+        self.b.def_var(v.proto, pv);
+        let rc = self.b.ins().load(I32, mem(), pcell, layout::RC);
+        let rc = self.b.ins().iadd_imm_s(rc, 1);
+        self.b.ins().store(mem(), rc, pcell, layout::RC);
+        self.decref_inline(o);
+        self.b.ins().jump(hitb, &[]);
+
+        self.b.switch_to_block(missb);
+        self.reps = before.to_vec();
+        let (fall, target) = self.succs();
+        self.goto_as(target, edges.1.as_ref().unwrap());
+
+        self.b.switch_to_block(hitb);
+        self.reps = before.to_vec();
+        for r in a + 1..self.reps.len() {
+            self.reps[r] = Rep::Frame;
+        }
+        let undef = self.k64(Value::UNDEFINED.bits());
+        self.set(c, Rep::Loaded, undef);
+        self.virt.push((c, v));
         self.goto_as(fall, &edges.0);
     }
 }

@@ -505,6 +505,12 @@ impl<'a> Gen<'a> {
             self.b.ins().store(mem(), r, self.base, (8 * a) as i32);
             self.decref_inline(f);
             self.b.ins().jump(done, &[]);
+        } else if let Some(&mark) = self.plan.quick.get(&i.pc) {
+            // A builtin whose read is made here (`quick_call`); any other callee, or a receiver it
+            // does not read, is the VM's call, with the uncounted registers as they are (the call
+            // keeps them, `call_fn`): no direct entry, no host function's (each moves or lends
+            // what the window holds, which they take to be counted).
+            self.quick_call(i, mark, done, generic);
         } else {
             // The callees compiled here, each behind a test of the closure's function; any other
             // callee goes on below (`inline.rs`).
@@ -573,6 +579,59 @@ impl<'a> Gen<'a> {
             let x = self.b.block_params(done)[0];
             self.set(a, if t == Ty::F64 { Rep::Float } else { Rep::Int }, x);
         }
+    }
+
+    /// The `CallM` `i` of the builtin of the mark `mark` (`Plan::quick`: `Map.prototype.get`,
+    /// `has`, `Set.prototype.has`; docs/jit.md, "Reads of a map"), its read of the receiver's table
+    /// made here: R[A] a native of that mark with no host function, as the VM's `call` tests it
+    /// (the function object itself: a replaced method, a subclass's override, a bound or proxied
+    /// function are another callee), then the VM's read (`vmj::quick_fn`) of `this` and the key
+    /// (undefined with no argument) as values, which runs no code of the program and releases
+    /// nothing. Its answer, owned, goes to R[A] (the count of what the slot held given back, inline
+    /// but for the last: `drop_count`), and on to `done`, the window dead as after the call; the
+    /// window's slots keep what they held (counted values, which a later write or the return
+    /// releases: `Plan::heap`). Another callee, or a receiver the builtin does not read (another
+    /// object, a proxy, a primitive: the VM's read says so), goes on to `miss`, the call as
+    /// written, with nothing done and the state as it was. Every third test in the fuel mode goes
+    /// there too.
+    pub(super) fn quick_call(&mut self, i: &Ins, mark: u8, done: Block, miss: Block) {
+        let (a, nregs) = (i.a(), self.reps.len());
+        let read = vmj::quick_fn(mark).expect("a mark the plan takes");
+        let next = |s: &mut Self, ok: ir::Value| {
+            let b = s.b.create_block();
+            s.b.ins().brif(ok, b, &[], miss, &[]);
+            s.b.switch_to_block(b);
+        };
+        let f = self.bits(a);
+        let obj = self.is_object(f);
+        next(self, obj);
+        let fp = self.ptr(f);
+        let kind = self.b.ins().uload8(I32, mem(), fp, layout::KIND);
+        let native = self.b.ins().icmp_imm_u(IntCC::Equal, kind, kinds::NATIVE as i64);
+        next(self, native);
+        let c = self.b.ins().uload8(I32, mem(), fp, layout::HDR_C);
+        let same = self.b.ins().icmp_imm_u(IntCC::Equal, c, mark as i64);
+        next(self, same);
+        let host = self.b.ins().load(I64, mem(), fp, layout::NATIVE_HOST);
+        let builtin = self.b.ins().icmp_imm_u(IntCC::Equal, host, 0);
+        let builtin = self.guard(builtin);
+        next(self, builtin);
+        let this = self.bits(a + 3);
+        let key = if i.b() > 0 { self.bits(a + 4) } else { self.k64(Value::UNDEFINED.bits()) };
+        let r = self.call_fn(read, &[I64, I64], Some(I64), &[this, key]).unwrap();
+        let other = self.b.ins().icmp_imm_u(IntCC::Equal, r, vmj::QUICK_NONE as i64);
+        let hit = self.b.create_block();
+        self.b.ins().brif(other, miss, &[], hit, &[]);
+        self.b.switch_to_block(hit);
+        // Nothing above R[A] is read again; R[A] is the frame's from here, so that the release
+        // below keeps none of them (`call_fn`) over the answer.
+        for r in a..nregs {
+            self.reps[r] = Rep::Frame;
+        }
+        let old = self.load_slot(a);
+        self.b.ins().store(mem(), r, self.base, (8 * a) as i32);
+        self.drop_count(old, i.pc);
+        self.b.ins().jump(done, &[]);
     }
 
     /// A call of a host function by its fast entry (`host::FastCall`, "Calls of host functions" in

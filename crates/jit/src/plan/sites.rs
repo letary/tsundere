@@ -126,6 +126,81 @@ pub(super) fn direct_calls(plan: &Plan, p: &Proto) -> HashMap<usize, Direct> {
     out
 }
 
+/// The `CallM`s whose callee compiled code does not know (`direct_calls`: no callee, no host
+/// function) that called a builtin whose read compiled code makes itself (`Plan::quick`: the
+/// site's record names its mark, `crate::inline::native_at`), and the ones that may yet be found to
+/// (no record yet: `Plan::quick_open`), which record what they call (`Plan::record`) and make the
+/// code ask to be compiled again (`Plan::inline_pending`, the JIT's `retier`). A site's record is
+/// shared by every copy of its function's code, a body's sites are their function's
+/// (`inline.rs`). Not with `TSUN_DERE_QUICK=0`, nor without guesses (no code is compiled again).
+pub(super) fn quick_calls(plan: &mut Plan, p: &Proto) {
+    if !quick() {
+        return;
+    }
+    for i in &plan.ins {
+        if i.class != Class::Call || i.op() != Op::CallM || !plan.direct.get(&i.pc).is_some_and(|d| d.callee.is_none() && d.host.is_none()) {
+            continue;
+        }
+        match crate::inline::native_at(p, i.pc) {
+            Some(Some(mark)) => {
+                plan.quick.insert(i.pc, mark);
+            }
+            Some(None) => {
+                plan.quick_open.push(i.pc);
+                plan.record.insert(i.pc);
+                plan.inline_pending = true;
+            }
+            None => {}
+        }
+    }
+}
+
+/// `TSUN_DERE_QUICK=0`: every call of a builtin is the VM's call, as before (a comparison:
+/// docs/jit.md, "Reads of a map"). Read once.
+pub fn quick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSUN_DERE_QUICK").as_deref() != Ok("0") && guessing())
+}
+
+/// The sites of `plan` (of `p`) and of its bodies, down every level, that may yet be found to call
+/// a builtin compiled code reads itself (`Plan::quick_open`): each its function and pc.
+pub fn quick_open_of(plan: &Plan, p: &Proto) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = plan.quick_open.iter().map(|&pc| (p as *const Proto as usize, pc)).collect();
+    for b in plan.inlines.values().flat_map(|s| &s.bodies) {
+        // SAFETY: a function some closure had, which lives as long as its module (held: `inline::hold`).
+        out.extend(quick_open_of(&b.plan, unsafe { &*b.proto }));
+    }
+    out
+}
+
+/// What `TSUN_DERE_LOG` says of the quick calls of `plan`: `Map.get@pc` for each, a body's with its
+/// function in brackets (`Map.get@3 [in f]`).
+pub fn describe_quick(plan: &Plan) -> String {
+    fn walk(plan: &Plan, within: Option<&str>, out: &mut Vec<String>) {
+        let mut pcs: Vec<(&usize, &u8)> = plan.quick.iter().collect();
+        pcs.sort();
+        for (pc, &m) in pcs {
+            let name = match m {
+                tsundere_core::interp::jit::quick::MAP_GET => "Map.get",
+                tsundere_core::interp::jit::quick::MAP_HAS => "Map.has",
+                _ => "Set.has",
+            };
+            out.push(match within {
+                Some(f) => format!("{name}@{pc} [in {f}]"),
+                None => format!("{name}@{pc}"),
+            });
+        }
+        for b in plan.inlines.values().flat_map(|s| &s.bodies) {
+            // SAFETY: as in `quick_open_of`.
+            let name = unsafe { &(*b.proto).name };
+            walk(&b.plan, Some(if name.is_empty() { "<anonymous>" } else { name.as_str() }), out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(plan, None, &mut out);
+    out.join(", ")
+}
+
 /// The calls whose callee was read as a property named like a `Math` function this compiler
 /// computes itself (`MathFn`), with as many arguments as it takes: the last instruction before the
 /// call that writes the callee, in its block or, when none there does, before it in the code

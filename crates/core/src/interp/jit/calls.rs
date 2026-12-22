@@ -86,6 +86,68 @@ unsafe fn quick(vm: *mut Vm, fp: *mut Value, n: *const Native, nargs: usize) -> 
     }
 }
 
+/// The mark of `f` (`Native`'s `hdr.c`) when it is one of the builtins the realm marked whose call
+/// compiled code makes itself (`quick_fn`: `Map.prototype.get`, `has`, `Set.prototype.has`), as
+/// `call` tells them (a native, no host function); else 0. What a call site records of the native
+/// it called (the JIT's `inline::Seen`). Reads nothing but the header.
+pub fn quick_mark(f: u64) -> u8 {
+    let f = Value(f);
+    if !f.is_object() {
+        return 0;
+    }
+    unsafe {
+        let h = f.ptr::<Header>();
+        if (*h).kind != KIND_NATIVE || !(*(h as *const Native)).host.is_null() {
+            return 0;
+        }
+        match (*h).c {
+            m @ (crate::object::QUICK_MAP_GET | crate::object::QUICK_MAP_HAS | crate::object::QUICK_SET_HAS) => m,
+            _ => 0,
+        }
+    }
+}
+
+/// The marks `quick_mark` gives.
+pub mod quick {
+    pub const MAP_GET: u8 = crate::object::QUICK_MAP_GET;
+    pub const MAP_HAS: u8 = crate::object::QUICK_MAP_HAS;
+    pub const SET_HAS: u8 = crate::object::QUICK_SET_HAS;
+}
+
+/// What compiled code calls for a `CallM` whose callee is the builtin of the mark `m`, once it
+/// tested the callee (a native of that mark, no host function): `quick_get`, `quick_map_has` or
+/// `quick_set_has`, which take the receiver and the key as values. `None` for any other mark.
+pub fn quick_fn(m: u8) -> Option<usize> {
+    match m {
+        crate::object::QUICK_MAP_GET => Some(quick_get as *const () as usize),
+        crate::object::QUICK_MAP_HAS => Some(quick_map_has as *const () as usize),
+        crate::object::QUICK_SET_HAS => Some(quick_set_has as *const () as usize),
+        _ => None,
+    }
+}
+
+/// What `quick_get` and the others give for a receiver that is not what their builtin reads (the
+/// call as written is to be made): the bits no value has.
+pub const QUICK_NONE: u64 = Value::EXCEPTION.bits();
+
+/// `map.get(key)` with the builtin's answer when `this` is a map (`collection::get`, the
+/// interpreter's own read, `collections::call`): the value, owned (undefined for a key the map
+/// does not have); `QUICK_NONE` for any other receiver. Runs no code of the program, raises
+/// nothing, makes and releases nothing, reads no frame.
+pub unsafe extern "C" fn quick_get(this: u64, key: u64) -> u64 {
+    unsafe { crate::native::collection::get(Value(this), &Value(key)).map_or(QUICK_NONE, |v| v.bits()) }
+}
+
+/// `map.has(key)` as `quick_get` reads it: a boolean, or `QUICK_NONE`.
+pub unsafe extern "C" fn quick_map_has(this: u64, key: u64) -> u64 {
+    unsafe { crate::native::collection::has(Value(this), &Value(key), crate::object::HOST_MAP).map_or(QUICK_NONE, |v| v.bits()) }
+}
+
+/// `set.has(key)` as `quick_get` reads it: a boolean, or `QUICK_NONE`.
+pub unsafe extern "C" fn quick_set_has(this: u64, key: u64) -> u64 {
+    unsafe { crate::native::collection::has(Value(this), &Value(key), crate::object::HOST_SET).map_or(QUICK_NONE, |v| v.bits()) }
+}
+
 /// `call` of what is not a closure or a native a `Call` or a `CallM` calls: a `CallT`'s window, a
 /// `CallH`'s, a callee that is not callable, a bound function, a proxy.
 #[inline(never)]
@@ -427,6 +489,27 @@ pub unsafe extern "C" fn new_struct(base: *mut Value, pc: *const u32) -> u32 {
         let cl = (*base.sub(3)).ptr::<Closure>();
         let i = *pc;
         crate::interp::calls::new_struct((*cl).k, base.add(a(i)), pc, base.add(c(i))) as u32
+    }
+}
+
+/// An instance of the layout `shape` (a `NewStruct`'s, of numbers alone) that compiled code did
+/// not make when the instruction ran, made now (`codegen`, `materialize`) when its class's free
+/// list has no cell: the cell, its slots their kinds' zeros, which compiled code then writes. The
+/// count on the prototype that an instance holds is the one compiled code took for it then, so
+/// the one `alloc_object` takes is given back (the prototype holds both: never its last). Runs no
+/// code and releases nothing.
+///
+/// # Safety
+///
+/// `shape` is a class's layout whose prototype compiled code holds a count on.
+pub unsafe extern "C" fn struct_alloc(shape: u64) -> u64 {
+    unsafe {
+        let shape = shape as *mut rt::Shape;
+        let o = crate::func::alloc_object(shape);
+        if (*shape).counted {
+            (*((*shape).proto as *mut Header)).rc -= 1;
+        }
+        o.0
     }
 }
 

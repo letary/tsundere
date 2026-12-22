@@ -29,6 +29,7 @@
 //! (`crate::inline_missed`), with the site's bodies of what it saw by then.
 
 use super::*;
+use super::scalar::Virtual;
 use crate::plan::{Body, Site};
 
 /// What the generator knows of the body it makes (`Gen::inl`).
@@ -70,6 +71,7 @@ pub(super) struct Ctx<'a> {
     kept: Option<ir::StackSlot>,
     guess_exits: HashMap<usize, (Block, Vec<Rep>)>,
     inl: Option<BodyCtx>,
+    virt: Vec<(usize, Virtual)>,
 }
 
 impl<'a> Gen<'a> {
@@ -101,6 +103,7 @@ impl<'a> Gen<'a> {
             kept: None,
             guess_exits: HashMap::new(),
             inl: Some(inl),
+            virt: Vec::new(),
         }
     }
 
@@ -131,15 +134,27 @@ impl<'a> Gen<'a> {
         swap(&mut self.kept, &mut c.kept);
         swap(&mut self.guess_exits, &mut c.guess_exits);
         swap(&mut self.inl, &mut c.inl);
+        swap(&mut self.virt, &mut c.virt);
     }
 
     /// The bodies of the `Call` / `CallM` `i` (`site`): R[A] tested against each body's function,
     /// the body of the one it is, which goes on to `done` with the call made (R[A] the result in
     /// the frame, as the VM's call leaves it); any other callee goes on to `miss` with nothing
     /// done, the state as it was. Every third test in the fuel mode goes there too.
+    ///
+    /// An argument whose instance the `NewStruct` before the call did not make (`Site::virt`) is
+    /// each body's parameter as it is (`scalar.rs`), and is made before the call as written.
     pub(super) fn inline_site(&mut self, i: &Ins, site: &'a Site, done: Block, miss: Block) {
         let a = i.a();
         let before = self.reps.clone();
+        let virt = site.virt.map(|s| {
+            let at = self.virt.iter().position(|(r, v)| *r == s.reg && !v.param).expect("the instance the site's NewStruct did not make");
+            (s, self.virt.remove(at).1)
+        });
+        let (miss, written) = match &virt {
+            Some(_) => (self.b.create_block(), Some(miss)),
+            None => (miss, None),
+        };
         let f = self.bits(a);
         let (objb, closb, other) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(other);
@@ -198,15 +213,25 @@ impl<'a> Gen<'a> {
         for (body, bb) in site.bodies.iter().zip(entries) {
             self.b.switch_to_block(bb);
             self.reps = before.clone();
-            self.body(i, body, &site.path, f, done);
+            let given = virt.as_ref().map(|(s, v)| (s.param, Virtual { param: true, ..v.clone() }));
+            self.body(i, body, &site.path, f, done, given);
         }
         self.reps = before;
+        // The call as written: the instance made into its register first.
+        if let (Some((s, v)), Some(written)) = (virt, written) {
+            self.b.switch_to_block(miss);
+            self.materialize_into(s.reg, &v);
+            self.b.ins().jump(written, &[]);
+        }
     }
 
     /// The body `body` of the call `i`, its callee `f` (a closure of the body's function), made
     /// in the current block (see the header): on to `done` with the call made, or leaving where
     /// the caller would leave at the call (what the callee raised).
-    fn body(&mut self, i: &Ins, body: &'a Body, path: &[u32], f: ir::Value, done: Block) {
+    ///
+    /// `virt`: the parameter that holds an instance not made (`scalar.rs`), which the body's
+    /// accesses read and write in its variables, its return lets go, and its handover makes.
+    fn body(&mut self, i: &Ins, body: &'a Body, path: &[u32], f: ir::Value, done: Block, virt: Option<(usize, Virtual)>) {
         let a = i.a();
         let nregs = self.reps.len();
         // SAFETY: a function some closure had, which lives as long as its module.
@@ -234,6 +259,8 @@ impl<'a> Gen<'a> {
             let want = plan.entry.rep[j];
             let v = match *src {
                 None => self.k64(Value::UNDEFINED.bits()),
+                // An instance not made: undefined in the body's slot.
+                Some(_) if virt.as_ref().is_some_and(|(p, _)| *p == j) => self.k64(Value::UNDEFINED.bits()),
                 Some(r) if matches!(want, Rep::Int | Rep::Float | Rep::Boxed) && self.reps[r] != want => {
                     panic!("tsundere-jit: {}: an argument of an inlined call left the plan at pc {}", self.p.name, i.pc)
                 }
@@ -274,8 +301,13 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        if let Some((p, v)) = &virt {
+            self.virt.push((*p, v.clone()));
+        }
         for &r in &self.plan.invariant {
-            self.facts[r] = Some(self.typed_fact(r));
+            if virt.as_ref().is_none_or(|(p, _)| *p != r) {
+                self.facts[r] = Some(self.typed_fact(r));
+            }
         }
         let start = if self.fuel.is_some() { self.b.create_block() } else { self.blocks[0] };
         self.coerce(0);
@@ -290,6 +322,10 @@ impl<'a> Gen<'a> {
             let base = self.base;
             self.store_undef(base, -24);
             self.release_heap();
+            // The instance not made goes with the frame, as the parameter's release frees it.
+            if let Some((_, o)) = &virt {
+                self.drop_virtual(o);
+            }
             self.quiet = quiet;
             self.b.ins().jump(back, &[v.into()]);
         }
@@ -311,6 +347,21 @@ impl<'a> Gen<'a> {
         self.b.ins().jump(go, &[]);
         self.b.switch_to_block(go);
         self.count("inlined callee finished by the VM", i.pc);
+        // An instance not made, made into the parameter's slot for the interpreter, with what its
+        // fields hold here; gone with the frame an exception unwinds.
+        if let Some((p, o)) = &virt {
+            let (make, unwound, go) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+            let threw = self.b.ins().band_imm_u(r, JIT_THROW as i64);
+            self.b.ins().brif(threw, unwound, &[], make, &[]);
+            self.b.switch_to_block(make);
+            let x = self.materialize(o);
+            self.b.ins().store(mem(), x, nb, (8 * p) as i32);
+            self.b.ins().jump(go, &[]);
+            self.b.switch_to_block(unwound);
+            self.drop_virtual(o);
+            self.b.ins().jump(go, &[]);
+            self.b.switch_to_block(go);
+        }
         let (vm, base) = (self.vm, self.base);
         let st = self.call_fn(vmj::finish_inline as *const () as usize, &[I64, I64, I64, I32], Some(I32), &[vm, base, up, r]).unwrap();
         let (threw, got) = (self.b.create_block(), self.b.create_block());
@@ -343,9 +394,10 @@ impl<'a> Gen<'a> {
     /// callee recorded for the site (`crate::inline::Seen`). A record that is `over` costs one
     /// test; a closure is counted, compared with the record's first, and given to `record` when it
     /// is another function while the record is not full; anything else (a native: `push` in a
-    /// loop, a bound function) makes the record `over` for good, so that such a site pays the one
-    /// test from then on (1 million `push`es: 0.7 ns a call with the closure's test, which the VM's
-    /// call makes again).
+    /// loop, a bound function) makes the record `over` for good (`record_other`, which notes a
+    /// builtin whose read compiled code makes itself: `Plan::quick`), so that such a site pays the
+    /// one test from then on (1 million `push`es: 0.7 ns a call with the closure's test, which the
+    /// VM's call makes again).
     pub(super) fn record_callee(&mut self, i: &Ins) {
         let seen = crate::inline::seen(self.p, i.pc);
         let at = self.k64(seen as u64);
@@ -380,8 +432,7 @@ impl<'a> Gen<'a> {
         self.call_fn(crate::inline::record as *const () as usize, &[I64, I64], None, &[at, proto]);
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(never);
-        let one = self.k64(1);
-        self.b.ins().store(mem(), one, at, over_at);
+        self.call_fn(crate::inline::record_other as *const () as usize, &[I64, I64], None, &[at, f]);
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(cont);
     }

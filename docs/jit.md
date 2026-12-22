@@ -510,7 +510,8 @@ links are not written for such a callee (nothing reads them while compiled code 
 direct call); they are written before the interpreter takes the frame. The release of the
 window after the return is a loop that calls nothing (`done`; a cell to free goes to
 `done_free`), and a `Map`'s `get` or `has` reads the table there as the interpreter's `CallH`
-does (`quick`, with `collections::call` inline). `done` and `quick` are called, not jumped to: a
+does (`quick`, with `collections::call` inline; a site known to call one reads it without the
+VM's call: "Reads of a map"). `done` and `quick` are called, not jumped to: a
 jump made compiled code slower after the return (the board phase below: `emit`'s own time 7.0 to
 7.3 ms against 5.6 to 5.7). bench/typed/events.ts with every function compiled (`TSUN_DERE_ALL=1`),
 ms a phase, best of 16 runs, builds with functions aligned to 64 bytes:
@@ -645,7 +646,8 @@ test of the closure's function; any other callee is the call as written (`src/in
   it inlined elsewhere): a count and one compare inline, a call for a function not seen yet, up to
   four functions (`WIDTH`). A site that met more, or anything that is no closure (a native, a
   bound function, a proxy), is the VM's call for good, and its record costs one test from then on
-  (`push` in a loop of a million: 0.7 ns a call before that test). Only a site whose record may
+  (`push` in a loop of a million: 0.7 ns a call before that test); the first such callee is noted
+  when it is a builtin compiled code reads itself ("Reads of a map"). Only a site whose record may
   still change what is compiled records (`Plan::record`).
 - **When.** The function is compiled again (`tier` at its 50th call, `left`, or `retier`, which
   code with an undecided site calls at its 50th entry and then four times as far apart, up to 2^20)
@@ -708,7 +710,8 @@ calls a run, do not reach their count. It compiles 19 times instead of 17, 69 KB
 instead of 50, in 15.8 ms instead of 11.6. Compiled with every site's callees at its 50th call it
 passed 374 000 times a run instead of 776 000 and its steady state was 48 ms, its first run 68.
 What is left of its 49 ms is not calls of compiled code: its board and cards phases (22 and 9 ms, as fast interpreted) are functions the
-share leaves interpreted, objects made and dropped (an event a move), closures made per stroke,
+share leaves interpreted, objects made and dropped (an event a move: "Objects made for a body",
+below), closures made per stroke,
 and the builtins (`Map`'s `get`, `set`, `delete`, `slice`, `includes`, `indexOf`, `splice`).
 `TSUN_DERE_INLINE=0` compiles as before.
 
@@ -719,6 +722,134 @@ as long as the VM (as the code does), and when any other module is freed the rec
 sites go, and a site elsewhere that saw one of its functions inlines nothing from then on
 (`tsundere_core::vm::JIT_FORGET`, `inline::forget`; crates/vm/tests/contexts.rs). A dropped VM
 empties every record: the next one on the thread starts with none.
+
+## Reads of a map
+
+A `CallM` whose site called the realm's `Map.prototype.get`, `Map.prototype.has` or
+`Set.prototype.has` (the natives the realm marks, `hdr.c`: interp/collections.rs) reads the
+receiver's table in compiled code, with no call through the VM (`plan::quick_calls`,
+`codegen::quick_call`).
+
+- **What the site saw.** The first callee of a site that records (`inline::Seen`, "Inlined
+  callees") that is no closure ends its record (`over`), which notes its mark when it is one of
+  those three (`record_other`, `vmj::quick_mark`). A site with no record yet records, and the code
+  asks `retier` (`Plan::quick_open`) until the record names one or names something else; a site
+  compiled before it called anything (code made at a function's first call) is the call as
+  written until then. A callee's site compiled into its caller is its function's site, record and
+  all: the caller reads the map there too.
+- **The guard.** R[A] an object, a native, of that mark, with no host function: the function
+  object itself, as `vmj::call` tells it (`Map.prototype.get` replaced, a subclass's own `get`, a
+  map's own property, `get` bound or proxied are other callees). Then `vmj::quick_get` (or
+  `quick_map_has`, `quick_set_has`) on `this` and the key as values (undefined with no
+  argument): the interpreter's own read (`collection::get`), which runs no code of the program,
+  raises nothing and makes or releases nothing, or `QUICK_NONE` for a receiver that is no map of
+  that kind (an object that borrowed the method, a proxy of a map, a set, a primitive). Either miss
+  is the call as written, the VM's call with nothing done; the fuel mode sends every third pass
+  there. A miss costs the guard's few compares before the call it would have made anyway, so no
+  guess is given up and nothing is compiled again for it.
+- **Uncounted registers.** The call runs with them as they are (`Ins::keeps`): the read is in
+  `releases_nothing`, and the call as written keeps them first, as any call of the VM does. The
+  answer (owned) goes to R[A], whose old value's count is given back inline unless it is the last,
+  which goes through `vmj::release` with the registers kept first (`drop_count`: a count given back
+  that frees nothing frees nothing an uncounted register reads). The window is dead after it, as
+  after any call; its slots keep the counted values they held, for the next write or the return
+  (`Plan::heap`). Such a site inlines nothing, and makes no direct call and no host function's
+  fast call: those move or lend the window's values, which they take to be counted.
+
+bench/typed/events.ts's `touchMove` (`trackers.get(pointer)`, 297 000 calls a run) and `untrack`
+(21 000) are compiled once more each (`retier`, 0.9 and 0.7 ms), 56 and 112 bytes more of machine
+code; compiled code passes through the VM 195 000 times a run instead of 536 000
+(`TSUN_DERE_COUNT=1`). Its steady state (best of runs 3 to 12 of 12, best of 8 processes): 49.7
+ms, now 47.6; its first run 62 either way. What is left of the passes is calls of closures
+(`touchMove`'s third `onMove`, `touchEnd`'s), `delete` and the handlers; what is left of the 47 ms
+is not calls (the end of "Inlined callees"). `map.get(k)` in a typed loop of a function called 400
+times, ns a call (x64, Zen 5): number keys 15.9 interpreted, 9.5 through the VM's call, 6.8
+read here; string keys 21.5, 16.2 and 10.1. The other programs of bench/typed compile and run as
+before. `TSUN_DERE_QUICK=0` compiles every such site as the VM's call.
+
+## Objects made for a body
+
+A callee compiled into its caller is given what the call gives it: `touchMove`'s
+`onMove?.(new TouchMoveEvent(x, y, dx, dy, time))` made an event a move, the body proved its
+layout again at its first read, and the body's return freed it (`plan/scalar.rs`,
+`codegen/scalar.rs`).
+
+- **What the caller knows.** A register holds a *fresh* instance where every path to here passed
+  the `NewStruct` that made it (its fall-through) and no instruction since read or wrote the
+  register. Nothing else holds such an instance, so no code of the program can reach it, whatever
+  code runs, and its shape is still the one `NewStruct` gave it: the layout of exactly its class's
+  fields (`Proto::inst_whole`), field `j` of `Proto::layout_fields` in inline slot `j`, a value of
+  its kind. An argument fresh at an inlined call is a parameter whose class each body knows at its
+  entry (`scalar::Fact`): the body's field accesses of it (`fields::site`: a typed field's read or
+  store, a declared field's read, a property read or a number's store at a site that found the
+  slot) of a field of that layout, of the kind the access needs, read or write the slot with no
+  proof, in a group of their own with no lead, for as long as the parameter holds the value and
+  nothing but such an access read it. `TSUN_DERE_KNOWN=0` tells no body (nor removes anything).
+- **What is not made.** An instance the `NewStruct` right before the call makes (no instruction
+  between), of a class whose fields are all numbers (`f64`, `i32`: no reference to count, no
+  array to make dense), given to bodies none of which lets it go: in each, the parameter is never
+  written (nor inside a call's window), and every instruction that reads it is an access of a
+  field of its layout of the access's kind, or an exit. The `NewStruct` makes its tests (its
+  callee, its numbers, the class's cached layout under the prototype epoch, the prototype) and no
+  cell: what the slots would hold, the layout and the prototype go to variables, and the instance
+  holds the count on its prototype that an instance holds from its making to its free. One the
+  VM's `new_struct` made (the class's cache to fill, and every third pass in the fuel mode) is
+  taken apart into them and freed: nothing saw it. In a body a read of a field is its variable as
+  the slot gives it (a double, an int32, the value), a typed store (`SetFieldF` / `W`) its new
+  value. `TSUN_DERE_SCALAR=0` makes every instance.
+- **Where it is made.** Where something else would find it: the body's way out to the interpreter
+  (a guess that failed, the fuel, a miss left to the interpreter, a call when the native stack is
+  low) makes it into the parameter's slot, with what its fields hold there, before the frame is
+  handed over (`handover`); the call as written (a closure of another function, one the site saw
+  and does not compile in, the fuel's) makes it into the argument's register first; so does an
+  exit between the `NewStruct` and the call (the fuel). Made, it is what `NewStruct` would have
+  made: the same layout and slots, a count of 1, the prototype's count its own (a cell off the
+  class's free list while its cached layout is the one the instance has, else the VM's
+  `struct_alloc`). Where the body returns, or leaves with an exception the interpreter unwinds (a
+  body has no handler: no slot of its frame is read then), the instance goes, and its count on
+  the prototype with it.
+- **What keeps it made.** A `new` that calls its constructor (one that does more than store its
+  parameters, a subclass, a field some prototype has a property of: no `NewStruct`, or one that
+  misses); a field of any other kind; an argument after the instance, or the instance in a
+  variable (`const e = new E(); h(e)`: the `Move` reads it); `this` (the method's read reads the
+  receiver first). A body that stores it, returns it, passes it on (to a body compiled in too),
+  captures it, compares it (`===`, `Object.is`), watches it (`new WeakRef(p)`), tests it (`?.`,
+  `typeof`), calls a method of it, reads a property its class does not declare or a field as
+  another kind (an `i32` read as `f64`), writes it with anything but a typed store (a property's
+  write, a declared field's), or runs a step that may read any register; any body of the site
+  that does so (the site's others then take it made, as before).
+
+What decides it is the caller's bytecode and the bodies' (as the inlining reads them) and the
+class's `Proto::layout_fields`, fixed when its module is loaded: nothing the compile-cost skip
+(`unchanged`) does not compare already, and nothing a site's record (`has_inline_candidates`)
+says. `TSUN_DERE_LOG` marks such a body `onMove@39 (no new@33)`.
+
+Measured (Windows x64, a machine shared with other work; ns an iteration of a typed loop that
+calls a stored handler with `new P(i * 0.5, 2)`, the handler adding `p.x * p.y` to a module's
+`f64`; best of 10 runs of 2 million, best of 5 processes):
+
+| | ns |
+|---|---|
+| the interpreter | 24.2 |
+| the body compiled in, the instance made | 11.7 |
+| told what its caller made | 11.5 |
+| the instance not made | 9.7 |
+
+bench/typed/events.ts, the same binary, best of runs 3 to 12 of `main` in one process, best of
+10 processes, ms: steady 48.9 telling nothing, 48.9 told, 48.4 with nothing made (49.3 with no
+callee compiled in); the drag phase (144 000 moves, the body of each compiled into `touchMove`)
+10.2, 10.1 and 9.8. A run makes 520 000 cells instead of 729 000 (the `stats` build, the average
+of the twelve): the drag's and the board's events, 224 000 once compiled. The pinch's (96 000) are
+made for the call as written: its `onMove` is past `MOST`. Its 16 compiles are 60.6 KB of machine
+code and 13.7 ms (60.1 KB and 14.8 ms before).
+The other ten programs of bench/typed make no instance for a body: within the noise.
+
+An event was cheap to make and free, a cell off a free list and back: what is left of a move is
+elsewhere. Of the drag phase's 9.8 ms, 4.2 are `gesture`'s loop and its calls of `touchMove`,
+about 29 ns each from the interpreter (`gesture` is 4 typed instructions of 41: the share leaves
+it interpreted), 2.0 its `Map`'s `get` (13.5 ns a call from compiled code, 9.3 from the
+interpreter), 0.5 the starts and ends of the gestures, and 3.2 `touchMove`'s own code with the
+body compiled into it. The cards and board phases (9 and 22 ms) run interpreted.
 
 ## Typed native functions
 
@@ -872,7 +1003,10 @@ M4 (84 interpreted) and 22 under Rosetta (150).
 | `TSUN_DERE_GROUPS=0` | every typed field access tests its receiver itself, no field groups (a comparison) |
 | `TSUN_DERE_INLINE_CALLS=1` | a call of a callee known only where it runs is a direct call made at the site, as it was (a comparison: "Calls") |
 | `TSUN_DERE_CALLEES=0` | do not compile small untyped functions for their compiled callers (a comparison) |
-| `TSUN_DERE_INLINE=0` | no callee is compiled into its caller, no site records its callees (a comparison: "Inlined callees") |
+| `TSUN_DERE_INLINE=0` | no callee is compiled into its caller, no site records its callees but to find a builtin compiled code reads itself (a comparison: "Inlined callees") |
+| `TSUN_DERE_QUICK=0` | a call of `Map.prototype.get`, `has` or `Set.prototype.has` is the VM's call, no site records for it (a comparison: "Reads of a map") |
+| `TSUN_DERE_SCALAR=0` | an instance made for a callee compiled into its caller is made, as before (a comparison: "Objects made for a body") |
+| `TSUN_DERE_KNOWN=0` | and no callee compiled into its caller is told what its caller made (a comparison) |
 | `TSUN_DERE_INLINE_MOST=n`, `TSUN_DERE_INLINE_WIDTH=n` | inline functions of at most n instructions (40 without it), at sites of at most n functions (4) (a measurement's switches) |
 | `TSUN_DERE_RAW=0` | call an imported host function's fast entry where its raw entry would be called (a comparison) |
 | `TSUN_DERE_PERFMAP=1` | name compiled code in `perf-<pid>.map` in the temporary directory (Linux `perf`) |
